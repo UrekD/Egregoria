@@ -143,6 +143,11 @@ impl Residences {
         self.changed.insert(building);
     }
 
+    #[cfg(test)]
+    pub(crate) fn abandon_for_test(&mut self, building: BuildingID) {
+        self.checks.entry(building).or_default().abandoned_hours = Some(0);
+    }
+
     pub fn is_abandoned(&self, building: BuildingID) -> bool {
         self.checks
             .get(&building)
@@ -209,6 +214,45 @@ pub fn on_building_removed(sim: &mut Simulation, building: BuildingID) {
     sim.write::<crate::map::RemovedProps>().forget(building);
 }
 
+/// Vacant homes a closure considers: a base plus a share per resident displaced.
+const EVICTION_WINDOW_BASE: usize = 64;
+const EVICTION_WINDOW_PER_EVICTEE: usize = 32;
+
+/// Vacant homes a closure looks at for the evictees of one source home.
+fn eviction_window(evictees: usize) -> usize {
+    #[cfg(test)]
+    if let Some(window) = tests_window::WINDOW.with(std::cell::Cell::get) {
+        return window;
+    }
+    EVICTION_WINDOW_BASE + EVICTION_WINDOW_PER_EVICTEE * evictees
+}
+
+/// Lets a test shrink the window, so that a few houses stand for a city.
+#[cfg(test)]
+pub(crate) mod tests_window {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static WINDOW: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Restores the full window when dropped.
+    pub(crate) struct Narrowed;
+
+    impl Narrowed {
+        pub(crate) fn to(window: usize) -> Self {
+            WINDOW.set(Some(window));
+            Self
+        }
+    }
+
+    impl Drop for Narrowed {
+        fn drop(&mut self) {
+            WINDOW.set(None);
+        }
+    }
+}
+
 pub(crate) fn evict_residents(
     sim: &mut Simulation,
     building: BuildingID,
@@ -269,30 +313,41 @@ fn evict_from_homes(
         return Vec::new();
     }
 
+    // A closure looks at the vacant homes nearest each source home, a window sized by that
+    // home's own evictees, so its cost does not grow with the city. Every other caller scans all
+    // residences.
+    let mut scanned = 0usize;
     let mut vacancies = {
         let residences = sim.read::<Residences>();
         let map = sim.map();
         let mut infos = sim.write::<BuildingInfos>();
-        let candidates = if use_vacancy_index {
-            let cached = infos.vacant_homes(&map, &residences).collect::<Vec<_>>();
-            itertools::Either::Left(
-                cached.into_iter().filter_map(|id| {
-                    residences.by_building.get(&id).map(|residence| (id, residence))
-                }),
-            )
-        } else {
-            itertools::Either::Right(residences.by_building.iter().map(|(&id, residence)| (id, residence)))
+        let eligible = |id: BuildingID| {
+            !residences.is_abandoned(id)
+                && homes.binary_search_by_key(&id, |&(id, _)| id).is_err()
+                && map
+                    .get(id)
+                    .is_some_and(|home| !home.is_orphaned() && !home.is_abandoned_growable())
         };
+        let mut candidates: BTreeSet<BuildingID> = BTreeSet::new();
+        if use_vacancy_index {
+            for (door, residents) in &displaced {
+                let window = eviction_window(residents.len());
+                let near = infos.vacant_homes_near(&map, &residences, door.xy(), window, eligible);
+                scanned += near.examined;
+                candidates.extend(near.homes);
+            }
+        } else {
+            candidates.extend(residences.by_building.keys().copied());
+        }
         let mut vacancies = BTreeMap::new();
-        for (id, residence) in candidates {
-            if residences.is_abandoned(id) || homes.binary_search_by_key(&id, |&(id, _)| id).is_ok()
-            {
+        for id in candidates {
+            let Some(residence) = residences.by_building.get(&id) else {
+                continue;
+            };
+            if !use_vacancy_index && !eligible(id) {
                 continue;
             }
-            let Some(home) = map
-                .get(id)
-                .filter(|home| !home.is_orphaned() && !home.is_abandoned_growable())
-            else {
+            let Some(home) = map.get(id) else {
                 continue;
             };
             let Some(info) = infos.get(id) else {
@@ -305,6 +360,11 @@ fn evict_from_homes(
         }
         vacancies
     };
+    if scanned > 0 {
+        sim.write::<lifecycle::ClosureSweeps>()
+            .meters
+            .evictee_candidates_scanned += scanned as u64;
+    }
 
     let mut nearest = Vec::new();
     let (world, resources) = sim.world_res();

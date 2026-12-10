@@ -1419,7 +1419,7 @@ fn lots_ux_roundabout_force_clears_a_vacant_building_at_the_minimum_radius() {
     ctx.g
         .map_mut()
         .active_service_frontages
-        .insert((arm, house));
+        .insert((arm, house, 0));
     let apply = convert(true, preview.roundabout_quote);
     ctx.g.apply_commands([&apply]);
     assert_eq!(
@@ -1433,7 +1433,7 @@ fn lots_ux_roundabout_force_clears_a_vacant_building_at_the_minimum_radius() {
     ctx.g
         .map_mut()
         .active_service_frontages
-        .remove(&(arm, house));
+        .remove(&(arm, house, 0));
     assert_eq!(ctx.g.map().road_preview_revision(), revision);
     assert_eq!(
         convert(true, None)

@@ -91,11 +91,14 @@ impl BuyGoods {
                 .rposition(|trade| trade.seller == pickup.seller)?;
             Some((trades, index))
         });
+        // A closed store never serves a pickup, even to a shopper already inside, and its
+        // goods are not listed again.
         let store = map.get(pickup.store).filter(|_| {
-            resources
-                .read::<BuildingInfos>()
-                .building_owned_by(pickup.seller.0)
-                == Some(pickup.store)
+            map.is_open_site(pickup.store)
+                && resources
+                    .read::<BuildingInfos>()
+                    .building_owned_by(pickup.seller.0)
+                    == Some(pickup.store)
         });
         let arrived = store.is_some() && human.location == Location::Building(pickup.store);
         if trade.is_some()
@@ -175,6 +178,7 @@ impl BuyGoods {
         &mut self,
         cbuf: &ParCommandBuffer<HumanEnt>,
         binfos: &BuildingInfos,
+        map: &Map,
         time: &GameTime,
         id: HumanID,
         trans: &Transform,
@@ -192,7 +196,9 @@ impl BuyGoods {
 
         if let Some(trades) = bought.0.get_mut(&item) {
             if let Some(&trade) = trades.last() {
-                if let Some(store) = find_trade_place(trade.seller, binfos) {
+                if let Some(store) =
+                    find_trade_place(trade.seller, binfos).filter(|&store| map.is_open_site(store))
+                {
                     self.timed_out_seller = None;
                     self.pickup = Some(Pickup {
                         store,

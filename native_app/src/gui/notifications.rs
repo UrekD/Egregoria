@@ -9,6 +9,9 @@ use simulation::economy::{
     balance::{DEMAND_INTERVAL_TICKS, MIN_DEMAND_POPULATION},
     Budget, Government, ZoneDemand,
 };
+use simulation::garbage::{
+    GarbageDepotEvent, GarbageDepotEventKind, GarbageDepotEventReader, GarbageFleet,
+};
 use simulation::info_views::{WorkKind, WorldToken};
 use simulation::map::{BuildingID, JunctionRuleError, ZoneKind};
 use simulation::map_dynamic::{
@@ -16,7 +19,7 @@ use simulation::map_dynamic::{
 };
 use simulation::souls::events::{FireEventKind, Fires};
 use simulation::world_command::{CommandOutcomes, Rejection};
-use simulation::{PopulationScale, Simulation};
+use simulation::{HumanID, PopulationScale, Simulation};
 use slotmapd::Key;
 
 const CAPACITY: usize = 200;
@@ -35,6 +38,9 @@ pub(crate) enum NotificationKind {
     Fire,
     FireCollapse,
     FireUnserved,
+    GarbageDepotFull,
+    ClinicOverloaded,
+    SevereCaseUntreated,
     ClearanceBlocked,
     SuspendedLine,
     HighUnemployment,
@@ -56,6 +62,9 @@ impl NotificationKind {
             Self::Fire => "Fire",
             Self::FireCollapse => "Fire damage",
             Self::FireUnserved => "Fire awaiting response",
+            Self::GarbageDepotFull => "Garbage depot full",
+            Self::ClinicOverloaded => "Clinic overloaded",
+            Self::SevereCaseUntreated => "Severe case awaiting care",
             Self::ClearanceBlocked => "Clearance blocked",
             Self::SuspendedLine => "Suspended line",
             Self::HighUnemployment => "High unemployment",
@@ -72,7 +81,9 @@ impl NotificationKind {
             | Self::SuspendedLine
             | Self::HighUnemployment
             | Self::NoImportRoute
-            | Self::ImportsLagging => Severity::Warning,
+            | Self::ImportsLagging
+            | Self::ClinicOverloaded
+            | Self::GarbageDepotFull => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -276,6 +287,35 @@ impl NetworkPage {
     }
 }
 
+#[derive(Default)]
+struct GarbageAlerts {
+    events: Option<GarbageDepotEventReader>,
+    alerted: BTreeMap<BuildingID, u64>,
+}
+
+#[derive(Default)]
+struct HealthAlerts {
+    observed_revision: Option<u64>,
+    /// Clinics announced as full, with the last tick each was seen full.
+    full_clinics: BTreeMap<BuildingID, Tick>,
+    notified_cases: BTreeMap<HumanID, Tick>,
+}
+
+impl HealthAlerts {
+    /// Returns the clinics that start a new full episode. An episode ends only
+    /// after the clinic stays below capacity for a sampling interval, so a bed
+    /// that turns over and refills does not announce the clinic again.
+    fn announce_full(&mut self, full: &BTreeSet<BuildingID>, now: Tick) -> Vec<BuildingID> {
+        self.full_clinics.retain(|site, seen| {
+            full.contains(site) || now.0.saturating_sub(seen.0) < SAMPLE_INTERVAL
+        });
+        full.iter()
+            .copied()
+            .filter(|&site| self.full_clinics.insert(site, now).is_none())
+            .collect()
+    }
+}
+
 /// The HUD observes even while hidden. The next visible frame publishes the
 /// bounded backlog to history and uses those notifications for the toast UI.
 #[derive(Default)]
@@ -285,6 +325,8 @@ pub(super) struct NotificationSampler {
     fire_cursor: Option<u64>,
     unserved_fires: Option<BTreeSet<u64>>,
     blocked_clearance: Option<BTreeSet<BuildingID>>,
+    garbage: GarbageAlerts,
+    health: HealthAlerts,
     last_milestone: Option<u8>,
     last_sampled_tick: Option<Tick>,
     network_page: Option<NetworkPage>,
@@ -295,6 +337,121 @@ pub(super) struct NotificationSampler {
 }
 
 impl NotificationSampler {
+    pub(super) fn track_garbage(&mut self, sim: &Simulation) {
+        self.subscribe_garbage(sim);
+        // This is the fresh world installation boundary, before the next
+        // worker step can move an already waiting patient to another phase.
+        self.observe_health(
+            sim,
+            SampleTime {
+                elapsed: elapsed_tick(sim),
+                calendar: *sim.read::<GameTime>(),
+            },
+        );
+    }
+
+    fn subscribe_garbage(&mut self, sim: &Simulation) {
+        self.garbage = GarbageAlerts {
+            events: Some(sim.read::<GarbageFleet>().subscribe_depot_events()),
+            ..Default::default()
+        };
+    }
+
+    fn observe_garbage(&mut self, sim: &Simulation, now: SampleTime) {
+        let Some(reader) = &self.garbage.events else {
+            self.subscribe_garbage(sim);
+            return;
+        };
+        for event in reader.take_events() {
+            self.record_garbage_event(event, now);
+        }
+    }
+
+    fn record_garbage_event(&mut self, event: GarbageDepotEvent, now: SampleTime) {
+        use GarbageDepotEventKind::*;
+
+        let GarbageDepotEvent {
+            site,
+            episode,
+            tick,
+            kind,
+        } = event;
+        if matches!(kind, Recovered) {
+            self.garbage.alerted.remove(&site);
+            return;
+        }
+        if self.garbage.alerted.insert(site, episode) == Some(episode) {
+            return;
+        }
+        let text = match kind {
+            Full => "A garbage depot has no room to accept waste",
+            UnloadTimeout => "A garbage truck ran out of time to unload at a full depot",
+            Recovered => unreachable!(),
+        };
+        let tick = Tick(tick);
+        self.emit(
+            NotificationKind::GarbageDepotFull,
+            tick,
+            now.daytime_at(tick),
+            None,
+            AlertTarget::Building(site),
+            text.into(),
+        );
+    }
+
+    fn observe_health(&mut self, sim: &Simulation, now: SampleTime) {
+        super::overlays::with_health_readout(sim, |health| {
+            if self.health.observed_revision.replace(health.revision) == Some(health.revision) {
+                return;
+            }
+            for site in self.health.announce_full(&health.full_clinics, now.elapsed) {
+                self.emit(
+                    NotificationKind::ClinicOverloaded,
+                    now.elapsed,
+                    now.calendar.daytime,
+                    None,
+                    AlertTarget::Building(site),
+                    "All clinic beds are claimed by patients".into(),
+                );
+            }
+            // Case identity survives transport, retries and detached copies.
+            // Keep a delivered notice until that case leaves the sparse table.
+            self.health
+                .notified_cases
+                .retain(|person, since| health.severe_episodes.get(person) == Some(since));
+            let mut newly_untreated = Vec::new();
+            for &(person, since, site) in &health.severe_untreated {
+                if self.health.notified_cases.insert(person, since) != Some(since) {
+                    newly_untreated.push(site);
+                }
+            }
+            let Some(&first) = newly_untreated.first() else {
+                return;
+            };
+            let (target, text) = match newly_untreated[..] {
+                [_] => (
+                    first.map_or(AlertTarget::CityWide, AlertTarget::Building),
+                    "A severe case has waited 25+ min for care".into(),
+                ),
+                _ => (
+                    AlertTarget::CityWide,
+                    format!(
+                        "{} severe cases have waited 25+ min for care",
+                        newly_untreated.len()
+                    ),
+                ),
+            };
+            self.emit(
+                NotificationKind::SevereCaseUntreated,
+                now.elapsed,
+                now.calendar.daytime,
+                None,
+                target,
+                text,
+            );
+        });
+    }
+
     pub(super) fn observe(&mut self, sim: &Simulation) {
         let tick = elapsed_tick(sim);
         let now = SampleTime {
@@ -303,6 +460,8 @@ impl NotificationSampler {
         };
         self.observe_rejections(sim, now);
         self.observe_fires(sim, now);
+        self.observe_garbage(sim, now);
+        self.observe_health(sim, now);
         let milestone = sim.read::<ProgressionState>().highest_milestone;
         if let Some(previous) = self.last_milestone.replace(milestone) {
             for reached in previous.saturating_add(1)..=milestone {
@@ -367,6 +526,10 @@ impl NotificationSampler {
             && self.fire_cursor.is_none()
             && self.unserved_fires.is_none()
             && self.blocked_clearance.is_none()
+            && self.garbage.events.is_none()
+            && self.health.observed_revision.is_none()
+            && self.health.full_clinics.is_empty()
+            && self.health.notified_cases.is_empty()
             && self.last_milestone.is_none()
             && self.last_sampled_tick.is_none()
             && self.active.is_empty()
@@ -838,6 +1001,7 @@ fn command_label(command: &str) -> &'static str {
         "SetWarehousePolicy" => "Set warehouse policy",
         "SetWarehouseRestock" => "Set warehouse restock levels",
         "SetFreightTerminalPolicy" => "Set freight terminal policy",
+        "MapRetrofitServiceAccess" => "Restore service access",
         "SetLotLayout" => "Change plot layout",
         "MapMakeWalkingPath" => "Build footpath",
         "MapPlaceParkingLot" => "Build parking lot",
@@ -963,6 +1127,7 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         ("MapPlaceParkingLot", InvalidBuilding) => {
             "This lot layout is not valid. Check its footprint and entrances."
         }
+        (_, ServiceAccess(_)) => "The service needs a usable truck apron and road access",
         (_, ParkingLotSite(fault)) => lot_fault_message(fault),
         ("MapPlaceParkingLot", BusyConflict) => {
             "A vehicle or another parking entrance blocks this lot"
@@ -1145,6 +1310,210 @@ mod tests {
     use simulation::SimulationOptions;
 
     use super::*;
+    use crate::gui::overlays::SEVERE_UNTREATED_WINDOW;
+
+    #[test]
+    fn p9b_2c_loaded_severe_case_is_reported_once_across_a_detached_edit() {
+        use crate::sim_thread::tests::apply_detached_map_batch;
+        use simulation::health::{CaseOrigin, Conditions, Severity as CaseSeverity};
+        use simulation::map::{LanePatternBuilder, MapProject};
+        use simulation::souls::human::spawn_human;
+        use simulation::world_command::WorldCommands;
+
+        let (mut town, home) = city();
+        let patient = spawn_human(&mut town.sim, home).unwrap();
+        assert!(Conditions::register_case(
+            &town.sim,
+            patient,
+            CaseSeverity::Severe,
+            CaseOrigin::Illness { site: home },
+        ));
+        idle_ticks(&mut town.sim, SEVERE_UNTREATED_WINDOW);
+        let snapshot = town
+            .sim
+            .encode_slot(simulation::SnapshotRevision::new(1))
+            .unwrap();
+        let loaded =
+            Simulation::load_compressed_snapshot(&snapshot.into_snapshot_bytes(), usize::MAX)
+                .unwrap();
+        let notices = |sampler: &mut NotificationSampler| {
+            sampler
+                .drain()
+                .filter(|notice| {
+                    notice.kind == NotificationKind::SevereCaseUntreated
+                        && notice.target == AlertTarget::Building(home)
+                })
+                .count()
+        };
+        let edit = || {
+            WorldCommands::from(vec![WorldCommand::MapMakeConnection {
+                from: MapProject::ground(geom::vec3(500.0, 500.0, 0.0)),
+                to: MapProject::ground(geom::vec3(600.0, 500.0, 0.0)),
+                inter: None,
+                pat: LanePatternBuilder::default().build(),
+            }])
+        };
+        let snapshot = loaded
+            .encode_slot(simulation::SnapshotRevision::new(1))
+            .unwrap()
+            .into_snapshot_bytes();
+        for already_visible in [false, true] {
+            let loaded = Simulation::load_compressed_snapshot(&snapshot, usize::MAX).unwrap();
+            let mut sampler = NotificationSampler::default();
+            sampler.track_garbage(&loaded);
+            if already_visible {
+                sampler.observe(&loaded);
+                assert_eq!(notices(&mut sampler), 1);
+            }
+            let (view, applied) = apply_detached_map_batch(loaded, edit());
+            assert_eq!(applied.accepted_indices, [0], "{:?}", applied.rejections);
+            let published = view.try_read().unwrap();
+            sampler.observe(&published);
+            assert_eq!(notices(&mut sampler), usize::from(!already_visible));
+            sampler.observe(&published);
+            assert_eq!(notices(&mut sampler), 0);
+        }
+    }
+
+    #[test]
+    fn p9b_2c_severe_case_alerts_after_the_untreated_window_in_one_notice() {
+        use simulation::health::{CaseOrigin, Conditions, Severity as CaseSeverity};
+        use simulation::souls::human::spawn_human;
+
+        let (mut town, home) = city();
+        for _ in 0..2 {
+            let patient = spawn_human(&mut town.sim, home).unwrap();
+            assert!(Conditions::register_case(
+                &town.sim,
+                patient,
+                CaseSeverity::Severe,
+                CaseOrigin::Illness { site: home },
+            ));
+        }
+        let mut sampler = NotificationSampler::default();
+        let notices = |sampler: &mut NotificationSampler| {
+            sampler
+                .drain()
+                .filter(|notice| notice.kind == NotificationKind::SevereCaseUntreated)
+                .collect::<Vec<_>>()
+        };
+        sampler.observe(&town.sim);
+        assert!(notices(&mut sampler).is_empty(), "alert fired at onset");
+        let badged = |sim: &Simulation| {
+            crate::gui::overlays::with_health_readout(sim, |health| !health.severe_at.is_empty())
+        };
+        assert!(!badged(&town.sim), "badge shown at onset");
+        idle_ticks(&mut town.sim, SEVERE_UNTREATED_WINDOW - 100);
+        sampler.observe(&town.sim);
+        assert!(notices(&mut sampler).is_empty(), "alert fired before the window");
+        idle_ticks(&mut town.sim, 200);
+        sampler.observe(&town.sim);
+        let merged = notices(&mut sampler);
+        assert!(badged(&town.sim));
+        assert_eq!(merged.len(), 1, "{merged:?}");
+        assert_eq!(merged[0].target, AlertTarget::CityWide);
+        assert!(merged[0].text.starts_with("2 "), "{}", merged[0].text);
+        sampler.observe(&town.sim);
+        assert!(notices(&mut sampler).is_empty());
+    }
+
+    #[test]
+    fn p9b_2c_refilled_clinic_is_announced_once_per_episode() {
+        let (_, clinic) = city();
+        let full = BTreeSet::from([clinic]);
+        let none = BTreeSet::new();
+        let mut alerts = HealthAlerts::default();
+        assert_eq!(alerts.announce_full(&full, Tick(0)), [clinic]);
+        assert!(alerts.announce_full(&full, Tick(5)).is_empty());
+        // A bed turns over and refills inside the cooldown.
+        assert!(alerts.announce_full(&none, Tick(6)).is_empty());
+        assert!(alerts.announce_full(&full, Tick(7)).is_empty());
+        // Below capacity for a whole sampling interval ends the episode.
+        assert!(alerts.announce_full(&none, Tick(8)).is_empty());
+        assert!(alerts
+            .announce_full(&none, Tick(8 + SAMPLE_INTERVAL))
+            .is_empty());
+        assert_eq!(
+            alerts.announce_full(&full, Tick(9 + SAMPLE_INTERVAL)),
+            [clinic]
+        );
+    }
+
+    #[test]
+    fn p9b_1d_missed_recovery_does_not_absorb_later_timeout() {
+        use GarbageDepotEventKind::*;
+
+        let (_, site) = city();
+        let mut sampler = NotificationSampler::default();
+        let now = SampleTime {
+            elapsed: Tick(30),
+            calendar: GameTime::new(Tick(30)),
+        };
+        let mut record = |episode, tick, kind| {
+            sampler.record_garbage_event(
+                GarbageDepotEvent {
+                    site,
+                    episode,
+                    tick,
+                    kind,
+                },
+                now,
+            );
+        };
+        record(1, 10, Full);
+        record(1, 11, UnloadTimeout);
+        record(1, 12, Recovered);
+        record(2, 14, Full);
+        record(2, 29, UnloadTimeout);
+        let alerts = sampler.drain().collect::<Vec<_>>();
+        assert_eq!(alerts.len(), 2);
+        assert!(alerts
+            .iter()
+            .all(|notice| notice.target == AlertTarget::Building(site)));
+        assert_eq!((alerts[0].tick, alerts[1].tick), (Tick(10), Tick(14)));
+    }
+
+    #[test]
+    fn p9b_1d_full_after_first_depot_batch_alerts() {
+        use crate::gui::overlays::tests::{
+            garbage_city_with_idle_depots, garbage_schedule, tick_to_garbage_phase,
+        };
+        use simulation::garbage::{seed_fixture_storage, ServiceTripPhase};
+        use simulation::souls::development::{remove_site, RemovalCause};
+
+        let (mut sim, depot, generator) = garbage_city_with_idle_depots(32);
+        let mut schedule = garbage_schedule();
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Returning);
+        {
+            let fleet = sim.read::<GarbageFleet>();
+            assert_eq!(fleet.depots().nth(32).unwrap().0, depot);
+        }
+        let mut sampler = NotificationSampler::default();
+        sampler.observe(&sim);
+        assert!(sampler
+            .drain()
+            .all(|notice| notice.kind != NotificationKind::GarbageDepotFull));
+        seed_fixture_storage(&sim, depot, 200 * 256).unwrap();
+        assert!(remove_site(&mut sim, generator, RemovalCause::Bulldoze));
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Unloading);
+        sampler.observe(&sim);
+        assert_eq!(
+            sampler
+                .drain()
+                .filter(|notice| notice.kind == NotificationKind::GarbageDepotFull)
+                .map(|notice| notice.target)
+                .collect::<Vec<_>>(),
+            [AlertTarget::Building(depot)]
+        );
+    }
+
+    /// Advances the clock without running health, so a case stays waiting.
+    fn idle_ticks(sim: &mut Simulation, ticks: u64) {
+        let mut schedule = simulation::utils::scheduler::SeqSchedule::default();
+        for _ in 0..ticks {
+            sim.tick(&mut schedule, std::iter::empty());
+        }
+    }
 
     fn city() -> (ScenarioCtx, BuildingID) {
         let mut test = ScenarioCtx::new(SimulationOptions {
@@ -1208,6 +1577,224 @@ mod tests {
         assert!(waited, "the proof was never pending");
         assert_eq!(page.water.count, 1);
         assert_eq!(page.water.first, Some(house));
+    }
+
+    #[test]
+    fn p9b_1d_live_unload_timeout_shares_the_full_depot_alert() {
+        use crate::gui::overlays::tests::{garbage_city, garbage_schedule, tick_to_garbage_phase};
+        use simulation::garbage::{seed_fixture_storage, ServiceTripPhase, UNLOAD_TIMEOUT};
+        use simulation::souls::development::{remove_site, RemovalCause};
+
+        let (mut sim, depot, generator) = garbage_city();
+        let mut schedule = garbage_schedule();
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Returning);
+        let cargo = sim
+            .read::<GarbageFleet>()
+            .depot(depot)
+            .unwrap()
+            .vehicles()
+            .find_map(|(_, _, trip)| Some(trip?.onboard_q8))
+            .unwrap();
+        let mut sampler = NotificationSampler::default();
+        let alert_count = |sampler: &mut NotificationSampler| {
+            sampler
+                .drain()
+                .filter(|notice| notice.kind == NotificationKind::GarbageDepotFull)
+                .count()
+        };
+        sampler.observe(&sim);
+        assert_eq!(alert_count(&mut sampler), 0);
+        seed_fixture_storage(&sim, depot, 200 * 256 - cargo / 2).unwrap();
+        assert!(remove_site(&mut sim, generator, RemovalCause::Bulldoze));
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Unloading);
+        sampler.observe(&sim);
+        assert_eq!(alert_count(&mut sampler), 1);
+        sampler.observe(&sim);
+        assert_eq!(alert_count(&mut sampler), 0);
+
+        let snapshot = sim
+            .encode_slot(common::saveload::SnapshotRevision::new(1))
+            .unwrap()
+            .into_snapshot_bytes();
+        let mut loaded = Simulation::load_compressed_snapshot(&snapshot, usize::MAX).unwrap();
+        let mut loaded_sampler = NotificationSampler::default();
+        loaded_sampler.observe(&loaded);
+        assert_eq!(alert_count(&mut loaded_sampler), 0);
+
+        for _ in 0..=UNLOAD_TIMEOUT {
+            sim.tick(&mut schedule, []);
+        }
+        assert_eq!(
+            sim.read::<GarbageFleet>()
+                .depot(depot)
+                .unwrap()
+                .unload_timeouts,
+            1
+        );
+        sampler.observe(&sim);
+        assert_eq!(alert_count(&mut sampler), 0);
+        let mut loaded_schedule = garbage_schedule();
+        for _ in 0..=UNLOAD_TIMEOUT {
+            loaded.tick(&mut loaded_schedule, []);
+        }
+        loaded_sampler.observe(&loaded);
+        assert_eq!(
+            alert_count(&mut loaded_sampler),
+            1,
+            "live timeout after opening a full depot"
+        );
+        loaded_sampler.observe(&loaded);
+        assert_eq!(alert_count(&mut loaded_sampler), 0);
+        let mut reopened_sampler = NotificationSampler::default();
+        reopened_sampler.observe(&sim);
+        assert_eq!(alert_count(&mut reopened_sampler), 0);
+    }
+
+    #[test]
+    fn p9b_1d_loaded_full_depot_alerts_on_rejected_import() {
+        assert_loaded_depot_alert_on_map_edit(false);
+    }
+
+    #[test]
+    fn p9b_1d_loaded_full_depot_alerts_on_accepted_detached_map_edit() {
+        assert_loaded_depot_alert_on_map_edit(true);
+    }
+
+    fn assert_loaded_depot_alert_on_map_edit(accepted: bool) {
+        let (sim, depot, _) = full_depot_before_timeout();
+        let snapshot = sim
+            .encode_slot(common::saveload::SnapshotRevision::new(1))
+            .unwrap()
+            .into_snapshot_bytes();
+        let loaded = Simulation::load_compressed_snapshot(&snapshot, usize::MAX).unwrap();
+        let deadline = Tick(elapsed_tick(&loaded).0 + 1);
+        let mut sampler = NotificationSampler::default();
+        sampler.track_garbage(&loaded);
+        sampler.observe(&loaded);
+        assert!(garbage_notices(&mut sampler).is_empty());
+
+        import_on_timeout(loaded, depot, &mut sampler, accepted);
+
+        let notices = garbage_notices(&mut sampler);
+        assert_eq!(notices.len(), 1, "the import tick must report one timeout");
+        assert_eq!(notices[0].tick, deadline);
+        assert_eq!(notices[0].target, AlertTarget::Building(depot));
+        assert!(notices[0].text.contains("ran out of time"));
+    }
+
+    #[test]
+    fn p9b_1d_import_preserves_undelivered_depot_events() {
+        let (sim, depot, mut sampler) = full_depot_before_timeout();
+        import_on_timeout(sim, depot, &mut sampler, false);
+
+        let notices = garbage_notices(&mut sampler);
+        assert_eq!(
+            notices.len(),
+            1,
+            "queued onset must precede the import timeout"
+        );
+        assert_eq!(notices[0].target, AlertTarget::Building(depot));
+        assert!(notices[0].text.contains("has no room"));
+    }
+
+    #[test]
+    fn p9b_1d_import_does_not_repeat_a_delivered_depot_alert() {
+        let (sim, depot, mut sampler) = full_depot_before_timeout();
+        sampler.observe(&sim);
+        assert_eq!(garbage_notices(&mut sampler).len(), 1);
+
+        import_on_timeout(sim, depot, &mut sampler, false);
+
+        assert!(garbage_notices(&mut sampler).is_empty());
+    }
+
+    fn garbage_notices(sampler: &mut NotificationSampler) -> Vec<Notification> {
+        sampler
+            .drain()
+            .filter(|notice| notice.kind == NotificationKind::GarbageDepotFull)
+            .collect()
+    }
+
+    fn full_depot_before_timeout() -> (Simulation, BuildingID, NotificationSampler) {
+        use crate::gui::overlays::tests::{garbage_city, garbage_schedule, tick_to_garbage_phase};
+        use simulation::garbage::{elapsed_ticks, seed_fixture_storage, ServiceTripPhase};
+        use simulation::souls::development::{remove_site, RemovalCause};
+
+        let (mut sim, depot, generator) = garbage_city();
+        let mut schedule = garbage_schedule();
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Returning);
+        let mut sampler = NotificationSampler::default();
+        sampler.track_garbage(&sim);
+        seed_fixture_storage(&sim, depot, 200 * 256).unwrap();
+        assert!(remove_site(&mut sim, generator, RemovalCause::Bulldoze));
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Unloading);
+        let deadline = sim
+            .read::<GarbageFleet>()
+            .depot(depot)
+            .unwrap()
+            .vehicles()
+            .find_map(|(_, _, trip)| trip?.unload_deadline())
+            .unwrap();
+        for _ in elapsed_ticks(&sim) + 1..deadline {
+            sim.tick(&mut schedule, []);
+        }
+        let fleet = sim.read::<GarbageFleet>();
+        assert!(fleet.is_depot_full(depot));
+        assert_eq!(fleet.depot(depot).unwrap().unload_timeouts, 0);
+        drop(fleet);
+        (sim, depot, sampler)
+    }
+
+    fn import_on_timeout(
+        sim: Simulation,
+        depot: BuildingID,
+        sampler: &mut NotificationSampler,
+        accepted: bool,
+    ) {
+        use crate::sim_thread::{tests, ReplyKind, Request, SimThread};
+        use simulation::map::{LanePatternBuilder, MapProject};
+        use simulation::world_command::WorldCommands;
+
+        let tick = elapsed_tick(&sim);
+        let (view, applied) = if accepted {
+            let edit = WorldCommand::MapMakeConnection {
+                from: MapProject::ground(geom::vec3(500.0, 500.0, 0.0)),
+                to: MapProject::ground(geom::vec3(600.0, 500.0, 0.0)),
+                inter: None,
+                pat: LanePatternBuilder::default().build(),
+            };
+            tests::apply_detached_map_batch(sim, WorldCommands::from(vec![edit]))
+        } else {
+            let mut driver = SimThread::start(sim, Simulation::schedule(), 9, None);
+            let commands = WorldCommands::from(vec![WorldCommand::MapLoadTestField {
+                pos: vec2(800.0, 800.0),
+                size: 28,
+                spacing: 28.0,
+            }]);
+            assert!(driver.submit(Request::Batch(commands)).is_ok());
+            let ReplyKind::Applied(applied) = tests::receive(&mut driver).kind else {
+                panic!("expected the detached import acknowledgement");
+            };
+            (driver.view(), applied)
+        };
+        assert!(applied.advanced);
+        if accepted {
+            assert_eq!(applied.accepted_indices, [0], "{:?}", applied.rejections);
+        } else {
+            assert_eq!(
+                applied.rejections,
+                [(0, "MapLoadTestField", Rejection::RoadTopologyUnavailable)]
+            );
+        }
+
+        let sim = view.try_read().unwrap();
+        assert!(view.take_replaced());
+        assert_eq!(elapsed_tick(&sim).0, tick.0 + 1);
+        let fleet = sim.read::<GarbageFleet>();
+        assert_eq!(fleet.depot(depot).unwrap().unload_timeouts, 1);
+        drop(fleet);
+        sampler.observe(&sim);
+        sampler.observe(&sim);
     }
 
     #[test]

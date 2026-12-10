@@ -3,7 +3,8 @@ use crate::map::{
     TraverseDirection, TraverseKind,
 };
 use crate::map_dynamic::{Itinerary, Transit, OBJECTIVE_OK_DIST};
-use crate::souls::service_dispatch::{FireFleet, FireWorkTiming};
+use crate::services::claims::{ClaimRegistry, ServiceClaims};
+use crate::services::fire::FireWorkTiming;
 use crate::transportation::junction_admission::{self, segments_close, GAP, VEHICLE_BODY_RADIUS};
 use crate::transportation::queue_diagnostics::{QueueDiagnostics, QueueHoldReason, QueueRevision};
 use crate::transportation::{
@@ -1019,10 +1020,11 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     let map = &*resources.read::<Map>();
     let time = &*resources.read::<GameTime>();
     let grid = &*resources.read::<TransportGrid>();
-    let fleet = resources.read::<FireFleet>();
+    let registry = resources.read::<ClaimRegistry>();
+    let claims = registry.read().unwrap();
     let tram = resources.read::<crate::map_dynamic::transit::TramTransit>();
     let tram_sweeps = tram.grants.sweeps(map);
-    let sweeps = fleet.has_sweeps();
+    let sweeps = claims.has_sweeps();
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut elapsed = Duration::ZERO;
     let mut diagnostics = resources.write::<QueueDiagnostics>();
@@ -1050,7 +1052,7 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
         .edit_vehicle_colliders(|id, it, trans, speed, vehicle, collider| {
             if (sweeps || !tram_sweeps.is_empty())
                 && !parking_step_clear(
-                    &fleet,
+                    &claims,
                     &tram_sweeps,
                     map,
                     id,
@@ -1156,7 +1158,11 @@ pub(crate) fn vehicle_decision_kernel(
             .sweeps(&map)
             .is_empty()
     };
-    if resources.read::<FireFleet>().has_sweeps()
+    if resources
+        .read::<ClaimRegistry>()
+        .read()
+        .unwrap()
+        .has_sweeps()
         || resources.read::<QueueDiagnostics>().observing()
         || tram_sweeps_active
     {
@@ -1295,10 +1301,11 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
     super::DrivewayTraffic::update(world, resources);
     let buffer = &*resources.read::<ParCommandBuffer<VehicleEnt>>();
     let map = &*resources.read::<Map>();
-    let fleet = resources.read::<FireFleet>();
+    let registry = resources.read::<ClaimRegistry>();
+    let claims = registry.read().unwrap();
     let tram = resources.read::<crate::map_dynamic::transit::TramTransit>();
     let tram_sweeps = tram.grants.sweeps(map);
-    let sweeps = fleet.has_sweeps();
+    let sweeps = claims.has_sweeps();
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut elapsed = Duration::ZERO;
     let validation = &mut world.parking_validation;
@@ -1356,7 +1363,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
         if was_parking
             && (sweeps || !tram_sweeps.is_empty())
             && !parking_step_clear(
-                &fleet,
+                &claims,
                 &tram_sweeps,
                 map,
                 ent,
@@ -1394,7 +1401,7 @@ pub fn vehicle_state_update_system(world: &mut World, resources: &mut Resources)
 }
 
 fn parking_step_clear(
-    fleet: &FireFleet,
+    claims: &ServiceClaims,
     tram: &super::tram_grant::SweepIndex,
     map: &Map,
     id: VehicleID,
@@ -1416,7 +1423,7 @@ fn parking_step_clear(
     let radius = vehicle.kind.width() * 0.5;
     let clear = !tram.along(trans.pos, next, radius).any(|(owner, state, sweep)| {
         *owner != id && sweep.blocks_step(*state, trans.pos, next, radius)
-    }) && fleet.sweep_allows(
+    }) && claims.sweep_allows(
         junction_admission::EntryOwner::Vehicle(id),
         trans.pos,
         next,

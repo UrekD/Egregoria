@@ -1384,6 +1384,11 @@ fn pathpark_wave3_accepts_parent_snapshot_and_uses_new_protocol() {
     ] {
         saved.res.remove(name);
     }
+    // INT-C1: the new service resources postdate the pathpark preview — the
+    // parent build could not have written them.
+    for name in crate::NEW_SERVICE_RESOURCES {
+        saved.res.remove(name);
+    }
     let registry = prototypes::prototypes().pathpark_fingerprint();
     saved.res.insert("prototype_registry".into(), Bincode::encode(&registry).unwrap());
     saved.res.insert(

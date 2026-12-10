@@ -34,12 +34,28 @@ fire.fleet = {
     ignition_hourly_denominator = 20000,
 }
 
+local clinic = service("clinic", "Clinic", "health", "assets/sprites/clinic.png", 800, 400, 8, 45)
+clinic.care = {beds = 8, treat_minutes = 30, ambulance_bays = 1}
+
+local police = service("police-station", "Police Station", "police", "assets/sprites/police_station.png", 800, 400, 8, 45)
+police.patrol = {cars = 1}
+
+local garbage = service("garbage-depot", "Garbage Depot", "garbage", "assets/sprites/garbage_depot.png", 1200, 400, 6, 35)
+garbage.waste = {
+    vehicles = 1,
+    payload_units = 50,
+    stops_max = 8,
+    storage_units = 200,
+    process_per_hour = 50,
+    max_stop_dwell_s = 90,
+}
+
 data:extend {
-    service("clinic", "Clinic", "health", "assets/sprites/clinic.png", 800, 400, 8, 45),
+    clinic,
     fire,
-    service("police-station", "Police Station", "police", "assets/sprites/police_station.png", 800, 400, 8, 45),
+    police,
     service("school", "School", "school", "assets/sprites/school.png", 600, 360, 6, 45),
-    service("garbage-depot", "Garbage Depot", "garbage", "assets/sprites/garbage_depot.png", 1200, 400, 6, 35),
+    garbage,
     service("park", "Park", "park", "assets/sprites/park.png", 300, 200, 2, 25),
     pump,
     outlet,

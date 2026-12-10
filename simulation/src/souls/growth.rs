@@ -1379,7 +1379,8 @@ fn sample_and_prepare(
 ) -> Result<GrowablePlan, GrowableLotError> {
     let value = site
         .profile
-        .map_or(0, |_| sim.read::<EnvGrid>().initial_lot_value(map, lot));
+        .map_or(0, |_| sim.read::<EnvGrid>()
+            .initial_lot_value(map, lot, &sim.read::<crate::garbage::WasteBook>()));
     prepare_site(map, site, value)
 }
 

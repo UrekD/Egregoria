@@ -30,6 +30,8 @@ mod p7_road_edit;
 mod p8_resume;
 pub(crate) mod p9_fire;
 mod p12_e1_regional;
+pub(crate) mod p9_staff;
+mod p9b_closure;
 mod pathpark_growables;
 pub(crate) mod pathpark_lifecycle;
 mod pathpark_playfix;

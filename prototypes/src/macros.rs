@@ -39,6 +39,7 @@ macro_rules! gen_prototypes {
             )+
             pub(crate) orderings: Orderings,
             pub(crate) fingerprint: u64,
+            pub(crate) fire_fingerprint: u64,
             pub(crate) pre_fire_fingerprint: u64,
             pub(crate) pre_parking_fingerprint: u64,
             pub(crate) pathpark_fingerprint: u64,
@@ -110,12 +111,23 @@ macro_rules! gen_prototypes {
                     .filter_map(|(id, service)| service.fire.map(|spec| (*id, spec)))
                     .collect::<std::collections::BTreeMap<_, _>>();
                 hash.write(&Bincode::encode(&fire)?);
-                let pre_passenger = hash.finish();
+                let with_fire = hash.finish();
                 let passenger = self.rolling_stock.iter().map(|(id, stock)| {
                     (id, (stock.passenger_seats, stock.passenger_upkeep_per_day))
                 }).collect::<std::collections::BTreeMap<_, _>>();
                 hash.write(&Bincode::encode(&passenger)?);
-                Ok((without_fire, pre_passenger, hash.finish()))
+                let new_services = self.service.iter()
+                    .filter(|(_, service)| service.waste.is_some() || service.care.is_some() || service.patrol.is_some())
+                    .map(|(id, service)| (*id, (service.waste, service.care, service.patrol)))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                hash.write(&Bincode::encode(&new_services)?);
+                let waste_rates = self.goods_company.iter()
+                    .filter_map(|(id, company)| company.waste_per_hour.map(|rate| (*id, rate)))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                if !waste_rates.is_empty() {
+                    hash.write(&Bincode::encode(&waste_rates)?);
+                }
+                Ok((without_fire, with_fire, hash.finish()))
             }
 
             /// Identifies the pre-P9 effective prototype encoding for stock city imports.

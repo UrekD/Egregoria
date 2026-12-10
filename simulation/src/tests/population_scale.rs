@@ -24,6 +24,9 @@ fn mark_legacy(snapshot: &mut SimulationDeser, schema: crate::SnapshotSchema, ve
     for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram"] {
         snapshot.res.remove(name);
     }
+    for resource in crate::NEW_SERVICE_RESOURCES {
+        snapshot.res.remove(resource);
+    }
     snapshot.res.insert(
         "prototype_registry".into(),
         Bincode::encode(&schema.registry().unwrap()).unwrap(),

@@ -154,6 +154,10 @@ impl Work {
         self.work_inter.is_active(&time.daytime) && !self.work_inter.is_active(&later)
     }
 
+    pub(crate) fn record_sick_absence(&mut self) {
+        self.last_score = 0.0;
+    }
+
     /// Whether the shift calls the worker now: for a worker who sets out `lead`
     /// game seconds before the shift begins, to be there when it does. The end of
     /// the shift stays put.

@@ -4,7 +4,7 @@ use crate::map::{
     Building, BuildingID, BuildingKind, Lane, LaneKind, Map, ParkingSpot, ParkingSpotID,
     ParkingSpots, RoadID,
 };
-use crate::souls::service_dispatch::ServiceCurbOwner;
+use crate::services::claims::ServiceCurbOwner;
 use crate::transportation::VehicleState;
 use crate::{CompanyID, SoulID, VehicleEnt, VehicleID, World};
 use common::saveload::{Bincode, Encoder};
@@ -363,12 +363,12 @@ impl ParkingManagement {
         world: &crate::World,
     ) -> Result<(), &'static str> {
         if self.tagged && self.service_spots != expected {
-            return Err("service curb ownership does not match fire aprons");
+            return Err("service curb ownership does not match fleet records");
         }
         if expected.is_empty() {
             return Ok(());
         }
-        if expected.keys().any(|spot| self.tagged == self.reserved_spots.contains(spot))
+        if expected.keys().any(|&spot| self.is_masked(spot) || self.tagged == self.reserved_spots.contains(&spot))
             || world.vehicles.values().any(|vehicle| {
                 use crate::transportation::VehicleState::*;
                 match &vehicle.vehicle.state {
@@ -392,19 +392,21 @@ impl ParkingManagement {
         Ok(())
     }
 
-    pub(crate) fn reserve_service_curb(
+    pub(crate) fn can_reserve_service_curb(&self, spots: &[ParkingSpotID]) -> bool {
+        spots.iter().all(|&spot| self.is_spot_free(spot))
+    }
+
+    /// Updates the parking projection after the claim transaction succeeds.
+    pub(crate) fn install_service_curb(
         &mut self,
         owner: ServiceCurbOwner,
         spots: &[ParkingSpotID],
-    ) -> bool {
-        if spots.iter().any(|&spot| !self.is_spot_free(spot)) {
-            return false;
-        }
+    ) {
+        debug_assert!(self.can_reserve_service_curb(spots));
         for &spot in spots {
             self.release_bay(spot);
             self.service_spots.insert(spot, owner);
         }
-        true
     }
 
     pub(crate) fn release_service_curb(&mut self, owner: ServiceCurbOwner, spots: &[ParkingSpotID]) {

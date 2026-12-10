@@ -257,6 +257,11 @@ fn tram_a0_migrates_embedded_recordings() {
         let mut old = snapshot();
         old._header.version = PRE_TRAM_RELEASE.into();
         old.res.remove("passenger_tram");
+        // INT-C1: the new service resources postdate v0.15.0 — a real legacy
+        // save cannot carry them, and the legacy schema refuses them.
+        for name in crate::NEW_SERVICE_RESOURCES {
+            old.res.remove(name);
+        }
         let registry = prototypes::prototypes().fingerprint();
         let commands = if recorded {
             r#"[[1,"MapLoadParis"]]"#
@@ -285,7 +290,9 @@ fn tram_a0_migrates_embedded_recordings() {
         assert_migrated(&migrated, recorded);
         let old_resources = migrated.snapshot_resources(true, usize::MAX).unwrap();
         for (resource, bytes) in snapshot().res {
-            if resource != "replay" {
+            if resource != "replay"
+                && !crate::NEW_SERVICE_RESOURCES.contains(&resource.as_str())
+            {
                 assert_eq!(old_resources[&resource], bytes, "{resource}");
             }
         }
@@ -379,6 +386,11 @@ fn tram_a0_legacy_schemas_accept_saves_only_without_the_overlay() {
                 old.res.remove("service_incidents");
                 old.res.remove("site_remnants");
             }
+        }
+        // INT-C1: every schema in this list is legacy; the new service
+        // resources postdate v0.15.0 and a legacy save cannot carry them.
+        for name in crate::NEW_SERVICE_RESOURCES {
+            old.res.remove(name);
         }
         if schema != PreTram {
             for name in [

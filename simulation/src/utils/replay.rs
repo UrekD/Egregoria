@@ -1112,6 +1112,10 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
         ] {
             resources.remove(name);
         }
+        // The 0.14.x layout predates the waste, care, patrol and closure resources.
+        for name in crate::NEW_SERVICE_RESOURCES {
+            resources.remove(name);
+        }
         resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());
         resources.insert("replay".to_owned(), bytes);
         let payload = crate::SimulationSer {
@@ -1174,6 +1178,13 @@ fn v0_15_0_snapshot_discards_its_recording(replay_version: &str) {
     // cannot contain it, so the synthetic legacy fixture drops it (same
     // convention as the tram branch's own legacy-save fixtures).
     resources.remove("passenger_tram");
+    for resource in crate::NEW_SERVICE_RESOURCES {
+        resources.remove(resource);
+    }
+    resources.insert(
+        "prototype_registry".into(),
+        common::saveload::Bincode::encode(&registry).unwrap(),
+    );
     resources.insert("replay".to_owned(), bytes);
     let payload = crate::SimulationSer {
         header: crate::SaveHeader {
@@ -1228,6 +1239,10 @@ fn pre_passenger_snapshot_discards_its_recording(release: &str) {
     };
     let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
     for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram"] {
+        resources.remove(name);
+    }
+    // The 0.14.x layout predates the waste, care, patrol and closure resources.
+    for name in crate::NEW_SERVICE_RESOURCES {
         resources.remove(name);
     }
     resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());
@@ -1407,6 +1422,10 @@ fn scalemem_parent_save_upgrade_keeps_the_entrance() {
     let mut snapshot: crate::SimulationDeser = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
     snapshot._header.version = crate::PRE_TRAM_VERSION.to_owned();
     snapshot.res.remove("passenger_tram").unwrap();
+    // The v0.15.x layout predates the waste, care, patrol and closure resources.
+    for name in crate::NEW_SERVICE_RESOURCES {
+        snapshot.res.remove(name);
+    }
     let loaded = snapshot.into_sim().unwrap();
     let replay = loaded.read::<Replay>();
     assert!(replay.obsolete_recording_discarded() && replay.migrated_city() && !replay.enabled);

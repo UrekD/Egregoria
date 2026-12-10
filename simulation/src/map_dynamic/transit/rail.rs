@@ -2961,6 +2961,11 @@ mod tests {
         let bytes = Bincode::encode(&ctx.g).unwrap();
         let mut older: crate::SimulationDeser = Bincode::decode(&bytes).unwrap();
         older.res.remove("passenger_tram").unwrap();
+        // INT-C1: the new service resources postdate v0.14.0 — the stock build
+        // could not have written them, and the legacy schema refuses them.
+        for name in crate::NEW_SERVICE_RESOURCES {
+            older.res.remove(name);
+        }
         if !keep_passenger_state {
             for name in ["passenger_rail", "passenger_journey_stats", "passenger_rail_refresh"] {
                 older.res.remove(name).unwrap();

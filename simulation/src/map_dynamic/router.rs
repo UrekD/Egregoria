@@ -584,6 +584,10 @@ pub enum RouterError {
 
 debug_inspect_impl!(RouterError);
 
+/// The destination building is gone or a closed remnant.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct DestinationClosed;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Destination {
     Outside(Vec3),
@@ -625,6 +629,7 @@ pub fn routing_changed_system(world: &mut World, resources: &mut Resources) {
         recover_abandoned_cars(world, resources);
     }
     if now % 32 == 0 {
+        let map = resources.read::<Map>();
         let mut traffic = resources.write::<DrivewayTraffic>();
         for _ in 0..traffic.properties.closing_car_count().min(32) {
             let Some((id, car, site, door)) = traffic.properties.next_closing_owner() else {
@@ -640,13 +645,8 @@ pub fn routing_changed_system(world: &mut World, resources: &mut Resources) {
                     && router.target_dest == router.cur_dest
                     && !matches!(human.location, Location::Transit(_) | Location::Vehicle(_))
                 {
-                    let goal = if human.home.house != site
-                        && human.location != Location::Building(human.home.house)
-                    {
-                        Destination::Building(human.home.house)
-                    } else {
-                        Destination::Outside(door)
-                    };
+                    let goal =
+                        closing_car_goal(&map, human.home.house, &human.location, site, door);
                     router.walk_only_pickup = false;
                     router.reset_dest();
                     router.go_to(goal);
@@ -658,7 +658,23 @@ pub fn routing_changed_system(world: &mut World, resources: &mut Resources) {
     routing_changed(world, resources, Transit::headway);
 }
 
-fn parking_eligible(
+/// Where the owner of a car leaving a closing property goes: home when home is another open
+/// site, otherwise just out of the property.
+pub(crate) fn closing_car_goal(
+    map: &Map,
+    home: BuildingID,
+    location: &Location,
+    site: BuildingID,
+    door: Vec3,
+) -> Destination {
+    if home != site && *location != Location::Building(home) && map.is_open_site(home) {
+        Destination::Building(home)
+    } else {
+        Destination::Outside(door)
+    }
+}
+
+pub(crate) fn parking_eligible(
     map: &Map,
     infos: &BuildingInfos,
     driver: HumanID,
@@ -668,6 +684,9 @@ fn parking_eligible(
     workplace: Option<BuildingID>,
     basket: Option<SoulID>,
 ) -> bool {
+    if !map.is_open_site(site) {
+        return false;
+    }
     let Some(building) = map.get(site) else {
         return false;
     };
@@ -768,8 +787,16 @@ fn routing_changed(
     world.humans.edit_active(HumanWork::RouteChanged, |id, h| {
         let h: &mut HumanEnt = h;
         let router = &mut h.router;
+        let moving_in_driveway = router
+            .personal_car
+            .is_some_and(|car| driveways.properties.is_moving(car));
+        if router.refuse_closed_destinations(map) {
+            // Let the decision release any reservation or claim it owns.
+            h.decision.wait = 0;
+        }
         if h.location.is_transit()
             || h.it.is_pedestrian_egress()
+            || moving_in_driveway
             || (router.replan_at_alight && h.it.is_simple() && !h.it.has_ended(0.0))
         {
             return;
@@ -780,7 +807,7 @@ fn routing_changed(
             }
             router.reset_dest();
             match router.target_dest {
-                Some(Destination::Building(build)) if map.get(build).is_none_or(|building| building.kind == crate::map::BuildingKind::SiteRemnant) => {
+                Some(Destination::Building(build)) if !map.is_open_site(build) => {
                     router.cancel_route(parking);
                     h.decision = Default::default();
                 }
@@ -807,12 +834,6 @@ fn routing_changed(
         let mut checked_property = false;
         let mut prefers_public = false;
         if has_properties {
-            if router
-                .personal_car
-                .is_some_and(|car| driveways.properties.is_moving(car))
-            {
-                return;
-            }
             if let Some(car) = router.personal_car {
                 let destination_has_site = matches!(dest, Destination::Building(site)
                     if driveways.properties.has_site(site));
@@ -861,11 +882,7 @@ fn routing_changed(
                     on_cancel(router);
                     return;
                 }
-
-                let Some(building) = map.get(build).filter(|b| b.kind != crate::map::BuildingKind::SiteRemnant) else {
-                    router.cur_dest = router.target_dest;
-                    return;
-                };
+                let building = &map.buildings()[build];
                 (building.door_pos, Some(build))
             }
         };
@@ -1252,6 +1269,22 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
 
     world.humans.edit_active(HumanWork::RouteStep, |body, h| {
         if !h.router.has_route_step() || h.it.is_pedestrian_egress() {
+            return;
+        }
+
+        if h.router.refuse_closed_destinations(map) {
+            h.decision.wait = 0;
+        }
+        if h.router.replan_at_alight
+            && h.router.target_dest.is_none()
+            && !matches!(h.location, Location::Transit(_))
+            && !h.router.personal_car.is_some_and(|car| {
+                resources
+                    .read::<DrivewayTraffic>()
+                    .properties
+                    .is_moving(car)
+            })
+        {
             return;
         }
 
@@ -1672,8 +1705,8 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                     walk_outside(body, pos, cbuf_human, &mut h.location);
                 }
                 RoutingStep::GetInBuilding(build) => {
-                    if map.get(build).is_none_or(|b| b.kind == crate::map::BuildingKind::SiteRemnant) {
-                        h.router.reset_dest();
+                    if !map.is_open_site(build) {
+                        h.router.refuse_site(build);
                         return;
                     }
                     h.location = Location::Building(build);
@@ -2495,6 +2528,55 @@ impl Router {
 
     pub fn reset_dest(&mut self) {
         self.cur_dest = None;
+    }
+
+    /// Backstop for every refusal of a closed site. Needs neither a map nor parking access:
+    /// step and parking-reservation cleanup is left to the router's own pass, which takes
+    /// `replan_at_alight` once the human is on foot (a rider or an egress waits for alighting).
+    pub(crate) fn refuse_site(&mut self, site: BuildingID) {
+        let refused = Some(Destination::Building(site));
+        if self.target_dest == refused || self.cur_dest == refused {
+            // The trip is over: its purpose, start, mode and origin must not outlive it.
+            on_cancel(self);
+        }
+        // A human already awaiting a replan keeps the refused destination until
+        // the replan pass cancels the route: the replan match needs the closed
+        // building to release the decision as yielded.
+        if !self.replan_at_alight {
+            if self.target_dest == refused {
+                self.target_dest = None;
+            }
+            if self.cur_dest == refused {
+                self.cur_dest = None;
+            }
+        }
+        self.trip_employer = None;
+        self.last_error = None;
+        self.replan_at_alight = true;
+    }
+
+    fn refuse_closed_destinations(&mut self, map: &Map) -> bool {
+        let closed = [self.target_dest, self.cur_dest].map(|dest| match dest {
+            Some(Destination::Building(site)) if !map.is_open_site(site) => Some(site),
+            _ => None,
+        });
+        for site in closed.into_iter().flatten() {
+            self.refuse_site(site);
+        }
+        closed.iter().any(Option::is_some)
+    }
+
+    /// Producer entry for destinations. `Err` leaves the router untouched.
+    pub(crate) fn go_to_open(
+        &mut self,
+        map: &Map,
+        dest: Destination,
+        purpose: TripPurpose,
+    ) -> Result<bool, DestinationClosed> {
+        if matches!(dest, Destination::Building(site) if !map.is_open_site(site)) {
+            return Err(DestinationClosed);
+        }
+        Ok(self.go_to_for(dest, purpose))
     }
 
     /// Returns wheter or not the destination was already attained

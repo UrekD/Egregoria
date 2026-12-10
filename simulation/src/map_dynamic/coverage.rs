@@ -84,8 +84,14 @@ pub struct ServiceReachSource {
 
 /// Invalidate the display when either the allocation or the set of active providers changes.
 pub fn service_reach_version(sim: &Simulation, kind: ServiceKind) -> u64 {
+    let revision = sim.read::<CoverageGrid>().revision(kind);
+    // Garbage uses the last coverage pass for invalidation. The display also
+    // invalidates on map edits and can read individual depots directly.
+    if kind == ServiceKind::Garbage {
+        return revision;
+    }
     let mut hash = DefaultHasher::new();
-    sim.read::<CoverageGrid>().revision(kind).hash(&mut hash);
+    revision.hash(&mut hash);
     for provider in active_providers(sim, kind) {
         provider.building.hash(&mut hash);
     }
@@ -305,6 +311,23 @@ pub fn coverage_update(sim: &mut Simulation) {
     *revision = revision.wrapping_add(1);
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPANIES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn attendance_factor(
+    company: &crate::CompanyEnt,
+    conditions: &crate::health::Conditions,
+) -> f32 {
+    let workers = &company.workers.0;
+    if workers.is_empty() || conditions.is_empty() {
+        return 1.0;
+    }
+    let absent = workers.iter().filter(|&&worker| conditions.is_sick(worker)).count();
+    (workers.len() - absent) as f32 / workers.len() as f32
+}
+
 fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
     let map = sim.map();
     let electricity = sim.read::<ElectricityFlow>();
@@ -314,6 +337,8 @@ fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
         .iter()
         .filter_map(|(id, company)| {
             let building = map.get(company.comp.building)?;
+            #[cfg(test)]
+            COMPANIES_VISITED.with(|visits| visits.set(visits.get() + 1));
             let proto = try_prototype(ServiceID::from(company.comp.proto))?;
             if proto.service_kind != kind {
                 return None;
@@ -342,6 +367,7 @@ fn provider_capacity(
     id: crate::CompanyID,
 ) -> Option<f32> {
     building.connected_road?;
+    let company = sim.world.companies.get(id)?;
     let business =
         active_business(building, infos, sim.world()).filter(|business| business.company == id)?;
     if map
@@ -354,12 +380,20 @@ fn provider_capacity(
     let productivity = if building.development().is_some() {
         business.rates().staffed_fraction as f32
     } else {
-        sim.world
-            .companies
-            .get(id)?
-            .raw_productivity(proto, building.zone.as_ref())
+        company.raw_productivity(proto, building.zone.as_ref())
     };
-    let capacity = proto.capacity as f32 * productivity;
+    // Attendance and depot performance scale the nominal capacity: a sick crew or
+    // a struggling depot serves less, exactly as the allocation pass sees it.
+    let conditions = sim.read::<crate::health::Conditions>();
+    let now = crate::souls::events::elapsed_tick(sim).0;
+    let depot_factor = sim
+        .read::<crate::services::garbage::GarbageFleet>()
+        .depot(building.id)
+        .map_or(1.0, |depot| f32::from(depot.performance_permille(now)) / 1000.0);
+    let capacity = proto.capacity as f32
+        * productivity
+        * attendance_factor(company, &conditions)
+        * depot_factor;
     (capacity > 0.0).then_some(capacity)
 }
 
@@ -481,6 +515,15 @@ pub(crate) fn service_display_row(
 }
 
 fn coverage_receivers(building: &Building, infos: &BuildingInfos, sim: &Simulation) -> usize {
+    site_occupants(building, infos, sim, false)
+}
+
+pub(crate) fn site_occupants(
+    building: &Building,
+    infos: &BuildingInfos,
+    sim: &Simulation,
+    include_fixed_firms: bool,
+) -> usize {
     if building.is_abandoned_growable() {
         return 0;
     }
@@ -491,7 +534,7 @@ fn coverage_receivers(building: &Building, infos: &BuildingInfos, sim: &Simulati
     let workers = building
         .kind
         .as_goods_company()
-        .filter(|proto| proto.is_growable())
+        .filter(|proto| include_fixed_firms || proto.is_growable())
         .and_then(|_| active_business(building, infos, sim.world()))
         .and_then(|business| sim.get(business.company))
         .map(|company| &company.workers.0);
@@ -777,6 +820,47 @@ mod u3_tests {
     use crate::souls::goods_company::company_soul;
     use crate::tests::TestCtx;
     use crate::world::HumanID;
+
+    #[test]
+    fn p9b_1d_garbage_version_does_not_visit_companies_on_unchanged_frames() {
+        use common::saveload::{Bincode, Encoder};
+
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(1, 21).unwrap();
+        let proto = GoodsCompanyID::new("solar-panel");
+        let site = sim
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(80.0, 80.0), Vec2::X, 20.0, 20.0),
+                BuildingKind::GoodsCompany(proto),
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+        let Some(crate::SoulID::GoodsCompany(company)) = company_soul(&mut sim, site, proto) else {
+            panic!("fixture company missing");
+        };
+        let companies = &mut sim.world_mut_unchecked().companies;
+        let company = Bincode::encode(&companies[company]).unwrap();
+        for _ in 1..16_384 {
+            companies.insert(Bincode::decode(&company).unwrap());
+        }
+
+        COMPANIES_VISITED.with(|visits| visits.set(0));
+        service_reach_version(&sim, ServiceKind::School);
+        COMPANIES_VISITED.with(|visits| assert_eq!(visits.replace(0), 16_384));
+        for _ in 0..60 {
+            assert_eq!(service_reach_version(&sim, ServiceKind::Garbage), 0);
+        }
+        COMPANIES_VISITED.with(|visits| assert_eq!(visits.get(), 0));
+        sim.write::<CoverageGrid>()
+            .revisions
+            .insert(ServiceKind::Garbage, 1);
+        assert_eq!(service_reach_version(&sim, ServiceKind::Garbage), 1);
+    }
 
     #[test]
     fn u3_coverage_reach_tracks_allocated_distance_and_live_activity() {

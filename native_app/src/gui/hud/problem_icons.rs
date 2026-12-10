@@ -5,9 +5,13 @@ use std::task::Poll;
 use geom::{vec2, Camera, Intersect, Vec2, Vec3, AABB};
 use goryak::{minrow, padxy, pass_pointer, round_rect, secondary_container};
 use ordered_float::OrderedFloat;
+use simulation::garbage::{GarbageFleet, WasteBook};
 use simulation::info_views::WorkKind;
-use simulation::map::{BuildingID, ProjectFilter, ProjectKind, SpatialPickCursor};
-use simulation::map_dynamic::{active_business, effective_load, BuildingInfos, ElectricityFlow};
+use simulation::map::{BuildingID, Map, ProjectFilter, ProjectKind, SpatialPickCursor};
+use simulation::map_dynamic::{
+    active_business, effective_load, BuildingInfos, ElectricityFlow, SiteUtilityReader,
+    UtilityStatus,
+};
 use simulation::souls::events::ServiceIncidents;
 use simulation::souls::residence::Residences;
 use simulation::Simulation;
@@ -17,10 +21,12 @@ use yakui::widget::{EventContext, Widget};
 use yakui::{reflow, Alignment, Color, Dim2, Pivot, TextureId};
 
 use super::toasts::{AdvisorFocus, ToastState};
+use crate::gui::follow::FollowEntity;
 use crate::gui::notifications::{AlertTarget, NotificationKind};
-use crate::gui::overlays::view;
+use crate::gui::overlays::{view, with_health_readout, HealthReadout, OverlayMode};
 use crate::gui::textures::UiTextures;
-use crate::gui::Tool;
+use crate::gui::{InspectedBuilding, InspectedEntity, Tool};
+use crate::service_icon::ServiceIcon;
 use crate::uiworld::UiWorld;
 
 const COMPACT_BADGE_DEPTH: f32 = 550.0;
@@ -36,6 +42,10 @@ enum BadgeKind {
     Disconnected,
     NoWater,
     NoSewage,
+    GarbageDepotFull,
+    WasteOverflow,
+    ClinicOverloaded,
+    SevereCaseUntreated,
 }
 
 impl BadgeKind {
@@ -43,7 +53,8 @@ impl BadgeKind {
         match self {
             Self::Fire => 0,
             Self::Blackout => 1,
-            _ => 2,
+            Self::GarbageDepotFull | Self::ClinicOverloaded | Self::SevereCaseUntreated => 2,
+            _ => 3,
         }
     }
 
@@ -54,18 +65,35 @@ impl BadgeKind {
             Self::Disconnected => ("Disconnected", "D", Color::rgb(210, 195, 255)),
             Self::NoWater => ("No water", "W", Color::rgb(135, 216, 255)),
             Self::NoSewage => ("No sewage", "S", Color::rgb(255, 212, 132)),
+            Self::GarbageDepotFull => ("Depot full", "Full", Color::rgb(255, 192, 106)),
+            Self::WasteOverflow => ("Waste overflow", "Waste", Color::rgb(232, 198, 129)),
+            Self::ClinicOverloaded => ("Clinic full", "Full", Color::rgb(255, 192, 106)),
+            Self::SevereCaseUntreated => ("Severe case", "Care", Color::rgb(255, 157, 168)),
         }
     }
 
-    /// The advisor notification that reports this problem. No notification reports a
-    /// disconnected building, so its badge has nothing to focus.
+    fn opens_building(self) -> bool {
+        matches!(
+            self,
+            Self::GarbageDepotFull
+                | Self::WasteOverflow
+                | Self::ClinicOverloaded
+                | Self::SevereCaseUntreated
+        )
+    }
+
+    fn is_health(self) -> bool {
+        matches!(self, Self::ClinicOverloaded | Self::SevereCaseUntreated)
+    }
+
+    /// The advisor notification that reports this problem.
     fn notification(self) -> Option<NotificationKind> {
         match self {
             Self::Fire => Some(NotificationKind::Fire),
             Self::Blackout => Some(NotificationKind::Blackout),
             Self::NoWater => Some(NotificationKind::NoWater),
             Self::NoSewage => Some(NotificationKind::NoSewage),
-            Self::Disconnected => None,
+            _ => None,
         }
     }
 }
@@ -102,7 +130,12 @@ impl Badge {
             };
             glyph_width * single.len().max(short.len() + 2 + count_digits) as f32
         };
-        let half_width = 5.0 + width * 0.5;
+        let icon_width = if self.kind.is_health() {
+            14.0 + BADGE_ROW_SPACING
+        } else {
+            0.0
+        };
+        let half_width = 5.0 + (width + icon_width) * 0.5;
         AABB::new_ll_ur(vec2(-half_width, -19.0), vec2(half_width, 1.0))
     }
 }
@@ -310,7 +343,78 @@ fn capture_with(
     })
 }
 
-#[cfg(test)]
+fn capture_status(
+    sim: &Simulation,
+    map: &Map,
+    candidates: &[(BuildingID, Vec3, f32)],
+) -> Vec<ProblemMarker> {
+    with_health_readout(sim, |health| {
+        capture_with_health(sim, map, candidates, health)
+    })
+}
+
+fn capture_with_health(
+    sim: &Simulation,
+    map: &Map,
+    candidates: &[(BuildingID, Vec3, f32)],
+    health: &HealthReadout,
+) -> Vec<ProblemMarker> {
+    let mut utilities = SiteUtilityReader::for_display(sim);
+    let fires = sim.read::<ServiceIncidents>();
+    let power = sim.read::<ElectricityFlow>();
+    let mut markers = Vec::new();
+    let garbage = sim.read::<GarbageFleet>();
+    let waste = sim.read::<WasteBook>();
+    // Rank garbage problems with the rest of the visible candidates. This adds
+    // two indexed lookups per candidate to the existing viewport pass.
+    for &(id, pos, depth) in candidates {
+        let mut push = |kind| {
+            markers.push(ProblemMarker {
+                pos,
+                depth,
+                kind,
+                building: id,
+            })
+        };
+
+        if fires.incident(id).is_some() {
+            push(BadgeKind::Fire);
+        }
+        if map
+            .electricity
+            .net_id(id)
+            .is_some_and(|net| power.blackout(net))
+        {
+            push(BadgeKind::Blackout);
+        }
+
+        if garbage.is_depot_full(id) {
+            push(BadgeKind::GarbageDepotFull);
+        }
+        if waste.has_overflow_pile(id) {
+            push(BadgeKind::WasteOverflow);
+        }
+        if health.full_clinics.contains(&id) {
+            push(BadgeKind::ClinicOverloaded);
+        }
+        if health.severe_at.contains(&id) {
+            push(BadgeKind::SevereCaseUntreated);
+        }
+
+        let Some(status) = utilities.status(id) else {
+            continue;
+        };
+        let kind = match (status.water, status.sewage) {
+            (UtilityStatus::Disconnected, _) => BadgeKind::Disconnected,
+            (UtilityStatus::Shortage, _) => BadgeKind::NoWater,
+            (_, UtilityStatus::Shortage) => BadgeKind::NoSewage,
+            _ => continue,
+        };
+        push(kind);
+    }
+    limit_markers(markers)
+}
+
 fn limit_markers(mut markers: Vec<ProblemMarker>) -> Vec<ProblemMarker> {
     if markers.len() > MAX_PROBLEM_MARKERS {
         markers.select_nth_unstable_by_key(MAX_PROBLEM_MARKERS, ProblemMarker::rank);
@@ -336,10 +440,13 @@ pub(super) fn render(uiworld: &UiWorld, markers: &[ProblemMarker], interactive: 
                 })
         })
         .collect();
-    let no_power_img = uiworld.read::<UiTextures>().get("no_power");
+    let textures = uiworld.read::<UiTextures>();
+    let no_power_img = textures.get("no_power");
+    let clinic_img = textures.service_icon(ServiceIcon::Clinic);
     // Other tools drag from a press on the world, so only the hand takes badge clicks.
     let hand = interactive && *uiworld.read::<Tool>() == Tool::Hand;
     let mut clicked = None;
+    let mut inspect_building = None;
     for PlacedBadge {
         badge,
         point,
@@ -353,8 +460,19 @@ pub(super) fn render(uiworld: &UiWorld, markers: &[ProblemMarker], interactive: 
             Dim2::pixels(point.x, point.y),
             || {
                 let focus = badge.advisor_focus().filter(|_| hand);
-                if show_badge(&badge, count, no_power_img, focus.is_some()) {
-                    clicked = focus;
+                let building = hand && badge.kind.opens_building();
+                if show_badge(
+                    &badge,
+                    count,
+                    no_power_img,
+                    clinic_img,
+                    focus.is_some() || building,
+                ) {
+                    if building {
+                        inspect_building = Some((badge.building, badge.kind));
+                    } else {
+                        clicked = focus;
+                    }
                 }
             },
         );
@@ -362,19 +480,38 @@ pub(super) fn render(uiworld: &UiWorld, markers: &[ProblemMarker], interactive: 
     if let Some(focus) = clicked {
         uiworld.write::<ToastState>().open_advisor(focus);
     }
+    if let Some((site, kind)) = inspect_building {
+        uiworld.write::<InspectedBuilding>().e = Some(site);
+        uiworld.write::<InspectedEntity>().e = None;
+        uiworld.write::<FollowEntity>().0 = None;
+        if kind == BadgeKind::WasteOverflow {
+            *uiworld.write::<OverlayMode>() =
+                OverlayMode::Coverage(prototypes::ServiceKind::Garbage);
+        } else if kind.is_health() {
+            *uiworld.write::<OverlayMode>() =
+                OverlayMode::Coverage(prototypes::ServiceKind::Health);
+        }
+    }
 }
 
 /// Shows one badge. Returns whether a clickable badge was clicked.
 /// Badges float over the world, so world tools act through them: cancel, placement and
 /// bulldozing never see them as UI. Only the click target takes its left press.
-fn show_badge(badge: &Badge, count: usize, no_power_img: TextureId, clickable: bool) -> bool {
-    pass_pointer(|| show_badge_content(badge, count, no_power_img, clickable))
+fn show_badge(
+    badge: &Badge,
+    count: usize,
+    no_power_img: TextureId,
+    clinic_img: Option<TextureId>,
+    clickable: bool,
+) -> bool {
+    pass_pointer(|| show_badge_content(badge, count, no_power_img, clinic_img, clickable))
 }
 
 fn show_badge_content(
     badge: &Badge,
     count: usize,
     no_power_img: TextureId,
+    clinic_img: Option<TextureId>,
     clickable: bool,
 ) -> bool {
     let fill = secondary_container().with_alpha(0.93);
@@ -404,7 +541,12 @@ fn show_badge_content(
                     yakui::widgets::Text::new(BADGE_TEXT_SIZE, label)
                 };
                 text.style.color = color;
-                text.show();
+                minrow(BADGE_ROW_SPACING, || {
+                    if let Some(icon) = clinic_img.filter(|_| badge.kind.is_health()) {
+                        yakui::widgets::Image::new(icon, yakui::Vec2::splat(14.0)).show();
+                    }
+                    text.show();
+                });
             }
         });
     };
@@ -558,6 +700,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn p9b_1d_full_depot_survives_the_viewport_cache_limit() {
+        use crate::gui::overlays::tests::{garbage_city, garbage_schedule, tick_to_garbage_phase};
+        use simulation::garbage::{seed_fixture_storage, ServiceTripPhase};
+        use simulation::souls::development::{remove_site, RemovalCause};
+
+        let (mut sim, depot, generator) = garbage_city();
+        let mut schedule = garbage_schedule();
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Returning);
+        seed_fixture_storage(&sim, depot, 200 * 256).unwrap();
+        assert!(remove_site(&mut sim, generator, RemovalCause::Bulldoze));
+        tick_to_garbage_phase(&mut sim, &mut schedule, depot, ServiceTripPhase::Unloading);
+        let mut candidates = {
+            // The viewport pass keeps at most this many candidates per page;
+            // overflow it so the depot badge cannot be crowded out.
+            const MAX_CACHED_CANDIDATES: usize = 16_384;
+            vec![(BuildingID::default(), Vec3::ZERO, 100.0); MAX_CACHED_CANDIDATES]
+        };
+        candidates.push((depot, Vec3::X, 100.0));
+        let markers = capture_status(&sim, &sim.map(), &candidates);
+        assert!(markers
+            .iter()
+            .any(|marker| marker.building == depot && marker.kind == BadgeKind::GarbageDepotFull));
+    }
+
+    #[test]
     fn uxfix_badges_focus_only_the_notification_of_their_own_problem() {
         use NotificationKind as N;
         for (kind, notification) in [
@@ -596,7 +763,7 @@ mod tests {
             Alignment::TOP_LEFT,
             Pivot::BOTTOM_CENTER,
             Dim2::pixels(100.0, 50.0),
-            || clicked = show_badge(&badge, 1, TextureId::User(0), clickable),
+            || clicked = show_badge(&badge, 1, TextureId::User(0), None, clickable),
         );
         goryak::render_tooltip();
         ui.finish();
@@ -615,6 +782,10 @@ mod tests {
             (BadgeKind::Fire, true),
             (BadgeKind::Fire, false),
             (BadgeKind::NoWater, true),
+            (BadgeKind::GarbageDepotFull, true),
+            (BadgeKind::WasteOverflow, true),
+            (BadgeKind::ClinicOverloaded, true),
+            (BadgeKind::SevereCaseUntreated, true),
         ] {
             let mut ui = yakui::Yakui::new();
             let viewport = yakui::Vec2::new(200.0, 100.0);

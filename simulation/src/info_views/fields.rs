@@ -1162,19 +1162,20 @@ pub(crate) fn regional_address_edit_near(
 }
 
 pub(crate) fn regional_site_removed(sim: &mut Simulation, building: BuildingID, position: Vec2) {
-    use crate::economy::cargo::{cancel_removed, CargoRemoval};
+    // Cargo at a removed site is the caller's to stage or cancel: the closure
+    // sweep owns it once the site is recorded, and no sweep means the caller
+    // cancels through `cancel_removed` itself.
     record_address_change(&sim.resources, building, Some(position));
-    cancel_removed(sim, CargoRemoval::Building(building));
 }
 
 pub(crate) fn regional_owner_removed(
     sim: &mut Simulation,
     building: BuildingID,
-    owner: crate::SoulID,
+    _owner: crate::SoulID,
 ) {
-    use crate::economy::cargo::{cancel_removed, CargoRemoval};
+    // As in `regional_site_removed`: the caller stages or cancels the owner's
+    // cargo around the closure sweep.
     regional_address_changed(&sim.resources, building);
-    cancel_removed(sim, CargoRemoval::Soul(owner));
 }
 
 impl RegionalState {

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use common::saveload::{Bincode, Encoder, SnapshotRevision};
 use common::timestep::{debug_up_dt, MAX_WARP};
+use simulation::garbage::{GarbageDepotEventReader, GarbageFleet};
 use simulation::map::{LandTileId, TilePurchased, WaterEditError, WaterEditOutcome};
 use simulation::transportation::RoadThroughput;
 use simulation::utils::replay::{ReplayAdvance, ReplayBudget, ReplayNext, ReplayOperation};
@@ -907,9 +908,15 @@ enum ImportKind {
 
 struct PendingImport {
     kind: ImportKind,
-    result: Receiver<Result<(Simulation, Duration), String>>,
-    prepared: Option<(Simulation, Duration)>,
+    result: Receiver<Result<PreparedImport, String>>,
+    prepared: Option<PreparedImport>,
     cancelled: Arc<AtomicBool>,
+}
+
+struct PreparedImport {
+    sim: Simulation,
+    elapsed: Duration,
+    depot_events: GarbageDepotEventReader,
 }
 
 impl PendingImport {
@@ -1257,14 +1264,16 @@ impl Worker {
                 let prepare = || -> Result<_, String> {
                     // This is an immutable capture concurrent with frame reads.
                     // Release the source before constructing or importing the copy.
-                    let (snapshot, restore_traffic) = {
+                    let (snapshot, restore_traffic, stage_depot_events) = {
                         let sim = source.read().map_err(|err| err.to_string())?;
                         if is_cancelled.load(Ordering::Acquire) {
                             return Err("Map import cancelled.".into());
                         }
                         let snapshot = Bincode::encode(&*sim).map_err(|err| err.to_string())?;
                         let restore_traffic = sim.read::<RoadThroughput>().for_map_copy(&sim.map());
-                        (snapshot, restore_traffic)
+                        let stage_depot_events =
+                            sim.read::<GarbageFleet>().depot_events_for_map_copy();
+                        (snapshot, restore_traffic, stage_depot_events)
                     };
                     drop(source);
                     if is_cancelled.load(Ordering::Acquire) {
@@ -1278,13 +1287,18 @@ impl Worker {
                     }
                     let traffic = restore_traffic(&sim.map());
                     sim.insert(traffic);
+                    let depot_events = stage_depot_events(&mut sim.write::<GarbageFleet>());
                     let mut schedule = Simulation::schedule();
                     let elapsed = if let Some(operation) = replay_operation {
                         operation.apply(&mut sim, &mut schedule, commands.as_ref())
                     } else {
                         sim.tick(&mut schedule, commands.as_ref())
                     };
-                    Ok((sim, elapsed))
+                    Ok(PreparedImport {
+                        sim,
+                        elapsed,
+                        depot_events,
+                    })
                 };
                 let _ = done.send(prepare());
             });
@@ -1346,7 +1360,11 @@ impl Worker {
             Err(wait) => return wait,
         };
         let mut pending = self.import.take().unwrap();
-        let (sim, elapsed) = pending.prepared.take().unwrap();
+        let PreparedImport {
+            sim,
+            elapsed,
+            depot_events,
+        } = pending.prepared.take().unwrap();
         let reply = match &mut pending.kind {
             ImportKind::Live { id, commands } => {
                 self.clock.clear();
@@ -1369,6 +1387,8 @@ impl Worker {
                 None
             }
         };
+        sim.write::<GarbageFleet>()
+            .continue_depot_events(&mut published.guard.write::<GarbageFleet>(), depot_events);
         let old = std::mem::replace(&mut *published.guard, sim);
         view.completed_step
             .store(self.status.boundary.completed_step, Ordering::Relaxed);
@@ -1769,4 +1789,4 @@ impl Clock {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

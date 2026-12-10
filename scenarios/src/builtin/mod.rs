@@ -4,6 +4,8 @@ pub mod determinism;
 mod economy_loop;
 mod fire;
 pub use fire::commissioned_station;
+mod garbage;
+mod health;
 pub mod growth_basic;
 pub mod p8_tram;
 pub mod pathpark;
@@ -33,6 +35,7 @@ pub const PERF_10K: (Scenario, SimulationOptions) = (
 
 pub const P9_SCALE: (Scenario, SimulationOptions) = fire::SCALE;
 pub const P9_SOAK: (Scenario, SimulationOptions) = fire::SOAK;
+pub const P9_CLOSURE_SCALE: (Scenario, SimulationOptions) = fire::CLOSURE_SCALE;
 
 pub const ZONES2_L3: (Scenario, SimulationOptions) = zones2::ATTAINMENT;
 
@@ -49,6 +52,9 @@ pub const SCENARIOS: &[(Scenario, SimulationOptions)] = &[
     fire::REPAIR,
     fire::RUINS,
     fire::RESUME,
+    garbage::CORRIDOR,
+    garbage::DEPOT_FULL,
+    health::CARE,
     growth_basic::SCENARIO,
     pathpark::BASIC,
     pathpark::PRESSURE,

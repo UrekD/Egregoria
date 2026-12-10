@@ -417,6 +417,7 @@ impl SerializedMap {
         let mut m = Map {
             surface_lot_count,
             fire_cohorts,
+            service_site_observer: Default::default(),
             roads: self.roads.into(),
             lanes: self.lanes.into(),
             intersections: self.intersections.into(),

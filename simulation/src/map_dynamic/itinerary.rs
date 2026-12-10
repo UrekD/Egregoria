@@ -838,8 +838,8 @@ impl Itinerary {
     /// Installs a checked, reversed lane/turn path without starting a second search.
     pub(crate) fn service_drive(
         map: &Map,
-        from: crate::souls::service_access::DirectedLaneAnchor,
-        to: crate::souls::service_access::DirectedLaneAnchor,
+        from: crate::services::access::DirectedLaneAnchor,
+        to: crate::services::access::DirectedLaneAnchor,
         reversed_route: Vec<Traversable>,
     ) -> Option<Self> {
         let start = from.offset_cm as f32 / 100.0;
@@ -867,6 +867,32 @@ impl Itinerary {
             reversed_local_path: local,
             ..Self::default()
         })
+    }
+
+    pub(crate) fn service_drive_polyline(
+        map: &Map,
+        from: crate::services::access::DirectedLaneAnchor,
+        to: crate::services::access::DirectedLaneAnchor,
+        reversed_route: &[Traversable],
+    ) -> Option<Vec<Vec3>> {
+        let start = from.offset_cm as f32 / 100.0;
+        let end = to.offset_cm as f32 / 100.0;
+        let first = driving_lane_points(map, from.lane, start)?;
+        let last = driving_lane_points(map, to.lane, end)?;
+        if reversed_route.is_empty() {
+            return directed_local_path(first, first.point_along(start), end, last.point_along(end));
+        }
+
+        let mut path = directed_local_path(first, first.point_along(start), first.length(), first.last())?;
+        let (destination, middle) = reversed_route.split_first()?;
+        if destination.kind != TraverseKind::Lane(to.lane) {
+            return None;
+        }
+        for step in middle.iter().rev() {
+            path.extend(step.points(map)?.as_slice());
+        }
+        path.extend(directed_local_path(last, last.first(), end, last.point_along(end))?);
+        Some(path)
     }
 
     pub(crate) fn route_rail(
@@ -1937,6 +1963,44 @@ impl Itinerary {
         (path.len() > 1).then_some(path)
     }
 
+    /// Remaining directed stop route in travel order, with each traversal separate.
+    /// Missing traversals leave gaps and the last lane stops at the booked offset.
+    pub fn remaining_directed_segments(&self, map: &Map, position: Vec3) -> Vec<Vec<Vec3>> {
+        let ItineraryKind::Route(route, kind) = &self.kind else {
+            return Vec::new();
+        };
+        let ItineraryTarget::DirectedLane(lane, offset) = route.target else {
+            return Vec::new();
+        };
+        let mut segments = Vec::new();
+        if route.cur.raw_points(map).is_some() && !self.local_path().is_empty() {
+            let mut local = vec![position];
+            local.extend(self.local_path().iter().rev().copied());
+            segments.push(local);
+        }
+        for (index, leg) in route.reversed_route.iter().enumerate().rev() {
+            let Some(points) = leg.raw_points(map) else {
+                continue;
+            };
+            if index == 0 {
+                if let Some(clipped) =
+                    directed_lane_points(map, lane, offset, *kind).and_then(|points| {
+                        directed_local_path(points, points.first(), offset, route.end_pos)
+                    })
+                {
+                    segments.push(clipped);
+                }
+            } else {
+                let points = match leg.dir {
+                    TraverseDirection::Forward => points.iter().copied().collect(),
+                    TraverseDirection::Backward => points.iter().rev().copied().collect(),
+                };
+                segments.push(points);
+            }
+        }
+        segments
+    }
+
     pub fn prepend_local_path(&mut self, points: impl IntoIterator<Item = Vec3>) {
         self.reversed_local_path.extend(points);
     }
@@ -2364,6 +2428,22 @@ impl RoadEditTraffic {
             Some(true)
         };
         let fire_fleet = resources.read::<crate::souls::service_dispatch::FireFleet>();
+        // Vehicles on a live service trip (waste, care, patrol included) belong to their
+        // fleet's trip system, which re-routes around the edit itself. Collected up
+        // front so the claim borrow ends before the recovery pass mutates the world.
+        let service_trips: std::collections::BTreeSet<_> = {
+            let registry = resources.read::<crate::services::claims::ClaimRegistry>();
+            let claims = registry.read().unwrap();
+            self.vehicles
+                .iter()
+                .map(|(&id, _)| id)
+                .filter(|&id| {
+                    claims
+                        .owner(crate::services::claims::ClaimKey::Vehicle(id))
+                        .is_some_and(|owner| owner.trip.is_some())
+                })
+                .collect()
+        };
         for (id, previous_lane) in self.vehicles {
             let Some(actor) = world.vehicles.get_mut(id) else {
                 continue;
@@ -2372,6 +2452,7 @@ impl RoadEditTraffic {
             if actor.vehicle.state.is_parked()
                 || actor.it.driveway_phase().is_some()
                 || driveways.owns(id)
+                || service_trips.contains(&id)
                 || fire_fleet.owns_truck(id)
             {
                 continue;
@@ -2768,8 +2849,10 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         })
     };
     let fleet = resources.read::<crate::souls::service_dispatch::FireFleet>();
-    let sweeps = fleet.has_sweeps();
-    use crate::souls::service_dispatch::FireWorkTiming;
+    let registry = resources.read::<crate::services::claims::ClaimRegistry>();
+    let claims = registry.read().unwrap();
+    let sweeps = claims.has_sweeps();
+    use crate::services::fire::FireWorkTiming;
     let timing = sweeps && resources.read::<FireWorkTiming>().enabled;
     let mut sweep_elapsed = std::time::Duration::ZERO;
     let mut junction_frame = if map.has_junction_controller() {
@@ -2912,7 +2995,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 }
                 if let Some(user) = sweep_owner {
                     let start = timing.then(std::time::Instant::now);
-                    let clear = fleet.sweep_allows(user.owner, from, to, user.half_extent);
+                    let clear = claims.sweep_allows(user.owner, from, to, user.half_extent);
                     if let Some(start) = start {
                         sweep_elapsed += start.elapsed();
                     }
@@ -2957,7 +3040,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             time.seconds,
             map,
             |start, target, kind| {
-                if truck.is_some_and(|truck| fleet.owns_truck(truck)) {
+                if truck.is_some_and(|truck| claims.owns_vehicle(truck)) {
                     return None;
                 }
                 let prepared = match user {

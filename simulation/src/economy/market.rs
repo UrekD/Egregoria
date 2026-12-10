@@ -1099,12 +1099,16 @@ impl Market {
     /// Writes off freight stock whose owner is gone: a cancelled load or queued
     /// batch of a removed source, or the on-hand stock of a removed company.
     pub(crate) fn record_freight_loss(&mut self, item: ItemID, units: u32) {
-        *self.seller_losses.entry(item).or_default() += u64::from(units);
+        self.record_wide_freight_loss(item, u64::from(units));
+    }
+
+    pub(crate) fn record_wide_freight_loss(&mut self, item: ItemID, units: u64) {
+        *self.seller_losses.entry(item).or_default() += units;
     }
 
     /// Match minimum staffing before the ordinary job market. Workers with a job
     /// can transfer only on the hourly staffing pass, after unemployed applicants.
-    pub(super) fn prepare_job_matches(
+    pub(crate) fn prepare_job_matches(
         &mut self,
         world: &mut World,
         resources: &Resources,
@@ -1197,6 +1201,7 @@ impl Market {
             if !market
                 .capital(seller)
                 .is_some_and(|capital| capital >= order.qty as i32)
+                || !map.is_open_site(company.comp.building)
                 || !map
                     .get(company.comp.building)
                     .is_some_and(|building| !building.is_orphaned())
@@ -1378,6 +1383,7 @@ impl Market {
                     && market
                         .capital(seller)
                         .is_some_and(|capital| capital >= order.qty as i32)
+                    && map.is_open_site(workplace)
                     && map
                         .get(workplace)
                         .is_some_and(|building| !building.is_orphaned()))
@@ -1466,6 +1472,7 @@ impl Market {
         let previous = company.comp.building;
         company.workers.0.retain(|&id| id != worker);
         crate::info_views::fields::regional_address_changed(resources, previous);
+        crate::health::set_ambulance_worker(resources, previous, worker, false);
         let capital = market
             .capital
             .entry(SoulID::GoodsCompany(donor))
@@ -1495,7 +1502,7 @@ impl Market {
                 if human.router.target_dest == Some(old_dest)
                     && human.router.trip_purpose == TripPurpose::Work
                 {
-                    human.router.go_to_for(new_dest, TripPurpose::Work);
+                    let _ = human.router.go_to_open(&map, new_dest, TripPurpose::Work);
                 }
             }
         });

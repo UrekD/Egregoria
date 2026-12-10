@@ -47,6 +47,12 @@ impl BuyFood {
         }
     }
 
+    /// A store remembered from a save made before purchases were tracked by baskets.
+    #[cfg(test)]
+    pub(crate) fn remember_store_for_test(&mut self, site: BuildingID) {
+        self.state = BuyFoodState::BoughtAt(site);
+    }
+
     pub(crate) fn references_store(&self, includes: impl FnOnce(BuildingID) -> bool) -> bool {
         matches!(&self.state, BuyFoodState::BoughtAt(site) if includes(*site))
     }

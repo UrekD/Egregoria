@@ -252,6 +252,7 @@ fn register_systems_and_resources() {
     register_system_sim("events_update", events_update);
     register_system_sim("growth_update", crate::souls::growth::growth_update);
     register_system_sim("demolition_update", demolition_update);
+    register_system_sim("closure_update", crate::souls::lifecycle::closure_update);
     register_system(
         "refresh_electricity_flow_system",
         crate::map_dynamic::refresh_electricity_flow_system,
@@ -261,6 +262,12 @@ fn register_systems_and_resources() {
     register_system_sim("env_update", env_update);
     register_system_sim("happiness_update", happiness_update);
     register_system_sim("dispatch_fire", dispatch_fire);
+    register_system_sim(
+        "service_demand_update",
+        crate::services::demand::ServiceDemand::update,
+    );
+    register_system_sim("garbage_update", crate::services::garbage::update);
+    register_system_sim("health_update", crate::services::health::scheduled_update);
     register_system("train_reservations_update", train_reservations_update);
     register_system("freight_station", freight_station_system);
     register_system("random_vehicles", random_vehicles_update);
@@ -303,7 +310,20 @@ fn register_systems_and_resources() {
     register_resource_default::<EnvGrid, Bincode>("env_grid");
     register_resource_default::<Happiness, Bincode>("happiness");
     register_resource_default::<Fires, Bincode>("fires");
-    register_resource_default::<ServiceIncidents, Bincode>("service_incidents");
+    register_resource_noserialize::<ServiceIncidents>();
+    unsafe {
+        (*std::ptr::addr_of_mut!(SAVELOAD_FUNCS)).push(SaveLoadFunc {
+            name: "service_incidents",
+            optional: false,
+            save: Box::new(|sim, output| {
+                Bincode::encode_writer(&*sim.read::<ServiceIncidents>(), output)
+            }),
+            load: Box::new(|sim, data| {
+                sim.insert(Bincode::decode_bounded::<ServiceIncidents>(data)?);
+                Ok(())
+            }),
+        });
+    }
     use crate::souls::events::FireScenarioRules;
     register_resource_noserialize::<FireScenarioRules>();
     unsafe {
@@ -367,6 +387,14 @@ fn register_systems_and_resources() {
     }
     register_resource_default::<BuildingInfos, Bincode>("binfos");
     register_resource::<GameTime, Bincode>("game_time", || GameTime::new(Tick(INITIAL_TICK)));
+    unsafe {
+        (*std::ptr::addr_of_mut!(SAVELOAD_FUNCS)).push(SaveLoadFunc {
+            name: "fire_maintenance",
+            optional: true,
+            save: Box::new(|sim, output| FireFleet::save_maintenance(sim, output)),
+            load: Box::new(|sim, input| FireFleet::load_maintenance(sim, input)),
+        });
+    }
     register_transport_grid();
     register_resource_noinit::<RandProvider, Bincode>("randprovider");
     register_resource_default::<Dispatcher, Bincode>("dispatcher");
@@ -382,6 +410,8 @@ fn register_systems_and_resources() {
     register_lot_layout();
     register_road_frontage();
     register_cargo_progress();
+    register_closure_sweeps();
+    register_service_demand();
     register_rail_trips();
     register_trip_origins();
     register_optional_resource::<crate::map_dynamic::transit::JourneyStats>(
@@ -709,6 +739,103 @@ fn register_road_frontage() {
             save: Box::new(|sim, output| Bincode::encode_writer(&sim.map().no_frontage, output)),
             load: Box::new(|sim, data| {
                 sim.map_mut().no_frontage = Bincode::decode(data)?;
+                Ok(())
+            }),
+        });
+    }
+}
+
+// Progress and departure data of the staged closure sweep. Optional so that saves from
+// before it decode with an empty sweep. Registered after "map", "cargo_book" and the world
+// so that its restore check sees the closed sites and the live souls.
+fn register_closure_sweeps() {
+    use crate::souls::lifecycle::ClosureSweeps;
+
+    register_resource_noserialize::<ClosureSweeps>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "closure_sweeps",
+            optional: true,
+            save: Box::new(|sim, output| {
+                Bincode::encode_writer(&*sim.read::<ClosureSweeps>(), output)
+            }),
+            load: Box::new(|sim, data| {
+                let mut sweeps = ClosureSweeps::decode(data)?;
+                sweeps.validate(sim).map_err(|reason| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, reason)
+                })?;
+                sweeps.restore_fresh();
+                sim.write::<CargoBook>().refresh_endpoints();
+                sim.insert(sweeps);
+                Ok(())
+            }),
+        });
+    }
+}
+
+fn register_service_demand() {
+    use crate::services::demand::{PoliceFleet, ServiceDemand};
+    use crate::services::garbage::{GarbageFleet, WasteBook};
+    use crate::souls::service_dispatch::HealthFleet;
+
+    register_resource_noserialize::<WasteBook>();
+    register_resource_noserialize::<crate::health::Conditions>();
+    register_resource_noserialize::<GarbageFleet>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "fleet_garbage",
+            optional: true,
+            save: Box::new(|sim, output| sim.read::<GarbageFleet>().encode(sim, output)),
+            load: Box::new(|sim, data| {
+                sim.insert(GarbageFleet::decode(data)?);
+                Ok(())
+            }),
+        });
+    }
+    register_resource_noserialize::<HealthFleet>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "fleet_health",
+            optional: true,
+            save: Box::new(|sim, output| sim.read::<HealthFleet>().encode(sim, output)),
+            load: Box::new(|sim, data| {
+                sim.insert(HealthFleet::decode(data)?);
+                Ok(())
+            }),
+        });
+    }
+    register_empty_service_fleet::<PoliceFleet>("fleet_police");
+    register_resource_noserialize::<ServiceDemand>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "service_demand",
+            optional: true,
+            save: Box::new(|sim, output| sim.read::<ServiceDemand>().encode(sim, output)),
+            load: Box::new(|sim, data| {
+                sim.insert(ServiceDemand::decode(data, sim)?);
+                Ok(())
+            }),
+        });
+    }
+}
+
+fn register_empty_service_fleet<T>(name: &'static str)
+where
+    T: Default + Send + Sync + 'static,
+{
+    register_resource_noserialize::<T>();
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name,
+            optional: true,
+            save: Box::new(|_, output| Bincode::encode_writer(&0usize, output)),
+            load: Box::new(|_, data| {
+                // A zero-length station table is the only fleet state in this part.
+                let count = Bincode::decode_bounded::<usize>(data)?;
+                if count != 0 {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                        "uncommissioned fleet must have an empty station table"));
+                }
                 Ok(())
             }),
         });

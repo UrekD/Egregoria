@@ -54,9 +54,16 @@ use crate::map::{
 use crate::map_dynamic::{transit, BuildingInfos, LineID, ParkingManagement, StopID};
 use crate::multiplayer::chat::Message;
 use crate::multiplayer::MultiplayerState;
-use crate::souls::service_access::{is_fire_station, AccessError, FireApronPreview};
-use crate::souls::service_dispatch::{commission, prepare_new_apron, prepare_retrofit, FireApronQuote};
-use crate::souls::demolition::{prepare_demolition, start_demolition, DemolitionQuote, DemolitionReceipt};
+use crate::services::access::{
+    check_apron, AccessBudget, AccessError, FireApronPreview, APRON_WORK,
+};
+use crate::services::fire::{
+    commission, commissioned_apron, is_fire_station, prepare_new_apron, prepare_retrofit,
+    FireApronQuote,
+};
+use crate::souls::demolition::{
+    prepare_demolition, start_demolition, DemolitionQuote, DemolitionReceipt,
+};
 use crate::souls::residence;
 use crate::transportation::testing_vehicles::RandomVehicles;
 use crate::transportation::train::{spawn_train, RailWagonKind};
@@ -513,6 +520,11 @@ macro_rules! define_world_command {
             /// Bring back every prop removed from a building's lot.
             RestoreProps { building: BuildingID },
             TransitAddTramStop { pos: Vec3, dir: Vec3 },
+            MapRetrofitServiceAccess {
+                site: BuildingID,
+                anchor: crate::map::CurbAnchor,
+                quote: u64,
+            },
         }
     };
 }
@@ -609,6 +621,7 @@ pub enum Rejection {
     RoundaboutTrackConflict,
     CurbEditUnsupported,
     TransitWorkLimit,
+    ServiceAccess(AccessError),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -996,6 +1009,7 @@ pub(crate) enum PreparedAction<'a> {
     },
     SpecialBuilding(crate::map::PreparedSpecialBuilding, Option<Box<FireApronPreview>>, Money),
     RetrofitFireApron(BuildingID, Box<FireApronPreview>, Money),
+    RetrofitGarbageAccess(BuildingID, crate::garbage::GarbageAccess, Money),
     ParkingFacility {
         building: crate::map::PreparedSpecialBuilding,
         layout: ParkingLayout,
@@ -1177,12 +1191,19 @@ impl PreparedAction<'_> {
                 let id = sim.map_mut().commit_special_building(prepared);
                 sim.write::<BuildingInfos>().insert(id);
                 if let Some(apron) = apron {
-                    commission(sim, id, *apron);
+                    commission(sim, id, *apron).expect("prepared frontage is still available");
+                } else {
+                    crate::services::garbage::commission_new(sim, id);
+                    crate::souls::service_dispatch::commission_new_clinic(sim, id);
                 }
                 WorldCommand::charge_construction(sim, cost, construction);
             }
             Self::RetrofitFireApron(site, apron, cost) => {
-                commission(sim, site, *apron);
+                commission(sim, site, *apron)?;
+                WorldCommand::charge_construction(sim, cost, construction);
+            }
+            Self::RetrofitGarbageAccess(site, aprons, cost) => {
+                crate::services::garbage::commission(sim, site, aprons);
                 WorldCommand::charge_construction(sim, cost, construction);
             }
             Self::ParkingFacility {
@@ -2228,6 +2249,7 @@ impl WorldCommand {
                 | MapSetJunctionRules { .. }
                 | MapStartDemolition { .. }
                 | MapRetrofitFireApron { .. }
+                | MapRetrofitServiceAccess { .. }
                 | MapMakeWalkingPath { .. }
                 | MapPlaceParkingGarage { .. }
                 | MapPlaceParkingLot { .. }
@@ -2629,6 +2651,7 @@ impl WorldCommand {
             | MapRemoveRoad(_)
             | MapStartDemolition { .. }
             | MapRetrofitFireApron { .. }
+            | MapRetrofitServiceAccess { .. }
             | MapBuildHouse(_)
             | SpawnRandomCars { .. }
             | MapLoadParis
@@ -2804,6 +2827,7 @@ impl WorldCommand {
             MapRemoveBuilding(_) => "MapRemoveBuilding",
             MapStartDemolition { .. } => "MapStartDemolition",
             MapRetrofitFireApron { .. } => "MapRetrofitFireApron",
+            MapRetrofitServiceAccess { .. } => "MapRetrofitServiceAccess",
             MapBuildHouse(_) => "MapBuildHouse",
             Terraform { .. } => "Terraform",
             SendMessage { .. } => "SendMessage",
@@ -2952,14 +2976,16 @@ impl WorldCommand {
 
     fn validate(&self, map: &Map) -> Result<(), Rejection> {
         let exists = match self {
-            MapStartDemolition { site, .. } | MapRetrofitFireApron { site, .. } => map.get(*site).is_some(),
+            MapStartDemolition { site, .. }
+            | MapRetrofitFireApron { site, .. }
+            | MapRetrofitServiceAccess { site, .. } => map.get(*site).is_some(),
             RemoveProp { building, .. } | RestoreProps { building } => {
                 if map.get(*building).is_none() {
                     return Err(Rejection::MissingReference);
                 }
                 map.authorize_land_effects(PreparedEffects::Building(*building))?;
                 true
-            }
+            },
             MapUpgradeRoad { road, .. } => map.get(*road).is_some(),
             MapSetJunctionRules { junction, .. } => map.get(*junction).is_some(),
             MapRemoveIntersection(id) | MapUpdateIntersectionPolicy { inter: id, .. }
@@ -3382,7 +3408,8 @@ impl WorldCommand {
                     clearance,
                     ..ActionPreview::priced(cost)
                 }),
-                PreparedAction::Move { cost, .. }
+                PreparedAction::RetrofitGarbageAccess(_, _, cost)
+                | PreparedAction::Move { cost, .. }
                 | PreparedAction::Command(_, cost)
                 | PreparedAction::Transit(_, _, cost) => Ok(ActionPreview::priced(cost)),
             },
@@ -3535,6 +3562,99 @@ impl WorldCommand {
             parking,
             cost,
         })
+    }
+
+    fn is_garbage_site(sim: &Simulation, site: BuildingID) -> bool {
+        sim.map().get(site)
+            .and_then(|building| building.kind.as_goods_company())
+            .and_then(|id| try_prototype(prototypes::ServiceID::from(id)))
+            .is_some_and(|service| service.waste.is_some())
+    }
+
+    fn live_garbage_access(
+        sim: &Simulation,
+        site: BuildingID,
+        remaining: &mut usize,
+    ) -> Result<(crate::map::CurbAnchor, u64, crate::garbage::GarbageAccess, Money), Rejection> {
+        use common::saveload::{Bincode, Encoder};
+        let allowance = (*remaining).min(APRON_WORK);
+        let mut work = AccessBudget(allowance);
+        let access = crate::services::garbage::prepare_access(sim, site, &mut work);
+        *remaining -= allowance - work.0;
+        let access = access.map_err(Rejection::ServiceAccess)?;
+        let first = &access.bays[0].1;
+        let Some(PathEndpoint::Sidewalk(anchor)) = sim.map().pick_path_attachment(first.road.into(), first.bay.pos)
+        else {
+            return Err(Rejection::ServiceAccess(AccessError::MissingSidewalk));
+        };
+        let quote = common::hash_iter(Bincode::encode(&(site, anchor, &access)).expect("serializable access quote"));
+        let spaces: usize = if access.replacement {
+            0
+        } else {
+            access.bays.iter().map(|(_, apron)| apron.parking_displacements.len()).sum()
+        };
+        Ok((anchor, quote, access, Money::new_bucks(20 * spaces as i64)))
+    }
+
+    /// Quote the current curb work for an existing service building.
+    pub fn quote_service_access(sim: &Simulation, site: BuildingID) -> Result<Self, Rejection> {
+        let mut remaining = APRON_WORK;
+        let (anchor, quote) = if Self::is_garbage_site(sim, site) {
+            let (anchor, quote, _, _) = Self::live_garbage_access(sim, site, &mut remaining)?;
+            (anchor, quote)
+        } else {
+            let (anchor, quote, _) = Self::live_service_access(sim, site, &mut remaining)?;
+            (anchor, quote)
+        };
+        Ok(MapRetrofitServiceAccess {
+            site,
+            anchor,
+            quote,
+        })
+    }
+
+    fn live_service_access(
+        sim: &Simulation,
+        site: BuildingID,
+        remaining: &mut usize,
+    ) -> Result<(crate::map::CurbAnchor, u64, FireApronQuote), Rejection> {
+        use common::saveload::{Bincode, Encoder};
+
+        let map = sim.map();
+        let building = map
+            .get(site)
+            .filter(|site| is_fire_station(site.kind))
+            .ok_or(Rejection::ServiceAccess(AccessError::MissingStation))?;
+        if commissioned_apron(sim, site).is_some() {
+            return Err(Rejection::ServiceAccess(AccessError::AlreadyCommissioned));
+        }
+        let allowance = (*remaining).min(APRON_WORK);
+        let mut work = AccessBudget(allowance);
+        let apron = check_apron(
+            sim,
+            building.connected_road,
+            building.door_pos,
+            None,
+            &mut work,
+        );
+        *remaining -= allowance - work.0;
+        let apron = apron.map_err(Rejection::ServiceAccess)?;
+        let Some(PathEndpoint::Sidewalk(anchor)) =
+            map.pick_path_attachment(apron.road.into(), apron.bay.pos)
+        else {
+            return Err(Rejection::ServiceAccess(AccessError::MissingSidewalk));
+        };
+        let signature = common::hash_iter(Bincode::encode(&apron).expect("serializable apron"));
+        let curb_spaces = apron.parking_displacements.len() as u16;
+        let quote = FireApronQuote {
+            signature,
+            curb_spaces,
+            price: Money::new_bucks(20 * i64::from(curb_spaces)),
+        };
+        let digest = common::hash_iter(
+            Bincode::encode(&(site, anchor, signature)).expect("serializable access quote"),
+        );
+        Ok((anchor, digest, quote))
     }
 
     /// New roads and footpaths may split a road that has parking entrances, as long as the
@@ -4726,6 +4846,34 @@ impl WorldCommand {
                 .and_then(|base| base.inner().checked_add(extra.inner()).map(Money::new_inner)))?;
             return Ok(PreparedAction::SpecialBuilding(building, apron, cost));
         }
+        if let MapRetrofitServiceAccess {
+            site,
+            anchor,
+            quote,
+        } = *self
+        {
+            if Self::is_garbage_site(sim, site) {
+                let (live_anchor, live_quote, aprons, price) =
+                    Self::live_garbage_access(sim, site, &mut budget.remaining)?;
+                if anchor != live_anchor || quote != live_quote {
+                    return Err(Rejection::StaleFireApronQuote);
+                }
+                let cost = Self::affordable_cost(sim, Some(price))?;
+                return Ok(PreparedAction::RetrofitGarbageAccess(site, aprons, cost));
+            }
+            let (live_anchor, live_quote, fire_quote) =
+                Self::live_service_access(sim, site, &mut budget.remaining)?;
+            if anchor != live_anchor || quote != live_quote {
+                return Err(Rejection::StaleFireApronQuote);
+            }
+            let apron = prepare_retrofit(sim, site, fire_quote, &mut budget.remaining)?;
+            let cost = Self::affordable_cost(sim, Some(fire_quote.price))?;
+            return Ok(PreparedAction::RetrofitFireApron(
+                site,
+                Box::new(apron),
+                cost,
+            ));
+        }
         if let MapRetrofitFireApron { site, quote } = *self {
             let apron = prepare_retrofit(sim, site, quote, &mut budget.remaining)?;
             let cost = Self::affordable_cost(sim, Some(quote.price))?;
@@ -5333,6 +5481,7 @@ impl WorldCommand {
                 sim.write::<crate::map::RemovedProps>().restore(building);
             }
             MapRetrofitFireApron { .. } => unreachable!("prepared fire apron"),
+            MapRetrofitServiceAccess { .. } => unreachable!("service retrofit requires preparation"),
             MapBuildHouse(id) => {
                 let building = sim
                     .map_mut()

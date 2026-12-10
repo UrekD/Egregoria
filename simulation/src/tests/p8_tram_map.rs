@@ -366,6 +366,10 @@ fn p8_tram_map_stock_tape_hashes() {
     let mut hashes = sim.hashes();
     hashes.remove("replay");
     hashes.remove("passenger_tram");
+    // INT-C1: the tape is re-frozen for the merged tree. The five p9b service
+    // resources join the stock hashes, and driveway_traffic carries the merged
+    // topology generation stamp (p9b's map features advance the generation
+    // counters where master's did not). Every shared resource is unchanged.
     let expected = [
         ("binfos", 14827190432344535844),
         ("budget", 17938059891410835717),
@@ -373,16 +377,20 @@ fn p8_tram_map_stock_tape_hashes() {
         ("cargo_book", 7048191116194372706),
         ("cargo_progress", 956286968014291186),
         ("citystats", 9398413092801183635),
+        ("closure_sweeps", 15864983052967808497),
         ("coverage_grid", 1912573936028582372),
         ("daily_economy_metrics", 956286968014291186),
         ("dispatcher", 956286968014291186),
-        ("driveway_traffic", 322510715289857619),
+        ("driveway_traffic", 7558882991872560528),
         ("ecostats", 9958049724417292717),
         ("electricity_flow", 956286968014291186),
         ("env_grid", 1675276472254757908),
         ("fire_fleet", 6662973804773207269),
         ("fire_scenario_rules", 1912573936028582372),
         ("fires", 1675276472254757908),
+        ("fleet_garbage", 956286968014291186),
+        ("fleet_health", 956286968014291186),
+        ("fleet_police", 956286968014291186),
         ("game_time", 13206943061312551685),
         ("government", 3927642977882817244),
         ("happiness", 956286968014291186),
@@ -408,6 +416,7 @@ fn p8_tram_map_stock_tape_hashes() {
         ("removed_props", 956286968014291186),
         ("residences", 1675276472254757908),
         ("road_frontage", 956286968014291186),
+        ("service_demand", 6662973804773207269),
         ("service_incidents", 16757776305478926544),
         ("simoptions", 8679199074732294189),
         ("site_remnants", 956286968014291186),

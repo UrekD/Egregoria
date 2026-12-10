@@ -7,7 +7,9 @@ use simulation::Simulation;
 
 use crate::debug_gui::debug_inspect::debug_inspector;
 use crate::debug_gui::debug_window::debug_window;
-use crate::gui::{inspect, selectable, ErrorTooltip, GuiState, PotentialCommands, Tool};
+use crate::gui::{
+    inspect, selectable, ErrorTooltip, GuiState, InspectedEntity, PotentialCommands, Tool,
+};
 use crate::inputmap::InputMap;
 use crate::uiworld::UiWorld;
 
@@ -93,6 +95,14 @@ impl VehicleHover {
             self.text = None;
             return None;
         };
+        if uiworld.read::<InspectedEntity>().e == Some(hit.entity)
+            && !uiworld
+                .read::<crate::debug_gui::debug_window::DebugState>()
+                .debug_inspector
+        {
+            self.text = None;
+            return None;
+        }
         if self.text.as_ref().is_none_or(|(at, entity, _)| {
             *entity != hit.entity || now.duration_since(*at) >= HOVER_REFRESH
         }) {
@@ -251,6 +261,29 @@ mod tests {
         });
         drop(picker);
         hover.text_at(ui, sim, now)
+    }
+
+    #[test]
+    fn p9b_1d_open_truck_window_suppresses_duplicate_hover() {
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 1,
+            ..SimulationOptions::LEGACY
+        });
+        let position = vec3(80.0, 80.0, 100.0);
+        let truck =
+            spawn_driving_vehicle(&mut ctx.sim, VehicleKind::Truck, Transform::new(position))
+                .unwrap();
+        crate::init::init();
+        let ui = UiWorld::with_defaults();
+        let mut input = InputMap::default();
+        input.ray = Some(Ray3::new(position + Vec3::Z * 50.0, -Vec3::Z));
+        let mut hover = VehicleHover::default();
+        let now = Instant::now();
+        assert!(sample_hover(&mut hover, &ui, &ctx.sim, &input, now).is_some());
+        ui.write::<crate::gui::InspectedEntity>().e = Some(truck.into());
+        assert!(hover.text_at(&ui, &ctx.sim, now).is_none());
+        ui.write::<crate::gui::InspectedEntity>().e = None;
+        assert!(hover.text_at(&ui, &ctx.sim, now).is_some());
     }
 
     #[test]

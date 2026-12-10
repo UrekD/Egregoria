@@ -28,20 +28,7 @@ impl Map {
         }
         use PreparedEffects::*;
         match effects {
-            Point(point) => {
-                self.land_ownership().check_point(point)?;
-                if self
-                    .spatial_map
-                    .query(
-                        point,
-                        ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING,
-                    )
-                    .any(|object| self.land_ownership().is_protected(object))
-                {
-                    return Err(LandDenial::ProtectedGateway);
-                }
-                Ok(())
-            }
+            Point(point) => self.authorize_land_point(point, None),
             Footprint(points) => self.authorize_land_footprint(points, None),
             BaseNode(node) => {
                 let bounds = base_node_support(node, self);
@@ -69,6 +56,7 @@ impl Map {
                     b.connected_road,
                     b.door_pos.xy(),
                     None,
+                    None,
                 )
             }
             Lot(id) => {
@@ -76,6 +64,25 @@ impl Map {
                 self.authorize_frontage(lot.parent, &lot.shape, None)
             }
         }
+    }
+
+    fn authorize_land_point(&self, point: Vec2, work: Option<&mut usize>) -> Result<(), LandDenial> {
+        let land = self.land_ownership();
+        land.check_point(point)?;
+        let filter = ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING;
+        let protected = |object| land.is_protected(object);
+        let hits_protected = match work {
+            Some(work) => self
+                .spatial_map
+                .query_with_projection_work(point, filter, work)
+                .map_err(|_| LandDenial::WorkLimit)?
+                .any(protected),
+            None => self.spatial_map.query(point, filter).any(protected),
+        };
+        if hits_protected {
+            return Err(LandDenial::ProtectedGateway);
+        }
+        Ok(())
     }
 
     pub(super) fn mutable_object(&self, object: ProjectKind) -> Result<(), LandDenial> {
@@ -225,46 +232,52 @@ impl Map {
         Ok(())
     }
 
-    pub(super) fn authorize_site(
+    fn authorize_site(
         &self,
         shape: &OBB,
         zone: Option<&Zone>,
         access: Option<RoadID>,
         door: Vec2,
         purchased: Option<LandTileId>,
+        mut work: Option<&mut usize>,
     ) -> Result<(), LandDenial> {
         if !self.land_ownership().is_tiled() {
             return Ok(());
         }
-        self.authorize_land_footprint(&shape.corners, purchased)?;
+        self.authorize_land_footprint_with_deck(&shape.corners, purchased, None, work.as_deref_mut())?;
         if let Some(zone) = zone {
             self.authorize_zone_polygon(zone)?;
         }
         if purchased.is_none() {
-            self.authorize_land_effects(PreparedEffects::Point(door))?;
+            self.authorize_land_point(door, work.as_deref_mut())?;
         }
         if let Some(road) = access {
             self.mutable_object(road.into())?;
             let road = self.get(road).ok_or(LandDenial::RequiresMutableAccess)?;
+            if let Some(work) = work.as_deref_mut() {
+                super::spend_water_work(work, road.points().len())
+                    .map_err(|_| LandDenial::WorkLimit)?;
+            }
             let street = road.points().project_2d(door).xy();
-            self.authorize_connector(door, street, 1.5, purchased)?;
+            self.authorize_connector(door, street, 1.5, purchased, work)?;
         }
         Ok(())
     }
 
-    pub(super) fn authorize_connector(
+    fn authorize_connector(
         &self,
         from: Vec2,
         to: Vec2,
         radius: f32,
         purchased: Option<LandTileId>,
+        work: Option<&mut usize>,
     ) -> Result<(), LandDenial> {
         let segment = to - from;
         let Some(axis) = segment.try_normalize() else {
-            return self.authorize_land_effects(PreparedEffects::Point(from));
+            return self.authorize_land_point(from, work);
         };
         let path = OBB::new((from + to) * 0.5, axis, segment.mag(), radius * 2.0);
-        self.authorize_land_footprint(&path.corners, purchased)
+        self.authorize_land_footprint_with_deck(&path.corners, purchased, None, work)
     }
 
     pub(in crate::map) fn authorize_frontage(
@@ -273,8 +286,18 @@ impl Map {
         shape: &OBB,
         purchased: Option<LandTileId>,
     ) -> Result<(), LandDenial> {
+        self.authorize_frontage_with_work(road, shape, purchased, None)
+    }
+
+    pub(super) fn authorize_frontage_with_work(
+        &self,
+        road: RoadID,
+        shape: &OBB,
+        purchased: Option<LandTileId>,
+        work: Option<&mut usize>,
+    ) -> Result<(), LandDenial> {
         let front = (shape.corners[0] + shape.corners[1]) * 0.5;
-        self.authorize_site(shape, None, Some(road), front, purchased)
+        self.authorize_site(shape, None, Some(road), front, purchased, work)
     }
 
     fn authorize_zone_polygon(&self, zone: &Zone) -> Result<(), LandDenial> {
@@ -312,7 +335,7 @@ impl Map {
             return Ok(());
         }
         let door = Building::door_position(shape, gen, self.environment());
-        self.authorize_site(shape, zone, road, door.xy(), None)?;
+        self.authorize_site(shape, zone, road, door.xy(), None, None)?;
         if let Some(zone) = zone {
             self.authorize_displaced_lots(zone.poly.clone())?;
         } else {
@@ -375,7 +398,7 @@ impl Map {
             } else {
                 lane.points.point_along(nose)
             };
-            self.authorize_connector(previous, next.xy(), 2.5, None)?;
+            self.authorize_connector(previous, next.xy(), 2.5, None, None)?;
             if distance >= nose {
                 break;
             }
@@ -397,7 +420,7 @@ impl Map {
         }
         self.mutable_object(road.into())?;
         self.authorize_land_effects(PreparedEffects::Point(anchor.xy()))?;
-        self.authorize_connector(walk.xy(), berth.xy(), 1.5, None)?;
+        self.authorize_connector(walk.xy(), berth.xy(), 1.5, None, None)?;
         let footprint = OBB::new(berth.xy(), axis, 30.0, 4.0);
         self.authorize_land_effects(PreparedEffects::Footprint(&footprint.corners))
     }

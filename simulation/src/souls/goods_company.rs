@@ -307,6 +307,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
     let map: &Map = &res.read();
     let elec_flow: &ElectricityFlow = &res.read();
     let infos: &BuildingInfos = &res.read();
+    let conditions = res.read::<crate::health::Conditions>();
     let job_opening = ItemID::new("job-opening");
     let coal_plant = GoodsCompanyID::new("coal-power-plant");
     let coal = ItemID::new("coal");
@@ -394,7 +395,8 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                         recipe.batch_ticks(),
                     )
                 };
-                c.comp.progress += productivity / batch_ticks as f32;
+                let attendance = crate::map_dynamic::attendance_factor(c, &conditions);
+                c.comp.progress += (productivity * attendance) / batch_ticks as f32;
             } else {
                 if proto.id == coal_plant && market.capital(soul, coal) == 0 {
                     record_coal_stockout(res, coal);
@@ -459,7 +461,9 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                 "a staffed roster lost a worker's Work"
             );
         } else {
-            for &worker in &c.workers.0 {
+            // A closed site is no workplace: its company is leaving.
+            let open = map.is_open_site(b.id);
+            for &worker in c.workers.0.iter().filter(|_| open) {
                 if world
                     .humans
                     .get(worker)
@@ -474,9 +478,20 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                         human.work = Some(work);
                         human.bought.0.remove(&job_opening);
                     });
+                    if crate::services::fire::is_fire_station(b.kind) {
+                        let site = b.id;
+                        cbuf.exec_ent(me, move |sim| crate::services::fire::staffing_changed(sim, site));
+                    }
+                    if infos.owner(b.id) == Some(soul) && crate::health::clinic_spec(b).is_some() {
+                        crate::health::set_ambulance_worker(res, b.id, worker, true);
+                    }
                 }
             }
-            rosters.mark_staffed(me, &c.workers.0, world.humans.work_released());
+            // Only a roster left fully staffed counts as staffed: at a closed
+            // site no Work is handed out, so nothing is recorded there.
+            if open {
+                rosters.mark_staffed(me, &c.workers.0, world.humans.work_released());
+            }
         }
         if proto.storage.is_some() {
             assignments.assign(me, c, &mut world.humans, &world.vehicles, &staffing);
@@ -528,7 +543,8 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                         .is_some_and(|vehicle| vehicle.vehicle.state.is_parked())
                 {
                     let trade = c.sold.0.pop().unwrap();
-                    *deliver_order = find_trade_place(trade.buyer, &res.read::<BuildingInfos>());
+                    *deliver_order = find_trade_place(trade.buyer, &res.read::<BuildingInfos>())
+                        .filter(|&buyer| map.is_open_site(buyer));
                 }
             });
         }

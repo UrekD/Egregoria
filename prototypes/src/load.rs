@@ -58,13 +58,17 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
 
     validation::validate(&p)?;
 
-    p.fingerprint = p
+    (p.pathpark_fingerprint, _, p.fingerprint) = p
         .compute_fingerprints()
-        .map_err(PrototypeLoadError::Fingerprint)?
-        .2;
+        .map_err(PrototypeLoadError::Fingerprint)?;
     (p.pathpark_fingerprint, p.pre_passenger_fingerprint) = p
         .parking_migration_fingerprints()
         .map_err(PrototypeLoadError::Fingerprint)?;
+    // The v0.14.x registry gate (P9): after the registry bump that moved the stock
+    // parking declarations into base_mod, that encoding is the parking projection
+    // with the fire services folded in — the registry the released v0.14.0 build
+    // recorded. Keep the field identifying that state, not the live registry.
+    p.fire_fingerprint = p.pre_passenger_fingerprint;
     // Match the layout used before parking was authored, for snapshot imports.
     let residences: Vec<_> = p
         .residence
@@ -152,6 +156,11 @@ impl Prototypes {
     /// Identifies the effective prototype data in this registry.
     pub fn pre_parking_fingerprint(&self) -> u64 {
         self.pre_parking_fingerprint
+    }
+
+    /// Identifies the registry used by v0.14.x before waste, care and patrol fleets.
+    pub fn fire_fingerprint(&self) -> u64 {
+        self.fire_fingerprint
     }
 
     pub fn fingerprint(&self) -> u64 {

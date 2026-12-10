@@ -371,6 +371,7 @@ impl engine::framework::State for State {
         building::do_icons(ctx, &uiworld);
 
         sim.map().dispatch_all();
+        uiworld.write::<gui::ToastState>().track_garbage(&sim);
         let world = Arc::new(RwLock::new(sim));
         if simulation::map_dynamic::transit::tram_enabled() {
             uiworld.insert(gui::road_options::TramPreviewWorker::new(&world));
@@ -2353,6 +2354,7 @@ impl State {
             self.frame_profile_panel = Default::default();
         }
         let sim = session::install_world(&self.uiw, replacement, generation);
+        self.uiw.write::<gui::ToastState>().track_garbage(&sim);
         sim.map().dispatch_all();
         self.all_audio.reset_world();
         self.reset_render_source();
