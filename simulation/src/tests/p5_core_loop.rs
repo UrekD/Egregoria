@@ -886,7 +886,6 @@ fn p5_core_loop_priority_hires_unemployed_before_crossing_donor_floor() {
 }
 
 #[test]
-#[test]
 fn freight9_a_new_depot_takes_the_donor_worker_who_lives_closest() {
     use crate::souls::desire::WorkKind;
 
