@@ -1,4 +1,6 @@
 use crate::economy::cargo::{deliver_load, CargoBook, LoadId};
+use crate::economy::labor;
+use crate::economy::Budget;
 use crate::economy::{BasketFailure, Bought, DailyEconomyMetrics, Market, TripPurpose};
 use crate::map::BuildingID;
 use crate::map_dynamic::transit::elapsed_ticks;
@@ -6,6 +8,7 @@ use crate::map_dynamic::{
     BuildingInfos, Destination, ElectricityFlow, Itinerary, ParkingManagement, Router,
     WalkingReach, NEAR_PARKING_RADIUS,
 };
+use crate::souls::demography::{self, AdultSpec, Demography, COME_OF_AGE_YEARS};
 use crate::souls::desire::{
     commute_lead, commute_seconds, leisure_score, BuyFood, BuyGoods, Home, ParkChoices, SeekCare,
     Work, WorkKind, AFTER_WORK_RADIUS, PARK_DWELL, PARK_TRAVEL_LIMIT, USUAL_WALKING_PACE,
@@ -22,7 +25,7 @@ use crate::transportation::{
 use crate::utils::rand_provider::RandProvider;
 use crate::utils::resources::Resources;
 use crate::world::{CompanyID, FreightStationEnt, HumanEnt, HumanID, VehicleEnt, VehicleID};
-use crate::{BuildingKind, Map, ParCommandBuffer, Simulation, SoulID, World};
+use crate::{BuildingKind, Map, ParCommandBuffer, Simulation, SimulationOptions, SoulID, World};
 use egui_inspect::Inspect;
 use geom::{Transform, Vec3};
 use lazy_static::lazy_static;
@@ -1035,6 +1038,26 @@ fn start_basket(
 }
 
 pub fn spawn_human(sim: &mut Simulation, house: BuildingID) -> Option<HumanID> {
+    spawn_resident(sim, house, None)
+}
+
+pub fn spawn_adult(sim: &mut Simulation, house: BuildingID, spec: AdultSpec) -> Option<HumanID> {
+    let now = sim.read::<Budget>().elapsed_ticks(sim.resources.tick());
+    let day = demography::life_day(now / demography::TICKS_PER_SLICE);
+    let adult = demography::age_years(spec.born_life_day, day)
+        .is_some_and(|age| age >= COME_OF_AGE_YEARS as u32);
+    debug_assert!(adult, "new resident must be at least eighteen");
+    if !adult {
+        return None;
+    }
+    spawn_resident(sim, house, Some(spec))
+}
+
+fn spawn_resident(
+    sim: &mut Simulation,
+    house: BuildingID,
+    spec: Option<AdultSpec>,
+) -> Option<HumanID> {
     profiling::scope!("spawn_human");
     let map = sim.map();
     let housepos = map
@@ -1052,6 +1075,16 @@ pub fn spawn_human(sim: &mut Simulation, house: BuildingID) -> Option<HumanID> {
             return None;
         }
     }
+    let now = sim.read::<Budget>().elapsed_ticks(sim.resources.tick());
+    let day = demography::life_day(now / demography::TICKS_PER_SLICE);
+    let events = {
+        let mut demography = sim.write::<Demography>();
+        if spec.is_some() || demography.is_active() {
+            Some(demography.reserve_adult_events(spec, day)?)
+        } else {
+            None
+        }
+    };
     let _color = random_pedestrian_shirt_color(&mut sim.write::<RandProvider>());
 
     let p = Pedestrian::new(&mut sim.write::<RandProvider>());
@@ -1078,9 +1111,6 @@ pub fn spawn_human(sim: &mut Simulation, house: BuildingID) -> Option<HumanID> {
         household: Box::default(),
     });
 
-    let now = sim
-        .read::<crate::economy::Budget>()
-        .elapsed_ticks(sim.read::<GameTime>().tick);
     sim.world
         .edit_human(id, |human| human.household.initialize(id, now));
 
@@ -1093,12 +1123,25 @@ pub fn spawn_human(sim: &mut Simulation, house: BuildingID) -> Option<HumanID> {
     }
 
     let soul = SoulID::Human(id);
-    let mut m = sim.write::<Market>();
-    m.buy(soul, housepos.xy(), ItemID::new("job-opening"), 1);
+    {
+        let mut infos = sim.write::<BuildingInfos>();
+        infos.get_in(house, soul);
+        infos.add_resident(house, soul);
+    }
 
-    let mut infos = sim.write::<BuildingInfos>();
-    infos.get_in(house, soul);
-    infos.add_resident(house, soul);
+    if let Some(events) = events {
+        let spec = spec.unwrap_or_else(|| {
+            demography::immigrant_spec(sim.read::<SimulationOptions>().seed, day, id)
+        });
+        sim.write::<Demography>()
+            .register_adult(id, spec, housepos.xy(), day, events);
+        let age = demography::age_years(spec.born_life_day, day).expect("adult birth date");
+        sim.world.edit_human(id, |human| {
+            human.personal_info.age = age.min(u32::from(u8::MAX)) as u8;
+        });
+    }
+
+    labor::apply_for_job(&sim.resources, id, housepos.xy());
 
     Some(id)
 }

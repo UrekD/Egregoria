@@ -2971,6 +2971,9 @@ mod tests {
                 older.res.remove(name).unwrap();
             }
         }
+        for name in crate::HOUSEHOLD_RESOURCES {
+            older.res.remove(name).unwrap();
+        }
         older._header.version = crate::PRE_PASSENGER_VERSION.to_owned();
         older.res.insert(
             "prototype_registry".to_owned(),

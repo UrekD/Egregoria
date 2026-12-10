@@ -1,6 +1,6 @@
 use crate::economy::population::PopulationScale;
 use crate::utils::scheduler::SeqSchedule;
-use crate::world_command::{CommandGuard, ReplayWorldCommand, WorldCommand};
+use crate::world_command::{CommandGuard, ReplayWorldCommand, WorldCommand, INACTIVE_DISTRICT_COMMAND};
 use crate::{SaveLoadError, Simulation, SimulationOptions, INITIAL_TICK, START_COMMANDS};
 use common::saveload::{Encoder, JSONPretty, SnapshotRevision, COMMAND_PROTOCOL_REVISION, JSON};
 use prototypes::Tick;
@@ -105,6 +105,18 @@ impl ReplayCommands {
         }
     }
 
+    fn validate_export(&self) -> io::Result<()> {
+        let is_staged = |(_, command): &ReplayEntry| command.is_staged_district_command();
+        let contains_staged = match self {
+            Self::Recording(log) => log.iter().any(is_staged),
+            Self::Playback(commands) => commands.iter().any(is_staged),
+        };
+        if contains_staged {
+            return Err(invalid_replay(INACTIVE_DISTRICT_COMMAND));
+        }
+        Ok(())
+    }
+
     fn push(&mut self, entry: ReplayEntry) {
         match self {
             Self::Recording(log) => log.push(entry),
@@ -133,6 +145,7 @@ impl ReplayCommands {
 
 impl Serialize for ReplayCommands {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate_export().map_err(serde::ser::Error::custom)?;
         match self {
             Self::Recording(log) => log.serialize(serializer),
             Self::Playback(commands) => commands.serialize(serializer),
@@ -524,6 +537,12 @@ impl ReplayHeader {
 impl ReplayJson {
     pub(crate) const RESOURCE_NAME: &'static str = "replay";
 
+    // Streaming writers must validate before starting the JSON envelope.
+    pub(crate) fn encode_writer(replay: &Replay, output: impl Write) -> io::Result<()> {
+        replay.commands.validate_export()?;
+        JSON::encode_writer(replay, output)
+    }
+
     pub(crate) fn decode_snapshot(bytes: &[u8]) -> io::Result<Replay> {
         let header: ReplayHeader = JSON::decode(bytes)?;
         // H2 (INT-B): v0.15.0 pre-roof dev-build replays keep loading (recording discarded).
@@ -588,6 +607,7 @@ impl ReplayJson {
         revision: SnapshotRevision,
         output: impl Write,
     ) -> io::Result<()> {
+        replay.commands.validate_export()?;
         #[derive(Serialize)]
         struct Sidecar<'a> {
             revision: u128,
@@ -655,10 +675,6 @@ impl Encoder for ReplayJson {
 
     fn encode(replay: &impl Serialize) -> io::Result<Vec<u8>> {
         JSON::encode(replay)
-    }
-
-    fn encode_writer(replay: &impl Serialize, output: impl Write) -> io::Result<()> {
-        JSON::encode_writer(replay, output)
     }
 
     fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
@@ -1109,7 +1125,10 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
         for name in [
             "service_incidents", "site_remnants", "fire_fleet", "driveway_traffic", "property_parking",
             "surface_lots", "passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram",
-        ] {
+        ]
+        .into_iter()
+        .chain(crate::HOUSEHOLD_RESOURCES)
+        {
             resources.remove(name);
         }
         // The 0.14.x layout predates the waste, care, patrol and closure resources.
@@ -1136,17 +1155,23 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
 #[cfg(test)]
 #[test]
 fn v0_15_0_snapshots_load_and_their_replays_are_discarded() {
-    v0_15_0_snapshot_discards_its_recording("0.15.0+commands.9");
+    v0_15_x_snapshot_loads_households_off("0.15.0", "0.15.0+commands.9");
 }
 
 #[cfg(test)]
 #[test]
 fn v0_15_0_dev_build_snapshots_with_pre_roof_replays_still_load() {
-    v0_15_0_snapshot_discards_its_recording(PRE_ROOF_REPLAY_VERSION);
+    v0_15_x_snapshot_loads_households_off("0.15.0", PRE_ROOF_REPLAY_VERSION);
 }
 
 #[cfg(test)]
-fn v0_15_0_snapshot_discards_its_recording(replay_version: &str) {
+#[test]
+fn v0_15_1_snapshot_loads_as_a_legacy_households_off_city() {
+    v0_15_x_snapshot_loads_households_off("0.15.1", "0.15.1+commands.9");
+}
+
+#[cfg(test)]
+fn v0_15_x_snapshot_loads_households_off(snapshot_version: &str, replay_version: &str) {
     let sim = crate::tests::TestCtx::new().g;
     let registry = prototypes::prototypes().fingerprint();
     let mut prior = Replay {
@@ -1163,23 +1188,29 @@ fn v0_15_0_snapshot_discards_its_recording(replay_version: &str) {
             ReplayJson::decode_sidecar(&bytes, Some(revision)),
             Err(SaveLoadError::IncompatibleReplay { version }) if version == prior.version
         ),
-        "standalone replay from v0.15.0 should be refused"
+        "standalone replay from v{snapshot_version} should be refused"
     );
     let header = crate::RegistrySlotSnapshotHeader {
         slot: crate::SlotSnapshotHeader {
             magic: crate::REGISTRY_SLOT_MAGIC,
-            version: "0.15.0".to_owned(),
+            version: snapshot_version.to_owned(),
             revision,
         },
         registry,
     };
     let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
-    // INT-B: passenger_tram is a v0.16 resource; a genuine v0.15.0 save
+    // INT-B: passenger_tram is a v0.16 resource; a genuine v0.15.x save
     // cannot contain it, so the synthetic legacy fixture drops it (same
     // convention as the tram branch's own legacy-save fixtures).
     resources.remove("passenger_tram");
     for resource in crate::NEW_SERVICE_RESOURCES {
         resources.remove(resource);
+    }
+    // INT-C2: the P10 household resources are v0.16; a genuine 0.15.x save
+    // loads as a legacy households-off city (p10-a-r1's PreHouseholds intent,
+    // folded into the PreTram schema).
+    for name in crate::HOUSEHOLD_RESOURCES {
+        resources.remove(name);
     }
     resources.insert(
         "prototype_registry".into(),
@@ -1188,7 +1219,7 @@ fn v0_15_0_snapshot_discards_its_recording(replay_version: &str) {
     resources.insert("replay".to_owned(), bytes);
     let payload = crate::SimulationSer {
         header: crate::SaveHeader {
-            version: "0.15.0".to_owned(),
+            version: snapshot_version.to_owned(),
         },
         world: &sim.world,
         res: resources,
@@ -1198,6 +1229,10 @@ fn v0_15_0_snapshot_discards_its_recording(replay_version: &str) {
     assert_eq!(loaded.get_tick(), sim.get_tick());
     let replay = loaded.read::<Replay>();
     assert!(replay.obsolete_recording_discarded() && replay.migrated_city() && !replay.enabled);
+    // Households-off: the legacy city runs the pre-P10 matcher and an inert
+    // demography.
+    assert!(!loaded.read::<crate::souls::demography::Demography>().is_active());
+    assert!(!loaded.read::<crate::economy::jobtiers::JobTiers>().indexed);
 }
 
 #[cfg(test)]
@@ -1238,7 +1273,15 @@ fn pre_passenger_snapshot_discards_its_recording(release: &str) {
         registry,
     };
     let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
-    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram"] {
+    for name in [
+        "passenger_journey_stats",
+        "passenger_rail",
+        "passenger_rail_refresh",
+        "passenger_tram",
+    ]
+    .into_iter()
+    .chain(crate::HOUSEHOLD_RESOURCES)
+    {
         resources.remove(name);
     }
     // The 0.14.x layout predates the waste, care, patrol and closure resources.
@@ -1422,8 +1465,14 @@ fn scalemem_parent_save_upgrade_keeps_the_entrance() {
     let mut snapshot: crate::SimulationDeser = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
     snapshot._header.version = crate::PRE_TRAM_VERSION.to_owned();
     snapshot.res.remove("passenger_tram").unwrap();
-    // The v0.15.x layout predates the waste, care, patrol and closure resources.
-    for name in crate::NEW_SERVICE_RESOURCES {
+    // The v0.15.x layout predates the waste, care, patrol and closure
+    // resources; INT-C2: the household resources are v0.16, and a genuine
+    // v0.15.0 save loads as a legacy households-off city.
+    for name in crate::NEW_SERVICE_RESOURCES
+        .iter()
+        .copied()
+        .chain(crate::HOUSEHOLD_RESOURCES)
+    {
         snapshot.res.remove(name);
     }
     let loaded = snapshot.into_sim().unwrap();

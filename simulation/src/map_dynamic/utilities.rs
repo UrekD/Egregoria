@@ -642,7 +642,6 @@ mod tests {
         assert!(read(&test.g, a).utility_totals.unwrap().water_demand > 0.0);
         assert_eq!(read(&test.g, b).utility_totals.unwrap().water_demand, 0.0);
 
-        let worker = spawn_human(&mut test.g, house).unwrap();
         for (name, center) in [
             ("water-pump", vec2(220.0, 75.0)),
             ("sewage-outlet", vec2(270.0, 75.0)),
@@ -666,7 +665,9 @@ mod tests {
                 panic!("failed to spawn {name}");
             };
             if proto.n_workers > 0 {
-                test.g.world.companies[company].workers.0.push(worker);
+                // One resident per roster: a job book seats a worker once.
+                let worker = spawn_human(&mut test.g, house).unwrap();
+                crate::tests::staff(&mut test.g, company, worker);
             }
         }
         refresh(&mut test.g, 3001);

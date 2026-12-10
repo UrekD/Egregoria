@@ -411,7 +411,8 @@ mod tests {
         use crate::souls::growth::check_growable_lot;
         use crate::GrowablePlan;
 
-        let mut test = TestCtx::new_fast();
+        // Legacy hiring: fabricated rosters (placeholder workers) are not a valid tiered job book.
+        let mut test = TestCtx::new_legacy();
         test.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(400.0, 100.0, 0.0)]);
         let zone = ZoneCell {
             kind: ZoneKind::Commercial,

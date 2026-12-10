@@ -114,21 +114,13 @@ impl Workforce {
     fn read(sim: &Simulation) -> Self {
         let world = sim.world();
         let jobs = ItemID::new("job-opening");
-        let mut workforce = Self::default();
-        for human in world.humans.values() {
-            if human.work.is_some() {
-                workforce.employed += 1;
-            } else if human
-                .bought
-                .0
-                .get(&jobs)
-                .is_some_and(|trades| !trades.is_empty())
-            {
-                workforce.pending_hires += 1;
-            } else {
-                workforce.unemployed += 1;
-            }
-        }
+        let labor = simulation::economy::labor::workforce_counts(sim);
+        let mut workforce = Self {
+            employed: labor.employed as usize,
+            pending_hires: labor.pending_hires as usize,
+            unemployed: labor.unemployed as usize,
+            ..Self::default()
+        };
 
         let market = sim.read::<Market>();
         if let Some(openings) = market.inner().get(&jobs) {
@@ -220,6 +212,33 @@ mod tests {
     use simulation::souls::desire::{Work, WorkKind};
     use simulation::souls::human::spawn_human;
     use simulation::{SimulationOptions, SoulID};
+
+    #[test]
+    fn p10_fix_city_stats_excludes_retirees_from_the_workforce_label() {
+        use simulation::souls::demography::{Demography, LIFE_YEAR_DAYS, RETIRED};
+
+        let mut ctx = scenarios::ScenarioCtx::new(SimulationOptions {
+            terrain_size: 1,
+            save_replay: false,
+            persons_per_agent: 8,
+            ..SimulationOptions::LEGACY
+        });
+        grid_city(&mut ctx, vec2(150.0, 150.0), 3, 3, 160.0);
+        let houses = fill_houses(&mut ctx, 2);
+        ctx.sim.write::<Demography>().start_at(0);
+        let retired = spawn_human(&mut ctx.sim, houses[0]).unwrap();
+        spawn_human(&mut ctx.sim, houses[1]).unwrap();
+        let mut demo = ctx.sim.write::<Demography>();
+        let life = demo.lives.get_mut(&retired).unwrap();
+        life.born_life_day = -65 * i64::from(LIFE_YEAR_DAYS);
+        life.flags = RETIRED;
+        drop(demo);
+
+        assert_eq!(
+            Workforce::read(&ctx.sim).label(ctx.sim.population_scale()),
+            "8 in workforce · 0 pending hires · 8 unemployed · 0 vacant jobs",
+        );
+    }
 
     #[test]
     fn population_scale_city_stats_uses_live_labor_and_posted_jobs() {

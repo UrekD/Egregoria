@@ -172,10 +172,10 @@ fn p2abc_rail_bridge_pipes_and_land_value_follow_refresh_offsets() {
     place_company(&mut test, "solar-panel", vec2(120.0, 95.0), supply);
     for company in [pump, outlet] {
         let worker = spawn_human(&mut test.g, local).unwrap();
-        test.g.world.companies[company].workers.0.push(worker);
+        crate::tests::staff(&mut test.g, company, worker);
     }
     let worker = spawn_human(&mut test.g, remote).unwrap();
-    test.g.world.companies[clinic].workers.0.push(worker);
+    crate::tests::staff(&mut test.g, clinic, worker);
 
     let utility_tick = CITY + UtilityFlow::UPDATE_OFFSET;
     let env_tick = CITY + EnvGrid::UPDATE_OFFSET;
@@ -295,7 +295,8 @@ fn p2abc_company_pollution_scales_with_staffing() {
     ) {
         return;
     }
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: the roster is fabricated (placeholder workers), which a tiered city cannot save.
+    let mut test = TestCtx::new_legacy();
     prototypes::test_prototypes(
         r#"
         package.path = "../base_mod/?.lua"

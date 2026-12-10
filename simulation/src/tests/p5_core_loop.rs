@@ -296,7 +296,8 @@ fn update_utilities(sim: &mut Simulation, elapsed: u64) {
 
 #[test]
 fn p5_core_loop_pipe_transfers_use_the_edited_network() {
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: this test pins the pre-P10 matcher (instant hires, donor floor, legacy order).
+    let mut test = TestCtx::new_legacy();
     let join = [vec3(270.0, 100.0, 0.0), vec3(270.0, 320.0, 0.0)];
     test.build_roads(&[vec3(80.0, 100.0, 0.0), join[0]]);
     test.build_roads(&[join[1], vec3(480.0, 320.0, 0.0)]);
@@ -493,7 +494,8 @@ fn p5_core_loop_purges_stale_job_orders_for_rostered_workers() {
 
 #[test]
 fn p5_core_loop_job_orders_follow_roster_edits_between_ticks() {
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: this test pins the pre-P10 matcher (instant hires, donor floor, legacy order).
+    let mut test = TestCtx::new_legacy();
     test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
     let road = test
         .g
@@ -544,7 +546,8 @@ fn p5_core_loop_job_orders_follow_roster_edits_between_ticks() {
 fn p5_core_loop_job_orders_follow_applicant_edits_between_ticks() {
     use crate::souls::desire::{Work, WorkKind};
 
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: this test pins the pre-P10 matcher (instant hires, donor floor, legacy order).
+    let mut test = TestCtx::new_legacy();
     test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
     let home = test.build_house_near(vec2(120.0, 285.0));
     let job = ItemID::new("job-opening");
@@ -649,7 +652,8 @@ fn p5_core_loop_job_rosters_rebuild_only_after_a_roster_edit() {
 
 #[test]
 fn p5_core_loop_priority_prefers_nearer_workplaces_and_keeps_drivers() {
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: this test pins the pre-P10 matcher (instant hires, donor floor, legacy order).
+    let mut test = TestCtx::new_legacy();
     test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
     let road = test
         .g
@@ -727,7 +731,8 @@ fn p5_core_loop_priority_prefers_nearer_workplaces_and_keeps_drivers() {
 
 #[test]
 fn p5_core_loop_late_utilities_and_services_hire_when_shops_are_staffed() {
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: this test pins the pre-P10 matcher (instant hires, donor floor, legacy order).
+    let mut test = TestCtx::new_legacy();
     test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
     let road = test
         .g
@@ -831,7 +836,8 @@ fn p5_core_loop_late_utilities_and_services_hire_when_shops_are_staffed() {
 
 #[test]
 fn p5_core_loop_priority_hires_unemployed_before_crossing_donor_floor() {
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: this test pins the pre-P10 matcher (instant hires, donor floor, legacy order).
+    let mut test = TestCtx::new_legacy();
     test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
     let road = test
         .g
@@ -880,10 +886,13 @@ fn p5_core_loop_priority_hires_unemployed_before_crossing_donor_floor() {
 }
 
 #[test]
+#[test]
 fn freight9_a_new_depot_takes_the_donor_worker_who_lives_closest() {
     use crate::souls::desire::WorkKind;
 
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: this test pins the pre-P10 donor/depot matcher, and its
+    // hand-staffed rosters are not in the tiered job book (P10-A).
+    let mut test = TestCtx::new_legacy();
     test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
     let road = test
         .g
@@ -941,8 +950,88 @@ fn freight9_a_new_depot_takes_the_donor_worker_who_lives_closest() {
 }
 
 #[test]
+fn p10_fix_pending_retiree_cannot_transfer_after_truck_loss_on_a_demography_only_slot() {
+    use crate::economy::jobtiers::JobTiers;
+    use crate::souls::demography::{Demography, LIFE_YEAR_DAYS, RETIRE_PENDING};
+    use crate::souls::desire::WorkKind;
+    use crate::transportation::{spawn_parked_vehicle, VehicleKind};
+    use crate::utils::par_command_buffer::ParCommandBuffer;
+    use crate::VehicleEnt;
+
+    // Legacy hiring: this test pins the pre-P10 matcher (instant hires, donor floor, legacy order).
+    let mut test = TestCtx::new_legacy();
+    test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
+    let road = test
+        .g
+        .map()
+        .roads()
+        .iter()
+        .find(|(_, road)| road.points().first().y == 250.0)
+        .unwrap()
+        .0;
+    let home = test.build_house_near(vec2(120.0, 275.0));
+    test.g
+        .write::<residence::Residences>()
+        .by_building
+        .get_mut(&home)
+        .unwrap()
+        .capacity = 12;
+    test.g.write::<Demography>().start_at(0);
+    let (shop, donor) = place_company(&mut test, "commercial-l1", vec2(90.0, 225.0), road);
+    for _ in 0..12 {
+        spawn_human(&mut test.g, home).unwrap();
+    }
+    hire(&mut test.g);
+    assert_eq!(test.g.world.companies[donor].workers.0.len(), 12);
+    let workers = test.g.world.companies[donor].workers.0.clone();
+    let driver = workers[0];
+    let truck =
+        spawn_parked_vehicle(&mut test.g, VehicleKind::Truck, vec3(90.0, 250.0, 0.0)).unwrap();
+    for &worker in &workers[1..] {
+        test.g.world.humans[worker].work = None;
+    }
+    let company = &mut test.g.world.companies[donor].comp;
+    company.trucks.push(truck);
+    company.driver = Some(driver);
+    let work = test.g.world.humans[driver].work.as_mut().unwrap();
+    assert_eq!(work.workplace, shop);
+    work.kind = WorkKind::Driver {
+        truck,
+        load: None,
+        deliver_order: None,
+    };
+    {
+        let mut demo = test.g.write::<Demography>();
+        let life = demo.lives.get_mut(&driver).unwrap();
+        life.born_life_day = -65 * i64::from(LIFE_YEAR_DAYS);
+        life.flags = RETIRE_PENDING;
+        let old = life.retire_event.take().unwrap();
+        demo.due.remove(&old);
+        demo.retiring
+            .insert(driver, crate::souls::demography::RETIRE_GRACE_SLICES);
+    }
+
+    test.g.read::<ParCommandBuffer<VehicleEnt>>().kill(truck);
+    test.g.apply_commands([]);
+    assert!(matches!(
+        test.g.get(driver).unwrap().work.as_ref().unwrap().kind,
+        WorkKind::Worker
+    ));
+    assert_eq!(test.g.world.companies[donor].comp.driver, None);
+    assert!(!test.g.read::<JobTiers>().indexed);
+    let (_, school) = place_company(&mut test, "school", vec2(355.0, 225.0), road);
+    test.g.write::<GameTime>().tick.0 = INITIAL_TICK + TICKS_PER_HOUR + 1;
+    let (world, res) = test.g.world_res();
+    market_update(world, res);
+
+    assert!(test.g.world.companies[school].workers.0.is_empty());
+    assert!(test.g.world.companies[donor].workers.0.contains(&driver));
+}
+
+#[test]
 fn p5_core_loop_priority_transfer_retargets_work_and_preserves_shopping() {
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: this test pins the pre-P10 matcher (instant hires, donor floor, legacy order).
+    let mut test = TestCtx::new_legacy();
     test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
     let road = test
         .g
@@ -1042,7 +1131,8 @@ fn p5_core_loop_positive_balance_is_in_progress_on_day_one() {
 
 #[test]
 fn p5_core_loop_utility_objective_measures_the_day() {
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: this test pins the pre-P10 matcher (instant hires, donor floor, legacy order).
+    let mut test = TestCtx::new_legacy();
     test.g.write::<ProgressionState>().mode = ProgressionMode::Guided;
     test.build_roads(&[vec3(50.0, 250.0, 0.0), vec3(480.0, 250.0, 0.0)]);
     let road = test
@@ -1058,8 +1148,8 @@ fn p5_core_loop_utility_objective_measures_the_day() {
     let (_, pump) = place_company(&mut test, "water-pump", vec2(285.0, 225.0), road);
     let (_, outlet) = place_company(&mut test, "sewage-outlet", vec2(320.0, 225.0), road);
     let worker = spawn_human(&mut test.g, house).unwrap();
-    test.g.world.companies[plant].workers.0.push(worker);
-    test.g.world.companies[outlet].workers.0.push(worker);
+    crate::tests::staff(&mut test.g, plant, worker);
+    crate::tests::staff(&mut test.g, outlet, worker);
 
     let mut resumed: Option<Simulation> = None;
     for day in 0..2 {
@@ -1113,7 +1203,8 @@ fn p5_core_loop_utility_objective_measures_the_day() {
 fn whfix_a_new_depot_hires_its_first_driver_from_a_fully_employed_city() {
     use crate::souls::desire::WorkKind;
 
-    let mut test = TestCtx::new_fast();
+    // Legacy hiring: this test pins the pre-P10 matcher (instant hires, donor floor, legacy order).
+    let mut test = TestCtx::new_legacy();
     test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
     let road = test
         .g

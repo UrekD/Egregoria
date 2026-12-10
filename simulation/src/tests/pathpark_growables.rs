@@ -289,9 +289,26 @@ pub(super) fn property_trip() -> (
     crate::world::VehicleID,
     crate::map::BuildingID,
 ) {
+    property_trip_with_demography(false)
+}
+
+fn property_trip_with_demography(
+    active: bool,
+) -> (
+    TestCtx,
+    crate::map::BuildingID,
+    crate::world::HumanID,
+    crate::world::VehicleID,
+    crate::map::BuildingID,
+) {
     use crate::map::building_parking::{parking_entrance_near, GarageKind};
     use crate::world_command::{CommandOutcomes, WorldCommand};
     let mut ctx = TestCtx::new();
+    if active {
+        ctx.g
+            .write::<crate::souls::demography::Demography>()
+            .start_at(0);
+    }
     ctx.build_roads(&[
         vec3(75., 100., 0.),
         vec3(450., 100., 0.),
@@ -411,6 +428,60 @@ fn pathpark_closing_retrieves_a_car_after_an_idle_walk_only_trip() {
         ctx.g.building_parking(home).unwrap().occupied == 0
     }));
     assert_eq!(ctx.g.world.humans[human].router.personal_car, Some(car));
+}
+
+#[test]
+fn p10_fix_departure_drains_property_cars_and_bays() {
+    use crate::map_dynamic::Destination;
+    use crate::souls::demography::{demography_update, Demography, SliceStage, TICKS_PER_SLICE};
+    use crate::transportation::DrivewayPhase;
+    use common::saveload::{Bincode, Encoder};
+
+    for entering in [false, true] {
+        let (mut ctx, home, human, car, garage) = property_trip_with_demography(true);
+        let site = if entering {
+            ctx.g
+                .world
+                .edit_human(human, |h| h.router.go_to(Destination::Building(garage)));
+            assert!((0..4_000).any(|_| {
+                ctx.g.world.edit_human(human, |h| h.decision.wait = u8::MAX);
+                ctx.tick_fast();
+                ctx.g.world.vehicles[car].it.driveway_phase() == Some(DrivewayPhase::Entering)
+            }));
+            assert_eq!(ctx.g.building_parking(garage).unwrap().held, 1);
+            garage
+        } else {
+            assert_eq!(ctx.g.building_parking(home).unwrap().occupied, 1);
+            home
+        };
+        // Stage a pending flush while the car still owns its bay or entrance.
+        let tick = ctx.g.read::<prototypes::GameTime>().tick;
+        let elapsed = ctx.g.read::<crate::economy::Budget>().elapsed_ticks(tick);
+        let flush_at = elapsed.next_multiple_of(10);
+        ctx.g.write::<prototypes::GameTime>().tick.0 += flush_at - elapsed;
+        {
+            let mut demo = ctx.g.write::<Demography>();
+            demo.slice = flush_at / TICKS_PER_SLICE;
+            demo.stage = SliceStage::Flush;
+            demo.cursor = None;
+            demo.departures.insert(human);
+        }
+        demography_update(&mut ctx.g);
+
+        assert!(ctx.g.get(human).is_none());
+        assert!(
+            ctx.g.get(car).is_none(),
+            "car survived the departure batch (entering={entering})"
+        );
+        for sim in [
+            &ctx.g,
+            &Bincode::decode::<crate::Simulation>(&Bincode::encode(&ctx.g).unwrap()).unwrap(),
+        ] {
+            assert_eq!(sim.hashes(), ctx.g.hashes());
+            let parking = sim.building_parking(site).unwrap();
+            assert_eq!((parking.held, parking.occupied), (0, 0));
+        }
+    }
 }
 
 #[test]
@@ -1381,7 +1452,10 @@ fn pathpark_wave3_accepts_parent_snapshot_and_uses_new_protocol() {
         "passenger_rail",
         "passenger_rail_refresh",
         "passenger_tram",
-    ] {
+    ]
+    .into_iter()
+    .chain(crate::HOUSEHOLD_RESOURCES)
+    {
         saved.res.remove(name);
     }
     // INT-C1: the new service resources postdate the pathpark preview — the

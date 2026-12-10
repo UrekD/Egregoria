@@ -16,8 +16,9 @@ use common::saveload::{
 };
 use common::FastMap;
 use derive_more::{From, TryInto};
+use economy::jobtiers::{self, JobTiers};
 use economy::progression::ProgressionMode;
-use economy::BudgetCategory;
+use economy::{BudgetCategory, EcoStats, Market};
 use geom::{Polygon, Vec2, Vec3};
 use prototypes::{prototype, ColorsPrototype, ColorsPrototypeID, GameTime, Tick};
 use rayon::ThreadPoolBuildError;
@@ -149,6 +150,8 @@ const PRE_PASSENGER_VERSION: &str = "0.14.0";
 /// The releases before the tram introduction: v0.15.0 (incl. its pre-roof dev builds) and the
 /// v0.15.1 patch share the current snapshot layout; their recordings are legacy and are
 /// migrated or discarded on load (INT-B: unified on the PRE_TRAM names from tram-tre).
+/// They also predate the P10 household resources (INT-C2: the PreHouseholds intent of
+/// p10-a-r1 is folded into PreTram — 0.15.x saves load as households-off cities).
 const PRE_TRAM_VERSION: &str = "0.15.0";
 const PRE_TRAM_IDENTITIES: &[&str] = &[
     "0.15.0+commands.9",
@@ -160,6 +163,16 @@ const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
 /// The effective prototype registry of the released v0.14.0 build (tag v0.14.0, 65b92468).
 const STOCK_PRE_PASSENGER_REGISTRY: u64 = 0x4eae_9d92_7f82_4d13;
 const VERSION: &str = include_str!("../../VERSION");
+/// Saved P10 resources: required by the current layout, absent from every older one.
+const HOUSEHOLD_RESOURCES: [&str; 7] = [
+    "demography",
+    "job_tiers",
+    "districts",
+    "goals",
+    "demand_p10",
+    "citystats_p10",
+    "income_snapshot",
+];
 const PRE_PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.1";
 const PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.2";
 const SURFACE_LOT_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.3";
@@ -190,7 +203,8 @@ enum SnapshotSchema {
     P6,
     PreOrigin,
     PreScale,
-    /// v0.15.0/v0.15.1 snapshots share the current layout and carry legacy recordings.
+    /// v0.15.0/v0.15.1 snapshots share the current layout, carry legacy recordings
+    /// and predate the P10 household resources (households-off cities).
     PreTram,
 }
 
@@ -814,7 +828,25 @@ impl Simulation {
         services::init(&mut sim);
         sim.read::<service_demand::ServiceDemand>()
             .observe_map(&sim);
+        sim.insert(Market::default());
+        sim.insert(EcoStats::default());
+        sim.activate_households();
         sim
+    }
+
+    /// New games run the P10 life course and the education-tiered job matcher
+    /// from tick zero. Loaded snapshots restore both from their saved resources.
+    pub(crate) fn activate_households(&mut self) {
+        self.write::<souls::demography::Demography>().start_at(0);
+        self.write::<JobTiers>().activate();
+    }
+
+    /// Fixtures that exercise the legacy matcher and unregistered humans start
+    /// from the state of a city loaded from a pre-P10 snapshot.
+    #[cfg(test)]
+    pub(crate) fn deactivate_households(&mut self) {
+        *self.write::<souls::demography::Demography>() = Default::default();
+        *self.write::<JobTiers>() = Default::default();
     }
 
     fn new_with_lot_layout(
@@ -1540,9 +1572,8 @@ impl Simulation {
 
         unsafe {
             for l in &*addr_of!(SAVELOAD_FUNCS) {
-                let v = l.encode(self);
-                if l.name != "fire_maintenance" || !v.is_empty() {
-                    hashes.insert(l.name.to_string(), common::hash_u64(&*v));
+                if let Some(hash) = l.hash(self) {
+                    hashes.insert(l.name.to_string(), hash);
                 }
             }
         }
@@ -2160,7 +2191,7 @@ impl Display for SaveLoadError {
             Self::Incompatible { version } => {
                 write!(
                     f,
-                    "Save version {:?} is incompatible with {:?}",
+                    "Save version {:?} was made with an older or different game version and cannot be loaded by {:?}",
                     version.trim(),
                     VERSION.trim()
                 )
@@ -2768,7 +2799,10 @@ impl SimulationDeser {
             .map_err(|error| corrupt(error.to_string()))?;
         let schema = SnapshotSchema::for_registry(version, registry)?;
         let has_incidents = schema.has_current_layout() || schema == SnapshotSchema::P9Wave1;
-        // Passenger journeys and rail are present starting with PreTram.
+        // Passenger journeys and rail are present starting with PreTram. The P10
+        // household resources exist only in the current layout, which requires all
+        // of them; every older layout (PreTram included) loads as a city without
+        // households, matched by the earlier job matcher.
         let has_passengers = matches!(schema, SnapshotSchema::Current | SnapshotSchema::PreTram);
         // Waste, care and patrol fleets belong to the current layout only: a legacy
         // profile must not carry them, and the current layout must not miss them.
@@ -2784,6 +2818,8 @@ impl SimulationDeser {
                 )));
             }
         }
+        let has_households = schema == SnapshotSchema::Current;
+        let has_households = schema == SnapshotSchema::Current;
         for (resource, required) in [
             ("service_incidents", has_incidents),
             ("site_remnants", has_incidents),
@@ -2792,22 +2828,32 @@ impl SimulationDeser {
             ("passenger_rail", has_passengers),
             ("passenger_rail_refresh", has_passengers),
             ("passenger_tram", schema.has_tram_overlay()),
-        ] {
+        ]
+        .into_iter()
+        .chain(HOUSEHOLD_RESOURCES.map(|resource| (resource, has_households)))
+        {
             if self.res.contains_key(resource) != required {
                 return Err(corrupt(format!("Unexpected presence or absence of resource {resource}")));
             }
         }
         // Resource initializers can rebuild derived indexes from the loaded world.
         let mut sim = Simulation::with_world(self.world);
+        if !has_households {
+            // The initializers above activate the P10 life course for new games
+            // and imports; a legacy city loads without those resources and the
+            // load loop skips them, so restore the legacy households-off state.
+            *sim.write::<souls::demography::Demography>() = Default::default();
+            *sim.write::<JobTiers>() = Default::default();
+        }
 
         let map_bytes = self
             .res
             .get("map")
             .ok_or_else(|| corrupt("Missing resource map".into()))?;
         let map = if schema.map_layout_014() {
-            Bincode::decode_bounded::<map::CurrentSnapshotMap>(map_bytes).map(|map| map.0)
+            Map::decode_snapshot(map_bytes, false)
         } else {
-            Bincode::decode_bounded::<Map>(map_bytes)
+            Map::decode_snapshot(map_bytes, true)
         }
         .map_err(|error| corrupt(format!("Could not decode resource map: {error}")))?;
         let limits = DecodeLimits {
@@ -2836,6 +2882,7 @@ impl SimulationDeser {
                         match l.name {
                             "service_incidents" | "site_remnants" if !has_incidents => continue,
                             "fire_fleet" if !schema.has_current_layout() => continue,
+                            name if HOUSEHOLD_RESOURCES.contains(&name) => continue,
                             "site_remnants" if schema == SnapshotSchema::P9Wave1 => {
                                 let remnants =
                                     crate::souls::demolition::decode_wave1(&self.res[l.name])
@@ -2967,6 +3014,17 @@ impl SimulationDeser {
         validate_loaded_prototypes(&sim).map_err(&corrupt)?;
         sim.read::<service_demand::ServiceDemand>()
             .observe_map(&sim);
+        sim.map_mut().restore_prototype_indexes();
+        if has_households {
+            souls::demography::validate_households(&sim).map_err(&corrupt)?;
+        }
+        sim.write::<JobTiers>()
+            .restore_staged(&sim)
+            .map_err(|error| corrupt(format!("Could not decode resource job_tiers: {error}")))?;
+        let rebuilt_jobs = sim.read::<JobTiers>().is_tiered_checkpoint();
+        if rebuilt_jobs {
+            jobtiers::rebuild_after_load(&sim);
+        }
         crate::souls::demolition::restore_remnants(&mut sim)
             .map_err(|reason| corrupt(reason.into()))?;
         crate::souls::events::restore_incidents(&sim, !has_incidents)
@@ -3079,6 +3137,38 @@ impl SimulationDeser {
         {
             let (world, resources) = sim.world_res();
             crate::economy::warm_walking_components(world, resources);
+        }
+        let has_tiered_jobs = sim.read::<JobTiers>().is_tiered_checkpoint();
+        // A continuation was indexed above; nothing between changes its inputs.
+        if has_tiered_jobs && !rebuilt_jobs {
+            economy::jobtiers::rebuild_after_load(&sim);
+        }
+        if sim.read::<souls::demography::Demography>().is_active() {
+            // Restore vacancy eligibility before a saved placement search resumes.
+            sim.write::<map_dynamic::BuildingInfos>().rebuild_vacant_home_search(
+                &sim.map(),
+                &sim.read::<souls::residence::Residences>(),
+            );
+        }
+
+        // The map rebuilds above move the route-search counters. Searches that
+        // start after the load must record the values the saved city had. The
+        // counters only ever grow, so nothing may have cached a result under a
+        // revision from the rebuild window.
+        debug_assert!(
+            sim.read::<ParkingManagement>().reroute_failures.is_empty()
+                && sim.read::<transportation::TransportGrid>().traversal_index_is_cold(),
+            "route-search caches were filled during the load"
+        );
+        // `Router` drive checks are per-entity and not serialized, so they start empty.
+        if let Some((topology, policy)) = sim
+            .write::<transportation::DrivewayTraffic>()
+            .loaded_revision
+            .take()
+        {
+            let mut map = sim.map_mut();
+            map.walking_topology_generation = topology;
+            map.driving_policy_generation = policy;
         }
 
         log::info!(

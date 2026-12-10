@@ -259,7 +259,9 @@ fn tram_a0_migrates_embedded_recordings() {
         old.res.remove("passenger_tram");
         // INT-C1: the new service resources postdate v0.15.0 — a real legacy
         // save cannot carry them, and the legacy schema refuses them.
-        for name in crate::NEW_SERVICE_RESOURCES {
+        // INT-C2: the household resources are v0.16; the synthetic 0.15.0
+        // save loads as a legacy households-off city.
+        for name in crate::NEW_SERVICE_RESOURCES.iter().copied().chain(crate::HOUSEHOLD_RESOURCES) {
             old.res.remove(name);
         }
         let registry = prototypes::prototypes().fingerprint();
@@ -292,6 +294,7 @@ fn tram_a0_migrates_embedded_recordings() {
         for (resource, bytes) in snapshot().res {
             if resource != "replay"
                 && !crate::NEW_SERVICE_RESOURCES.contains(&resource.as_str())
+                && !crate::HOUSEHOLD_RESOURCES.contains(&resource.as_str())
             {
                 assert_eq!(old_resources[&resource], bytes, "{resource}");
             }
@@ -379,6 +382,11 @@ fn tram_a0_legacy_schemas_accept_saves_only_without_the_overlay() {
         );
         assert!(SnapshotSchema::for_registry(version, Some(fingerprint)).unwrap() == schema);
         assert!(!schema.has_tram_overlay());
+        // INT-C2: the household resources are v0.16; every legacy schema in
+        // this loop loads them as absent (households-off cities).
+        for name in crate::HOUSEHOLD_RESOURCES {
+            old.res.remove(name);
+        }
 
         if !schema.has_current_layout() {
             old.res.remove("fire_fleet");

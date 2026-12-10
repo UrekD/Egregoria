@@ -50,6 +50,18 @@ pub fn verify_twice(ctx: &mut ScenarioCtx) -> Result<(), String> {
 
 fn run_for(ctx: &mut ScenarioCtx, resume: bool) -> Result<(), String> {
     let start = ctx.sim.get_tick();
+    build_city(ctx)?;
+    let setup_ticks = ctx.sim.get_tick() - start;
+    ctx.run_ticks(TICKS / 2 - setup_ticks);
+    if resume {
+        ctx.reload()?;
+    }
+    ctx.run_ticks(TICKS / 2);
+    check_growth(ctx)
+}
+
+/// The stock city: a served grid with residential, commercial and industrial blocks.
+pub fn build_city(ctx: &mut ScenarioCtx) -> Result<(), String> {
     let grid = grid_city(ctx, ORIGIN, 6, 6, SPACING);
     if grid.roads.len() != 60 {
         return Err(format!("built {} of 60 grid roads", grid.roads.len()));
@@ -93,15 +105,7 @@ fn run_for(ctx: &mut ScenarioCtx, resume: bool) -> Result<(), String> {
         density: Density::Low,
     }]);
     ctx.run_ticks(1);
-    preflight(ctx)?;
-
-    let setup_ticks = ctx.sim.get_tick() - start;
-    ctx.run_ticks(TICKS / 2 - setup_ticks);
-    if resume {
-        ctx.reload()?;
-    }
-    ctx.run_ticks(TICKS / 2);
-    check_growth(ctx)
+    preflight(ctx)
 }
 
 fn preflight(ctx: &ScenarioCtx) -> Result<(), String> {

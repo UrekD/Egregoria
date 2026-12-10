@@ -1,6 +1,11 @@
 use crate::map::building_parking::{
     spend_parking_work, GarageKind, ParkingLayout, ParkingRebase, SurfaceLotDraft,
 };
+use crate::map::districts::{
+    validate_district_color, validate_district_name, validate_district_paint_area,
+    validate_district_policy, DCell, DistrictID, DistrictMeter, Districts, Policy,
+    PreparedDistrictEdit, MAX_DISTRICT_NAME_BYTES, PAINT_WIRE_DESCRIPTORS,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::ops::Range;
@@ -75,6 +80,7 @@ use crate::{
 
 pub(crate) const MAX_TILED_COMMANDS: usize = 256;
 pub(crate) const MAX_WIRE_COMMANDS: usize = 65_536;
+pub(crate) const INACTIVE_DISTRICT_COMMAND: &str = "district commands are inactive in this command protocol";
 use crate::map_dynamic::transit::{RailPlatformSpec, RailSchedule, MAX_PASSENGER_STOCK};
 
 const MAX_WAGONS: usize = 256;
@@ -237,6 +243,30 @@ where
     deserializer.deserialize_seq(Bounded::<T, LIMIT>(std::marker::PhantomData))
 }
 
+fn bounded_command_string<'de, D: serde::Deserializer<'de>, const LIMIT: usize>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    use serde::de::{Error, Visitor};
+
+    struct Bounded<const LIMIT: usize>;
+    impl<'de, const LIMIT: usize> Visitor<'de> for Bounded<LIMIT> {
+        type Value = String;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "a string with at most {LIMIT} bytes")
+        }
+
+        fn visit_str<E: Error>(self, value: &str) -> Result<String, E> {
+            if value.len() > LIMIT {
+                return Err(E::invalid_length(value.len(), &self));
+            }
+            Ok(value.to_owned())
+        }
+    }
+
+    deserializer.deserialize_str(Bounded::<LIMIT>)
+}
+
 fn bounded_frame_wire<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<WorldCommand>, D::Error> {
@@ -270,6 +300,9 @@ fn bounded_frame_wire<'de, D: serde::Deserializer<'de>>(
                     return Err(A::Error::custom(
                         "construction history is local to the player session",
                     ));
+                }
+                if command.is_staged_district_command() {
+                    return Err(A::Error::custom(INACTIVE_DISTRICT_COMMAND));
                 }
                 remaining = remaining
                     .checked_sub(command.wire_descriptors())
@@ -525,6 +558,28 @@ macro_rules! define_world_command {
                 anchor: crate::map::CurbAnchor,
                 quote: u64,
             },
+            DistrictCreate {
+                #[serde(deserialize_with = "bounded_command_string::<_, MAX_DISTRICT_NAME_BYTES>")]
+                name: String,
+                color: u8,
+            },
+            DistrictPaint {
+                area: OBB,
+                district: Option<DistrictID>,
+            },
+            DistrictSetPolicy {
+                id: DistrictID,
+                policy: Policy,
+            },
+            DistrictEdit {
+                id: DistrictID,
+                #[serde(deserialize_with = "bounded_command_string::<_, MAX_DISTRICT_NAME_BYTES>")]
+                name: String,
+                color: u8,
+            },
+            DistrictRemove {
+                id: DistrictID,
+            },
         }
     };
 }
@@ -539,9 +594,23 @@ define_world_command! {
 define_world_command! {
     #[derive(Deserialize)]
     #[serde(remote = "WorldCommand")]
-    pub(crate) enum ReplayWorldCommand;
+    pub(crate) enum ReplayCommandDto;
     zone = "Deserialize::deserialize",
     optional_zone = "Deserialize::deserialize",
+}
+
+pub(crate) struct ReplayWorldCommand;
+
+impl ReplayWorldCommand {
+    pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<WorldCommand, D::Error> {
+        let command = ReplayCommandDto::deserialize(deserializer)?;
+        if command.is_staged_district_command() {
+            return Err(serde::de::Error::custom(INACTIVE_DISTRICT_COMMAND));
+        }
+        Ok(command)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -622,6 +691,16 @@ pub enum Rejection {
     CurbEditUnsupported,
     TransitWorkLimit,
     ServiceAccess(AccessError),
+    UnknownDistrict,
+    DistrictRemoving,
+    BadDistrictName,
+    BadDistrictColor,
+    DistrictPolicyOutOfRange,
+    PolicyNotActive,
+    DistrictIdExhausted,
+    DistrictWorkLimit,
+    DistrictCellUnowned(DCell),
+    DistrictOutOfMap(DCell),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -693,6 +772,7 @@ pub struct PrepareBudget {
     pub(crate) authored_connections: bool,
     demolition_preparations: u8,
     remaining: usize,
+    district: DistrictMeter,
 }
 
 impl PrepareBudget {
@@ -706,6 +786,7 @@ impl PrepareBudget {
             authored_connections: false,
             demolition_preparations: 32,
             remaining: work_units.min(MAX_WATER_BATCH_WORK),
+            district: DistrictMeter::default(),
         }
     }
 
@@ -741,6 +822,7 @@ impl PrepareBudget {
             authored_connections: false,
             demolition_preparations: 32,
             remaining: MAX_WATER_BATCH_WORK,
+            district: DistrictMeter::default(),
         };
         if !guard_terraform || commands.len() < 2 {
             return batch;
@@ -993,6 +1075,7 @@ pub(crate) fn stage_single(
 pub(crate) enum PreparedAction<'a> {
     Purchase(TilePurchased, crate::map::land_frontage::PreparedFrontage),
     Paint(crate::map::EligiblePaintCells),
+    DistrictEdit(PreparedDistrictEdit),
     Connection {
         from: crate::map::ConnectionEndpoint,
         to: crate::map::ConnectionEndpoint,
@@ -1053,6 +1136,10 @@ impl PreparedAction<'_> {
                 sim.map_mut().commit_land_frontage(frontage);
             }
             Self::Paint(cells) => sim.zone_grid_mut().paint_prepared(cells),
+            Self::DistrictEdit(edit) => {
+                WorldCommand::charge_construction(sim, edit.cost(), construction);
+                edit.commit(&mut sim.write::<Districts>());
+            }
             Self::Connection {
                 from,
                 to,
@@ -1564,6 +1651,113 @@ impl CommandOutcomes {
 mod tests {
     use super::*;
     use crate::tests::TestCtx;
+
+    #[test]
+    fn district_quote_admission_apply_prepare_once() {
+        let mut sim = TestCtx::new().g;
+        let mut frame = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+        let id = DistrictID(0);
+        let create = DistrictCreate { name: "Riverside".into(), color: 2 };
+        // Exercise the post-admission path while the live/replay protocol stays staged.
+        assert_eq!(create.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut frame), None);
+        let area = OBB::new(Vec2::splat(48.0), Vec2::X, 32.0, 32.0);
+        let paint = DistrictPaint { area, district: Some(id) };
+        let local = sim.read::<Districts>().prepare_paint(
+            &sim.map(), &area, Some(id), &mut DistrictMeter::default(),
+        ).unwrap();
+        let mut preview = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+        let PreparedAction::DistrictEdit(edit) = paint.prepare_single(&sim, &mut preview).unwrap() else {
+            panic!("expected prepared paint");
+        };
+        assert_eq!(edit.cost(), local.cost);
+        assert_eq!(Government::quote_district_edit(&paint, &sim), Ok(local.cost));
+        assert_eq!(Government::action_cost(&paint, &sim), local.cost);
+        let before = sim.read::<Government>().money;
+        assert_eq!(paint.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut frame), None);
+        assert_eq!(frame.district.spent, local.work);
+        assert_eq!(sim.read::<Government>().money, before + Money::new_inner(-local.cost.inner()));
+        assert_eq!(sim.read::<Districts>().at(area.center()), Some(id));
+    }
+
+    #[test]
+    fn district_rejected_edit_leaves_money_and_policy_intact() {
+        let mut sim = TestCtx::new().g;
+        let mut frame = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+        let id = DistrictID(0);
+        DistrictCreate { name: "Riverside".into(), color: 2 }
+            .apply_in_batch(&mut sim, BudgetCategory::Construction, &mut frame);
+        sim.write::<Government>().money = Money::ZERO;
+        let before = sim.hashes();
+        let policy = Policy { tax_delta_permille: [1, 2, 3, 4], ..Policy::default() };
+        let edit = DistrictSetPolicy { id, policy };
+        assert_eq!(edit.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut frame), Some(Rejection::InsufficientFunds));
+        assert_eq!(sim.hashes(), before);
+    }
+
+    #[test]
+    fn district_policy_removed_or_repainted_mid_frame_uses_current_state() {
+        use crate::map::districts::ParkingRule;
+
+        let mut sim = TestCtx::new().g;
+        let mut frame = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+        let a = DistrictID(0);
+        let b = DistrictID(1);
+        let area = OBB::new(Vec2::splat(48.0), Vec2::X, 32.0, 32.0);
+        let paint = |id| DistrictPaint { area, district: Some(id) };
+        let policy = Policy { tax_delta_permille: [17, 0, 0, 0], ..Policy::default() };
+        let check = |sim: &mut Simulation, frame: &mut PrepareBudget, command: WorldCommand, expected| {
+            assert_eq!(command.apply_in_batch(sim, BudgetCategory::Construction, frame), expected);
+        };
+        for name in ["Riverside", "Market"] {
+            check(&mut sim, &mut frame, DistrictCreate { name: name.into(), color: 2 }, None);
+        }
+        check(&mut sim, &mut frame, paint(a), None);
+        check(&mut sim, &mut frame, DistrictSetPolicy { id: a, policy }, None);
+        check(&mut sim, &mut frame, DistrictEdit { id: b, name: "South Market".into(), color: 3 }, None);
+        assert_eq!(sim.read::<Districts>().defs[&b].name, "South Market");
+        assert_eq!(sim.read::<Districts>().policy_at(area.center()), policy);
+
+        let quote = sim.read::<Districts>().prepare_paint(&sim.map(), &area, Some(b), &mut DistrictMeter::default()).unwrap();
+        assert_eq!((quote.replaced, quote.freed), (1, 0));
+        assert!(quote.cost > Money::ZERO);
+        check(&mut sim, &mut frame, paint(b), None);
+        assert_eq!(sim.read::<Districts>().policy_at(area.center()), Policy::default());
+        check(&mut sim, &mut frame, DistrictRemove { id: b }, None);
+        assert_eq!(sim.read::<Districts>().at(area.center()), None);
+        for command in [
+            paint(b),
+            DistrictSetPolicy { id: b, policy },
+            DistrictEdit { id: b, name: "Closed".into(), color: 0 },
+            DistrictRemove { id: b },
+        ] {
+            check(&mut sim, &mut frame, command, Some(Rejection::DistrictRemoving));
+        }
+        let forbid = Policy { street_parking: ParkingRule::Forbid, ..Policy::default() };
+        check(&mut sim, &mut frame, DistrictSetPolicy { id: a, policy: forbid }, Some(Rejection::PolicyNotActive));
+
+        let quote = sim.read::<Districts>().prepare_paint(&sim.map(), &area, Some(a), &mut DistrictMeter::default()).unwrap();
+        assert_eq!((quote.replaced, quote.freed, quote.cost), (0, 1, Money::ZERO));
+        let before = sim.read::<Government>().money;
+        check(&mut sim, &mut frame, paint(a), None);
+        assert_eq!(sim.read::<Government>().money, before);
+        crate::map::districts::districts_removal_update(&mut sim);
+        assert_eq!(sim.read::<Districts>().policy_at(area.center()), policy);
+        assert!(!sim.read::<Districts>().defs.contains_key(&b));
+    }
+
+    #[test]
+    fn district_frame_work_limit_rejects_later_commands() {
+        let mut sim = TestCtx::new().g;
+        let mut frame = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+        let area = OBB::new(Vec2::splat(224.0), Vec2::X, ZoneGrid::MAX_PAINT_SIDE, ZoneGrid::MAX_PAINT_SIDE);
+        let paint = DistrictPaint { area, district: None };
+        let mut meter = DistrictMeter::default();
+        let prepared = sim.read::<Districts>().prepare_paint(&sim.map(), &area, None, &mut meter).unwrap();
+        for _ in 0..crate::map::districts::DISTRICT_FRAME_LIMIT / prepared.work {
+            assert_eq!(paint.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut frame), None);
+        }
+        assert_eq!(paint.apply_in_batch(&mut sim, BudgetCategory::Construction, &mut frame), Some(Rejection::DistrictWorkLimit));
+    }
     use crate::{ParCommandBuffer, VehicleEnt, VehicleID};
 
     #[test]
@@ -2479,6 +2673,18 @@ impl WorldCommand {
         }
     }
 
+    // Enable these DTO variants in frames and replays with the protocol bump.
+    pub(crate) fn is_staged_district_command(&self) -> bool {
+        matches!(
+            self,
+            DistrictCreate { .. }
+                | DistrictPaint { .. }
+                | DistrictSetPolicy { .. }
+                | DistrictEdit { .. }
+                | DistrictRemove { .. }
+        )
+    }
+
     pub(crate) fn wire_descriptors(&self) -> usize {
         let lanes =
             |pattern: &LanePattern| pattern.lanes_forward.len() + pattern.lanes_backward.len();
@@ -2503,6 +2709,7 @@ impl WorldCommand {
             TransitCreateRailLine { calls, consist, .. } => {
                 calls.len().saturating_add(consist.len())
             }
+            DistrictPaint { .. } => PAINT_WIRE_DESCRIPTORS,
             EditWater(WaterEdit::CarveRiver { polyline, .. }) => polyline.points().len(),
             EditWater(WaterEdit::FillLake { basin, .. }) => basin.points().len(),
             _ => 0,
@@ -2532,6 +2739,10 @@ impl WorldCommand {
             zone.poly.len() <= MAX_ZONE_VERTICES
                 && zone.poly.as_slice().iter().all(|point| point.is_finite())
                 && zone.area.is_finite()
+        };
+        // Live batches keep district edits inactive until P10-A.
+        let inactive_district = |shape: Result<(), Rejection>| {
+            Some(Ok(shape.err().unwrap_or(Rejection::MutationFailed)))
         };
         let fits = match self {
             Terraform {
@@ -2633,6 +2844,13 @@ impl WorldCommand {
             TransitAddRailPlatform { platform } => {
                 platform.offset.is_finite() && platform.length.is_finite()
             }
+            DistrictCreate { name, color } | DistrictEdit { name, color, .. } => {
+                return inactive_district(validate_district_name(name)
+                    .and_then(|_| validate_district_color(*color)));
+            }
+            DistrictPaint { area, .. } => return inactive_district(validate_district_paint_area(area)),
+            DistrictSetPolicy { policy, .. } => return inactive_district(validate_district_policy(*policy)),
+            DistrictRemove { .. } => return inactive_district(Ok(())),
             TransitSetRailSchedule { .. } => true,
             TransitCreateRailLine { calls, consist, .. } => {
                 calls.len() <= MAX_LINE_STOPS && consist.len() <= MAX_PASSENGER_STOCK
@@ -2855,6 +3073,11 @@ impl WorldCommand {
             TransitAddTramStop { .. } => "TransitAddTramStop",
             TransitCreateRailLine { .. } => "TransitCreateRailLine",
             TransitSetRailSchedule { .. } => "TransitSetRailSchedule",
+            DistrictCreate { .. } => "DistrictCreate",
+            DistrictPaint { .. } => "DistrictPaint",
+            DistrictSetPolicy { .. } => "DistrictSetPolicy",
+            DistrictEdit { .. } => "DistrictEdit",
+            DistrictRemove { .. } => "DistrictRemove",
             TransitRemoveStop { .. } => "TransitRemoveStop",
             TransitCreateLine { .. } => "TransitCreateLine",
             TransitEditLine { .. } => "TransitEditLine",
@@ -3221,7 +3444,12 @@ impl WorldCommand {
             | ConstructionCheckpoint { .. }
             | UndoConstruction
             | RedoConstruction
-            | MoveBuilding { .. } => true,
+            | MoveBuilding { .. }
+            | DistrictCreate { .. }
+            | DistrictPaint { .. }
+            | DistrictSetPolicy { .. }
+            | DistrictEdit { .. }
+            | DistrictRemove { .. } => true,
         };
         if exists {
             Ok(())
@@ -3337,6 +3565,7 @@ impl WorldCommand {
                     paint: Some(paint),
                     ..ActionPreview::priced(Money::ZERO)
                 }),
+                PreparedAction::DistrictEdit(edit) => Ok(ActionPreview::priced(edit.cost())),
                 PreparedAction::Connection { topology, cost, .. } => {
                     let mut road = topology.preview;
                     Self::add_road_frontage_preview(
@@ -4459,6 +4688,11 @@ impl WorldCommand {
         sim: &Simulation,
         budget: &mut PrepareBudget,
     ) -> Result<PreparedAction<'a>, Rejection> {
+        if self.is_staged_district_command() {
+            let edit = Government::prepare_district_edit(self, sim, &mut budget.district)?;
+            Self::affordable_cost(sim, Some(edit.cost()))?;
+            return Ok(PreparedAction::DistrictEdit(edit));
+        }
         self.prepare_single_replacing(sim, budget, None)
     }
 
@@ -5602,6 +5836,11 @@ impl WorldCommand {
             }
             SetLotLayout(layout) => sim.map_mut().set_lot_layout(layout),
             Init(_) => return Err(Rejection::UnexpectedInit),
+            DistrictCreate { .. }
+            | DistrictPaint { .. }
+            | DistrictSetPolicy { .. }
+            | DistrictEdit { .. }
+            | DistrictRemove { .. } => unreachable!("district edits commit from prepared actions"),
             UpdateZone { building, ref zone } => {
                 sim.map_mut()
                     .update_zone(building, zone.clone())

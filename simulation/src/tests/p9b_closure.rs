@@ -1870,7 +1870,7 @@ mod staged {
             let trades = {
                 let (world, resources) = town.ctx.g.world_res();
                 let mut market = resources.write::<Market>();
-                market.prepare_job_matches(world, resources, ItemID::new("job-opening"), tick)
+                market.prepare_legacy_job_matches(world, resources, ItemID::new("job-opening"), tick)
             };
             let hired = trades
                 .iter()

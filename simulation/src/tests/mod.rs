@@ -459,12 +459,38 @@ fn w3_water_test_context_reuses_base_prototypes() {
     );
 }
 
+/// Seats workers that a fixture added to company rosters by hand in the tiered
+/// job book, with the legacy-city migration (`migrate_filled_jobs`). Production
+/// never does this for a live city: a load validates the book it reads and then
+/// rebuilds the indexes (`rebuild_after_load`), and a hire goes through the matcher.
+/// The migration rebuilds the book wholesale and falls back to Basic over capacity,
+/// so it could hide a book that a load would refuse: the result is validated here
+/// as a load would. Legacy cities keep no job book, so this does nothing there.
+pub(crate) fn reseat(sim: &Simulation) {
+    use crate::economy::jobtiers::{migrate_filled_jobs, JobTiers};
+    if sim.read::<JobTiers>().indexed {
+        migrate_filled_jobs(sim);
+        let demo = sim.read::<crate::souls::demography::Demography>();
+        if let Err(error) = sim.read::<JobTiers>().validate(sim, &demo) {
+            panic!("a hand-staffed fixture left a job book that a load would refuse: {error}");
+        }
+    }
+}
+
+/// Employs `worker` at `company` as a hire would, whichever matcher the city runs.
+pub(crate) fn staff(sim: &mut Simulation, company: crate::CompanyID, worker: crate::HumanID) {
+    sim.world.companies[company].workers.0.push(worker);
+    reseat(sim);
+}
+
 pub(crate) struct TestCtx {
     pub g: Simulation,
     sched: SeqSchedule,
 }
 
 impl TestCtx {
+    /// A context whose households are active, as in a new game: residents have
+    /// a life course and jobs go through the education-tiered matcher.
     pub(crate) fn new() -> Self {
         static INIT_LOGGER: Once = Once::new();
         INIT_LOGGER.call_once(MyLog::init);
@@ -478,6 +504,15 @@ impl TestCtx {
         let sched = Simulation::schedule();
 
         Self { g, sched }
+    }
+
+    /// A context in the state of a city loaded from a pre-P10 save: no life
+    /// records and the legacy hiring matcher. Use it only for tests that are
+    /// about that path, and say why at the call site.
+    pub(crate) fn new_legacy() -> Self {
+        let mut ctx = Self::new();
+        ctx.g.deactivate_households();
+        ctx
     }
 
     pub(crate) fn new_fast() -> Self {
@@ -552,7 +587,9 @@ impl TestCtx {
 
 #[test]
 fn fast_tick_skips_serde() {
-    let mut fast = TestCtx::new_fast();
+    // Legacy city: the life course reads `SimulationOptions` every tick, so only a city
+    // without households can tick without it.
+    let mut fast = TestCtx::new_legacy();
     let fast_tick = fast.g.get_tick();
 
     // A tick can run without this resource, but serializing the simulation requires it.
@@ -1295,6 +1332,9 @@ fn zones2_profiled_business_slots_and_closure_are_authoritative() {
     use prototypes::{GameTime, ItemID, TICKS_PER_HOUR};
 
     let (mut test, building, company) = zones2_profiled_company();
+    // Legacy hiring: the tiered matcher keeps the job-opening account itself, so the
+    // account this test keeps by hand below would fight it.
+    test.g.deactivate_households();
     let house = test.build_house_near(Vec2::new(250.0, 140.0));
     let worker = spawn_human(&mut test.g, house).unwrap();
     let mut work = Work::new(building, WorkKind::Worker, 0.0);
@@ -1584,14 +1624,17 @@ fn zones2_fix_hiring_does_not_reclassify_a_home_trip() {
     let coworker_home = test.build_house_near(Vec2::new(250.0, 140.0));
     let commuter = spawn_human(&mut test.g, coworker_home).unwrap();
     let target = Some(Destination::Building(building));
-    let (world, resources) = test.g.world_res();
-    world.edit_human(tenant, |human| {
+    // The work assignment arrives after the Home action was queued at this address.
+    test.g.world.edit_human(tenant, |human| {
         human.location = Location::Outside;
         human.decision.kind = human.go_home();
     });
-
-    // The work assignment arrives after the Home action was queued at this address.
-    world.companies[company].workers.0.extend([tenant, commuter]);
+    test.g.world.companies[company]
+        .workers
+        .0
+        .extend([tenant, commuter]);
+    crate::tests::reseat(&test.g);
+    let (world, resources) = test.g.world_res();
     company_system(world, resources);
     let freight = resources.read::<ParCommandBuffer<FreightStationEnt>>();
     let humans = resources.read::<ParCommandBuffer<HumanEnt>>();

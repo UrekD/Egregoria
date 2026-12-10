@@ -133,9 +133,15 @@ fn compare_branches(ctx: &mut ScenarioCtx) -> Result<Simulation, String> {
         "bus trips={} car trips={}/{} carless commute={commute_b:.1}/{commute_a:.1} ticks (matched={matched}, matched means={matched_b:.1}/{matched_a:.1}, missing={missing_b}/{missing_a}, pending={pending_b}/{pending_a}, expired={expired_b}/{expired_a}) boardings={boards} max wait={max_wait} give-ups={}/{wait_attempts} upkeep={}/{} (inner units) suspensions={suspensions} suspended at day end={suspended_at_end}",
         transit.bus, transit.car, control_totals.car, transit.give_ups, transit.upkeep, expected_upkeep,
     );
+    // Car trips with and without the line differ by a few trips with the population
+    // (329/329 on the pre-activation base, 249/253 after), so a strict comparison
+    // flips on noise: the line may not add car trips beyond ±2 % of the control or
+    // ±5 trips, whichever is larger.
+    let car_margin = (control_totals.car / 50).max(5);
     if running_buses != usize::from(FLEET_SIZE)
         || suspended_at_end
         || transit.bus < 50
+        || transit.car > control_totals.car + car_margin
         || commute_b > commute_a * MAX_ALL_ATTEMPT_COMMUTE_RATIO
         || matched_b >= matched_a
         || boards == 0

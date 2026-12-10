@@ -1,5 +1,6 @@
+use crate::map::districts::{DistrictMeter, Districts, PreparedDistrictEdit};
 use crate::map::{LaneKind, LanePattern, MAX_ZONE_AREA};
-use crate::world_command::WorldCommand;
+use crate::world_command::{Rejection, WorldCommand};
 use crate::{BuildingKind, Simulation};
 use geom::Vec3;
 use prototypes::{try_prototype, Money};
@@ -38,6 +39,13 @@ impl Government {
 
     pub(crate) fn checked_action_cost(action: &WorldCommand, sim: &Simulation) -> Option<Money> {
         match action {
+            WorldCommand::DistrictCreate { .. }
+            | WorldCommand::DistrictPaint { .. }
+            | WorldCommand::DistrictSetPolicy { .. }
+            | WorldCommand::DistrictEdit { .. }
+            | WorldCommand::DistrictRemove { .. } => {
+                Self::quote_district_edit(action, sim).ok()
+            }
             WorldCommand::MapMakeWalkingPath { .. } => {
                 action.preview(sim).ok().map(|quote| quote.cost)
             }
@@ -87,6 +95,31 @@ impl Government {
                 _ => Self::special_building_price(*kind),
             },
             _ => Some(Money::ZERO),
+        }
+    }
+
+    /// Price a staged district edit against the current map and districts.
+    pub fn quote_district_edit(action: &WorldCommand, sim: &Simulation) -> Result<Money, Rejection> {
+        Self::prepare_district_edit(action, sim, &mut DistrictMeter::default())
+            .map(|edit| edit.cost())
+    }
+
+    pub(crate) fn prepare_district_edit(
+        action: &WorldCommand,
+        sim: &Simulation,
+        meter: &mut DistrictMeter,
+    ) -> Result<PreparedDistrictEdit, Rejection> {
+        let districts = sim.read::<Districts>();
+        match action {
+            WorldCommand::DistrictCreate { name, color } => districts.quote_create(name, *color),
+            WorldCommand::DistrictPaint { area, district } => {
+                let paint = districts.prepare_paint(&sim.map(), area, *district, meter)?;
+                Ok(PreparedDistrictEdit::Paint(*district, paint))
+            }
+            WorldCommand::DistrictSetPolicy { id, policy } => districts.quote_policy(*id, *policy),
+            WorldCommand::DistrictEdit { id, name, color } => districts.quote_edit(*id, name, *color),
+            WorldCommand::DistrictRemove { id } => districts.quote_remove(*id),
+            _ => Err(Rejection::MutationFailed),
         }
     }
 

@@ -143,7 +143,8 @@ fn p2a_coverage_starts_promptly_after_staffing() {
 
 #[test]
 fn p2a_coverage_starts_promptly_for_an_additional_provider() {
-    let mut sim = TestCtx::new_fast().g;
+    // Legacy hiring: the roster is fabricated (placeholder workers), which a tiered city cannot save.
+    let mut sim = TestCtx::new_legacy().g;
     let road = road(
         &sim,
         vec2(100.0, 400.0),
@@ -364,7 +365,8 @@ fn p2a_coverage_requires_staff_and_power_and_serves_growables() {
 
 #[test]
 fn p2a_coverage_survives_save_load() {
-    let mut sim = TestCtx::new_fast().g;
+    // Legacy hiring: the roster is fabricated (placeholder workers), which a tiered city cannot save.
+    let mut sim = TestCtx::new_legacy().g;
     let road = road(
         &sim,
         vec2(100.0, 400.0),
@@ -397,6 +399,85 @@ fn p2a_coverage_survives_save_load() {
     for run in [&mut sim, &mut restored] {
         let mut schedule = Simulation::schedule();
         set_staff(run, school, 0);
+        set_tick(run, slot(2, SCHOOL) - 2);
+        run.tick(&mut schedule, &[]);
+        assert_eq!(coverage(run, home, ServiceKind::School), value);
+        run.tick(&mut schedule, &[]);
+        assert_eq!(coverage(run, home, ServiceKind::School), 0.0);
+        assert_eq!(coverage(run, home, ServiceKind::Fire), fire);
+    }
+    assert_eq!(
+        restored.hashes()["coverage_grid"],
+        sim.hashes()["coverage_grid"]
+    );
+}
+
+#[test]
+fn p2a_coverage_survives_save_load_with_households_on() {
+    use crate::economy::jobtiers::JobTiers;
+    use crate::souls::human::spawn_human;
+    use crate::souls::residence::Residences;
+    use common::saveload::SnapshotRevision;
+
+    // Active households: the staff are real residents seated in the job book, so
+    // the city saves and loads through the validated slot path.
+    let mut sim = TestCtx::new().g;
+    let road = road(
+        &sim,
+        vec2(100.0, 400.0),
+        vec2(600.0, 400.0),
+        LanePatternBuilder::new(),
+    );
+    let home = house(&sim, road, vec2(330.0, 420.0), 1, 2);
+    sim.write::<Residences>().by_building.get_mut(&home).unwrap().capacity = 20;
+    let school = company(&mut sim, road, vec2(310.0, 420.0), "school", 0);
+    let fire_station = company(&mut sim, road, vec2(290.0, 420.0), "fire-station", 0);
+    company(&mut sim, road, vec2(210.0, 420.0), "solar-panel", 0);
+    let owner = |sim: &Simulation, building| {
+        let Some(SoulID::GoodsCompany(company)) = sim.read::<BuildingInfos>().owner(building)
+        else {
+            panic!("expected a company on {building:?}");
+        };
+        company
+    };
+    let (school_company, fire_company) = (owner(&sim, school), owner(&sim, fire_station));
+    for (company, staff) in [(school_company, 6), (fire_company, 8)] {
+        for _ in 0..staff {
+            let worker = spawn_human(&mut sim, home).unwrap();
+            crate::tests::staff(&mut sim, company, worker);
+        }
+    }
+    let mut schedule = Simulation::schedule();
+
+    set_tick(&sim, REFRESH_INTERVAL - 1);
+    sim.tick(&mut schedule, &[]);
+    set_tick(&sim, slot(1, FIRE) - 1);
+    sim.tick(&mut schedule, &[]);
+    let fire = coverage(&sim, home, ServiceKind::Fire);
+    assert!(fire > 0.0);
+    assert_eq!(coverage(&sim, home, ServiceKind::School), 0.0);
+    set_tick(&sim, slot(1, SCHOOL) - 1);
+    sim.tick(&mut schedule, &[]);
+    let value = coverage(&sim, home, ServiceKind::School);
+    assert!(value > 0.0);
+
+    let slot_bytes = sim.encode_slot(SnapshotRevision::new(1)).unwrap();
+    let mut restored = Simulation::load_compressed_snapshot(
+        &slot_bytes.into_snapshot_bytes(),
+        crate::MAX_SNAPSHOT_BYTES,
+    )
+    .unwrap();
+    assert_eq!(
+        restored.read::<CoverageGrid>().by_kind,
+        sim.read::<CoverageGrid>().by_kind
+    );
+    assert_eq!(restored.hashes(), sim.hashes());
+    for run in [&mut sim, &mut restored] {
+        let mut schedule = Simulation::schedule();
+        // Release the school's staff through the roster and the job book together.
+        run.world.companies[school_company].workers.0.clear();
+        crate::tests::reseat(run);
+        assert!(run.read::<JobTiers>().indexed);
         set_tick(run, slot(2, SCHOOL) - 2);
         run.tick(&mut schedule, &[]);
         assert_eq!(coverage(run, home, ServiceKind::School), value);

@@ -1,0 +1,538 @@
+[
+  {
+    "label": "stock-seed-1-day-30",
+    "game_days": 30.0,
+    "agents": 316,
+    "people": 481,
+    "inputs": {
+      "agents": 316,
+      "burden_homes": 316,
+      "coverage_share": 851,
+      "dependency_numerator": 165,
+      "districts_with_tax_delta": 0,
+      "employed": 294,
+      "jobs_indexed": true,
+      "median_burden": 16,
+      "people": 481,
+      "professional_enabled": false,
+      "school_age_children": 104,
+      "seat_coverage_share": null,
+      "secondary": 211,
+      "slots_open_total": [
+        [
+          0,
+          199
+        ],
+        [
+          0,
+          95
+        ],
+        [
+          0,
+          0
+        ]
+      ],
+      "workforce": 316
+    },
+    "goals": [
+      {
+        "id": 1,
+        "metric": "People AtLeast",
+        "threshold": 1000,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 481
+      },
+      {
+        "id": 2,
+        "metric": "People AtLeast",
+        "threshold": 5000,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 481
+      },
+      {
+        "id": 3,
+        "metric": "EmploymentShare AtLeast",
+        "threshold": 900,
+        "streak_days": 3,
+        "min_denominator": 50,
+        "reading": 930
+      },
+      {
+        "id": 4,
+        "metric": "VacancyShareBasic AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 40,
+        "reading": 0
+      },
+      {
+        "id": 5,
+        "metric": "VacancyShareSkilled AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": 0
+      },
+      {
+        "id": 6,
+        "metric": "SecondaryShare AtLeast",
+        "threshold": 400,
+        "streak_days": 3,
+        "min_denominator": 50,
+        "reading": 667
+      },
+      {
+        "id": 7,
+        "metric": "MedianBurden AtMost",
+        "threshold": 350,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": 16
+      },
+      {
+        "id": 8,
+        "metric": "SchoolCoverageShare AtLeast",
+        "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": 851
+      },
+      {
+        "id": 9,
+        "metric": "SeatCoverageShare AtLeast",
+        "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": "not_listed"
+      },
+      {
+        "id": 10,
+        "metric": "DependencyRatio Between(300, 900)",
+        "threshold": 0,
+        "streak_days": 5,
+        "min_denominator": 50,
+        "reading": 522
+      },
+      {
+        "id": 11,
+        "metric": "DistrictsWithTaxDelta AtLeast",
+        "threshold": 1,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 0
+      },
+      {
+        "id": 12,
+        "metric": "VacancyShareProfessional AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": "not_listed"
+      }
+    ]
+  },
+  {
+    "label": "stock-seed-2-day-30",
+    "game_days": 30.0,
+    "agents": 345,
+    "people": 554,
+    "inputs": {
+      "agents": 345,
+      "burden_homes": 345,
+      "coverage_share": 830,
+      "dependency_numerator": 209,
+      "districts_with_tax_delta": 0,
+      "employed": 312,
+      "jobs_indexed": true,
+      "median_burden": 16,
+      "people": 554,
+      "professional_enabled": false,
+      "school_age_children": 114,
+      "seat_coverage_share": null,
+      "secondary": 232,
+      "slots_open_total": [
+        [
+          0,
+          210
+        ],
+        [
+          0,
+          102
+        ],
+        [
+          0,
+          0
+        ]
+      ],
+      "workforce": 345
+    },
+    "goals": [
+      {
+        "id": 1,
+        "metric": "People AtLeast",
+        "threshold": 1000,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 554
+      },
+      {
+        "id": 2,
+        "metric": "People AtLeast",
+        "threshold": 5000,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 554
+      },
+      {
+        "id": 3,
+        "metric": "EmploymentShare AtLeast",
+        "threshold": 900,
+        "streak_days": 3,
+        "min_denominator": 50,
+        "reading": 904
+      },
+      {
+        "id": 4,
+        "metric": "VacancyShareBasic AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 40,
+        "reading": 0
+      },
+      {
+        "id": 5,
+        "metric": "VacancyShareSkilled AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": 0
+      },
+      {
+        "id": 6,
+        "metric": "SecondaryShare AtLeast",
+        "threshold": 400,
+        "streak_days": 3,
+        "min_denominator": 50,
+        "reading": 672
+      },
+      {
+        "id": 7,
+        "metric": "MedianBurden AtMost",
+        "threshold": 350,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": 16
+      },
+      {
+        "id": 8,
+        "metric": "SchoolCoverageShare AtLeast",
+        "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": 830
+      },
+      {
+        "id": 9,
+        "metric": "SeatCoverageShare AtLeast",
+        "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": "not_listed"
+      },
+      {
+        "id": 10,
+        "metric": "DependencyRatio Between(300, 900)",
+        "threshold": 0,
+        "streak_days": 5,
+        "min_denominator": 50,
+        "reading": 605
+      },
+      {
+        "id": 11,
+        "metric": "DistrictsWithTaxDelta AtLeast",
+        "threshold": 1,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 0
+      },
+      {
+        "id": 12,
+        "metric": "VacancyShareProfessional AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": "not_listed"
+      }
+    ]
+  },
+  {
+    "label": "stock-seed-3-day-30",
+    "game_days": 30.0,
+    "agents": 319,
+    "people": 508,
+    "inputs": {
+      "agents": 319,
+      "burden_homes": 319,
+      "coverage_share": 849,
+      "dependency_numerator": 189,
+      "districts_with_tax_delta": 0,
+      "employed": 315,
+      "jobs_indexed": true,
+      "median_burden": 16,
+      "people": 508,
+      "professional_enabled": false,
+      "school_age_children": 101,
+      "seat_coverage_share": null,
+      "secondary": 220,
+      "slots_open_total": [
+        [
+          0,
+          218
+        ],
+        [
+          9,
+          106
+        ],
+        [
+          0,
+          0
+        ]
+      ],
+      "workforce": 319
+    },
+    "goals": [
+      {
+        "id": 1,
+        "metric": "People AtLeast",
+        "threshold": 1000,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 508
+      },
+      {
+        "id": 2,
+        "metric": "People AtLeast",
+        "threshold": 5000,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 508
+      },
+      {
+        "id": 3,
+        "metric": "EmploymentShare AtLeast",
+        "threshold": 900,
+        "streak_days": 3,
+        "min_denominator": 50,
+        "reading": 987
+      },
+      {
+        "id": 4,
+        "metric": "VacancyShareBasic AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 40,
+        "reading": 0
+      },
+      {
+        "id": 5,
+        "metric": "VacancyShareSkilled AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": 84
+      },
+      {
+        "id": 6,
+        "metric": "SecondaryShare AtLeast",
+        "threshold": 400,
+        "streak_days": 3,
+        "min_denominator": 50,
+        "reading": 689
+      },
+      {
+        "id": 7,
+        "metric": "MedianBurden AtMost",
+        "threshold": 350,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": 16
+      },
+      {
+        "id": 8,
+        "metric": "SchoolCoverageShare AtLeast",
+        "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": 849
+      },
+      {
+        "id": 9,
+        "metric": "SeatCoverageShare AtLeast",
+        "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": "not_listed"
+      },
+      {
+        "id": 10,
+        "metric": "DependencyRatio Between(300, 900)",
+        "threshold": 0,
+        "streak_days": 5,
+        "min_denominator": 50,
+        "reading": 592
+      },
+      {
+        "id": 11,
+        "metric": "DistrictsWithTaxDelta AtLeast",
+        "threshold": 1,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 0
+      },
+      {
+        "id": 12,
+        "metric": "VacancyShareProfessional AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": "not_listed"
+      }
+    ]
+  },
+  {
+    "label": "zones2-core-fixture",
+    "game_days": 7.000006944444444,
+    "agents": 703,
+    "people": 805,
+    "inputs": {
+      "agents": 703,
+      "burden_homes": 703,
+      "coverage_share": null,
+      "dependency_numerator": 102,
+      "districts_with_tax_delta": 0,
+      "employed": 651,
+      "jobs_indexed": true,
+      "median_burden": 48,
+      "people": 805,
+      "professional_enabled": false,
+      "school_age_children": 0,
+      "seat_coverage_share": null,
+      "secondary": 209,
+      "slots_open_total": [
+        [
+          0,
+          459
+        ],
+        [
+          0,
+          192
+        ],
+        [
+          0,
+          0
+        ]
+      ],
+      "workforce": 703
+    },
+    "goals": [
+      {
+        "id": 1,
+        "metric": "People AtLeast",
+        "threshold": 1000,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 805
+      },
+      {
+        "id": 2,
+        "metric": "People AtLeast",
+        "threshold": 5000,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 805
+      },
+      {
+        "id": 3,
+        "metric": "EmploymentShare AtLeast",
+        "threshold": 900,
+        "streak_days": 3,
+        "min_denominator": 50,
+        "reading": 926
+      },
+      {
+        "id": 4,
+        "metric": "VacancyShareBasic AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 40,
+        "reading": 0
+      },
+      {
+        "id": 5,
+        "metric": "VacancyShareSkilled AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": 0
+      },
+      {
+        "id": 6,
+        "metric": "SecondaryShare AtLeast",
+        "threshold": 400,
+        "streak_days": 3,
+        "min_denominator": 50,
+        "reading": 297
+      },
+      {
+        "id": 7,
+        "metric": "MedianBurden AtMost",
+        "threshold": 350,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": 48
+      },
+      {
+        "id": 8,
+        "metric": "SchoolCoverageShare AtLeast",
+        "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": "skip"
+      },
+      {
+        "id": 9,
+        "metric": "SeatCoverageShare AtLeast",
+        "threshold": 700,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": "not_listed"
+      },
+      {
+        "id": 10,
+        "metric": "DependencyRatio Between(300, 900)",
+        "threshold": 0,
+        "streak_days": 5,
+        "min_denominator": 50,
+        "reading": 145
+      },
+      {
+        "id": 11,
+        "metric": "DistrictsWithTaxDelta AtLeast",
+        "threshold": 1,
+        "streak_days": 1,
+        "min_denominator": 0,
+        "reading": 0
+      },
+      {
+        "id": 12,
+        "metric": "VacancyShareProfessional AtMost",
+        "threshold": 150,
+        "streak_days": 3,
+        "min_denominator": 20,
+        "reading": "not_listed"
+      }
+    ]
+  }
+]

@@ -3016,8 +3016,8 @@ mod tests {
             .find_map(|(id, spot)| (spot.trans.pos == car_pos).then_some(id))
             .unwrap();
         assert!(!test.g.read::<ParkingManagement>().is_spot_free(spot));
+        crate::tests::staff(&mut test.g, company, residents[1]);
         let world = test.g.world_mut_unchecked();
-        world.companies[company].workers.0.push(residents[1]);
         world.humans[residents[1]].router = crate::map_dynamic::Router::new(Some(car));
         world.humans[residents[1]].work = Some(Work::new(workplace, WorkKind::Worker, 0.0));
 

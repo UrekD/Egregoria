@@ -2,7 +2,6 @@
 use super::traffic_control::repair_tram_policy;
 use super::turn_policy::{validate_tram_network, validate_tram_options};
 use crate::economy::{Budget, BudgetCategory, Government};
-use crate::init::INIT_FUNCS;
 use crate::map::{
     BuildingID, BuildingKind, Density, IntersectionID, LaneKind, LanePattern, LightPolicy, Lot,
     LotID, Map, RoadID, RoadSegmentKind, RoundaboutPolicy, ZoneCell, ZoneKind, ROAD_Z_OFFSET,
@@ -17,7 +16,6 @@ use crate::{
 use geom::{Vec2, Vec3, OBB};
 use prototypes::{try_prototype, BuildingGen, GrowableCompanyID, GrowableZoneKind, Money};
 use std::collections::BTreeMap;
-use std::ptr::addr_of;
 
 #[path = "objects/growable_shell.rs"]
 pub(crate) mod growable_shell;
@@ -78,16 +76,7 @@ impl Simulation {
         if options.preset == MapPreset::Waters {
             return Err("import requires a dry map preset".to_owned());
         }
-        let mut sim = Self {
-            world: Default::default(),
-            resources: Default::default(),
-            construction_history: Default::default(),
-        };
-        unsafe {
-            for system in &*addr_of!(INIT_FUNCS) {
-                (system.f)(&mut sim);
-            }
-        }
+        let mut sim = Self::with_initial_resources();
         WorldCommand::bootstrap(
             &mut sim,
             SimulationOptions {
@@ -531,6 +520,22 @@ mod tests {
         assert_junction_edit_continuation(true, 28.5);
     }
 
+    #[test]
+    fn osm_imported_city_roundtrips_with_equal_hashes() {
+        let _ctx = TestCtx::new();
+        let city = star(&[vec2(620.0, 500.0)], LightPolicy::Auto);
+        let (sim, _) = Simulation::from_imported_city(&city, &flat_options()).unwrap();
+
+        let root = std::env::temp_dir().join(format!("egr-osm-roundtrip-{}", std::process::id()));
+        let id = crate::SlotId::new("osm_roundtrip").unwrap();
+        sim.save_to_slot(&root, &id, crate::SnapshotRevision::new(1))
+            .unwrap();
+        let loaded = Simulation::load_from_slot(&root, &id).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(sim.hashes(), loaded.hashes());
+    }
+
     fn assert_junction_edit_continuation(imported: bool, length: f32) {
         let _ctx = TestCtx::new();
         let options = NewGameOptions {
@@ -569,16 +574,7 @@ mod tests {
             let (sim, network) = Simulation::from_imported_city(&city, &options).unwrap();
             (sim, network.roads[&0])
         } else {
-            let mut sim = Simulation {
-                world: Default::default(),
-                resources: Default::default(),
-                construction_history: Default::default(),
-            };
-            unsafe {
-                for system in &*addr_of!(INIT_FUNCS) {
-                    (system.f)(&mut sim);
-                }
-            }
+            let mut sim = Simulation::with_initial_resources();
             WorldCommand::bootstrap(
                 &mut sim,
                 SimulationOptions {

@@ -449,6 +449,11 @@ impl TransportGrid {
             .get_or_insert_with(TraversalUsers::default);
     }
 
+    /// True while no directed-use index has been built since the load.
+    pub(crate) fn traversal_index_is_cold(&self) -> bool {
+        self.traversal_users.is_none()
+    }
+
     pub(crate) fn watch_queue_traversals(&mut self, enabled: bool) {
         if enabled {
             self.traversal_users

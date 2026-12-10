@@ -101,8 +101,16 @@ pub(crate) fn pre_fire_snapshot(test: &TestCtx, replay: &str) -> SimulationDeser
     for name in crate::NEW_SERVICE_RESOURCES {
         snapshot.res.remove(name).unwrap();
     }
-    // No older layout has passenger resources.
-    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram"] {
+    // No older layout has passenger or household resources.
+    for name in [
+        "passenger_journey_stats",
+        "passenger_rail",
+        "passenger_rail_refresh",
+        "passenger_tram",
+    ]
+    .into_iter()
+    .chain(crate::HOUSEHOLD_RESOURCES)
+    {
         snapshot.res.remove(name).unwrap();
     }
     snapshot.res.insert(
@@ -475,6 +483,7 @@ pub(crate) fn staffed_fire_at_alarm_in(
         crew.push(worker);
     }
     test.g.world.companies[company].workers.0 = crew.clone();
+    super::reseat(&test.g);
     let target = test
         .g
         .map_mut()
@@ -589,6 +598,52 @@ fn p9_working_requires_both_responders_at_the_door() {
     assert!(!test.g.read::<Fires>().events_since(0).any(|event|
         event.building == target && event.kind == crate::souls::events::FireEventKind::Extinguished
     ));
+}
+
+#[test]
+fn p10_fix_departure_of_an_outbound_responder_reopens_the_same_tick() {
+    use crate::souls::demography::{Demography, TICKS_PER_SLICE};
+    use crate::souls::service_dispatch::{service_station, FireFleet, ServiceTripPhase};
+    use crate::{SlotId, SnapshotRevision};
+
+    let (mut test, station, target, crew) = staffed_fire_at_alarm();
+    assert!((0..4_000).any(|_| {
+        test.tick_fast();
+        service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Outbound)
+    }));
+    let victim = crew[0];
+    test.g.write::<Demography>().departures.insert(victim);
+    assert!((0..=TICKS_PER_SLICE).any(|_| {
+        test.tick_fast();
+        test.g.get(victim).is_none()
+    }));
+    assert!(service_station(&test.g, station).unwrap().phase.is_some());
+
+    let root = std::env::temp_dir().join(format!("egr-p10-fire-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let slot = SlotId::new("p10-fire-departure").unwrap();
+    test.g
+        .save_to_slot(&root, &slot, SnapshotRevision::new(1))
+        .unwrap();
+    let restored = Simulation::load_from_slot(&root, &slot);
+    std::fs::remove_dir_all(&root).unwrap();
+    let mut restored = restored.expect("slot must reopen on the departure tick");
+    assert_eq!(restored.hashes(), test.g.hashes());
+    let incident = fire_incident(&test.g, target).unwrap().id;
+    assert!(test
+        .g
+        .read::<FireFleet>()
+        .response(target, incident)
+        .is_none());
+
+    let mut schedule = Simulation::schedule();
+    assert!((0..28_000).any(|_| {
+        test.tick_fast();
+        restored.tick(&mut schedule, []);
+        service_station(&test.g, station).unwrap().recovered == 1
+    }));
+    assert_eq!(restored.hashes(), test.g.hashes());
+    assert_eq!(service_station(&restored, station).unwrap().recovered, 1);
 }
 
 #[test]

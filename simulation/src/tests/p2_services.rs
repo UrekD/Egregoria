@@ -270,7 +270,7 @@ fn p2b_place_company(
 
 fn p2b_staff(test: &mut TestCtx, company: CompanyID, house: BuildingID) {
     let worker = spawn_human(&mut test.g, house).unwrap();
-    test.g.world.companies[company].workers.0.push(worker);
+    crate::tests::staff(&mut test.g, company, worker);
 }
 
 fn p2b_update(sim: &mut Simulation, boundary: u64) {
@@ -635,7 +635,13 @@ fn p2c_place_polluter(test: &mut TestCtx, center: geom::Vec2) -> crate::map::Bui
     // Fill the job openings before the first environment update. Full staffing
     // gives this unzoned plant raw productivity of 1.0 and its full pollution rate.
     let (world, resources) = test.g.world_res();
-    crate::economy::market_update(world, resources);
+    // The tiered matcher seats applicants over several passes.
+    for _ in 0..200 {
+        if world.companies[company].workers.0.len() == worker_count as usize {
+            break;
+        }
+        crate::economy::market_update(world, resources);
+    }
     assert_eq!(
         world.companies[company].workers.0.len(),
         worker_count as usize
@@ -677,6 +683,9 @@ fn p2d_house() -> (TestCtx, BuildingID, RoadID) {
 impl P2dProgression {
     fn new() -> Self {
         let (mut test, house, road) = p2d_house();
+        // Legacy hiring: the progression tests count a fixed two residents, and one of them
+        // is rostered on four companies, which a tiered job book cannot hold.
+        test.g.deactivate_households();
         let (_, plant) = p2b_place_company(&mut test, "coal-power-plant", vec2(200.0, 70.0), road);
         let (_, pump) = p2b_place_company(&mut test, "water-pump", vec2(250.0, 70.0), road);
         let (_, outlet) = p2b_place_company(&mut test, "sewage-outlet", vec2(300.0, 70.0), road);
@@ -706,7 +715,7 @@ impl P2dProgression {
             });
         }
         for company in [plant, pump, outlet, shop] {
-            test.g.world.companies[company].workers.0.push(residents[0]);
+            crate::tests::staff(&mut test.g, company, residents[0]);
         }
         Self {
             test,
