@@ -426,7 +426,10 @@ fn p8_tram_service_live_loop_loads_and_settles_upkeep_with_or_without_buses() {
         let now = simulation_elapsed_ticks(&sim);
         let before = sim.hashes();
         let command = WorldCommand::TransitSetVehicles { line, n: 2 };
-        assert!(matches!(command.preview(&sim), Err(Rejection::TransitNotImplemented)));
+        assert_eq!(
+            command.preview(&sim).err() == Some(Rejection::TransitNotImplemented),
+            !tram_enabled()
+        );
         assert_eq!(sim.hashes(), before);
         service_dispatch(&mut sim);
 

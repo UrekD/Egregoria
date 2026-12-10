@@ -171,7 +171,7 @@ impl InstancedRender {
                 ActorKind::Bus => &mut self.buses,
                 ActorKind::FireTruck => &mut self.fire_trucks,
                 // INT-B (tram-tre): trams draw as collision-section meshes, not instances.
-                ActorKind::TramSection { length } => {
+                ActorKind::TramSection { length_bits } => {
                     let ActorId::TramSection(_, section) = actor.id else {
                         unreachable!()
                     };
@@ -179,7 +179,7 @@ impl InstancedRender {
                     draw_tram_section(
                         &mut self.trams,
                         transform,
-                        length,
+                        f32::from_bits(length_bits),
                         section,
                         actor.pose.tint,
                     );

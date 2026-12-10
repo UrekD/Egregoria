@@ -973,18 +973,24 @@ impl HumanStorage {
     }
 
     pub fn transit_riders(&self, vehicle: VehicleID) -> impl Iterator<Item = HumanID> + '_ {
-        self.activity
+        let is_rider = move |human: &HumanEnt| human.location == Location::Transit(vehicle);
+        if self.activity.dirty {
+            return itertools::Either::Left(
+                self.entities
+                    .iter()
+                    .filter_map(move |(id, human)| is_rider(human).then_some(id)),
+            );
+        }
+        let riders = self
+            .activity
             .transport
             .transit_riders
             .get(&vehicle)
             .into_iter()
             .flatten()
             .copied()
-            .filter(move |&id| {
-                self.entities
-                    .get(id)
-                    .is_some_and(|human| human.location == Location::Transit(vehicle))
-            })
+            .filter(move |&id| self.entities.get(id).is_some_and(is_rider));
+        itertools::Either::Right(riders)
     }
 
     pub(crate) fn edit_active_movement_in_pool(
@@ -2256,6 +2262,33 @@ mod tests {
     fn work(ctx: &TestCtx) -> Work {
         let building = *ctx.g.read::<Residences>().by_building.keys().next().unwrap();
         Work::new(building, WorkKind::Worker, 0.0)
+    }
+
+    #[test]
+    fn int_b_f_tram_rider_transfer_and_removal_while_index_is_dirty() {
+        let (mut ctx, humans) = city();
+        let rider = humans[0];
+        let [first, second] =
+            [1, 2].map(|index| VehicleID::from(slotmapd::KeyData::from_ffi((1 << 32) | index)));
+        let world = &mut ctx.g.world;
+        world.edit_human(rider, |human| human.location = Location::Transit(first));
+        assert_eq!(
+            world.humans.transit_riders(first).collect::<Vec<_>>(),
+            [rider]
+        );
+        assert_eq!(world.humans.transit_riders(second).count(), 0);
+
+        world.invalidate_derived("test dirty transit rider index");
+        world.edit_human(rider, |human| human.location = Location::Transit(second));
+        assert!(world.humans.activity.dirty);
+        assert_eq!(world.humans.transit_riders(first).count(), 0);
+        assert_eq!(
+            world.humans.transit_riders(second).collect::<Vec<_>>(),
+            [rider]
+        );
+        assert!(world.humans.remove(rider).is_some());
+        assert!(world.humans.activity.dirty);
+        assert_eq!(world.humans.transit_riders(second).count(), 0);
     }
 
     #[test]

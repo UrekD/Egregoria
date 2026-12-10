@@ -1136,11 +1136,9 @@ pub fn vehicle_decision_system(world: &mut World, resources: &mut Resources) {
     }
 }
 
-/// Pooled vehicle decisions. Traced (diagnostics) and fire-sweep passes stay
-/// serial: they write shared state from inside the per-vehicle callback.
-/// INT-B: active tram sweeps also force the serial pass — grant speed caps and
-/// Grant holds are not part of the pooled decision, and `tram_owns_approach`
-/// is false for every non-tram vehicle the pooled pass can see.
+/// Pooled vehicle decisions. Diagnostics and fire sweeps use the serial pass
+/// to write shared state. Tram decisions also stay serial since an approach
+/// may need grant-dependent braking even before it has a sweep.
 pub(crate) fn vehicle_decision_kernel(
     world: &mut World,
     resources: &mut Resources,
@@ -1150,7 +1148,7 @@ pub(crate) fn vehicle_decision_kernel(
         vehicle_decision_system(world, resources);
         return KernelRun::serial(world.vehicles.active_len(VehicleWork::Collider));
     };
-    let tram_sweeps_active = {
+    let tram_work = resources.read::<TransportGrid>().trams != 0 || {
         let map = resources.read::<Map>();
         !resources
             .read::<crate::map_dynamic::transit::TramTransit>()
@@ -1164,7 +1162,7 @@ pub(crate) fn vehicle_decision_kernel(
         .unwrap()
         .has_sweeps()
         || resources.read::<QueueDiagnostics>().observing()
-        || tram_sweeps_active
+        || tram_work
     {
         vehicle_decision_system(world, resources);
         return KernelRun::serial(world.vehicles.active_len(VehicleWork::Collider));

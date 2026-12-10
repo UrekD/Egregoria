@@ -352,7 +352,9 @@ impl VehiclePicker {
                 Some(self.road_bounds(part))
             }
             // INT-B (tram-tre): trams are picked through their collision sections.
-            ActorKind::TramSection { length } => Some(tram_section_bounds(length)),
+            ActorKind::TramSection { length_bits } => {
+                Some(tram_section_bounds(f32::from_bits(length_bits)))
+            }
             ActorKind::RollingStock(stock) => self.rail_bounds.get(&stock).copied(),
             ActorKind::Pedestrian => None,
         }
@@ -529,7 +531,9 @@ impl VehiclePicker {
             ActorKind::Bus => (6.0, 2.1, 5.6),
             // INT-B (tram-tre): conservative broad phase around the vehicle centre.
             // Narrow-phase hits use the collision sections.
-            ActorKind::TramSection { length } => return tram_section_bounds(length),
+            ActorKind::TramSection { length_bits } => {
+                return tram_section_bounds(f32::from_bits(length_bits));
+            }
             ActorKind::Pedestrian | ActorKind::RollingStock(_) => (1.0, 1.0, 2.0),
         };
         self.road_bounds
@@ -546,9 +550,9 @@ impl VehiclePicker {
             VehicleKind::Bus => ActorKind::Bus,
             // INT-B (tram-tre): the indexed pick path sees trams as one broad-phase
             // section; part_depth narrows the hit onto the real sections.
-            VehicleKind::Tram => {
-                ActorKind::TramSection { length: VehicleKind::Tram.body_length() + 3.0 }
-            }
+            VehicleKind::Tram => ActorKind::TramSection {
+                length_bits: (VehicleKind::Tram.body_length() + 3.0).to_bits(),
+            },
         }
     }
 

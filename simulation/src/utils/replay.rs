@@ -546,10 +546,11 @@ impl ReplayJson {
         JSON::encode_writer(replay, output)
     }
 
+    /// Reads the replay resource in a Current snapshot. The pre-roof identity
+    /// `0.15.0+commands.8` is the only legacy exception. Its recording is discarded.
+    /// Standalone replays require the current identity.
     pub(crate) fn decode_snapshot(bytes: &[u8]) -> io::Result<Replay> {
         let header: ReplayHeader = JSON::decode(bytes)?;
-        // H2 (INT-B): v0.15.0 pre-roof dev-build replays keep loading (recording discarded).
-        // The auto-merge silently dropped this block; re-inserted verbatim from INT-A.
         if header.version == PRE_ROOF_REPLAY_VERSION {
             let legacy: LegacySnapshotReplay = JSON::decode(bytes)?;
             let discarded = legacy.enabled || legacy.commands || legacy.timeline.is_some();
@@ -1128,14 +1129,12 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
         for name in [
             "service_incidents", "site_remnants", "fire_fleet", "driveway_traffic", "property_parking",
             "surface_lots", "passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram",
+                "mode_costs", "removed_props",
         ]
         .into_iter()
         .chain(crate::HOUSEHOLD_RESOURCES)
+        .chain(crate::NEW_SERVICE_RESOURCES)
         {
-            resources.remove(name);
-        }
-        // The 0.14.x layout predates the waste, care, patrol and closure resources.
-        for name in crate::NEW_SERVICE_RESOURCES {
             resources.remove(name);
         }
         resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());
@@ -1152,6 +1151,46 @@ fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
             Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
         assert_eq!(loaded.get_tick(), sim.get_tick());
         assert!(loaded.read::<Replay>().obsolete_recording_discarded());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn int_b_f_current_save_keeps_only_the_pre_roof_replay_exception() {
+    let sim = crate::tests::TestCtx::new().g;
+    let mut prior = Replay {
+        version: PRE_ROOF_REPLAY_VERSION.to_owned(),
+        enabled: true,
+        registry: Some(prototypes::prototypes().fingerprint()),
+        ..Replay::default()
+    };
+    prior.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
+    let revision = SnapshotRevision::new(1);
+    let sidecar = ReplayJson::encode_sidecar(&prior, revision).unwrap();
+    assert!(matches!(
+        Simulation::decode_replay_sidecar(&sidecar, Some(revision)),
+        Err(SaveLoadError::IncompatibleReplay { version }) if version == PRE_ROOF_REPLAY_VERSION
+    ));
+    *sim.write::<Replay>() = prior;
+    let bytes = sim.encode_slot(revision).unwrap().into_snapshot_bytes();
+    let loaded = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
+    assert_eq!(loaded.get_tick(), sim.get_tick());
+    {
+        let replay = loaded.read::<Replay>();
+        assert_eq!(replay.version, replay_version());
+        assert!(replay.migrated_city() && replay.obsolete_recording_discarded());
+        assert!(!replay.migrated_from_legacy_slot());
+        assert!(!replay.enabled);
+        assert_eq!(replay.command_count(), 0);
+    }
+
+    for identity in ["0.15.0+commands.9", "0.15.1+commands.9"] {
+        sim.write::<Replay>().version = identity.to_owned();
+        let bytes = sim.encode_slot(revision).unwrap().into_snapshot_bytes();
+        assert!(matches!(
+            Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES),
+            Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(identity)
+        ));
     }
 }
 
@@ -1202,23 +1241,13 @@ fn v0_15_x_snapshot_loads_households_off(snapshot_version: &str, replay_version:
         registry,
     };
     let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
-    // INT-B: passenger_tram is a v0.16 resource; a genuine v0.15.x save
-    // cannot contain it, so the synthetic legacy fixture drops it (same
-    // convention as the tram branch's own legacy-save fixtures).
-    resources.remove("passenger_tram");
-    for resource in crate::NEW_SERVICE_RESOURCES {
-        resources.remove(resource);
+    for name in ["passenger_tram", "mode_costs", "removed_props"]
+        .into_iter()
+        .chain(crate::NEW_SERVICE_RESOURCES)
+        .chain(crate::HOUSEHOLD_RESOURCES)
+    {
+        assert!(resources.remove(name).is_some());
     }
-    // INT-C2: the P10 household resources are v0.16; a genuine 0.15.x save
-    // loads as a legacy households-off city (p10-a-r1's PreHouseholds intent,
-    // folded into the PreTram schema).
-    for name in crate::HOUSEHOLD_RESOURCES {
-        resources.remove(name);
-    }
-    resources.insert(
-        "prototype_registry".into(),
-        common::saveload::Bincode::encode(&registry).unwrap(),
-    );
     resources.insert("replay".to_owned(), bytes);
     let payload = crate::SimulationSer {
         header: crate::SaveHeader {
@@ -1281,14 +1310,12 @@ fn pre_passenger_snapshot_discards_its_recording(release: &str) {
         "passenger_rail",
         "passenger_rail_refresh",
         "passenger_tram",
+        "mode_costs", "removed_props",
     ]
     .into_iter()
     .chain(crate::HOUSEHOLD_RESOURCES)
+    .chain(crate::NEW_SERVICE_RESOURCES)
     {
-        resources.remove(name);
-    }
-    // The 0.14.x layout predates the waste, care, patrol and closure resources.
-    for name in crate::NEW_SERVICE_RESOURCES {
         resources.remove(name);
     }
     resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());
@@ -1467,16 +1494,12 @@ fn scalemem_parent_save_upgrade_keeps_the_entrance() {
     sim.write::<Replay>().version = PRE_ROOF_REPLAY_VERSION.to_owned();
     let mut snapshot: crate::SimulationDeser = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
     snapshot._header.version = crate::PRE_TRAM_VERSION.to_owned();
-    snapshot.res.remove("passenger_tram").unwrap();
-    // The v0.15.x layout predates the waste, care, patrol and closure
-    // resources; INT-C2: the household resources are v0.16, and a genuine
-    // v0.15.0 save loads as a legacy households-off city.
-    for name in crate::NEW_SERVICE_RESOURCES
-        .iter()
-        .copied()
+    for name in ["passenger_tram", "mode_costs", "removed_props"]
+        .into_iter()
+        .chain(crate::NEW_SERVICE_RESOURCES)
         .chain(crate::HOUSEHOLD_RESOURCES)
     {
-        snapshot.res.remove(name);
+        assert!(snapshot.res.remove(name).is_some());
     }
     let loaded = snapshot.into_sim().unwrap();
     let replay = loaded.read::<Replay>();

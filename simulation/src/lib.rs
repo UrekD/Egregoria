@@ -2982,11 +2982,14 @@ impl SimulationDeser {
         }
         {
             let tram = sim.read::<transit::TramTransit>();
-            let has_trams =
-                !tram.is_empty()
-                    || sim.world.vehicles.values().any(|entry| {
-                        matches!(entry.vehicle.kind, transportation::VehicleKind::Tram)
-                    });
+            let mut has_trams = !tram.is_empty();
+            for vehicle in sim.world.vehicles.values() {
+                if matches!(vehicle.vehicle.kind, transportation::VehicleKind::Tram) {
+                    has_trams = true;
+                } else if vehicle.it.has_tram_mode() {
+                    return Err(corrupt("Invalid saved tram itinerary mode".into()));
+                }
+            }
             if has_trams {
                 if !transportation::tram_grant::tram_snapshot_motion_allowed() {
                     return Err(corrupt("Tram service is disabled".into()));

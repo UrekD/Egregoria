@@ -1003,6 +1003,7 @@ mod tests {
     use super::*;
     use crate::map::{LaneID, LanePattern, LanePatternBuilder, RoadSegmentKind};
     use crate::map_dynamic::Itinerary;
+    use crate::transportation::queue_diagnostics::QueueDiagnostics;
     use crate::transportation::{
         spawn_driving_tram, spawn_driving_vehicle, tram_berth_reached, RoadThroughput, RoadUserKind,
     };
@@ -1922,6 +1923,90 @@ mod tests {
             result.unwrap()
         });
         assert_eq!(reopened.hashes(), sim.hashes());
+    }
+
+    #[test]
+    fn int_b_f_tram_cooldown_holds_at_stock_green_approach() {
+        for half in [11.0, 8.0] {
+            let (mut sim, turn) = crossing(false);
+            let tram = place_tram(&mut sim, turn, 11.1, half);
+            {
+                let map = sim.map();
+                assert!(!map.needs_junction_entry_checks());
+                assert!(matches!(
+                    map.lanes()[turn.src]
+                        .control
+                        .get_behavior(sim.read::<GameTime>().seconds),
+                    TrafficBehavior::GREEN
+                ));
+                assert!(!sim.read::<QueueDiagnostics>().observing());
+                let mut overlay = sim.write::<TramTransit>();
+                let grants = &mut overlay.grants;
+                grants.reserve_fixture(&map, tram, turn, 0);
+                grants.cool_fixture(tram);
+                grants.claims.get_mut(&tram).unwrap().half_length = half;
+                assert!(grants.sweeps(&map).is_empty());
+            }
+            let mut schedule = Simulation::schedule();
+            schedule.retain_systems(|name| name == "itinerary_update");
+            for _ in 0..10 {
+                sim.world.vehicles[tram].speed.0 = 0.4 / DELTA;
+                sim.tick(&mut schedule, &[]);
+            }
+
+            let map = sim.map();
+            let lane = &map.lanes()[turn.src].points;
+            let distance_to_mouth =
+                lane.length() - distance_on_path(lane, sim.world.vehicles[tram].trans.pos);
+            assert!(
+                (distance_to_mouth - half).abs() <= 0.02,
+                "distance to mouth: {distance_to_mouth}, expected {half}"
+            );
+            drop(map);
+            let bytes = sim
+                .encode_slot(crate::SnapshotRevision::new(1))
+                .unwrap()
+                .into_snapshot_bytes();
+            let loaded = TEST_TRAM_MOTION_LOAD.with(|flag| {
+                flag.set(true);
+                let result = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES);
+                flag.set(false);
+                result.unwrap()
+            });
+            assert_eq!(loaded.hashes(), sim.hashes());
+        }
+    }
+
+    #[test]
+    fn int_b_f_tram_empty_sweep_braking_matches_across_worker_counts() {
+        use crate::utils::par::ParPolicy;
+        use std::num::NonZeroUsize;
+
+        let run = |workers| {
+            let (mut sim, turn) = crossing(false);
+            let tram = place_tram(&mut sim, turn, 11.1, 11.0);
+            assert!(sim.read::<TramTransit>().grants.is_empty());
+            assert!(!sim.read::<QueueDiagnostics>().observing());
+            sim.world.vehicles[tram].speed.0 = 8.0;
+            let handle = sim.world.vehicles[tram].collider.unwrap().0;
+            sim.write::<TransportGrid>()
+                .get_mut(handle)
+                .unwrap()
+                .1
+                .speed = 8.0;
+            let mut schedule =
+                Simulation::schedule_with_workers(NonZeroUsize::new(workers).unwrap()).unwrap();
+            schedule.set_policy(ParPolicy::Always);
+            schedule.retain_systems(|name| {
+                matches!(name, "vehicle_decision_system" | "itinerary_update")
+            });
+            sim.tick(&mut schedule, &[]);
+            let vehicle = &sim.world.vehicles[tram];
+            (vehicle.speed.0, vehicle.trans.pos)
+        };
+        let serial = run(1);
+        assert!(serial.0 < 1.0, "serial approach speed: {}", serial.0);
+        assert_eq!(run(4), serial);
     }
 
     #[test]
