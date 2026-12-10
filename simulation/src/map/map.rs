@@ -684,6 +684,15 @@ impl Map {
         self.lots.revision()
     }
 
+    /// A change to the buildings or lots can affect a road edit preview.
+    pub fn frontage_revision(&self) -> (u64, u64, u64) {
+        (
+            self.identity(),
+            self.buildings_revision(),
+            self.lots_revision(),
+        )
+    }
+
     pub fn identity(&self) -> u64 {
         self.identity
     }

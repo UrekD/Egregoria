@@ -188,9 +188,9 @@ impl LanePattern {
     }
 
     /// Ordinary road placement supports walking-only roads with one lane in each direction.
+    /// Each connection checks its lane speeds separately.
     pub(crate) fn has_valid_player_walking_layout(&self) -> bool {
-        !self.is_walking_only()
-            || (self.is_pedestrian_street() && self.has_finite_positive_speeds())
+        !self.is_walking_only() || self.is_pedestrian_street()
     }
 
     pub(crate) fn is_walking_path(&self) -> bool {

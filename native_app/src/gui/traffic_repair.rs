@@ -193,6 +193,7 @@ impl CurbIntent {
         let pattern = live
             .with_curbs(parking, sidewalks)
             .ok_or(Rejection::InvalidRoadPattern)?;
+        let frontage_revision = map.frontage_revision();
         drop(map);
         let mut quote = Quote::new(
             sim,
@@ -202,16 +203,24 @@ impl CurbIntent {
                 change: RoadUpgrade::Replace(pattern),
             },
         )?;
-        quote.curb_intent = Some(self);
+        quote.curbs = Some(CurbQuote {
+            intent: self,
+            frontage_revision,
+        });
         Ok(quote)
     }
+}
+
+struct CurbQuote {
+    intent: CurbIntent,
+    frontage_revision: (u64, u64, u64),
 }
 
 struct Quote {
     summary: String,
     command: WorldCommand,
     preview: RoadEditPreview,
-    curb_intent: Option<CurbIntent>,
+    curbs: Option<CurbQuote>,
 }
 
 impl Quote {
@@ -287,7 +296,7 @@ impl Quote {
             command,
             preview,
             summary,
-            curb_intent: None,
+            curbs: None,
         })
     }
 
@@ -455,14 +464,14 @@ impl TrafficRepairUi {
 
     fn quoted_curbs(&self) -> Option<(CurbIntent, (RoadSides, RoadSides))> {
         let Quote {
-            curb_intent: Some(intent),
+            curbs: Some(curbs),
             preview: RoadEditPreview::Upgrade(preview),
             ..
         } = self.quote.as_ref()?
         else {
             return None;
         };
-        Some((*intent, preview.pattern.curb_sides()))
+        Some((curbs.intent, preview.pattern.curb_sides()))
     }
 
     fn request_curbs(
@@ -516,7 +525,7 @@ impl TrafficRepairUi {
         let Some(
             previous @ Quote {
                 command: WorldCommand::MapUpgradeRoad { road, expected, .. },
-                curb_intent: Some(intent),
+                curbs: Some(curbs),
                 ..
             },
         ) = &self.quote
@@ -524,20 +533,25 @@ impl TrafficRepairUi {
             return false;
         };
         let current = road_edit_stamp(sim, *road, &mut PrepareBudget::for_preview(PREVIEW_WORK));
-        if !revalidate && current == Ok(*expected) {
+        if !revalidate
+            && current == Ok(*expected)
+            && sim.map().frontage_revision() == curbs.frontage_revision
+        {
             return false;
         }
         // Frontage and projected material can change while the target stamp stays equal.
         let target = EditTarget::Road(*road);
-        let fresh = current.and_then(|stamp| intent.quote(sim, *road, stamp));
-        if fresh
-            .as_ref()
-            .is_ok_and(|quote| EditKey::of(&quote.command) == EditKey::of(&previous.command))
-        {
-            return false;
+        let fresh = current.and_then(|stamp| curbs.intent.quote(sim, *road, stamp));
+        match fresh {
+            Ok(quote) if EditKey::of(&quote.command) == EditKey::of(&previous.command) => {
+                self.quote = Some(quote);
+                false
+            }
+            result => {
+                self.set_quote(target, result);
+                true
+            }
         }
-        self.set_quote(target, fresh);
-        true
     }
 
     fn confirm(&mut self, sim: &Simulation, uiw: &UiWorld) {
@@ -584,6 +598,14 @@ impl TrafficRepairUi {
             key,
             batch: None,
         });
+    }
+
+    fn compare_quote(&mut self, sim: &Simulation) {
+        if self.refresh_curb_quote(sim, true) {
+            return;
+        }
+        self.selected_comparison.result = None;
+        self.selected_comparison.request = self.quote.as_ref().map(|quote| quote.command.clone());
     }
 
     fn receive(&mut self, receipts: &[TrafficEditReceipt], batch: Option<BatchId>) {
@@ -721,8 +743,7 @@ impl TrafficRepairUi {
                 }
             });
             if compare_clicked {
-                self.selected_comparison.result = None;
-                self.selected_comparison.request = self.quote.as_ref().map(|quote| quote.command.clone());
+                self.compare_quote(sim);
             }
         }
         self.selected_comparison.render(uiw.read::<SessionState>().generation);
@@ -2201,13 +2222,17 @@ mod tests {
     }
 
     #[test]
-    fn p11_curb_quote_requotes_frontage_changes_before_confirming() {
+    fn p11_curb_quote_requotes_frontage_changes_before_comparing_or_confirming() {
         let (mut sim, road) = p11_road(false, true);
         let uiw = local_ui(7);
         let target = EditTarget::Road(road);
         let mut state = uiw.write::<TrafficRepairUi>();
-        state.select(Some(target));
-        pick_curbs(&mut state, &sim, road, Some(RoadSides::Left), None);
+        let mut passive = TrafficRepairUi::default();
+        let mut confirm = TrafficRepairUi::default();
+        for state in [&mut *state, &mut passive, &mut confirm] {
+            state.select(Some(target));
+            pick_curbs(state, &sim, road, Some(RoadSides::Left), None);
+        }
         let old = state.quote.as_ref().unwrap();
         let key = EditKey::of(&old.command);
         let WorldCommand::MapUpgradeRoad { expected, .. } = old.command else {
@@ -2225,18 +2250,46 @@ mod tests {
             Some(Rejection::StaleRoadQuote)
         );
 
-        state.confirm(&sim, &uiw);
+        state.compare_quote(&sim);
         assert!(
-            uiw.commands().as_ref().is_empty(),
-            "queued the stale curb quote"
+            state.selected_comparison.request.is_none(),
+            "queued a comparison with the stale curb quote"
         );
         let fresh = state.quote.as_ref().expect("a fresh curb quote");
-        assert_ne!(EditKey::of(&fresh.command), key);
+        let fresh_key = EditKey::of(&fresh.command);
+        assert_ne!(fresh_key, key);
         let RoadEditPreview::Upgrade(preview) = &fresh.preview else {
             unreachable!();
         };
         assert_eq!(preview.attached_buildings, 1);
-        state.confirm(&sim, &uiw);
+        state.compare_quote(&sim);
+        assert_eq!(
+            state
+                .selected_comparison
+                .request
+                .take()
+                .as_ref()
+                .and_then(EditKey::of),
+            fresh_key
+        );
+
+        assert!(passive.refresh_curb_quote(&sim, false));
+        assert_eq!(
+            EditKey::of(&passive.quote.as_ref().unwrap().command),
+            fresh_key
+        );
+        assert!(!passive.refresh_curb_quote(&sim, false));
+
+        confirm.confirm(&sim, &uiw);
+        assert!(
+            uiw.commands().as_ref().is_empty(),
+            "queued the stale curb quote"
+        );
+        assert_eq!(
+            EditKey::of(&confirm.quote.as_ref().unwrap().command),
+            fresh_key
+        );
+        confirm.confirm(&sim, &uiw);
         let commands = std::mem::take(&mut *uiw.commands());
         assert_eq!(commands.as_ref().len(), 1);
         sim.apply_commands(commands.iter());

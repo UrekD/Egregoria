@@ -5,11 +5,74 @@ use crate::map::{
 };
 use crate::map_dynamic::{BuildingInfos, Itinerary};
 use crate::transportation::{put_pedestrian_in_transport_grid, Location, TransportGrid};
-use crate::world_command::{CommandOutcomes, Rejection, WorldCommand};
+use crate::world_command::{fits_replay_batch, CommandOutcomes, Rejection, WorldCommand};
 use crate::{MapPreset, NewGameOptions, Simulation};
 use common::saveload::{Bincode, Encoder};
 use geom::{vec2, vec3, Transform};
 use prototypes::Tick;
+
+#[test]
+fn p11_wide_mixed_batch_replays_the_base_partial_build() {
+    use crate::{Replay, ReplayJson, SimulationOptions, SnapshotRevision};
+
+    crate::tests::init_test_simulation();
+    let mut city = Simulation::new_with_options(SimulationOptions {
+        terrain_size: 16,
+        preset: MapPreset::Flat,
+        seed: 6042,
+        ..SimulationOptions::LEGACY
+    });
+    let projects = [(120.0, 360.0), (220.0, 360.0), (120.0, 540.0), (220.0, 540.0)]
+        .map(|(x, y)| MapProject::ground(vec3(x, y, 0.0)));
+    let invalid = crate::map::LanePattern {
+        lanes_forward: vec![(LaneKind::Walking, 1.4)],
+        lanes_backward: vec![(LaneKind::Walking, 0.0)],
+        local_one_way: false,
+    };
+    let valid = LanePatternBuilder::new().build();
+    let cost = Government::connection_cost(projects[2].pos, projects[3].pos, &valid).unwrap();
+    let command = WorldCommand::MapMakeMultipleConnections(
+        projects.to_vec(),
+        vec![(0, 1, None, invalid), (2, 3, None, valid)],
+    );
+    let before_roads = city.map().roads().len();
+    let before_money = city.read::<Government>().money;
+    city.apply_commands([&command]);
+
+    let revision = SnapshotRevision::new(1);
+    let sidecar = ReplayJson::encode_sidecar(&city.read::<Replay>(), revision).unwrap();
+    let recording = Simulation::decode_replay_sidecar(&sidecar, Some(revision)).unwrap();
+    let (mut replayed, mut cursor) = Simulation::from_replay(recording);
+    cursor.validate_batches(fits_replay_batch).unwrap();
+    let mut schedule = Simulation::schedule();
+    while !cursor.advance_tick(&mut replayed, &mut schedule) {}
+
+    for world in [&city, &replayed] {
+        let outcomes = world.read::<CommandOutcomes>();
+        let batch = outcomes.connection_batch(0).expect("mixed batch outcome");
+        assert_eq!(
+            outcomes.rejections_for(0),
+            &[("MapMakeMultipleConnections", Rejection::InvalidConnection)]
+        );
+        assert_eq!(batch.links[0], Err(Rejection::InvalidConnection));
+        let roads = batch.links[1].as_ref().expect("independent link built");
+        assert_eq!(roads.len(), 1);
+        assert!(world.map().get(roads[0]).is_some());
+        assert!(batch
+            .projects
+            .iter()
+            .map(Option::is_some)
+            .eq([false, false, true, true]));
+        assert_eq!(world.map().roads().len(), before_roads + 1);
+        assert_eq!(before_money - world.read::<Government>().money, cost);
+    }
+    // Built and charged by f9265c41 when replaying this mixed batch.
+    let hashes = replayed.hashes();
+    assert_eq!(hashes["map"], 15_713_179_105_602_347_035);
+    assert_eq!(hashes["government"], 10_094_547_171_333_855_238);
+    assert_eq!(hashes["budget"], 17_867_219_281_214_911_246);
+    assert_eq!(hashes, city.hashes());
+}
 
 #[test]
 fn p11_wide_preset_records_two_four_metre_per_second_lanes() {
@@ -29,15 +92,17 @@ fn p11_wide_preset_records_two_four_metre_per_second_lanes() {
 }
 
 #[test]
-fn p11_wide_layout_accepts_legacy_speeds_and_requires_positive_finite_speeds() {
+fn p11_wide_layout_is_independent_of_speed_validity() {
     let mut street = SmallRoadPreset::PedestrianStreet.lane_pattern();
     street.lanes_forward[0].1 = 1.4;
     street.lanes_backward[0].1 = 1.4;
     assert!(street.has_valid_player_walking_layout());
+    assert!(street.has_finite_positive_speeds());
 
     for speed in [0.0, -1.0, f32::INFINITY, f32::NAN] {
         street.lanes_backward[0].1 = speed;
-        assert!(!street.has_valid_player_walking_layout());
+        assert!(street.has_valid_player_walking_layout());
+        assert!(!street.has_finite_positive_speeds());
     }
     assert!(!SmallRoadPreset::WalkingPath
         .lane_pattern()
