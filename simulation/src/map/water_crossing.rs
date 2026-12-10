@@ -1324,22 +1324,23 @@ fn tile_at(xy: Vec2) -> WaterTileCoord {
     WaterTileCoord(tile.x as i16, tile.y as i16)
 }
 
+/// Visit wet tiles overlapping the footprint. A visitor returning true ends the scan.
 fn wet_tiles(
     env: &Environment,
     footprint: &[Vec2],
     work: &mut CrossingWork<'_>,
-    mut visit: impl FnMut(WaterTileCoord, f32) -> Result<(), ConnectionError>,
-) -> Result<(), ConnectionError> {
+    mut visit: impl FnMut(WaterTileCoord, f32) -> Result<bool, ConnectionError>,
+) -> Result<bool, ConnectionError> {
     work.charge(footprint.len())?;
     let Some(shape) = WaterFootprint::new(footprint) else {
-        return Ok(());
+        return Ok(false);
     };
     let bbox = bounds_of(footprint);
     let world = env.bounds();
     let min = bbox.ll.max(world.ll);
     let max = bbox.ur.min(world.ur);
     if max.x <= min.x || max.y <= min.y {
-        return Ok(());
+        return Ok(false);
     }
     let min = tile_at(min);
     let max = (max / CELL_SIZE).ceil();
@@ -1349,13 +1350,13 @@ fn wet_tiles(
             let tile = WaterTileCoord(x, y);
             if let Some(surface) = env.water_surface_elevation(tile.center()) {
                 work.charge(footprint.len())?;
-                if shape.overlaps_tile(tile) {
-                    visit(tile, surface)?;
+                if shape.overlaps_tile(tile) && visit(tile, surface)? {
+                    return Ok(true);
                 }
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 fn raise_crossing(
@@ -1396,7 +1397,7 @@ fn raise_crossing(
             let z = surface + WATER_BRIDGE_CLEARANCE + ROAD_Z_OFFSET + 0.002;
             needed[i - 1] = needed[i - 1].max(z);
             needed[i] = needed[i].max(z);
-            Ok(())
+            Ok(false)
         })?;
     }
     let Some(tile) = first_water else {
@@ -1466,6 +1467,19 @@ pub(crate) fn land_deck_triangles(road: &Road) -> impl Iterator<Item = [Vec3; 3]
         let [c, d] = edge(i);
         [[a, b, c], [d, c, b]]
     })
+}
+
+pub(crate) fn deck_crosses_water(road: &Road, env: &Environment) -> bool {
+    let mut budget = WaterTopologyWork::new();
+    let mut work = budget.geometry();
+    for triangle in land_deck_triangles(road) {
+        match wet_tiles(env, &triangle.map(Vec3::xy), &mut work, |_, _| Ok(true)) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 // Clip in XY while interpolating Z along the triangles. Both edge-only contact
@@ -3281,7 +3295,8 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             let elevated = self.wet_splits.contains(&junction)
                 || is_elevated_junction(inter, &self.roads, env);
             wet_tiles(env, &outline.0, self.work, |tile, water| {
-                validate_junction_height(inter, elevated, tile, water)
+                validate_junction_height(inter, elevated, tile, water)?;
+                Ok(false)
             })?;
             for turn in inter.turns() {
                 let route = JunctionRoute::new(turn, &lanes, self.work)?;
@@ -3466,7 +3481,7 @@ fn validate_deck(
                 wet = true;
                 validate_deck_height(road, tile, surface, z)?;
             }
-            Ok(())
+            Ok(false)
         })?;
     }
     if wet && !grade_fits(road.interfaced_points()) {

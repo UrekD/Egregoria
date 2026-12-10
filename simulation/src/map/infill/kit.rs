@@ -54,7 +54,7 @@ pub const KIT: [KitEntry; 11] = [
     entry(PropKind::BikeRack, "bike_rack", [2.0, 0.6, 0.9]),
     entry(PropKind::Bollard, "bollard", [0.2, 0.2, 0.9]),
     entry(PropKind::Dumpster, "dumpster", [2.08, 1.242, 1.312]),
-    entry(PropKind::FenceSegment, "fence_segment", [2.08, 0.08, 1.2]),
+    entry(PropKind::FenceSegment, "fence_segment", [2.12, 0.12, 1.2]),
     entry(PropKind::HedgeSegment, "hedge_segment", [2.0, 0.7, 0.9]),
     entry(PropKind::LitterBin, "litter_bin", [0.62, 0.62, 0.95]),
     entry(PropKind::Planter, "planter", [1.2, 1.2, 1.06]),

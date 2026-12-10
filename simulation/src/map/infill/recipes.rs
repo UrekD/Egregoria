@@ -23,7 +23,7 @@ use crate::map::infill::voids::{
     cell_order, dm, world_cell, Cell, LineRole, Void, VoidClass, VoidKind, YardRole,
 };
 use common::mix64;
-use geom::{vec2, Polygon, Vec2, Vec3};
+use geom::{vec2, Polygon, Segment, Vec2, Vec3};
 use prototypes::{Density, ZoneKind};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -428,24 +428,16 @@ pub fn develop_parking(void: &Void) -> Develop {
 // ---------------------------------------------------------------------------------------------
 // Reserved space.
 
-/// A reserved disc: its centre and radius, plus the capsule that stamped it when it came from
-/// `stamp_capsule` (`None` for a plain `put` disc or an existing tree). The own-line exemption in
-/// `capsule_is_free` applies only to discs of a capsule collinear with the piece's own run, so
-/// the stamping capsule has to travel with the disc.
+/// A capsule reservation. A disc has both endpoints at its centre.
 #[derive(Clone, Copy)]
-struct ReservedDisc {
-    p: Vec2,
-    r: f32,
-    capsule: Option<(Vec2, Vec2)>,
+struct Reservation {
+    axis: Segment,
+    radius: f32,
 }
 
-/// Reserved space shared by the layers: a bucketed set of discs (capsules are stamped as rows of
-/// discs). Later layers refuse positions whose clearance disc overlaps anything reserved.
+/// Reserved space shared by the layers, indexed by the buckets its bounds touch.
 struct Reserved {
-    buckets: BTreeMap<(i32, i32), Vec<ReservedDisc>>,
-    /// Largest disc radius stamped so far: `capsule_is_free` must widen its bucket query window
-    /// by it, or a large disc's buckets can fall outside the window and be missed.
-    max_r: f32,
+    buckets: BTreeMap<(i32, i32), Vec<Reservation>>,
 }
 
 const BUCKET_M: f32 = 4.0;
@@ -454,126 +446,64 @@ impl Reserved {
     fn new() -> Reserved {
         Reserved {
             buckets: BTreeMap::new(),
-            max_r: 0.0,
         }
     }
 
-    fn range(p: Vec2, r: f32) -> (i32, i32, i32, i32) {
-        (
-            ((p.x - r) / BUCKET_M).floor() as i32,
-            ((p.y - r) / BUCKET_M).floor() as i32,
-            ((p.x + r) / BUCKET_M).floor() as i32,
-            ((p.y + r) / BUCKET_M).floor() as i32,
-        )
+    fn cells(axis: Segment, radius: f32) -> impl Iterator<Item = (i32, i32)> {
+        let min = ((axis.src.min(axis.dst) - Vec2::splat(radius)) / BUCKET_M).floor();
+        let max = ((axis.src.max(axis.dst) + Vec2::splat(radius)) / BUCKET_M).floor();
+        (min.y as i32..=max.y as i32)
+            .flat_map(move |y| (min.x as i32..=max.x as i32).map(move |x| (x, y)))
     }
 
     fn stamp_disc(&mut self, p: Vec2, r: f32) {
-        self.push_disc(ReservedDisc {
-            p,
-            r,
-            capsule: None,
-        });
+        self.stamp_capsule(p, p, r);
     }
 
-    fn stamp_capsule(&mut self, a: Vec2, b: Vec2, r: f32) {
-        let len = a.distance(b);
-        let n = (len / 0.5).ceil().max(1.0) as usize;
-        for k in 0..=n {
-            self.push_disc(ReservedDisc {
-                p: a.lerp(b, k as f32 / n as f32),
-                r,
-                capsule: Some((a, b)),
-            });
-        }
-    }
-
-    fn push_disc(&mut self, d: ReservedDisc) {
-        self.max_r = self.max_r.max(d.r);
-        let (x0, y0, x1, y1) = Self::range(d.p, d.r);
-        for by in y0..=y1 {
-            for bx in x0..=x1 {
-                self.buckets.entry((bx, by)).or_default().push(d);
-            }
+    fn stamp_capsule(&mut self, a: Vec2, b: Vec2, radius: f32) {
+        let axis = Segment::new(a, b);
+        for cell in Self::cells(axis, radius) {
+            self.buckets
+                .entry(cell)
+                .or_default()
+                .push(Reservation { axis, radius });
         }
     }
 
     fn is_free(&self, p: Vec2, r: f32) -> bool {
-        let (x0, y0, x1, y1) = Self::range(p, r);
-        for by in y0..=y1 {
-            for bx in x0..=x1 {
-                if let Some(v) = self.buckets.get(&(bx, by)) {
-                    if v.iter().any(|d| p.distance(d.p) < r + d.r - 1e-4) {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        self.capsule_is_free(p, p, r)
     }
 
-    /// Is the reserved capsule `ca -> cb` part of the piece's own run: collinear with `a -> b`
-    /// (parallel directions, no lateral offset) and not crossing the piece's interior — it may
-    /// only touch the piece at a shared endpoint, which is where contiguous run pieces join.
-    /// Anything else (a prop disc, a tree, a perpendicular or near-parallel capsule) is no
-    /// exemption at all.
-    fn capsule_on_piece_run(ca: Vec2, cb: Vec2, a: Vec2, b: Vec2) -> bool {
+    /// Pieces on the same line may join at one endpoint if their interiors extend in opposite
+    /// directions. The tolerance accounts for rounding when laying out the run.
+    fn share_collinear_joint(a: Segment, b: Segment) -> bool {
         const TOL: f32 = 1e-3;
-        let ab = b - a;
-        let l2 = ab.mag2();
-        if l2 <= 1e-9 {
+        let Some((u, v)) = a.vec().try_normalize().zip(b.vec().try_normalize()) else {
             return false;
-        }
-        let len = l2.sqrt();
-        let u = ab / len;
-        let cd = cb - ca;
-        let cl = cd.mag();
-        if cl > 1e-9 && (u.x * cd.y - u.y * cd.x).abs() / cl > TOL {
-            return false;
-        }
-        // Both capsule endpoints on the piece's line: the lateral offset from the infinite line.
-        let lateral = |p: Vec2| {
-            let d = p - a;
-            (d - u * d.dot(u)).mag()
         };
-        if lateral(ca) > TOL || lateral(cb) > TOL {
+        if u.perp_dot(v).abs() > TOL
+            || u.perp_dot(b.src - a.src).abs() > TOL
+            || u.perp_dot(b.dst - a.src).abs() > TOL
+        {
             return false;
         }
-        // The capsule must not cross the piece's interior: project both onto the piece's axis
-        // and require the two intervals to meet at most at an endpoint (a shared-endpoint joint).
-        let t = |p: Vec2| (p - a).dot(u);
-        let (t0, t1) = (t(ca), t(cb));
-        let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-        hi <= TOL || lo >= len - TOL
+        let (start, end) = if u.dot(v) > 0.0 {
+            (b.src, b.dst)
+        } else {
+            (b.dst, b.src)
+        };
+        a.dst.is_close(start, TOL) || a.src.is_close(end, TOL)
     }
 
-    /// Is the capsule `a -> b` of radius `r` clear of every reserved disc (exact
-    /// `point_segment_distance`)? Only discs stamped by a capsule on the piece's own run are
-    /// exempt (the joints of contiguous run pieces); every other overlapping disc refuses.
     fn capsule_is_free(&self, a: Vec2, b: Vec2, r: f32) -> bool {
-        let mid = a.lerp(b, 0.5);
-        // Circumscribed disc of the capsule plus the largest reserved disc radius: any disc that
-        // can overlap the capsule lies within this reach of the midpoint, so its buckets are in
-        // the query window.
-        let reach = r + a.distance(b) * 0.5 + self.max_r;
-        let (x0, y0, x1, y1) = Self::range(mid, reach);
-        for by in y0..=y1 {
-            for bx in x0..=x1 {
-                if let Some(v) = self.buckets.get(&(bx, by)) {
-                    for d in v {
-                        if point_segment_distance(d.p, a, b) >= r + d.r - 1e-4 {
-                            continue;
-                        }
-                        if let Some((ca, cb)) = d.capsule {
-                            if Self::capsule_on_piece_run(ca, cb, a, b) {
-                                continue;
-                            }
-                        }
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        let axis = Segment::new(a, b);
+        Self::cells(axis, r)
+            .filter_map(|cell| self.buckets.get(&cell))
+            .flatten()
+            .all(|other| {
+                axis.distance(&other.axis) >= r + other.radius - 1e-4
+                    || Self::share_collinear_joint(axis, other.axis)
+            })
     }
 }
 
@@ -1891,6 +1821,23 @@ mod tests {
             vec2(126.0, 205.0),
         );
         assert_eq!(c.props.len(), 1);
+    }
+
+    #[test]
+    fn capsules_refuse_perpendicular_overlap_between_samples() {
+        let mut reserved = Reserved::new();
+        reserved.stamp_capsule(vec2(0.0, 0.0), vec2(2.0, 0.0), 0.35);
+        assert!(!reserved.capsule_is_free(vec2(0.25, 0.67), vec2(0.25, 2.67), 0.35));
+        assert!(reserved.capsule_is_free(vec2(0.25, 0.71), vec2(0.25, 2.71), 0.35));
+    }
+
+    #[test]
+    fn only_a_shared_collinear_endpoint_exempts_capsules() {
+        let mut reserved = Reserved::new();
+        reserved.stamp_capsule(vec2(0.0, 0.0), vec2(2.0, 0.0), 0.35);
+        assert!(!reserved.capsule_is_free(vec2(2.1, 0.0), vec2(4.1, 0.0), 0.35));
+        assert!(reserved.capsule_is_free(vec2(4.0, 0.0), vec2(2.0, 0.0), 0.35));
+        assert!(!reserved.capsule_is_free(vec2(1.9, 0.0), vec2(4.0, 0.0), 0.35));
     }
 
     #[test]

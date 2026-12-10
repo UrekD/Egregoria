@@ -98,14 +98,12 @@ impl RoadEdge {
                 .is_some_and(|i| map.environment().is_water(i.pos.xy()))
         };
         let (src_wet, dst_wet) = (wet(road.src), wet(road.dst));
-        // Only elevated spans need the water-beneath test, and they are rare.
-        let deck_wet = road.elevated_span()
-            && road
-                .points()
-                .flatten()
-                .iter()
-                .any(|&p| map.environment().is_water(p));
-        if !is_bridge_edge(road.elevated_span(), src_wet, dst_wet, deck_wet) {
+        let elevated = road.elevated_span();
+        let deck_wet = elevated
+            && !src_wet
+            && !dst_wet
+            && super::deck_crosses_water(road, map.environment());
+        if !is_bridge_edge(elevated, src_wet, dst_wet, deck_wet) {
             return None;
         }
         Self::new(
@@ -1596,6 +1594,32 @@ mod tests {
         for (id, _) in map.roads() {
             assert!(index.edge(id).is_some());
         }
+    }
+
+    #[test]
+    fn a_dry_bank_bridge_crosses_water_between_its_vertices() {
+        let mut environment = Environment::new(1, 1);
+        environment.terrain_apply(environment.bounds(), |_| 4.0);
+        environment
+            .carve_river(&[vec2(256.0, 16.0), vec2(256.0, 496.0)], 32.0, 6.0)
+            .unwrap();
+        let mut map = Map::empty();
+        assert!(map.install_environment(environment));
+        let a = map.add_intersection(vec3(180.0, 256.0, 10.0));
+        let b = map.add_intersection(vec3(330.0, 256.0, 10.0));
+        let pattern = LanePatternBuilder::default().build();
+        let road = map
+            .connect(a, b, &pattern, RoadSegmentKind::Straight)
+            .unwrap();
+        let bridge = &map.roads()[road];
+        assert!(bridge.elevated_span());
+        assert!(map.environment().is_water(vec2(256.0, 256.0)));
+        assert!(bridge
+            .points()
+            .flatten()
+            .iter()
+            .all(|&p| !map.environment().is_water(p)));
+        assert!(BlockIndex::rebuild(&map).edge(road).is_some());
     }
 
     #[test]
