@@ -2,340 +2,340 @@
   "growth_basic": [
     {
       "tick": 10001,
-      "projection": 6383182677220508125,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 8231299287313737342,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 20001,
-      "projection": 3163552375164259621,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 4139591037878094196,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 30001,
-      "projection": 10613207540166894672,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 17840680075229385110,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 40001,
-      "projection": 5125711167341387121,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 13432280369876816651,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 50001,
-      "projection": 13022534027789972562,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 9636250074726993519,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 60001,
-      "projection": 960501034598758436,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 5329856858983901013,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 70001,
-      "projection": 17974901299763010732,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 16327808386618834472,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 80001,
-      "projection": 1532992477033452051,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 17717505269215499384,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 90001,
-      "projection": 2979741427564417314,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 9397107550177428337,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 100001,
-      "projection": 1253719648024706294,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 568461039666222051,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 110001,
-      "projection": 9197105999219591725,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 18354657402149862094,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 120001,
-      "projection": 12068498561075898587,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 15279935768856636183,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 130001,
-      "projection": 124028754815626687,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 18056278809990609514,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 140001,
-      "projection": 583442239609513737,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 13588908441911732362,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 150001,
-      "projection": 15011254108860798683,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 14843164733881732181,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 160001,
-      "projection": 3518269017535999993,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 3016313680090526542,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 170001,
-      "projection": 2602050157319017935,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 15663397466432190979,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 180001,
-      "projection": 6348292817042060795,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 5820412343206255102,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 190001,
-      "projection": 8274921138702676263,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 971251873380349432,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 200001,
-      "projection": 5377724560432098882,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 15151673284542786322,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 210001,
-      "projection": 8471329309623865331,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 11095189454702803946,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 220001,
-      "projection": 13592833996989771493,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 16000675824506917063,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 230001,
-      "projection": 17078293329377193846,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 16939149741264035268,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 240001,
-      "projection": 12579384458058825796,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 10226984728713418717,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 250001,
-      "projection": 8627642879148686171,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 9795437812843871388,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 260001,
-      "projection": 3833301335280741267,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 16062731728059941283,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 270001,
-      "projection": 4902349597093588959,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 10529866611193502827,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 280001,
-      "projection": 5688180897475329262,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 10771345946657003537,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 290001,
-      "projection": 14337406698324433636,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 8182890151481644935,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 300001,
-      "projection": 15099273461656053203,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 4416390682821322050,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 310001,
-      "projection": 11196124879865554650,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 7417151292922390578,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 320001,
-      "projection": 3129926010365905367,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 3205474094060473608,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 330001,
-      "projection": 15167978480899629655,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 7047770498490297812,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 340001,
-      "projection": 13337284284533596247,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 11596988690840165428,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 350001,
-      "projection": 8839146074602887964,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 3719310580619252441,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 360001,
-      "projection": 4253568296666893449,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 3257844808444640746,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 370001,
-      "projection": 4952913719599070163,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 11166161212913353130,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 380001,
-      "projection": 9675837709461835678,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 12536809686680947896,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 390001,
-      "projection": 16384439651262816971,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 16724204021793480907,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 400001,
-      "projection": 8384190317242907613,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 12984237689243571949,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 410001,
-      "projection": 6023610158901306642,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 14899070953467973304,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 420001,
-      "projection": 17782316281521498163,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 2168464707901751892,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 430001,
-      "projection": 15664912600664922240,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 10094239335500355634,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 440001,
-      "projection": 13171176773634499516,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 7673365366465570106,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 450001,
-      "projection": 16522726514931825047,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 4366960483088558569,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 460001,
-      "projection": 15025471417166710879,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 15531691916352257892,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 470001,
-      "projection": 2211802942307346812,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 18035510999688460499,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 480001,
-      "projection": 1955591832603905954,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 17776559802907791984,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 490001,
-      "projection": 179613522283379537,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 1141746542627943475,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 500001,
-      "projection": 1561083676321678874,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 17607881267029296201,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 510001,
-      "projection": 10609649522987038323,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 15179818400217938119,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 520001,
-      "projection": 9937421182432587487,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 12754797238791207875,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 530001,
-      "projection": 14229043105160759045,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 14654315942871106763,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 540001,
-      "projection": 1989189741547077132,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 1075738807723403705,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 550001,
-      "projection": 2856665707397690172,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 10587436894075133342,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 560001,
-      "projection": 18343466549043987864,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 103111994452325190,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 570001,
-      "projection": 13746169560535548863,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 1491616657333848264,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 580001,
-      "projection": 16582827451759558806,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 2367502780913972516,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 590001,
-      "projection": 255425100364065486,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 15516593396721925840,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 600001,
-      "projection": 6481431423941853245,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 16085171325822892522,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 600001,
-      "projection": 6481431423941853245,
-      "source_commit": "7642cacfdee19664279b52273df59b15d8c1093e"
+      "projection": 16085171325822892522,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     }
   ],
   "smoke": [
     {
       "tick": 10001,
-      "projection": 16293959923967807831,
-      "source_commit": "7655f5388c5a09fb3cd3a0f7b5def77e77d19654"
+      "projection": 12176722037562136892,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 20001,
-      "projection": 9389534216462565779,
-      "source_commit": "7655f5388c5a09fb3cd3a0f7b5def77e77d19654"
+      "projection": 17670081720008739361,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 30001,
-      "projection": 15724115508490580168,
-      "source_commit": "7655f5388c5a09fb3cd3a0f7b5def77e77d19654"
+      "projection": 5856451405170971778,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 40001,
-      "projection": 4135751945667677889,
-      "source_commit": "7655f5388c5a09fb3cd3a0f7b5def77e77d19654"
+      "projection": 17928679631585836096,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 50001,
-      "projection": 1405545270884615638,
-      "source_commit": "7655f5388c5a09fb3cd3a0f7b5def77e77d19654"
+      "projection": 7590249969236402340,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     },
     {
       "tick": 50001,
-      "projection": 1405545270884615638,
-      "source_commit": "7655f5388c5a09fb3cd3a0f7b5def77e77d19654"
+      "projection": 7590249969236402340,
+      "source_commit": "e0af420b0ae300c678b191eaced943219935418e"
     }
   ]
 }
