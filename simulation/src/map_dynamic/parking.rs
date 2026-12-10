@@ -393,7 +393,19 @@ impl ParkingManagement {
     }
 
     pub(crate) fn can_reserve_service_curb(&self, spots: &[ParkingSpotID]) -> bool {
-        spots.iter().all(|&spot| self.is_spot_free(spot))
+        self.can_replace_service_curb(spots, |_| false)
+    }
+
+    pub(crate) fn can_replace_service_curb(
+        &self,
+        spots: &[ParkingSpotID],
+        releases: impl Fn(ServiceCurbOwner) -> bool,
+    ) -> bool {
+        spots.iter().all(|spot| {
+            !self.is_masked(*spot)
+                && !self.reserved_spots.contains(spot)
+                && self.service_spots.get(spot).copied().is_none_or(&releases)
+        })
     }
 
     /// Updates the parking projection after the claim transaction succeeds.

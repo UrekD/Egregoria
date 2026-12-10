@@ -3492,17 +3492,25 @@ mod p4_fix_ac_tests {
         // PrePassenger exactly as v0.15.1 does; the dev-era V0141/PrePatch splits
         // are gone. A legacy profile still refuses the new service resources.
         for version in ["0.14.1", "0.14.0"] {
-            for name in NEW_SERVICE_RESOURCES {
+            let legacy_snapshot = || {
                 let mut snapshot: SimulationDeser = Bincode::decode(frozen).unwrap();
                 snapshot._header.version = version.into();
-                snapshot.res.remove("closure_sweeps");
+                for name in NEW_SERVICE_RESOURCES {
+                    snapshot.res.remove(name);
+                }
                 snapshot.res.insert("replay".into(), format!(
                     r#"{{"version":"{version}+commands.7","enabled":false,"commands":[]}}"#
                 ).into_bytes());
-                assert!(
-                    snapshot.schema().is_ok_and(|actual| actual == SnapshotSchema::PrePassenger),
-                    "{version} routes to PrePassenger"
-                );
+                snapshot
+            };
+            let snapshot = legacy_snapshot();
+            assert!(
+                snapshot.schema().is_ok_and(|actual| actual == SnapshotSchema::PrePassenger),
+                "{version} routes to PrePassenger"
+            );
+            snapshot.into_sim().unwrap_or_else(|error| panic!("{version}: {error}"));
+            for name in NEW_SERVICE_RESOURCES {
+                let mut snapshot = legacy_snapshot();
                 snapshot.res.insert(name.into(), vec![0]);
                 assert!(matches!(
                     snapshot.into_sim(),

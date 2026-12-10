@@ -212,6 +212,9 @@ pub(crate) fn check_site_move(
     id: BuildingID,
 ) -> Result<(), crate::world_command::Rejection> {
     if super::service_dispatch::clearance_blocked(sim, id)
+        || sim
+            .read::<super::service_dispatch::FireFleet>()
+            .construction_busy(id)
         || super::events::fire_incident(sim, id).is_some()
         || sim
             .read::<crate::transportation::DrivewayTraffic>()

@@ -199,7 +199,7 @@ impl ServiceClaims {
         work: &mut QueryWork,
         restoring: bool,
     ) -> Result<ClaimTicket, ClaimConflict> {
-        let staged = self.stage(keys, geo, assigning, work, restoring)?;
+        let staged = self.stage(keys, geo, assigning, work, restoring, &BTreeSet::new())?;
         let ticket = ClaimTicket {
             keys: keys.to_vec(),
             sweeps: staged
@@ -225,7 +225,16 @@ impl ServiceClaims {
         keys: &[(ClaimKey, ClaimOwner)],
         geo: &[GeoClaim],
     ) -> Result<(), ClaimConflict> {
-        self.stage(keys, geo, None, &mut QueryWork::default(), false)
+        self.check_replacing_frontages(keys, geo, &BTreeSet::new())
+    }
+
+    pub(super) fn check_replacing_frontages(
+        &self,
+        keys: &[(ClaimKey, ClaimOwner)],
+        geo: &[GeoClaim],
+        released: &BTreeSet<ClaimOwner>,
+    ) -> Result<(), ClaimConflict> {
+        self.stage(keys, geo, None, &mut QueryWork::default(), false, released)
             .map(|_| ())
     }
 
@@ -236,12 +245,14 @@ impl ServiceClaims {
         assigning: Option<VehicleID>,
         work: &mut QueryWork,
         restoring: bool,
+        released: &BTreeSet<ClaimOwner>,
     ) -> Result<Self, ClaimConflict> {
         let mut staged = Self::default();
         for &(key, owner) in keys {
-            if (self.keys.contains_key(&key)
-                && !matches!(key, ClaimKey::Vehicle(id) if assigning == Some(id)))
-                || staged.keys.insert(key, owner).is_some()
+            if self.owner(key).is_some_and(|owner| {
+                !matches!(key, ClaimKey::Vehicle(id) if assigning == Some(id))
+                    && !(matches!(key, ClaimKey::Curb(_)) && released.contains(owner))
+            }) || staged.keys.insert(key, owner).is_some()
             {
                 return Err(ClaimConflict::Key(key));
             }
@@ -289,12 +300,12 @@ impl ServiceClaims {
             }
         }
         for (owner, shapes) in frontages {
-            if self.frontages.contains_key(&owner)
+            if (self.frontages.contains_key(&owner) && !released.contains(&owner))
                 || shapes.iter().any(|shape| {
                     !valid_claim_bounds(shape.bbox())
                         || shape.corners.iter().any(|corner| !corner.is_finite())
-                        || self.frontage_conflicts(shape, work)
-                        || staged.frontage_conflicts(shape, work)
+                        || self.frontage_conflicts(shape, work, released)
+                        || staged.frontage_conflicts(shape, work, &BTreeSet::new())
                 })
             {
                 return Err(ClaimConflict::Frontage);
@@ -351,17 +362,20 @@ impl ServiceClaims {
         self.frontages.insert(owner, frontage);
     }
 
-    fn frontage_conflicts(&self, shape: &OBB, work: &mut QueryWork) -> bool {
+    fn frontage_conflicts(
+        &self,
+        shape: &OBB,
+        work: &mut QueryWork,
+        released: &BTreeSet<ClaimOwner>,
+    ) -> bool {
         self.frontage_index.any(
             shape.bbox(),
             |owner| &self.frontages[&owner],
             |frontage| frontage.bounds,
             work,
-            |_, existing| {
-                existing
-                    .shapes
-                    .iter()
-                    .any(|existing| existing.intersects(shape))
+            |owner, existing| {
+                !released.contains(&owner)
+                    && existing.shapes.iter().any(|existing| existing.intersects(shape))
             },
         )
     }

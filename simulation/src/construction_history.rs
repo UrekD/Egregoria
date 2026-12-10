@@ -6,6 +6,7 @@ use crate::map::{
     ZoneCell, ZoneCellCoord, ZoneGrid,
 };
 use crate::map_dynamic::{BuildingInfos, Itinerary, ItineraryTarget, ParkingManagement, Transit};
+use crate::services::fire::{check_construction_aprons, restore_station_aprons};
 use crate::souls::demolition::{demolition_quote, SiteRemnant, SiteRemnants};
 use crate::souls::residence::{self, Residence, Residences};
 use crate::souls::service_access::FireApronPreview;
@@ -399,7 +400,7 @@ pub(crate) struct Entry {
     zones: RecordPatch<ZoneCellCoord, ZoneCell>,
     zone_sites: BTreeMap<ZoneCellCoord, BTreeSet<BuildingID>>,
     parking: RecordPatch<BuildingID, (ParkingLayout, bool)>,
-    aprons: RecordPatch<BuildingID, FireApronPreview>,
+    aprons: RecordPatch<BuildingID, Vec<FireApronPreview>>,
     remnants: RecordPatch<BuildingID, SiteRemnant>,
     residences: RecordPatch<BuildingID, Residence>,
     props: RecordPatch<BuildingID, RemovedSet>,
@@ -531,13 +532,15 @@ impl Entry {
         let site_ids: BTreeSet<_> = lifecycle_sites
             .iter()
             .chain(self.parking.0.keys())
-            .chain(self.aprons.0.keys())
             .chain(self.remnants.0.keys())
             .chain(self.residences.0.keys())
             .copied()
             .collect();
         for id in site_ids.difference(&moved) {
             check_vacant_site(sim, *id)?;
+        }
+        for id in self.aprons.0.keys().filter(|&id| !site_ids.contains(id)) {
+            crate::souls::lifecycle::check_site_move(sim, *id)?;
         }
         if !lifecycle_sites.is_empty()
             && crate::souls::lifecycle::site_references_in_use(sim, |id| {
@@ -613,7 +616,7 @@ impl Entry {
         }
         for (&id, sides) in &self.aprons.0 {
             if let Some(apron) = &sides[from] {
-                if moved.contains(&id) && sides[to].is_some() {
+                if !lifecycle_sites.contains(&id) && sides[to].is_some() {
                     service_dispatch::release_apron_claims(sim, id, apron);
                 } else {
                     service_dispatch::release_station(sim, id);
@@ -677,11 +680,7 @@ impl Entry {
         }
         for (&id, sides) in &self.aprons.0 {
             if let Some(apron) = &sides[to] {
-                if moved.contains(&id) {
-                    service_dispatch::relocate_station(sim, id, apron.clone());
-                } else {
-                    service_dispatch::commission(sim, id, apron.clone());
-                }
+                restore_station_aprons(sim, id, apron.clone());
             }
         }
         {
@@ -736,8 +735,9 @@ impl Entry {
                 _ => return Err(Rejection::ConstructionChanged),
             }
         }
-        if !self.aprons.matches(from, |id| fleet.construction_apron(id))
-            || !self
+        if self.aprons.0.iter().any(|(&id, sides)| {
+            !same_record(sides[from].as_ref(), fleet.construction_apron(id).as_ref())
+        }) || !self
                 .remnants
                 .matches(from, |id| remnants.construction_sites().get(&id))
             || !self
@@ -751,6 +751,7 @@ impl Entry {
             .0
             .values()
             .filter_map(|sides| sides[from].as_ref())
+            .flatten()
             .flat_map(|apron| apron.parking_displacements.iter().copied())
             .collect();
         let masks_released: BTreeSet<_> = self
@@ -775,6 +776,7 @@ impl Entry {
                 .0
                 .values()
                 .filter_map(|sides| sides[to].as_ref())
+                .flatten()
                 .any(|apron| {
                     apron.parking_displacements.iter().copied().any(|spot| {
                         reserved(spot)
@@ -784,6 +786,7 @@ impl Entry {
         {
             return Err(Rejection::ConstructionTrafficInUse);
         }
+        check_construction_aprons(sim, &self.aprons, to)?;
         Ok(preserve_open)
     }
 }

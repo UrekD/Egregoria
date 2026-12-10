@@ -527,7 +527,7 @@ mod tests {
         }
         assert!(start.x.div_euclid(32.0) != far_pose.x.div_euclid(32.0));
         apron.bay.pos = far_pose;
-        relocate_station(&mut ctx.g, station, apron);
+        relocate_station(&mut ctx.g, station, vec![apron]);
         {
             let mut map = ctx.g.map_mut();
             map.make_connection(
