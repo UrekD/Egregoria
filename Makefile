@@ -130,6 +130,13 @@ p5-shots:
 determinism:
 	cargo run --locked -p scenarios --release -- determinism --twice
 
+.PHONY: determinism-threads
+determinism-threads:
+	cargo build --locked -p scenarios --release
+	EGREGORIA_SIM_THREADS=1 "$(CARGO_TARGET_DIR)/release/scenarios" perf_10k --hashes "$(CARGO_TARGET_DIR)/p10k-t1.jsonl"
+	EGREGORIA_SIM_THREADS=8 EGREGORIA_SIM_PAR=always "$(CARGO_TARGET_DIR)/release/scenarios" perf_10k --hashes "$(CARGO_TARGET_DIR)/p10k-t8.jsonl"
+	cmp "$(CARGO_TARGET_DIR)/p10k-t1.jsonl" "$(CARGO_TARGET_DIR)/p10k-t8.jsonl"
+
 perf:
 	cargo run --locked -p scenarios --release -- perf --json "$(CARGO_TARGET_DIR)/perf.json"
 

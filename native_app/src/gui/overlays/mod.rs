@@ -1662,6 +1662,7 @@ pub(crate) mod tests {
             terrain_size: 4,
             ..SimulationOptions::LEGACY
         });
+        crate::init::init();
         let site = ctx
             .sim
             .write::<Map>()
