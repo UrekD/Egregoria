@@ -784,6 +784,11 @@ pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut Human
                     .retain(|&occupant| occupant != SoulID::Human(id));
             }
         }
+        // A saved job assignment must name a live worker. Legacy cities have
+        // no job book and still settle their rosters through the sweep.
+        if let Some(company) = assigned {
+            release_employer(sim, company, id);
+        }
         return;
     }
 
@@ -904,7 +909,7 @@ pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: Comp
         .is_departed(SoulID::GoodsCompany(id));
     if staged {
         // The closure sweep releases this company's cargo through the site index, in stages, and
-        // scrubs what still names its trucks. Nothing is released or scanned here.
+        // scrubs what still names its trucks.
         sim.write::<ClosureSweeps>()
             .next
             .cars
@@ -919,13 +924,18 @@ pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: Comp
         .kill_all(&company.comp.trucks);
     // A hire can be matched before the company's update assigns the workplace.
     // Its worker roster already contains these residents.
+    if !staged || sim.read::<JobTiers>().indexed {
+        let mut tiers = sim.write::<JobTiers>();
+        for &worker in &company.workers.0 {
+            jobtiers::on_released(&mut tiers, worker);
+        }
+        jobtiers::on_company_removed(&mut tiers, id);
+    }
     if !staged {
         let (world, resources) = sim.world_res();
-        let mut tiers = resources.write::<JobTiers>();
         let job = ItemID::new("job-opening");
         let seller = SoulID::GoodsCompany(id);
         for &worker in &company.workers.0 {
-            jobtiers::on_released(&mut tiers, worker);
             world.edit_human(worker, |human| {
                 let Some(orders) = human.bought.0.get_mut(&job) else {
                     return;
@@ -939,7 +949,6 @@ pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: Comp
                 }
             });
         }
-        jobtiers::on_company_removed(&mut tiers, id);
     }
     clear_soul_references(sim, SoulID::GoodsCompany(id));
     if shared_address && !staged {
@@ -1384,7 +1393,7 @@ fn clear_soul_references(sim: &mut Simulation, soul: SoulID) -> Option<Vec<Compa
             }
         }
     }
-    // A soul that left with a closure settles its trades and rosters in the sweep.
+    // A soul that left with a closure settles its trades in the sweep.
     let staged = resources.read::<ClosureSweeps>().is_departed(soul);
     let mut market = resources.write::<Market>();
     let legacy_buyers = if seller && !staged {

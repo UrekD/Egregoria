@@ -49,15 +49,11 @@ pub struct FireServiceSpec {
     pub bays: u8,
     pub crew_per_trip: u8,
     pub shift_count: u8,
-    // The keys below are outside the registry fingerprint: stations adapt to a
-    // changed value without a migration, and v0.14 registries keep their identity.
     /// Crews of `crew_per_trip` on duty in every shift. Extra crews keep the
     /// station manned while another crew is out.
-    #[serde(skip)]
     pub crews_per_shift: u8,
     pub max_response_m: u16,
     /// Idle crews on shift drive a short loop through the coverage area.
-    #[serde(skip)]
     pub patrol: bool,
 }
 

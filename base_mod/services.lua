@@ -25,10 +25,11 @@ local outlet = service("sewage-outlet", "Sewage Outlet", "sewage_outlet", "asset
 outlet.power_consumption = nil
 outlet.sewage_capacity = 2000
 
-local fire = service("fire-station", "Fire Station", "fire", "assets/sprites/fire_station.png", 900, 400, 8, 45)
+local fire = service("fire-station", "Fire Station", "fire", "assets/sprites/fire_station.png", 900, 400, 14, 45)
 fire.fleet = {
-    bays = 1,
+    bays = 2,
     crew_per_trip = 2,
+    crews_per_shift = 2,
     shift_count = 3,
     max_response_m = 1500,
     ignition_hourly_denominator = 20000,

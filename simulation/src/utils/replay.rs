@@ -1214,8 +1214,10 @@ fn v0_15_1_snapshot_loads_as_a_legacy_households_off_city() {
 
 #[cfg(test)]
 fn v0_15_x_snapshot_loads_households_off(snapshot_version: &str, replay_version: &str) {
+    use common::saveload::Bincode;
+
     let sim = crate::tests::TestCtx::new().g;
-    let registry = prototypes::prototypes().fingerprint();
+    let registry = crate::SnapshotSchema::PreTram.registry().unwrap();
     let mut prior = Replay {
         version: replay_version.to_owned(),
         enabled: true,
@@ -1241,6 +1243,10 @@ fn v0_15_x_snapshot_loads_households_off(snapshot_version: &str, replay_version:
         registry,
     };
     let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
+    resources.insert(
+        "prototype_registry".into(),
+        Bincode::encode(&registry).unwrap(),
+    );
     for name in ["passenger_tram", "mode_costs", "removed_props"]
         .into_iter()
         .chain(crate::NEW_SERVICE_RESOURCES)
@@ -1491,9 +1497,18 @@ fn scalemem_parent_save_upgrade_keeps_the_entrance() {
         building.mesh.faces.push(walkway.clone());
         (door, exterior, walkway, height)
     };
-    sim.write::<Replay>().version = PRE_ROOF_REPLAY_VERSION.to_owned();
+    let registry = crate::SnapshotSchema::PreTram.registry().unwrap();
+    {
+        let mut replay = sim.write::<Replay>();
+        replay.version = PRE_ROOF_REPLAY_VERSION.to_owned();
+        replay.registry = Some(registry);
+    }
     let mut snapshot: crate::SimulationDeser = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
     snapshot._header.version = crate::PRE_TRAM_VERSION.to_owned();
+    snapshot.res.insert(
+        "prototype_registry".into(),
+        Bincode::encode(&registry).unwrap(),
+    );
     for name in ["passenger_tram", "mode_costs", "removed_props"]
         .into_iter()
         .chain(crate::NEW_SERVICE_RESOURCES)

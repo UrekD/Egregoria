@@ -6098,6 +6098,7 @@ mod tests {
             id
         });
         test.g.world.companies[company].workers.0 = crew.to_vec();
+        crate::tests::reseat(&test.g);
         staffing_changed(&test.g, station);
         crew
     }
@@ -6353,6 +6354,7 @@ mod tests {
             crew.push(id);
         }
         test.g.world.companies[company].workers.0 = crew.clone();
+        crate::tests::reseat(&test.g);
         let (world, resources) = test.g.world_res();
         crate::map_dynamic::refresh_electricity_flow_system(world, resources);
         let now = elapsed_tick(&test.g);
@@ -6858,20 +6860,21 @@ mod tests {
         let home = test.build_house_near(vec2(185.0, 435.0));
         let worker = seat_worker(&mut test, station, home);
         test.g.world.companies[company].workers.0 = vec![worker];
-        // The save came from a station with two crews a shift: seat 12 is a
+        crate::tests::reseat(&test.g);
+        // The save came from a station with three crews a shift: seat 18 is a
         // relief seat there, and past the end of the stock roster.
         {
             let mut fleet = test.g.write::<FireFleet>();
             let roster = &mut fleet.stations.get_mut(&station).unwrap().roster;
-            roster.resize(14, None);
-            roster[12] = Some(worker);
+            roster.resize(20, None);
+            roster[18] = Some(worker);
         }
         // Nothing resizes the roster yet; the stock prototype must not panic on it.
-        assert_eq!(service_station(&test.g, station).unwrap().crew.len(), 14);
+        assert_eq!(service_station(&test.g, station).unwrap().crew.len(), 20);
         let bytes = Bincode::encode(&test.g).unwrap();
         let restored = Simulation::decode_snapshot(&bytes).unwrap();
         // Loading seats the roster by the prototype in force.
-        assert_eq!(service_station(&restored, station).unwrap().crew.len(), 8);
+        assert_eq!(service_station(&restored, station).unwrap().crew.len(), 14);
     }
 
     #[test]

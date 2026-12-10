@@ -275,20 +275,28 @@ fn tram_a0_migrates_embedded_recordings() {
         {
             assert!(old.res.remove(name).is_some());
         }
-        let registry = prototypes::prototypes().fingerprint();
+        let registry = SnapshotSchema::PreTram.registry().unwrap();
+        old.res.insert(
+            "prototype_registry".into(),
+            Bincode::encode(&registry).unwrap(),
+        );
         let commands = if recorded {
             r#"[[1,"MapLoadParis"]]"#
         } else {
             "[]"
         };
-        let bytes = format!(
-            r#"{{"version":"{version}","enabled":{recorded},"registry":{registry},"commands":{commands},"last_tick_recorded":1}}"#
-        ).into_bytes();
+        let recording = |registry| {
+            format!(
+                r#"{{"version":"{version}","enabled":{recorded},"registry":{registry},"commands":{commands},"last_tick_recorded":1}}"#
+            )
+            .into_bytes()
+        };
+        let bytes = recording(registry);
         assert!(matches!(
             Simulation::decode_replay_sidecar(&bytes, None),
             Err(SaveLoadError::IncompatibleReplay { .. })
         ));
-        let decoded = ReplayJson::decode_snapshot(&bytes);
+        let decoded = ReplayJson::decode_snapshot(&recording(prototypes::prototypes().fingerprint()));
         if version == "0.15.0+commands.8" {
             // H2 (INT-B): master's pre-roof acceptance block keeps v0.15.0
             // commands.8 dev replays loading with their recording discarded.
@@ -303,7 +311,7 @@ fn tram_a0_migrates_embedded_recordings() {
         assert_migrated(&migrated, recorded);
         let old_resources = migrated.snapshot_resources(true, usize::MAX).unwrap();
         for (resource, bytes) in snapshot().res {
-            if resource != "replay"
+            if !["replay", "prototype_registry"].contains(&resource.as_str())
                 && !crate::NEW_SERVICE_RESOURCES.contains(&resource.as_str())
                 && !crate::HOUSEHOLD_RESOURCES.contains(&resource.as_str())
             {
@@ -340,6 +348,8 @@ fn tram_a0_released_slots_discard_active_recordings_and_continue() {
         let plain = crate::decompress_snapshot(bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
         let (header, payload) = crate::snapshot_header(&plain).unwrap();
         assert_eq!(header.version, release);
+        assert_eq!(header.registry, Some(SnapshotSchema::PreTram.registry().unwrap()));
+        assert!(SnapshotSchema::Current.check_registry(header.registry).is_err());
         let snapshot: SimulationDeser = Bincode::decode(payload).unwrap();
         for name in ["passenger_tram", "mode_costs", "removed_props"] {
             assert!(!snapshot.res.contains_key(name), "{release}: {name}");
@@ -370,6 +380,8 @@ fn tram_a0_released_slots_discard_active_recordings_and_continue() {
         }
         assert_eq!(sim.get_tick(), tick + 16, "{release}");
         assert_eq!(sim.map().roads().len(), roads, "{release}");
+        assert!(!sim.read::<crate::souls::demography::Demography>().is_active());
+        assert!(!sim.read::<crate::economy::jobtiers::JobTiers>().indexed);
         assert_migrated(&sim, true);
     }
 }

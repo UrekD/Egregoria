@@ -8927,7 +8927,9 @@ mod lifecycle_tests {
     fn p9b_a_departing_residential_driver_leaves_cargo_to_the_sweep() {
         use crate::souls::demolition::{ruin_site, SiteRemnantCause};
         use crate::souls::lifecycle::{ClosureSweeps, SettleBudget};
-        let mut f = Fixture::new();
+        // The fixture hand-staffs the fleet rosters (P10-A ruling: a hand-staffed
+        // roster is not in the tiered job book), so the demography is switched off.
+        let mut f = Fixture::new().with_legacy_hiring();
         f.seed(16, 16);
         f.update(FREIGHT_MATCH_INTERVAL);
         assert_eq!(f.manifest_units(), 16);

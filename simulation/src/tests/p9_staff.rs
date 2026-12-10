@@ -134,6 +134,7 @@ fn two_crew_station_with(patrol: bool) -> TwoCrewStation {
         crew.push(seat_worker(&mut test, station, home));
     }
     test.g.world.companies[company].workers.0 = crew.clone();
+    super::reseat(&test.g);
     at_first_shift(&mut test);
     TwoCrewStation {
         test,
@@ -182,6 +183,7 @@ fn p9b_staff_unreachable_worker_is_not_seated() {
     let mut workers = vec![stranded];
     workers.extend(&crew);
     test.g.world.companies[company].workers.0 = workers;
+    super::reseat(&test.g);
     for _ in 0..4 {
         test.tick_fast();
     }
@@ -196,10 +198,12 @@ fn p9b_staff_unreachable_worker_is_not_seated() {
 }
 
 #[test]
-fn p9b_staff_stock_station_keeps_one_truck_and_eight_seats() {
+fn p9b_staff_stock_station_keeps_two_trucks_and_fourteen_seats() {
     let (test, station) = fire_station_on_parking_loop();
     let view = service_station(&test.g, station).unwrap();
-    assert_eq!((view.crew.len(), view.units.len()), (8, 1));
+    // v0.16 stock: two bays, three shifts of two crews of two, plus relief seats.
+    assert_eq!((view.crew.len(), view.units.len()), (14, 2));
+    assert_eq!(GoodsCompanyID::new("fire-station").prototype().n_workers, 14);
 }
 
 #[test]
@@ -621,6 +625,8 @@ fn single_crew_two_bay_patrol_prototypes() {
         require("data")
         for _, prototype in ipairs(data) do
             if prototype.name == "fire-station" then
+                prototype.n_workers = 8
+                prototype.fleet.crews_per_shift = 1
                 prototype.fleet.bays = 2
                 prototype.fleet.patrol = true
             end
@@ -650,6 +656,7 @@ fn p9b_staff_a_patrol_never_empties_a_single_crew_station() {
         crew.push(seat_worker(&mut test, station, home));
     }
     test.g.world.companies[company].workers.0 = crew;
+    super::reseat(&test.g);
     at_first_shift(&mut test);
     house_on_loop(&mut test, 121.0);
     test.tick_fast();

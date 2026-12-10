@@ -140,6 +140,9 @@ fn town_with_ctx(
         city.g.world.companies[company].workers.0 = crew;
         depots.push(depot);
     }
+    // The depots are hand-staffed: seat the rosters in the tiered job book so
+    // the city stays a state a load would accept (P10-A ruling).
+    crate::tests::reseat(&city.g);
     let generator_proto = GoodsCompanyID::new("solar-panel");
     let side = city
         .g

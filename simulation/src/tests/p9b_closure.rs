@@ -1535,11 +1535,12 @@ mod staged {
             .sold
             .0
             .push(trade(SoulID::Human(residents[0]), company));
+        crate::tests::reseat(&town.ctx.g);
         (town, site, residents, survivor, company, others)
     }
 
     #[test]
-    fn p9b_departed_souls_are_scrubbed_from_trades_and_rosters_by_the_sweep() {
+    fn p9b_departed_workers_release_jobs_before_the_sweep_scrubs_trades() {
         let (mut town, site, residents, survivor, company, _) = tower();
         let occupants = town
             .ctx
@@ -1562,12 +1563,15 @@ mod staged {
                 .read::<ClosureSweeps>()
                 .is_departed(SoulID::Human(resident)));
         }
-        // Their records are still on the books until the sweep reaches the holders.
+        // The tiered job book is ready to save while the sweep still owns the trades.
         assert_eq!(town.ctx.g.world.humans[survivor].bought.0[&bread].len(), 2);
         let SoulID::GoodsCompany(id) = company else {
             unreachable!()
         };
-        assert!(!town.ctx.g.world.companies[id].workers.0.is_empty());
+        assert!(town.ctx.g.world.companies[id].workers.0.is_empty());
+        assert!(residents.iter().all(|id| {
+            !town.ctx.g.read::<crate::economy::jobtiers::JobTiers>().assign.contains_key(id)
+        }));
 
         budget(&town.ctx.g, 4, 1);
         let steps = settle(&mut town.ctx.g);
@@ -1585,7 +1589,7 @@ mod staged {
             }
         }
         let released: u32 = steps.iter().map(|m| m.trade_records_removed).sum();
-        assert!(released >= 4, "{released} records released");
+        assert!(released >= 2, "{released} trade records released");
         let meters = &town.ctx.g.read::<ClosureSweeps>().meters;
         let people = residents.len() as u32;
         assert!(

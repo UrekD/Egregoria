@@ -1696,13 +1696,21 @@ fn an_indexed_city_without_assignments_reloads_tiered() {
 #[test]
 fn the_v0_15_line_loads_as_a_legacy_city_and_older_unknown_versions_are_refused() {
     init_test_simulation();
-    // A v0.15.x save is the current layout without the household resources
-    // and without the v0.16 tram resource (INT-C2: PreTram carries both intents).
+    // Keep the household resources until the test exercises the legacy guard.
     let released = |version: &str, protocol: &str| {
         let bytes = Bincode::encode(&Simulation::new(false)).unwrap();
         let mut snapshot: SimulationDeser = Bincode::decode(&bytes).unwrap();
         snapshot._header.version = version.to_owned();
-        snapshot.res.remove("passenger_tram");
+        for name in ["passenger_tram", "mode_costs", "removed_props"]
+            .into_iter()
+            .chain(crate::NEW_SERVICE_RESOURCES)
+        {
+            snapshot.res.remove(name).unwrap();
+        }
+        snapshot.res.insert(
+            "prototype_registry".to_owned(),
+            Bincode::encode(&crate::SnapshotSchema::PreTram.registry().unwrap()).unwrap(),
+        );
         let mut replay = crate::Replay::default();
         replay.version = format!("{version}+{protocol}");
         snapshot
@@ -1716,7 +1724,7 @@ fn the_v0_15_line_loads_as_a_legacy_city_and_older_unknown_versions_are_refused(
             .err()
             .expect("household resources")
             .to_string();
-        assert!(error.contains("presence or absence"), "{error}");
+        assert!(error.contains("demography"), "{error}");
 
         let mut snapshot = released(version, "commands.9");
         for name in RESOURCES {
@@ -1754,7 +1762,11 @@ fn older_layouts_load_without_households_and_reject_them() {
             "passenger_rail",
             "passenger_rail_refresh",
             "passenger_tram",
-        ] {
+            "mode_costs",
+            "removed_props",
+        ]
+        .into_iter()
+        .chain(crate::NEW_SERVICE_RESOURCES) {
             snapshot.res.remove(name).unwrap();
         }
         snapshot._header.version = crate::PRE_PASSENGER_VERSION.to_owned();
@@ -1770,7 +1782,7 @@ fn older_layouts_load_without_households_and_reject_them() {
         snapshot
     };
     let error = older().into_sim().err().expect("household resources").to_string();
-    assert!(error.contains("presence or absence"), "{error}");
+    assert!(error.contains("demography"), "{error}");
 
     let mut snapshot = older();
     for name in RESOURCES {

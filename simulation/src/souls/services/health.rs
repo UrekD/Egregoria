@@ -3917,6 +3917,7 @@ mod tests {
             person
         });
         test.g.world.companies[company].workers.0 = crew.to_vec();
+        crate::tests::reseat(&test.g);
         for person in crew {
             set_ambulance_worker(&test.g.resources, clinic, person, true);
         }
@@ -4162,6 +4163,7 @@ mod tests {
             .map(|_| spawn_human(&mut city.g, home).unwrap())
             .collect();
         city.g.world.companies[company].workers.0 = workers.clone();
+        crate::tests::reseat(&city.g);
         let (world, resources) = city.g.world_res();
         company_system(world, resources);
         assert_eq!(city.g.read::<HealthFleet>().depots[&clinic].roster, workers);
@@ -4244,6 +4246,7 @@ mod tests {
         );
         workers.reverse();
         city.g.world.companies[company].workers.0 = workers;
+        crate::tests::reseat(&city.g);
         let (world, resources) = city.g.world_res();
         company_system(world, resources);
         assert_eq!(
@@ -5421,6 +5424,12 @@ mod tests {
         for company in [clinic, office] {
             city.g.world.companies[company].workers.0 = vec![patient, coworker];
         }
+        // The two rosters deliberately share the same hires (an attendance input
+        // for both companies), which no tiered job book can represent: one worker
+        // holds a single assignment. This fixture pins the attendance/capacity
+        // interaction, not the book, so it runs as a legacy households-off city
+        // (the P10-A ruling for hand-staffed fixtures).
+        city.g.deactivate_households();
         for person in [patient, coworker] {
             city.g.world.humans.edit_guarded(person, |human| {
                 human.work = Some(Work::new(office_site, WorkKind::Worker, 0.));

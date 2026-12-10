@@ -148,10 +148,9 @@ const PRE_FLEET_VERSION: &str = "0.13.0";
 /// share one snapshot layout and prototype registry, and their replays are obsolete.
 const PRE_PASSENGER_VERSION: &str = "0.14.0";
 /// The releases before the tram introduction: v0.15.0 (incl. its pre-roof dev builds) and the
-/// v0.15.1 patch share the current snapshot layout; their recordings are legacy and are
-/// migrated or discarded on load (INT-B: unified on the PRE_TRAM names from tram-tre).
-/// They also predate the P10 household resources (INT-C2: the PreHouseholds intent of
-/// p10-a-r1 is folded into PreTram — 0.15.x saves load as households-off cities).
+/// v0.15.1 patch share a snapshot layout that predates the tram, new service and
+/// household resources. Their recordings are discarded and the cities load with
+/// households disabled.
 const PRE_TRAM_VERSION: &str = "0.15.0";
 const PRE_TRAM_IDENTITIES: &[&str] = &[
     "0.15.0+commands.9",
@@ -203,8 +202,7 @@ enum SnapshotSchema {
     P6,
     PreOrigin,
     PreScale,
-    /// v0.15.0/v0.15.1 snapshots share the current layout, carry legacy recordings
-    /// and predate the P10 household resources (households-off cities).
+    /// v0.15.0/v0.15.1 snapshots use the passenger layout and legacy recordings.
     PreTram,
 }
 
@@ -272,7 +270,8 @@ impl SnapshotSchema {
         let installed = prototypes::try_prototypes().ok_or(SaveLoadError::PrototypeRegistry)?;
         let projection = installed.pre_fire_fingerprint();
         match self {
-            Self::Current | Self::PreTram => Ok(installed.fingerprint()),
+            Self::Current => Ok(installed.fingerprint()),
+            Self::PreTram => Ok(installed.pre_tram_fingerprint()),
             Self::PrePassenger => Ok(installed.pre_passenger_fingerprint()),
             Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
             Self::PathPark => Ok(installed.pathpark_fingerprint()),
@@ -2798,7 +2797,7 @@ impl SimulationDeser {
             .transpose()
             .map_err(|error| corrupt(error.to_string()))?;
         let schema = SnapshotSchema::for_registry(version, registry)?;
-        let has_incidents = schema.has_current_layout() || schema == SnapshotSchema::P9Wave1;
+        let has_incidents = schema.has_incidents();
         // Passenger journeys and rail are present starting with PreTram. The P10
         // household resources exist only in the current layout, which requires all
         // of them; every older layout (PreTram included) loads as a city without
@@ -2818,7 +2817,6 @@ impl SimulationDeser {
                 )));
             }
         }
-        let has_households = schema == SnapshotSchema::Current;
         let has_households = schema == SnapshotSchema::Current;
         for (resource, required) in [
             ("service_incidents", has_incidents),
