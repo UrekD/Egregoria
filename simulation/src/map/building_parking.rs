@@ -1391,15 +1391,15 @@ impl BuildingParking {
         else {
             return Ok(false);
         };
-        // The preferred public site is the nearest, so it is already in the
-        // fallback queue unless it is the frontage's own site.
-        let preferred = self
-            .preferred_public_parking(destination)
-            .filter(|&site| site != frontage);
-        let candidates = std::iter::once(frontage).chain(self.fallback_public_parking(
+        // A curb-parked driver with neither a destination site nor a preferred
+        // garage goes straight to the wider garage scan after the curb search fails.
+        let own_site = self.has_site(frontage).then_some(frontage);
+        let allow_shared =
+            own_site.is_some() || self.preferred_public_parking(destination).is_some();
+        let candidates = own_site.into_iter().chain(self.fallback_public_parking(
             destination,
-            Some(frontage),
-            true,
+            own_site,
+            allow_shared,
         ));
         for id in candidates {
             if rebase.retire.contains(&id) {
@@ -1425,7 +1425,7 @@ impl BuildingParking {
                     map,
                     layout.door,
                     destination,
-                    Some(id) == preferred,
+                    false,
                     remaining,
                 )?
             {

@@ -714,6 +714,168 @@ fn tram_street_refuses_when_only_the_fourth_garage_has_a_walk() {
 }
 
 #[test]
+fn tram_street_finds_a_garage_after_sixteen_closed_facilities() {
+    use crate::map::building_parking::{parking_entrance_near, GarageKind};
+    use crate::transportation::DrivewayTraffic;
+
+    init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let curb = LanePatternBuilder::new().build();
+    let stock = LanePatternBuilder::new().parking(false).build();
+    let points = [
+        (250., 200.),
+        (450., 200.),
+        (250., 60.),
+        (450., 390.),
+        (20., 330.),
+        (205., 330.),
+        (220., 330.),
+        (400., 330.),
+    ]
+    .map(|(x, y)| MapProject::ground(vec3(x, y, 10.0)));
+    sim.apply_commands([&WorldCommand::MapMakeMultipleConnections(
+        points.to_vec(),
+        vec![
+            (0, 1, None, curb),
+            (0, 2, None, stock.clone()),
+            (1, 3, None, stock.clone()),
+            (4, 5, None, stock.clone()),
+            (6, 7, None, stock),
+        ],
+    )]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let road = road_at(&sim, 350., 200.);
+    let [house] = setback_houses(&mut sim, road, 1).try_into().unwrap();
+    let garage_at = |sim: &mut Simulation, x, y| {
+        let entrance = parking_entrance_near(&sim.map(), vec3(x, y, 10.0))
+            .unwrap_or_else(|| panic!("no garage entrance at ({x}, {y})"));
+        sim.apply_commands([&WorldCommand::MapPlaceParkingGarage {
+            kind: GarageKind::Underground,
+            entrance,
+        }]);
+        sim.read::<CommandOutcomes>()
+            .parking_garage(0)
+            .unwrap()
+            .unwrap_or_else(|reason| panic!("garage at ({x}, {y}): {reason:?}"))
+    };
+    sim.write::<crate::economy::Government>().money = prototypes::Money::new_bucks(1_000_000);
+    for x in [60., 94., 128., 162., 258., 290., 322., 354.] {
+        for y in [312., 348.] {
+            let garage = garage_at(&mut sim, x, y);
+            assert!(sim
+                .write::<DrivewayTraffic>()
+                .properties
+                .set_open(garage, false));
+        }
+    }
+    assert_eq!(
+        preview(&sim, road, tram_pattern(&sim, road)).err(),
+        Some(Rejection::TramFrontageAccess(house))
+    );
+    let garage = garage_at(&mut sim, 432., 325.);
+    {
+        let map = sim.map();
+        let door = map.buildings()[house].door_pos;
+        let traffic = sim.read::<DrivewayTraffic>();
+        let parking = &traffic.properties;
+        assert!(!parking.has_site(house));
+        assert_eq!(parking.preferred_public_parking(door), None);
+        assert!(parking
+            .fallback_public_parking(door, None, true)
+            .next()
+            .is_none());
+        assert_eq!(
+            parking
+                .fallback_public_parking(door, None, false)
+                .collect::<Vec<_>>(),
+            [garage]
+        );
+    }
+    let (command, _) = preview(&sim, road, tram_pattern(&sim, road)).unwrap();
+    with_tram_commands_fixture(|| sim.apply_commands([&command]));
+    assert!(sim.read::<CommandOutcomes>().road_edit(0).unwrap().is_ok());
+}
+
+#[test]
+fn tram_street_accepts_a_preferred_garage_with_a_long_fallback_walk() {
+    use crate::map::building_parking::{parking_entrance_near, GarageKind};
+    use crate::map_dynamic::{routing_changed_system, Destination, Router};
+    use crate::transportation::{spawn_driving_vehicle, DrivewayTraffic, Location, VehicleKind};
+
+    init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let curb = LanePatternBuilder::new().build();
+    let stock = LanePatternBuilder::new().parking(false).build();
+    let points = [
+        (250., 200.),
+        (490., 200.),
+        (250., 60.),
+        (490., 305.),
+        (240., 305.),
+    ]
+    .map(|(x, y)| MapProject::ground(vec3(x, y, 10.0)));
+    sim.apply_commands([&WorldCommand::MapMakeMultipleConnections(
+        points.to_vec(),
+        vec![
+            (0, 1, None, curb),
+            (0, 2, None, stock.clone()),
+            (1, 3, None, stock.clone()),
+            (3, 4, None, stock),
+        ],
+    )]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    let road = road_at(&sim, 350., 200.);
+    let [house] = setback_houses(&mut sim, road, 1).try_into().unwrap();
+    let entrance = parking_entrance_near(&sim.map(), vec3(315., 288., 10.)).unwrap();
+    sim.apply_commands([&WorldCommand::MapPlaceParkingGarage {
+        kind: GarageKind::Underground,
+        entrance,
+    }]);
+    let garage = sim
+        .read::<CommandOutcomes>()
+        .parking_garage(0)
+        .unwrap()
+        .unwrap();
+    {
+        let map = sim.map();
+        let door = map.buildings()[house].door_pos;
+        let gate = map.buildings()[garage].door_pos;
+        assert_eq!(
+            sim.read::<DrivewayTraffic>()
+                .properties
+                .preferred_public_parking(door),
+            Some(garage)
+        );
+        assert!(
+            crate::map_dynamic::parking_walk_reaches(&map, gate, door, false, &mut 2_048).unwrap()
+        );
+        assert!(
+            !crate::map_dynamic::parking_walk_reaches(&map, gate, door, true, &mut 2_048).unwrap()
+        );
+    }
+
+    let (command, _) = preview(&sim, road, tram_pattern(&sim, road)).unwrap();
+    with_tram_commands_fixture(|| sim.apply_commands([&command]));
+    assert!(sim.read::<CommandOutcomes>().road_edit(0).unwrap().is_ok());
+
+    let driver = crate::souls::human::spawn_human(&mut sim, house).unwrap();
+    let start = Transform::new(vec3(350., 200., 10.));
+    let car = spawn_driving_vehicle(&mut sim, VehicleKind::Car, start).unwrap();
+    let human = &mut sim.world.humans[driver];
+    human.trans.pos = start.pos;
+    human.location = Location::Vehicle(car);
+    human.router = Router::new(Some(car));
+    human.router.go_to(Destination::Building(house));
+    assert!((0..8).any(|_| {
+        let (world, resources) = sim.world_res();
+        routing_changed_system(world, resources);
+        world.humans[driver]
+            .router
+            .has_property_arrival(car, garage)
+    }));
+}
+
+#[test]
 fn tram_street_rebases_an_existing_garage_and_dispatches_bus_service() {
     use crate::map_dynamic::{transit, Transit};
 

@@ -2759,20 +2759,29 @@ impl Router {
                 let egress = egress.into_itinerary(map)?;
                 if preferred && !is_direct_walk(egress.remaining_path(map, gate), gate, destination)
                 {
-                    return None;
+                    return Some(Err(candidate));
                 }
-                properties.hold(site, slot, driver, car).then_some((
+                properties.hold(site, slot, driver, car).then_some(Ok((
                     drive,
                     RoutingStep::ParkProperty(car, site, Tick(0)),
                     RoutingStep::WalkProperty(destination, Box::new(egress)),
-                ))
+                )))
             };
-            if let Some(free) = free {
+            let attempt = if let Some(free) = free {
                 free.into_iter()
                     .filter(|&slot| slot >= resume_slot.unwrap_or(0))
                     .find_map(|slot| select(ParkingCandidate::SurfaceStall(site, slot), Some(slot)))
             } else {
                 select(ParkingCandidate::Facility(site), None)
+            };
+            match attempt? {
+                Ok(route) => Some(route),
+                Err(candidate) => {
+                    // This walk is common to every stall at the site. Leave the site
+                    // eligible for the fallback queue, where a longer walk can qualify.
+                    budget.checked.retain(|&checked| checked != candidate);
+                    None
+                }
             }
         };
         let bay = |spot, parking: &mut ParkingManagement, budget: &mut PropertyBudget| {
@@ -2797,22 +2806,22 @@ impl Router {
         let preferred_site = allow_shared
             .then(|| properties.preferred_public_parking(destination))
             .flatten();
+        // DiscoverCurb follows the preferred attempt. A resumed attempt in Garages
+        // uses the fallback walk rules even if it is for the same site.
+        let resuming_preferred =
+            matches!(budget.selection.source, ParkingSource::DiscoverCurb) && !retry;
+        let requires_direct =
+            |site| resuming_preferred && Some(site) == preferred_site && Some(site) != building;
         let mut selected = match budget.previous_candidate() {
             Some(ParkingCandidate::Facility(site))
                 if Some(site) == building || properties.is_public_parking(site) =>
             {
-                garage(site, None, Some(site) == preferred_site, properties, budget)
+                garage(site, None, requires_direct(site), properties, budget)
             }
             Some(ParkingCandidate::SurfaceStall(site, slot))
                 if properties.is_public_parking(site) =>
             {
-                garage(
-                    site,
-                    Some(slot),
-                    Some(site) == preferred_site,
-                    properties,
-                    budget,
-                )
+                garage(site, Some(slot), requires_direct(site), properties, budget)
             }
             Some(ParkingCandidate::Bay(spot)) if allow_shared => bay(spot, parking, budget),
             _ => None,
