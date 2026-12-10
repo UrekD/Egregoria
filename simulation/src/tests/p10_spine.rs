@@ -877,6 +877,11 @@ fn command_variant_discriminants_pinned() {
             pos,
             dir: Vec3::new(1.0, 0.0, 0.0),
         },
+        MapRetrofitServiceAccess {
+            site: building,
+            anchor: entrance,
+            quote: 0,
+        },
         DistrictCreate {
             name: "Riverside".into(),
             color: 2,
