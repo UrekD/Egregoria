@@ -123,7 +123,7 @@ impl SiteFrame {
 
 pub(crate) struct Frame {
     geometry: Option<SiteFrame>,
-    /// The removed props a prop command starts from: it records nothing else, and is cosmetic.
+    /// The removed props before a prop edit or a building removal.
     props: Option<(BuildingID, Option<RemovedSet>)>,
     zones: Vec<(ZoneCellCoord, Option<ZoneCell>)>,
     money: Money,
@@ -147,15 +147,13 @@ impl Frame {
             | WorldCommand::MapStartDemolition { site: id, .. } => Some(id),
             _ => None,
         };
-        let props = match *command {
+        let prop_site = match *command {
             WorldCommand::RemoveProp { building, .. } | WorldCommand::RestoreProps { building } => {
-                Some((
-                    building,
-                    sim.read::<RemovedProps>().set_of(building).cloned(),
-                ))
+                Some(building)
             }
-            _ => None,
+            _ => removed,
         };
+        let props = prop_site.map(|id| (id, sim.read::<RemovedProps>().set_of(id).cloned()));
         Self {
             props,
             geometry: (!matches!(
@@ -492,11 +490,19 @@ impl Entry {
     fn apply(&mut self, sim: &mut Simulation, redo: bool) -> Result<(), Rejection> {
         let (from, to) = if redo { (0, 1) } else { (1, 0) };
         {
-            // Cosmetic: only the set has to be the one the entry left, and its building alive.
             let removed = sim.read::<RemovedProps>();
             let map = sim.map();
             if !self.props.matches(from, |id| removed.set_of(id))
-                || self.props.0.keys().any(|&id| map.get(id).is_none())
+                || self.props.0.keys().any(|&id| {
+                    // A geometry patch can add, remove, or close the same building.
+                    let expected_live = self
+                        .map
+                        .buildings
+                        .0
+                        .get(&id)
+                        .is_none_or(|sides| sides[from].is_some());
+                    map.get(id).is_some() != expected_live
+                })
             {
                 return Err(Rejection::ConstructionChanged);
             }
@@ -685,20 +691,10 @@ impl Entry {
             }
         }
         {
-            // The geometry section above may have removed the building this entry also carries
-            // a prop patch for: do not re-insert a set for a building that is dead.
-            let live: BTreeSet<_> = self
-                .props
-                .0
-                .keys()
-                .copied()
-                .filter(|&id| sim.map().get(id).is_some())
-                .collect();
+            // Apply after the site lifecycle updates, which can clear its removed props.
             let mut removed = sim.write::<RemovedProps>();
             for (&id, sides) in &self.props.0 {
-                if live.contains(&id) {
-                    removed.replace(id, sides[to].clone());
-                }
+                removed.replace(id, sides[to].clone());
             }
         }
         WorldCommand::charge_construction(sim, cost, BudgetCategory::Construction);

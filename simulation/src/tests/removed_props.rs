@@ -358,6 +358,50 @@ fn removing_a_prop_is_undone_and_redone() {
 }
 
 #[test]
+fn removing_a_prop_and_demolishing_its_building_can_be_undone_and_redone() {
+    use crate::map::BuildingKind;
+    use crate::souls::demolition::{demolition_quote, demolition_status};
+
+    // Cover a batch that starts with no removals and one that must restore an older set.
+    for preexisting in [false, true] {
+        let (mut test, house) = city();
+        if preexisting {
+            test.apply(&[remove(house, "house_2", "prop_tree_03")]);
+        }
+        let before = removed(&test, house, "house_2");
+        let quote = demolition_quote(&test.g, house).unwrap().quote;
+        // The bulldozer applies prop removals before demolition in the same confirmation.
+        player(
+            &mut test,
+            &[
+                remove(house, "house_2", "prop_bench_01"),
+                WorldCommand::MapStartDemolition { site: house, quote },
+            ],
+        );
+        assert!(test.g.read::<CommandOutcomes>().last.is_empty());
+        assert_eq!(
+            test.g.map().get(house).unwrap().kind,
+            BuildingKind::SiteRemnant
+        );
+        assert!(demolition_status(&test.g, house).is_some());
+        assert!(test.g.read::<RemovedProps>().is_empty());
+
+        assert_eq!(undo(&mut test), []);
+        assert_eq!(test.g.map().get(house).unwrap().kind, BuildingKind::House);
+        assert!(demolition_status(&test.g, house).is_none());
+        assert_eq!(removed(&test, house, "house_2"), before);
+
+        assert_eq!(outcomes(&mut test, &[WorldCommand::RedoConstruction]), []);
+        assert_eq!(
+            test.g.map().get(house).unwrap().kind,
+            BuildingKind::SiteRemnant
+        );
+        assert!(demolition_status(&test.g, house).is_some());
+        assert!(test.g.read::<RemovedProps>().is_empty());
+    }
+}
+
+#[test]
 fn restoring_props_is_undone() {
     let (mut test, house) = city();
     player(
