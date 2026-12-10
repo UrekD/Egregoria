@@ -635,9 +635,9 @@ fn single_crew_two_bay_patrol_prototypes() {
     );
 }
 
-/// A patrol must never take the only crew of its station: while it is out,
-/// every call fails with Staffing (the recall never fires without a spare
-/// crew), so the patrol must not start and the call must get its truck.
+/// A patrol must leave a crew at the station. With an idle spare truck,
+/// dispatch checks for a crew at home. If there is no idle truck, it looks
+/// for a recallable patrol.
 #[test]
 fn p9b_staff_a_patrol_never_empties_a_single_crew_station() {
     if !super::in_prototype_fixture_process(
