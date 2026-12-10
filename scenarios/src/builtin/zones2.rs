@@ -2045,11 +2045,20 @@ fn check_control_capacity(mixed: DistrictCapacity, pure: DistrictCapacity) -> Re
 enum ShoppingGate {
     Hard,
     /// Printed, never failing.
-    // TODO(P10-8): the tiered matcher fills Mixed Use Basic seats with the
-    // least-overqualified applicant city-wide, so Mixed Use residents commute out and
-    // shop from work (workplace == home for 3.1% of them at head). Restoring the
-    // benefit needs a commute/locality term in the matcher; calibrate it there, then
-    // make this clause a `Hard` gate again. The 10% number and the gate code stay.
+    // P10-8 finding (2026-12-09): the matcher's locality term (composite
+    // distance² + W·tier-excess score, W = R_local², R_local = 150 m) is
+    // implemented, but it cannot restore this benefit by itself: the tiered
+    // matcher's Skilled window employs Mixed Use residents (mostly Secondary)
+    // before the Basic window queries the in-building seats, so at the 954
+    // Mixed Use Basic openings of the zones2 run no overqualified local was
+    // ever in the applicant pool (0 local wins; ~1 available Mixed Use
+    // resident city-wide at any time; R_local 150 m and 50 m both measured,
+    // benefit stays at -1.6% / +0.5% against the 10% gate). Restoring it
+    // needs a structural change (a local-first matching pass or in-building
+    // seat reservation), or a gate recalibration: the 10% number was earned
+    // against the legacy control's 0.885 trips/resident-day, while the
+    // tier-matched control now sits at 0.80-0.83, where even a legacy-level
+    // 0.767 Mixed Use rate yields only ~4-7%. Evidence: /var/tmp/egr-keep/p10-8.
     Reported,
 }
 

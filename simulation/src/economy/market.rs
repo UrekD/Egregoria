@@ -17,6 +17,7 @@ use prototypes::{
 use crate::economy::balance::{periodic_tick, shelf_delivery_item, shelf_delivery_units};
 use crate::economy::jobtiers::{
     self, natural_tier, ApplicantSearch, DonorCursor, JobMatchWork, JobTier, JobTiers,
+    LOCALITY_WEIGHT,
 };
 use crate::economy::{labor, walking_component, JobRosters, Stamped, WalkingComponents};
 use crate::economy::{
@@ -878,6 +879,14 @@ impl ApplicantPools {
     }
 
     /// Err means the scan was interrupted before the winner was known.
+    ///
+    /// P10-8: every qualified tier is scored by one composite
+    /// `distance² + LOCALITY_WEIGHT · excess` (excess = tiers above the
+    /// opening's minimum), tied by tier and then HumanID, so an overqualified
+    /// local can win a lower-tier opening inside the walk radius while the
+    /// least-overqualified applicant still wins at a distance (the first-tier-
+    /// wins rule lost the Mixed Use in-building benefit). The applicant
+    /// "home" is the application-time position, as in the old distance term.
     fn nearest(
         &self,
         minimum: JobTier,
@@ -885,21 +894,26 @@ impl ApplicantPools {
         work: &mut JobMatchWork,
         mut eligible_position: impl FnMut(HumanID) -> Option<Vec2>,
     ) -> Result<Option<HumanID>, ()> {
+        let mut best = None::<(OrderedFloat<f32>, JobTier, HumanID)>;
         for tier in JobTier::ASCENDING.into_iter().skip(minimum as usize) {
-            let mut best = None::<(OrderedFloat<f32>, HumanID)>;
+            // A candidate at this tier scores at least `penalty + dx` (dy² ≥ 0),
+            // so rows beyond the running best cannot win and are pruned; ties
+            // stay in the scan because they can still win the (tier, human)
+            // tie-break, which `resume` also applies.
+            let penalty = OrderedFloat(LOCALITY_WEIGHT * (tier as u32 - minimum as u32) as f32);
             for (dx, row) in nearest_axis(&self.by_tier[tier as usize], pos.x) {
-                if best.is_some_and(|(score, _)| dx > score) {
+                if best.is_some_and(|(score, _, _)| dx + penalty > score) {
                     break;
                 }
                 work.inspect_applicant()?;
                 for (dy, point) in nearest_axis(row, pos.y) {
-                    if best.is_some_and(|(score, _)| dx + dy > score) {
+                    if best.is_some_and(|(score, _, _)| dx + dy + penalty > score) {
                         break;
                     }
                     for &human in point {
                         work.inspect_applicant()?;
                         if let Some(home) = eligible_position(human) {
-                            let score = (OrderedFloat(pos.distance2(home)), human);
+                            let score = (penalty + OrderedFloat(pos.distance2(home)), tier, human);
                             best = Some(best.map_or(score, |best| best.min(score)));
                             // Other eligible IDs at this exact position rank after this one.
                             break;
@@ -907,11 +921,8 @@ impl ApplicantPools {
                     }
                 }
             }
-            if let Some((_, human)) = best {
-                return Ok(Some(human));
-            }
         }
-        Ok(None)
+        Ok(best.map(|(_, _, human)| human))
     }
 
     fn resume(
@@ -921,12 +932,17 @@ impl ApplicantPools {
         work: &mut JobMatchWork,
         mut eligible_position: impl FnMut(HumanID) -> Option<Vec2>,
     ) -> Result<Option<HumanID>, ()> {
+        // P10-8: the same composite score `nearest` applies — squared distance
+        // plus the locality penalty per tier above the opening's minimum — so
+        // an interrupted scan resumed here picks the same winner as one full
+        // scan. The ApplicantSearch fields are unchanged, so saved
+        // continuations stay deserializable; a stale `best` id simply
+        // re-scores.
+        let minimum = search.minimum;
         let score = |human, home| {
-            (
-                self.entries[&human].0,
-                OrderedFloat(pos.distance2(home)),
-                human,
-            )
+            let tier = self.entries[&human].0;
+            let penalty = LOCALITY_WEIGHT * (tier as u32 - minimum as u32) as f32;
+            (OrderedFloat(penalty + pos.distance2(home)), tier, human)
         };
         let mut best = search.best.and_then(|human| {
             work.inspect_applicant()
@@ -3481,6 +3497,222 @@ mod tests {
             Ok(Some(crate::HumanID::from(slotmapd::KeyData::from_ffi(2))))
         );
         assert_eq!(work.applicant_inspections, work.scan_budget);
+    }
+
+    fn human_at(id: u64) -> crate::HumanID {
+        crate::HumanID::from(slotmapd::KeyData::from_ffi(id))
+    }
+
+    /// The eligible position of each applicant is the position it indexed at.
+    fn indexed_home(pools: &super::ApplicantPools) -> impl Fn(crate::HumanID) -> Option<Vec2> + '_ {
+        move |human| {
+            pools
+                .entries
+                .get(&human)
+                .map(|(_, x, y)| Vec2::new(x.0, y.0))
+        }
+    }
+
+    #[test]
+    fn p10_jobs_local_overqualified_applicant_wins_a_lower_tier_opening() {
+        use super::{ApplicantPools, JobMatchWork, JobTier};
+        // P10-8: the Mixed Use case — a Basic opening, a city-wide Basic
+        // applicant, and a Secondary-educated resident in the same building.
+        // The locality term (W = R_local² per excess tier) lets the resident
+        // win inside the walk radius, which the first-tier-wins rule blocked.
+        let mut pools = ApplicantPools::default();
+        let city_wide = human_at(1);
+        let local = human_at(2);
+        pools.insert(city_wide, JobTier::Basic, vec2(2000.0, 0.0));
+        pools.insert(local, JobTier::Skilled, vec2(100.0, 0.0));
+        let mut work = JobMatchWork {
+            scan_budget: 10_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            pools.nearest(JobTier::Basic, Vec2::ZERO, &mut work, indexed_home(&pools)),
+            Ok(Some(local))
+        );
+    }
+
+    #[test]
+    fn p10_jobs_minimum_tier_applicant_wins_outside_the_local_radius() {
+        use super::{ApplicantPools, JobMatchWork, JobTier};
+        // Beyond the walk radius the least-overqualified applicant wins again:
+        // the Skilled resident is past R_local and the Basic applicant is close.
+        let mut pools = ApplicantPools::default();
+        let close = human_at(1);
+        let distant_local = human_at(2);
+        pools.insert(close, JobTier::Basic, vec2(100.0, 0.0));
+        pools.insert(distant_local, JobTier::Skilled, vec2(400.0, 0.0));
+        let mut work = JobMatchWork {
+            scan_budget: 10_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            pools.nearest(JobTier::Basic, Vec2::ZERO, &mut work, indexed_home(&pools)),
+            Ok(Some(close))
+        );
+        // A minimum-tier applicant inside the radius is never outranked by an
+        // excess tier, not even at zero distance for the excess candidate.
+        let mut pools = ApplicantPools::default();
+        pools.insert(close, JobTier::Basic, vec2(150.0, 0.0));
+        pools.insert(distant_local, JobTier::Skilled, Vec2::ZERO);
+        let mut work = JobMatchWork {
+            scan_budget: 10_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            pools.nearest(JobTier::Basic, Vec2::ZERO, &mut work, indexed_home(&pools)),
+            Ok(Some(close))
+        );
+    }
+
+    #[test]
+    fn p10_jobs_locality_penalty_trades_exactly_one_walk_radius_per_tier() {
+        use super::{ApplicantPools, JobMatchWork, JobTier};
+        // W = LOCALITY_WEIGHT = R_local²: the excess-tier candidate wins only
+        // while its squared distance is below the minimum-tier one minus W.
+        let basic = human_at(1);
+        let skilled = human_at(2);
+        let winner_at = |skilled_x: f32| {
+            let mut pools = ApplicantPools::default();
+            pools.insert(basic, JobTier::Basic, vec2(300.0, 0.0));
+            pools.insert(skilled, JobTier::Skilled, vec2(skilled_x, 0.0));
+            let mut work = JobMatchWork {
+                scan_budget: 10_000,
+                ..Default::default()
+            };
+            pools.nearest(JobTier::Basic, Vec2::ZERO, &mut work, indexed_home(&pools))
+        };
+        // 300² = 90 000 vs 260² + W = 67 600 + 22 500 = 90 100: just outside.
+        assert_eq!(winner_at(260.0), Ok(Some(basic)));
+        // 259² + W = 67 081 + 22 500 = 89 581: just inside.
+        assert_eq!(winner_at(259.0), Ok(Some(skilled)));
+    }
+
+    #[test]
+    fn p10_jobs_locality_tie_breaks_by_tier_then_human_id() {
+        use super::{ApplicantPools, JobMatchWork, JobTier};
+        // Equal composite scores: Basic at R_local (d² = W) versus Skilled at
+        // the opening (0 + W). The tier tie-break prefers the least
+        // overqualified, and the same pair in the other insertion order gives
+        // the same winner (no float-ordering dependence).
+        let basic = human_at(1);
+        let skilled = human_at(2);
+        let winner = |applicants: [(crate::HumanID, JobTier, Vec2); 2]| {
+            let mut pools = ApplicantPools::default();
+            for (id, tier, pos) in applicants {
+                pools.insert(id, tier, pos);
+            }
+            let mut work = JobMatchWork {
+                scan_budget: 10_000,
+                ..Default::default()
+            };
+            pools.nearest(JobTier::Basic, Vec2::ZERO, &mut work, indexed_home(&pools))
+        };
+        let at_radius = (basic, JobTier::Basic, vec2(150.0, 0.0));
+        let at_opening = (skilled, JobTier::Skilled, Vec2::ZERO);
+        assert_eq!(winner([at_radius, at_opening]), Ok(Some(basic)));
+        // Insertion order (the higher-id applicant first) must not change it.
+        assert_eq!(winner([at_opening, at_radius]), Ok(Some(basic)));
+        // Same tier and position: the smaller HumanID wins, insert order aside.
+        let winner = |(first, second): (u64, u64)| {
+            let mut pools = ApplicantPools::default();
+            pools.insert(human_at(first), JobTier::Basic, Vec2::ZERO);
+            pools.insert(human_at(second), JobTier::Basic, Vec2::ZERO);
+            let mut work = JobMatchWork {
+                scan_budget: 10_000,
+                ..Default::default()
+            };
+            pools.nearest(JobTier::Basic, Vec2::ZERO, &mut work, indexed_home(&pools))
+        };
+        assert_eq!(winner((9, 4)), Ok(Some(human_at(4))));
+        assert_eq!(winner((4, 9)), Ok(Some(human_at(4))));
+    }
+
+    #[test]
+    fn p10_jobs_interrupted_locality_scan_resumes_to_the_same_winner() {
+        use super::{ApplicantPools, ApplicantSearch, JobMatchWork, JobTier};
+        // Applicants spread over tiers and positions so a small budget
+        // interrupts the spatial scan; the resumed id-order scan must pick the
+        // same winner as one full scan under the composite score.
+        let mut pools = ApplicantPools::default();
+        for index in 0..40_u64 {
+            let tier = match index % 3 {
+                0 => JobTier::Basic,
+                1 => JobTier::Skilled,
+                _ => JobTier::Professional,
+            };
+            let pos = vec2(50.0 * index as f32, 25.0 * (index % 7) as f32);
+            pools.insert(human_at(index + 1), tier, pos);
+        }
+        let mut full = JobMatchWork {
+            scan_budget: 100_000,
+            ..Default::default()
+        };
+        let full = pools
+            .nearest(JobTier::Basic, Vec2::ZERO, &mut full, indexed_home(&pools))
+            .unwrap();
+        let mut work = JobMatchWork {
+            scan_budget: 6,
+            ..Default::default()
+        };
+        let mut search = ApplicantSearch {
+            company: mk_ent(7),
+            minimum: JobTier::Basic,
+            x: Vec2::ZERO.x.to_bits(),
+            y: Vec2::ZERO.y.to_bits(),
+            book: pools.book(JobTier::Basic),
+            last: None,
+            best: None,
+        };
+        // Each pass gets a fresh budget, like a later market pass; the search
+        // cursor carries the progress.
+        let resumed = loop {
+            work.applicant_inspections = 0;
+            match pools.resume(&mut search, Vec2::ZERO, &mut work, indexed_home(&pools)) {
+                Ok(winner) => break winner,
+                Err(()) => assert!(search.last.is_some() || search.best.is_some()),
+            }
+        };
+        assert_eq!(full, resumed);
+    }
+
+    #[test]
+    fn p10_jobs_locality_scan_stays_within_the_scan_budget_across_tiers() {
+        use super::{ApplicantPools, JobMatchWork, JobTier};
+        // Bounded search: applicants filling every tier at one common radius
+        // give the running best no window to prune with, so the scan is
+        // interrupted (Err) at its budget instead of degenerating into a full
+        // city scan — and it still completes when the budget allows.
+        let mut pools = ApplicantPools::default();
+        let count = 1200_u64;
+        for index in 0..count {
+            let tier = match index % 3 {
+                0 => JobTier::Basic,
+                1 => JobTier::Skilled,
+                _ => JobTier::Professional,
+            };
+            let angle = 2.0 * std::f32::consts::PI * index as f32 / count as f32;
+            let pos = vec2(3000.0 * angle.cos(), 3000.0 * angle.sin());
+            pools.insert(human_at(index + 1), tier, pos);
+        }
+        let mut tight = JobMatchWork {
+            scan_budget: 512,
+            ..Default::default()
+        };
+        let result = pools.nearest(JobTier::Basic, Vec2::ZERO, &mut tight, indexed_home(&pools));
+        assert_eq!(result, Err(()));
+        assert_eq!(tight.applicant_inspections, tight.scan_budget);
+        let mut roomy = JobMatchWork {
+            scan_budget: 100_000,
+            ..Default::default()
+        };
+        assert!(pools
+            .nearest(JobTier::Basic, Vec2::ZERO, &mut roomy, indexed_home(&pools))
+            .is_ok());
+        assert!(roomy.applicant_inspections < 3 * count as usize);
     }
 
     #[test]

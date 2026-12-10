@@ -29,6 +29,21 @@ impl JobTier {
 
 pub const MIN_EDU: [EduLevel; 3] = [EduLevel::None, EduLevel::Secondary, EduLevel::Tertiary];
 
+/// P10-8: walk radius (m) of the tiered matcher's locality term. One block.
+///
+/// The matcher scores candidates by `distance² + LOCALITY_WEIGHT · excess`
+/// (`excess` = tiers above the opening's minimum), so an overqualified
+/// applicant beats a minimum-tier rival only inside roughly this radius of
+/// the rival; beyond it the least-overqualified applicant always wins.
+/// This restores local pairing that the first-tier-wins rule lost; note the
+/// zones2 Mixed Use shopping benefit additionally needs the overqualified
+/// residents to still be in the applicant pool when the in-building openings
+/// are queried, which the Skilled window undermines (see the ShoppingGate
+/// comment in scenarios/src/builtin/zones2.rs).
+pub const LOCALITY_RADIUS: f32 = 150.0;
+/// Penalty weight `W = R_local²` traded against squared distance per excess tier.
+pub const LOCALITY_WEIGHT: f32 = LOCALITY_RADIUS * LOCALITY_RADIUS;
+
 pub const fn natural_tier(edu: EduLevel) -> JobTier {
     match edu {
         EduLevel::None | EduLevel::Primary => JobTier::Basic,
