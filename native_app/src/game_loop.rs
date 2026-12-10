@@ -898,6 +898,12 @@ impl State {
                         let chunk = SubscriberChunkID::new(input.source.canonical_position(object));
                         input.affected_chunks.insert(chunk, UpdateType::all());
                     }
+                } else if let Some(previous) = &self.prepared {
+                    crate::rendering::dirty_frontages(
+                        &previous.map,
+                        &input.source,
+                        &mut input.affected_chunks,
+                    );
                 }
                 self.staged_map = Some(StagedMap {
                     remaining: input.affected_chunks.clone(),
@@ -1434,7 +1440,12 @@ impl State {
             followed: self.uiw.read::<FollowEntity>().0,
         };
         let mut picker = self.uiw.write::<gui::selectable::VehiclePicker>();
-        let displayed = picker.record_displayed(view.stamp, camera, prepared.map.clone());
+        let displayed = picker.record_displayed(
+            view.stamp,
+            camera,
+            prepared.map.clone(),
+            Some(map_renderer.meshb.rendered_sites()),
+        );
         self.instanced_renderer.render(
             view,
             self.views.previous_for(view),
@@ -3113,7 +3124,7 @@ mod p4_fix_esc_tests {
         uiw.insert(OrbitCamera::from_camera(camera));
         let mut picker = uiw.write::<VehiclePicker>();
         picker
-            .record_displayed(stamp, camera, map.clone())
+            .record_displayed(stamp, camera, map.clone(), None)
             .push(DisplayedVehicle {
                 part: id.into(),
                 entity: id.into(),
@@ -3123,7 +3134,7 @@ mod p4_fix_esc_tests {
         assert_eq!(picker.pick_displayed_oracle(ray).unwrap().entity, id.into());
         let vehicle_click = picker.hand_pick(ray, stamp.generation).unwrap();
         // Present another actor pose before the saved click has consumed any page.
-        picker.record_displayed(stamp, camera, map);
+        picker.record_displayed(stamp, camera, map, None);
         let road_click = picker.hand_pick(ray, stamp.generation).unwrap();
         drop(picker);
 
@@ -3207,7 +3218,7 @@ mod p4_fix_esc_tests {
         uiw.insert(camera);
         uiw.insert(OrbitCamera::from_camera(camera));
         let mut picker = uiw.write::<VehiclePicker>();
-        picker.record_displayed(stamp, camera, Arc::new(sim.map().render_snapshot()));
+        picker.record_displayed(stamp, camera, Arc::new(sim.map().render_snapshot()), None);
         let pick = picker.hand_pick(ray, stamp.generation).unwrap();
         drop(picker);
 

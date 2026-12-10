@@ -4,18 +4,23 @@
 //! model is drawn inside the footprint the simulation already reserved. The index is built once
 //! from `manifest.tsv`, which lists each model's zone, density and footprint.
 use crate::rendering::service_mesh::instance_dir;
+use common::FastMap;
 use geom::{LinearColor, Segment, Vec2, Vec3, OBB};
 use prototypes::{try_prototype, GrowableCompanyID, GrowableZoneKind};
-use simulation::map::{Building, BuildingKind, Density, ZoneKind};
+use simulation::map::{
+    Building, BuildingID, BuildingKind, CanonicalPosition, Density, RemovedProps,
+    SubscriberChunkID, ZoneKind,
+};
 use slotmapd::Key;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const MANIFEST: &str = include_str!("../../../assets/models/buildings/manifest.tsv");
 
 /// A model fits a footprint it matches to this much, in meters.
 const FIT_EPSILON_M: f32 = 0.01;
+const TERRACE_FIT_EPSILON_M: f32 = 0.001;
 
 /// How far a model may be shrunk to fit the ground the simulation graded for it. The shell is
 /// inset from the lot by the terrain, so the largest models only fit by a few percent.
@@ -33,8 +38,8 @@ pub struct BuildingModel {
     pub depth: f32,
     pub height: f32,
     /// The procedural style tag (`style` column: brick / industrial / modern / postwar /
-    /// traditional), `None` for a hand-made model or a row without the column. The block's
-    /// front roads pick the style a (zone, density) cell's candidates narrow to.
+    /// traditional), `None` for a hand-made model or a row without the column. The frontage
+    /// roads choose which style to prefer among fitting candidates.
     pub style: Option<String>,
     /// The `row` column: `mid` or `end` for the pieces of a row house, `None` otherwise.
     pub row: Option<String>,
@@ -73,6 +78,7 @@ impl BuildingModel {
 pub struct BuildingModels {
     models: Vec<BuildingModel>,
     cells: BTreeMap<(ZoneKind, u8), Vec<usize>>,
+    styles: BTreeSet<String>,
     /// Models whose file did not load: their lots keep the simulation's massing.
     failed: Vec<AtomicBool>,
 }
@@ -118,7 +124,11 @@ const TERRACE_UNIT_SALT: u64 = 0x756e_6974;
 
 /// How far past a road's own half width its centre line may run from a lot edge and still
 /// touch it: the curb gap between the lot line and the asphalt.
-const EDGE_TOUCH_MARGIN_M: f32 = 1.5;
+pub(super) const EDGE_TOUCH_MARGIN_M: f32 = 1.5;
+
+pub(super) fn road_reach(width: f32) -> f32 {
+    width * 0.5 + EDGE_TOUCH_MARGIN_M
+}
 
 /// How much of a lot edge a road segment must run ALONG to touch it — the overlap of their
 /// projections, at least this many metres or this share of the edge, whichever is smaller: a
@@ -133,6 +143,7 @@ const EDGE_PARALLEL_DOT: f32 = 0.7;
 
 /// A road near a lot for the site pick: its key (the deterministic order), its width and its
 /// centre line, z ignored.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub struct RoadProbe<'a> {
     pub id: u64,
@@ -140,7 +151,7 @@ pub struct RoadProbe<'a> {
     pub points: &'a [Vec3],
 }
 
-/// What the roads around a lot say about it, from [`site_info`].
+/// What the roads around a lot say about it.
 #[derive(Debug, Default, PartialEq)]
 pub struct SiteInfo {
     /// The roads touching the frontage edge (corners[0]..corners[1]), sorted by key: the
@@ -161,63 +172,134 @@ fn edge_normal(lot: &OBB, edge: usize) -> Option<Vec2> {
     normal.try_normalize()
 }
 
-/// True when one of the road's segments runs within `reach` of `edge` along it: a road the lot
-/// fronts, not one it crosses at an angle, and not one that merely stops short of it with its
-/// end near a corner.
-fn touches(probe: &RoadProbe, edge: &Segment, reach: f32) -> bool {
-    let flat = |point: &Vec3| Vec2::new(point.x, point.y);
-    let edge_vec = edge.vec();
-    let Some(edge_dir) = edge_vec.try_normalize() else {
-        return false;
-    };
-    let edge_len = edge_vec.mag();
-    let min_run = EDGE_MIN_RUN_M.min(edge_len * EDGE_RUN_SHARE);
-    probe.points.windows(2).any(|pair| {
-        let segment = Segment::new(flat(&pair[0]), flat(&pair[1]));
-        segment.distance(edge) <= reach
-            && segment
-                .vec()
-                .try_normalize()
-                .is_some_and(|dir| edge_dir.dot(dir).abs() >= EDGE_PARALLEL_DOT)
-            && {
-                // The overlap of the segment's projection onto the edge, along the edge.
-                let t0 = (segment.src - edge.src).dot(edge_dir);
-                let t1 = (segment.dst - edge.src).dot(edge_dir);
-                let overlap = (t0.max(t1)).min(edge_len) - (t0.min(t1)).max(0.0);
-                overlap >= min_run
-            }
-    })
+/// A centre-line segment with its position in the original polyline. Gaps in the
+/// sequence break a frontage run when the spatial query leaves out distant segments.
+#[derive(Clone, Copy)]
+pub(super) struct FrontageSegment {
+    pub road: u64,
+    pub index: usize,
+    pub reach: f32,
+    pub line: Segment,
 }
 
-/// What the roads around a lot say about it: the front roads for the block's style, and the
-/// corner facing when two different roads run along two adjacent lot edges. The probes are
-/// read position-ordered (sorted by key), so the result never depends on the order the
-/// spatial index hands them out in.
-pub fn site_info(lot: &OBB, probes: &[RoadProbe]) -> SiteInfo {
-    let edges = [
-        Segment::new(lot.corners[0], lot.corners[1]),
-        Segment::new(lot.corners[1], lot.corners[2]),
-        Segment::new(lot.corners[2], lot.corners[3]),
-        Segment::new(lot.corners[3], lot.corners[0]),
-    ];
-    let mut probes: Vec<RoadProbe> = probes.to_vec();
-    probes.sort_by_key(|probe| probe.id);
-    // A road touches an edge when a segment of it runs within its own half width plus the
-    // curb gap of that edge, parallel to it; the sets below hold the roads of each edge, and
-    // the corner check reads two different roads across two of them.
-    let mut touched: BTreeMap<usize, BTreeSet<u64>> = BTreeMap::new();
-    for probe in &probes {
-        let reach = probe.width * 0.5 + EDGE_TOUCH_MARGIN_M;
-        for (index, edge) in edges.iter().enumerate() {
-            if touches(probe, edge, reach) {
-                touched.entry(index).or_default().insert(probe.id);
+/// Clip a parallel segment to the strip alongside an edge and project that part onto it.
+fn edge_overlap(
+    segment: FrontageSegment,
+    edge: Segment,
+    along: Vec2,
+    length: f32,
+) -> Option<(f32, f32, bool, bool)> {
+    let delta = segment.line.vec();
+    if along.dot(delta.try_normalize()?).abs() < EDGE_PARALLEL_DOT {
+        return None;
+    }
+    let perpendicular = along.rotated_by(Vec2::Y);
+    let offset = segment.line.src - edge.src;
+    let x = offset.dot(along);
+    let dx = delta.dot(along);
+    let mut lo: f32 = 0.0;
+    let mut hi: f32 = 1.0;
+    for (from, span, min, max) in [
+        (x, dx, 0.0, length),
+        (
+            offset.dot(perpendicular),
+            delta.dot(perpendicular),
+            -segment.reach,
+            segment.reach,
+        ),
+    ] {
+        if span.abs() <= f32::EPSILON {
+            if !(min..=max).contains(&from) {
+                return None;
+            }
+        } else {
+            let a = (min - from) / span;
+            let b = (max - from) / span;
+            lo = lo.max(a.min(b));
+            hi = hi.min(a.max(b));
+        }
+    }
+    if lo > hi {
+        return None;
+    }
+    let a = x + dx * lo;
+    let b = x + dx * hi;
+    Some((a.min(b), a.max(b), lo == 0.0, hi == 1.0))
+}
+
+fn touches(segments: impl Iterator<Item = FrontageSegment>, edge: Segment) -> bool {
+    let edge_vec = edge.vec();
+    let Some(along) = edge_vec.try_normalize() else {
+        return false;
+    };
+    let length = edge_vec.mag();
+    let min_run = EDGE_MIN_RUN_M.min(length * EDGE_RUN_SHARE);
+    let mut previous: Option<(usize, f32, f32)> = None;
+    for segment in segments {
+        let Some((mut lo, mut hi, joins_start, joins_end)) =
+            edge_overlap(segment, edge, along, length)
+        else {
+            // A repeated sample at the join does not interrupt the run.
+            if segment.line.src == segment.line.dst {
+                if let Some((index, lo, hi)) =
+                    previous.filter(|(index, _, _)| *index + 1 == segment.index)
+                {
+                    previous = Some((index + 1, lo, hi));
+                }
+            } else {
+                previous = None;
+            }
+            continue;
+        };
+        if joins_start {
+            if let Some((index, prior_lo, prior_hi)) = previous {
+                if index + 1 == segment.index {
+                    lo = lo.min(prior_lo);
+                    hi = hi.max(prior_hi);
+                }
+            }
+        }
+        if hi - lo >= min_run {
+            return true;
+        }
+        previous = joins_end.then_some((segment.index, lo, hi));
+    }
+    false
+}
+
+#[cfg(test)]
+fn site_info(lot: &OBB, probes: &[RoadProbe<'_>]) -> SiteInfo {
+    let mut segments: Vec<_> = probes
+        .iter()
+        .flat_map(|probe| {
+            probe
+                .points
+                .windows(2)
+                .enumerate()
+                .map(|(index, pair)| FrontageSegment {
+                    road: probe.id,
+                    index,
+                    reach: road_reach(probe.width),
+                    line: Segment::new(pair[0].xy(), pair[1].xy()),
+                })
+        })
+        .collect();
+    segments.sort_by_key(|segment| (segment.road, segment.index));
+    site_info_from_segments(lot, &segments)
+}
+
+/// Describe a lot's frontage from centre-line segments ordered by road and polyline index.
+pub(super) fn site_info_from_segments(lot: &OBB, segments: &[FrontageSegment]) -> SiteInfo {
+    let edges = lot.segments();
+    let mut touched: [BTreeSet<u64>; 4] = Default::default();
+    for (index, edge) in edges.into_iter().enumerate() {
+        for road in segments.chunk_by(|a, b| a.road == b.road) {
+            if touches(road.iter().copied(), edge) {
+                touched[index].insert(road[0].road);
             }
         }
     }
-    let front_roads = touched
-        .get(&0)
-        .map(|roads| roads.iter().copied().collect())
-        .unwrap_or_default();
+    let front_roads = touched[0].iter().copied().collect();
     // A corner lot: the corner model's frontages (`-y`, `+x`) cover an edge and the next one
     // round it, so the facing is a consecutive edge pair. The pair must involve the frontage
     // edge (0): a lot whose frontage lost its road to a road edit is not a corner even when
@@ -226,9 +308,11 @@ pub fn site_info(lot: &OBB, probes: &[RoadProbe]) -> SiteInfo {
     // fronting its street keeps the street as the primary frontage; the side street takes
     // `-Y` only where that is the single quarter turn the frontages allow.
     let corner = [(0, 1), (3, 0)].into_iter().find(|&(primary, secondary)| {
-        let (Some(front), Some(side)) = (touched.get(&primary), touched.get(&secondary)) else {
+        let front = &touched[primary];
+        let side = &touched[secondary];
+        if front.is_empty() || side.is_empty() {
             return false;
-        };
+        }
         front.iter().any(|road| !side.contains(road))
             || side.iter().any(|road| !front.contains(road))
     });
@@ -358,6 +442,7 @@ impl BuildingModels {
                 .entry((zone, dens.ordinal()))
                 .or_default()
                 .push(index.models.len());
+            index.styles.extend(style.iter().cloned());
             index.failed.push(AtomicBool::new(false));
             index.models.push(BuildingModel {
                 file: if noprops == "-" {
@@ -419,28 +504,16 @@ impl BuildingModels {
         })
     }
 
-    /// The block's style: the mix over the sorted front-road ids picks one of the styles the
-    /// (zone, density) cell wears. None when the cell wears no style or no front roads are
-    /// known: the lot then picks unconstrained.
-    fn block_style(&self, zone: ZoneKind, density: Density, front_roads: &[u64]) -> Option<String> {
-        if front_roads.is_empty() {
+    /// One palette for every frontage key, shared across zone and density cells.
+    fn block_style(&self, front_roads: &[u64]) -> Option<&str> {
+        if front_roads.is_empty() || self.styles.is_empty() {
             return None;
         }
-        let styles: BTreeSet<&str> = self
-            .cells
-            .get(&(zone, density.ordinal()))?
+        let key = front_roads.iter().fold(mix(0), |key, road| mix(key ^ road));
+        self.styles
             .iter()
-            .filter_map(|&index| self.models[index].style.as_deref())
-            .collect();
-        let styles: Vec<&str> = styles.into_iter().collect();
-        if styles.is_empty() {
-            return None;
-        }
-        let mut key = mix(0);
-        for road in front_roads {
-            key = mix(key ^ road);
-        }
-        Some(styles[(key % styles.len() as u64) as usize].to_owned())
+            .nth((key % self.styles.len() as u64) as usize)
+            .map(String::as_str)
     }
 
     /// The corner model of a corner lot: the models of the cell that front two streets
@@ -482,25 +555,6 @@ impl BuildingModels {
         style: Option<&str>,
         wanted: impl Fn(&BuildingModel) -> bool,
     ) -> Option<Choice> {
-        let candidates: Vec<usize> = self
-            .cells
-            .get(&(zone, density.ordinal()))?
-            .iter()
-            .copied()
-            .filter(|&index| wanted(&self.models[index]))
-            .collect();
-        let candidates = candidates.as_slice();
-        // A style no candidate wears leaves the pick unconstrained, so hand-made buildings
-        // without a style keep drawing.
-        let styled: Option<Vec<usize>> = style.map(|style| {
-            candidates
-                .iter()
-                .copied()
-                .filter(|&index| self.models[index].style.as_deref() == Some(style))
-                .collect()
-        });
-        let styled = styled.filter(|styled| !styled.is_empty());
-        let candidates: &[usize] = styled.as_deref().unwrap_or(candidates);
         let scale_of = |model: &BuildingModel| {
             let fit = |room: f32, size: f32| {
                 if size <= room + FIT_EPSILON_M {
@@ -511,6 +565,18 @@ impl BuildingModels {
             };
             fit(width, model.width).min(fit(depth, model.depth))
         };
+        let eligible = self
+            .cells
+            .get(&(zone, density.ordinal()))?
+            .iter()
+            .copied()
+            .filter(|&index| {
+                let model = &self.models[index];
+                wanted(model) && scale_of(model) >= min_scale
+            });
+        let wears_style = |index: usize| self.models[index].style.as_deref() == style;
+        let prefer_style = style.is_some() && eligible.clone().any(wears_style);
+        let candidates = eligible.filter(|&index| !prefer_style || wears_style(index));
         let proportion = (width / depth).ln();
         let rank = |model: &BuildingModel| {
             let scale = scale_of(model);
@@ -520,16 +586,13 @@ impl BuildingModels {
             )
         };
         let best = candidates
-            .iter()
-            .map(|&index| &self.models[index])
-            .filter(|model| scale_of(model) >= min_scale)
+            .clone()
+            .map(|index| &self.models[index])
             .max_by(|a, b| {
                 let (a, b) = (rank(a), rank(b));
                 a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
             })?;
         let same: Vec<_> = candidates
-            .iter()
-            .copied()
             .filter(|&index| {
                 let model = &self.models[index];
                 model.width == best.width && model.depth == best.depth
@@ -564,127 +627,100 @@ impl BuildingModels {
         if !(front.is_finite() && lot_depth.is_finite()) || front < 12.0 || front > 64.0 {
             return None;
         }
-        // The row pieces of the cell by size in whole metres, split into mids and the two
-        // handedness of the ends; a size is complete when it has all three roles.
+        let target = front.round() as u32;
+        if front - target as f32 > 0.15 || target as f32 > front + TERRACE_FIT_EPSILON_M {
+            return None;
+        }
+        // Group the pieces by family, then depth and width. A complete size supplies the
+        // middle and both handed ends, so every composition can use matching pieces.
         #[derive(Default)]
-        struct Sizes {
+        struct Roles {
             mids: Vec<usize>,
             neg: Vec<usize>,
             pos: Vec<usize>,
         }
-        let mut sizes: BTreeMap<(u32, u32), Sizes> = BTreeMap::new();
+        let mut families = BTreeMap::<Option<&str>, BTreeMap<(u32, u32), Roles>>::new();
         for &index in self.cells.get(&(zone, density.ordinal()))? {
             let model = &self.models[index];
             let Some(row) = &model.row else { continue };
             let (width, depth) = (model.width.round(), model.depth.round());
-            if (model.width - width).abs() > 0.01 || (model.depth - depth).abs() > 0.01 {
-                continue; // the tiling works in whole metres
+            if width < 1.0
+                || (model.width - width).abs() > FIT_EPSILON_M
+                || (model.depth - depth).abs() > FIT_EPSILON_M
+                || model.depth > lot_depth + TERRACE_FIT_EPSILON_M
+            {
+                continue;
             }
-            let sizes = sizes.entry((width as u32, depth as u32)).or_default();
+            let roles = families
+                .entry(model.style.as_deref())
+                .or_default()
+                .entry((depth as u32, width as u32))
+                .or_default();
             match (row.as_str(), model.open_side.as_deref()) {
-                ("mid", _) => sizes.mids.push(index),
-                ("end", Some("-x")) => sizes.neg.push(index),
-                ("end", Some("+x")) => sizes.pos.push(index),
+                ("mid", _) => roles.mids.push(index),
+                ("end", Some("-x")) => roles.neg.push(index),
+                ("end", Some("+x")) => roles.pos.push(index),
                 _ => {}
             }
         }
-        // The family the whole terrace shares: the block's style when the pieces wear it,
-        // else one hashed from the building, else any.
-        let row_styles: BTreeSet<&str> = self
-            .cells
-            .get(&(zone, density.ordinal()))?
-            .iter()
-            .filter(|&&index| self.models[index].row.is_some())
-            .filter_map(|&index| self.models[index].style.as_deref())
-            .collect();
-        let family: Option<String> = style
-            .filter(|style| row_styles.contains(*style))
-            .map(str::to_owned)
-            .or_else(|| {
-                let list: Vec<&str> = row_styles.into_iter().collect();
-                (!list.is_empty()).then(|| {
-                    list[(mix(key ^ TERRACE_FAMILY_SALT) % list.len() as u64) as usize].to_owned()
-                })
-            });
-        let wearing = |index: usize| {
-            family
-                .as_ref()
-                .is_none_or(|family| self.models[index].style.as_deref() == Some(family.as_str()))
-        };
-        // A size is complete when the family wears all three roles at it: the terrace tiles
-        // only with widths it can build end + mid + end of one style.
-        let complete = |width: u32, depth: u32| {
-            sizes.get(&(width, depth)).is_some_and(|sizes| {
-                let worn = |roles: &Vec<usize>| roles.iter().any(|&index| wearing(index));
-                worn(&sizes.mids) && worn(&sizes.neg) && worn(&sizes.pos)
-            })
-        };
-        // The depth: the largest one the family's pieces come in complete that the lot is
-        // deep enough for, then the widths complete at it.
-        let mut depths: Vec<u32> = sizes
-            .keys()
-            .filter(|&&(width, depth)| complete(width, depth))
-            .map(|&(_, depth)| depth)
-            .collect();
-        depths.sort_unstable();
-        depths.dedup();
-        let unit_depth = *depths
-            .iter()
-            .filter(|&&depth| depth as f32 <= lot_depth + FIT_EPSILON_M)
-            .next_back()?;
-        let mut widths: Vec<u32> = sizes
-            .keys()
-            .filter(|&&(width, depth)| depth == unit_depth && complete(width, depth))
-            .map(|&(width, _)| width)
-            .collect();
-        widths.dedup();
-        if widths.is_empty() {
-            return None;
+        let preferred = style.and_then(|style| families.remove(&Some(style)));
+        let mut alternatives: Vec<_> = families.into_values().collect();
+        if !alternatives.is_empty() {
+            let start = (mix(key ^ TERRACE_FAMILY_SALT) % alternatives.len() as u64) as usize;
+            alternatives.rotate_left(start);
         }
-        // Every exact tiling of the frontage by those widths, in a deterministic order, and
-        // the one the building's key picks.
-        let target = front.round() as u32;
-        if (front - target as f32).abs() > 0.15 {
-            return None;
+        for sizes in preferred.into_iter().chain(alternatives) {
+            let mut by_depth: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+            for (&(depth, width), roles) in &sizes {
+                if !roles.mids.is_empty() && !roles.neg.is_empty() && !roles.pos.is_empty() {
+                    by_depth.entry(depth).or_default().push(width);
+                }
+            }
+            for (depth, widths) in by_depth.into_iter().rev() {
+                let mut tilings = Vec::new();
+                compose(target, &widths, &mut Vec::new(), &mut tilings);
+                tilings.retain(|tiling| tiling.len() >= 2);
+                if tilings.is_empty() {
+                    continue;
+                }
+                let start = (mix(key ^ TERRACE_TILING_SALT) % tilings.len() as u64) as usize;
+                tilings.rotate_left(start);
+                for tiling in tilings {
+                    let mut units: Vec<_> = tiling
+                        .iter()
+                        .enumerate()
+                        .map(|(position, &width)| {
+                            let roles = &sizes[&(depth, width)];
+                            let (variants, salt) = match position {
+                                0 => (&roles.neg, TERRACE_UNIT_SALT),
+                                position if position + 1 == tiling.len() => {
+                                    (&roles.pos, TERRACE_UNIT_SALT + 1)
+                                }
+                                _ => (&roles.mids, TERRACE_UNIT_SALT + 2 + position as u64),
+                            };
+                            let model =
+                                variants[(mix(key ^ salt) % variants.len() as u64) as usize];
+                            TerraceUnit {
+                                model,
+                                lateral: 0.0,
+                            }
+                        })
+                        .collect();
+                    let width: f32 = units.iter().map(|unit| self.models[unit.model].width).sum();
+                    if width > front + TERRACE_FIT_EPSILON_M {
+                        continue;
+                    }
+                    let mut edge = -width * 0.5;
+                    for unit in &mut units {
+                        let width = self.models[unit.model].width;
+                        unit.lateral = edge + width * 0.5;
+                        edge += width;
+                    }
+                    return Some(units);
+                }
+            }
         }
-        let mut tilings: Vec<Vec<u32>> = Vec::new();
-        compose(target, &widths, &mut Vec::new(), &mut tilings);
-        tilings.sort_unstable();
-        tilings.dedup();
-        if tilings.is_empty() {
-            return None;
-        }
-        let count = tilings.len();
-        let tiling = tilings
-            .into_iter()
-            .nth((mix(key ^ TERRACE_TILING_SALT) % count as u64) as usize)?;
-        if tiling.len() < 2 {
-            return None;
-        }
-        // End + mids + end: the outer units are the ends of the open side facing outward,
-        // their variants told apart from the mids' by the building's key.
-        let mut units = Vec::with_capacity(tiling.len());
-        let mut lateral = -tiling.iter().map(|width| *width as f32).sum::<f32>() * 0.5;
-        for (position, &width) in tiling.iter().enumerate() {
-            let sizes = sizes.get(&(width, unit_depth))?;
-            let (roles, salt) = match position {
-                0 => (&sizes.neg, TERRACE_UNIT_SALT),
-                position if position + 1 == tiling.len() => (&sizes.pos, TERRACE_UNIT_SALT + 1),
-                _ => (&sizes.mids, TERRACE_UNIT_SALT + 2 + position as u64),
-            };
-            let models: Vec<usize> = roles
-                .iter()
-                .copied()
-                .filter(|&index| wearing(index))
-                .collect();
-            let model = *models.get((mix(key ^ salt) % models.len() as u64) as usize)?;
-            units.push(TerraceUnit {
-                model,
-                lateral: lateral + width as f32 * 0.5,
-            });
-            lateral += width as f32;
-        }
-        Some(units)
+        None
     }
 }
 
@@ -707,6 +743,85 @@ pub struct Placement {
     pub keeps_ground: bool,
 }
 
+/// A placement whose mesh loaded during chunk staging.
+#[derive(Clone, Copy)]
+pub(crate) struct RenderedPlacement {
+    pub placement: Placement,
+    pub baked: bool,
+}
+
+pub(crate) struct RenderedSite {
+    pub placements: Vec<RenderedPlacement>,
+    pub prop_key: Arc<str>,
+}
+
+impl RenderedSite {
+    /// Commit the layout only after every model loaded. The empty layout uses the shell.
+    pub(crate) fn load(
+        models: &BuildingModels,
+        placements: Vec<Placement>,
+        mut load_model: impl FnMut(usize) -> Option<bool>,
+    ) -> Option<Self> {
+        if placements.is_empty() {
+            return None;
+        }
+        let placements = placements
+            .into_iter()
+            .map(|placement| {
+                let baked = load_model(placement.model)?;
+                Some(RenderedPlacement { placement, baked })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let prop_key = match placements.as_slice() {
+            [unit] => models.model(unit.placement.model).name().into(),
+            units => {
+                // Use manifest names so adding models or reordering the index preserves removals.
+                let key = units.iter().fold(0, |key, unit| {
+                    let name = models.model(unit.placement.model).name();
+                    mix(key ^ crate::rendering::building_props::name_hash(name))
+                });
+                format!("terrace-{key:016x}").into()
+            }
+        };
+        Some(Self {
+            placements,
+            prop_key,
+        })
+    }
+}
+
+pub(crate) type ChunkBuildingSites = FastMap<BuildingID, RenderedSite>;
+
+/// Promoted placements, shared with hit-testing for the lifetime of a displayed frame.
+#[derive(Default, Clone)]
+pub(crate) struct RenderedBuildingSites(Arc<FastMap<SubscriberChunkID, Arc<ChunkBuildingSites>>>);
+
+impl RenderedBuildingSites {
+    pub(crate) fn replace(&mut self, chunk: SubscriberChunkID, sites: Arc<ChunkBuildingSites>) {
+        if sites.is_empty() {
+            if self.0.contains_key(&chunk) {
+                Arc::make_mut(&mut self.0).remove(&chunk);
+            }
+        } else if !self
+            .0
+            .get(&chunk)
+            .is_some_and(|old| Arc::ptr_eq(old, &sites))
+        {
+            Arc::make_mut(&mut self.0).insert(chunk, sites);
+        }
+    }
+
+    pub(crate) fn get(&self, building: &Building) -> Option<&RenderedSite> {
+        let chunk = SubscriberChunkID::new(building.canonical_position());
+        self.0.get(&chunk)?.get(&building.id)
+    }
+
+    pub(crate) fn removed_count(&self, building: &Building, removed: &RemovedProps) -> usize {
+        self.get(building)
+            .map_or(0, |site| removed.count(building.id, &site.prop_key))
+    }
+}
+
 /// The direction that turns a model's +X along `footprint`'s first axis with its street side
 /// (-Y) towards `door`. Without a door, the footprint's first axis alone.
 pub fn dir_towards(footprint: &OBB, door: Vec2) -> Option<Vec3> {
@@ -721,11 +836,21 @@ pub fn dir_towards(footprint: &OBB, door: Vec2) -> Option<Vec3> {
     Some(across.z0())
 }
 
+/// Ground width and depth measured along a model's +X and +Y axes.
+fn ground_dimensions(ground: &OBB, along: Vec2) -> [f32; 2] {
+    let [a, b] = ground.axis();
+    let across = along.rotated_by(Vec2::Y);
+    [
+        a.dot(along).abs() + b.dot(along).abs(),
+        a.dot(across).abs() + b.dot(across).abs(),
+    ]
+}
+
 /// Where a model smaller than `ground` stands on it: on the street edge, as near the door as
 /// the ground's width allows, so its entrance meets the simulation's walkway.
 fn seated(ground: &OBB, dir: Vec3, door: Vec2, model: &BuildingModel, scale: f32) -> Vec2 {
-    let [width, depth] = ground.axis().map(Vec2::mag);
     let along = dir.xy();
+    let [width, depth] = ground_dimensions(ground, along);
     let street = Vec2::new(0.0, -1.0).rotated_by(along);
     let slack = ((width - model.width * scale) * 0.5).max(0.0);
     let lateral = (door - ground.center()).dot(along).clamp(-slack, slack);
@@ -747,7 +872,7 @@ pub fn placement(models: &BuildingModels, building: &Building) -> Option<Placeme
 }
 
 /// The instances a building draws on its site, from what its roads say about it
-/// ([`site_info`]): the corner model of a corner lot, the row units of a terrace tiling its
+/// the corner model of a corner lot, the row units of a terrace tiling its
 /// frontage, or the single model of the plain pick — narrowed to the block's style when the
 /// front roads wear one.
 pub fn placements_on_site(
@@ -756,12 +881,12 @@ pub fn placements_on_site(
     site: &SiteInfo,
 ) -> Vec<Placement> {
     place(models, building, Some(site))
-        .into_iter()
-        .flatten()
-        .filter(|placed| {
-            !models.is_failed(placed.model) && placed.pos.is_finite() && placed.dir.is_finite()
+        .filter(|placements| {
+            placements.iter().all(|placed| {
+                !models.is_failed(placed.model) && placed.pos.is_finite() && placed.dir.is_finite()
+            })
         })
-        .collect()
+        .unwrap_or_default()
 }
 
 fn place(
@@ -837,20 +962,21 @@ fn place(
             )
         };
     let [width, depth] = ground.axis().map(Vec2::mag);
-    let style = site.and_then(|site| models.block_style(zone, density, &site.front_roads));
+    let style = site.and_then(|site| models.block_style(&site.front_roads));
     // The corner lot: two streets on two lot edges draw the corner model, its `-Y` on the
     // primary frontage and its `+X` on the secondary one.
     if let Some(corner) = site.and_then(|site| site.corner) {
+        let dir = corner_dir(&building.obb, corner)?;
+        let [corner_width, corner_depth] = ground_dimensions(&ground, dir.xy());
         if let Some(chosen) = models.select_corner(
             zone,
             density,
-            width,
-            depth,
+            corner_width,
+            corner_depth,
             min_scale,
             key,
-            style.as_deref(),
+            style,
         ) {
-            let dir = corner_dir(&building.obb, corner)?;
             let pos = if keeps_ground {
                 seated(&ground, dir, door, models.model(chosen.index), chosen.scale)
             } else {
@@ -871,7 +997,7 @@ fn place(
     // overhangs it — and stands on that ground's street edge at scale 1, which fits by
     // construction and so respects the minimum scale.
     if site.is_some() {
-        if let Some(units) = models.terrace(zone, density, &ground, key, style.as_deref()) {
+        if let Some(units) = models.terrace(zone, density, &ground, key, style) {
             let across = dir_towards(&ground, door)?.xy();
             let street = Vec2::new(0.0, -1.0).rotated_by(across);
             let [_, ground_depth] = ground.axis().map(Vec2::mag);
@@ -902,7 +1028,7 @@ fn place(
         depth,
         min_scale,
         key,
-        style.as_deref(),
+        style,
         |model| model.is_single_lot(),
     )?;
     let pos = if keeps_ground {
@@ -1905,7 +2031,7 @@ row_10x16_end_traditional_r	residential	medium	10	16	9	{SHA}	-	traditional	end	+
 industrial_low	industrial	low	20	20	9	{SHA}	-
 ";
 
-    fn row_models() -> BuildingModels {
+    pub(crate) fn row_models() -> BuildingModels {
         BuildingModels::parse(&ROW_FIXTURE.replace("{SHA}", SHA)).unwrap()
     }
 
@@ -1975,7 +2101,7 @@ industrial_low	industrial	low	20	20	9	{SHA}	-
 
     /// A legacy house on `lot`, the simulation's own record round-tripped through its save
     /// format.
-    fn house_at(lot: OBB, key: u64) -> Building {
+    pub(crate) fn house_at(lot: OBB, key: u64) -> Building {
         use common::saveload::{Bincode, Encoder};
         use simulation::map::{procgen::ColoredMesh, BuildingID, RoadID};
         use slotmapd::KeyData;
@@ -2274,36 +2400,159 @@ industrial_low	industrial	low	20	20	9	{SHA}	-
         assert!(["traditional", "brick"].contains(style));
     }
 
-    /// The block's style is the mix over the sorted front-road ids, one of the styles the cell
-    /// wears; no front roads or no styles leave the pick unconstrained.
     #[test]
-    fn the_block_style_is_the_mix_over_the_front_roads() {
+    fn frontage_palette_is_shared_across_cells() {
         let models = row_models();
-        let residential = models
-            .block_style(ZoneKind::Residential, Density::Low, &[3, 9])
-            .unwrap();
-        assert!(["traditional", "brick"].contains(&residential.as_str()));
-        // The same front roads always pick the same style.
-        assert_eq!(
-            models.block_style(ZoneKind::Residential, Density::Low, &[3, 9]),
-            Some(residential.clone())
-        );
-        // A different street can pick the other style; every pick is one the cell wears.
-        for roads in [&[1u64, 2][..], &[4, 5][..], &[7, 8, 9][..], &[100, 200][..]] {
-            let style = models
-                .block_style(ZoneKind::Residential, Density::Low, &roads)
+        let style = models.block_style(&[3, 9]).unwrap();
+        assert!(["traditional", "brick", "modern"].contains(&style));
+        let carves = |zone| {
+            let corner = models
+                .select_corner(zone, Density::Low, 20.0, 20.0, 1.0, 0, Some(style))
                 .unwrap();
-            assert!(["traditional", "brick"].contains(&style.as_str()));
+            models.model(corner.index).style.as_deref().unwrap()
+        };
+        assert_eq!(carves(ZoneKind::Commercial), "modern");
+        if style != "modern" {
+            assert_eq!(carves(ZoneKind::Residential), style);
         }
-        // No front roads: unconstrained. No styles in the cell: unconstrained.
+        assert_eq!(models.block_style(&[]), None);
+    }
+
+    #[test]
+    fn corner_falls_back_when_its_frontage_style_cannot_fit() {
+        let models = BuildingModels::parse(&format!(
+            "brick\tcommercial\tlow\t30\t30\t10\t{SHA}\t-\tbrick\t-\t-\t-y,+x\n\
+             modern\tcommercial\tlow\t20\t20\t10\t{SHA}\t-\tmodern\t-\t-\t-y,+x"
+        ))
+        .unwrap();
+        let choice = models
+            .select_corner(
+                ZoneKind::Commercial,
+                Density::Low,
+                20.0,
+                20.0,
+                0.85,
+                0,
+                Some("brick"),
+            )
+            .unwrap();
+        assert_eq!(models.model(choice.index).name(), "modern");
+    }
+
+    #[test]
+    fn terrace_tries_shallower_families_and_rejects_an_overhang() {
+        let base = ROW_FIXTURE.replace("{SHA}", SHA);
+        let mut fixture = base.clone();
+        for line in base
+            .lines()
+            .filter(|line| line.starts_with("row_10x20") && line.contains("brick"))
+        {
+            fixture.push_str(
+                &line
+                    .replace("10x20", "8x12")
+                    .replace("\t10\t20\t", "\t8\t12\t"),
+            );
+            fixture.push('\n');
+        }
+        let models = BuildingModels::parse(&fixture).unwrap();
+        let key = (0..1000)
+            .find(|key| mix(*key) % TERRACE_EVERY == 0)
+            .unwrap();
+        let units = |width| {
+            models.terrace(
+                ZoneKind::Residential,
+                Density::Medium,
+                &lot_at(Vec2::ZERO, width, 20.0),
+                key,
+                Some("brick"),
+            )
+        };
+        let shallow = units(24.0).unwrap();
+        assert_eq!(shallow.len(), 3);
+        assert!(shallow
+            .iter()
+            .all(|unit| models.model(unit.model).depth == 12.0));
+        assert!(units(19.9).is_none());
+    }
+
+    #[test]
+    fn failed_terrace_unit_falls_back_for_the_whole_lot() {
+        init();
+        let models = row_models();
+        let key = (0..1000)
+            .find(|key| mix(*key) % TERRACE_EVERY == 0)
+            .unwrap();
+        let lot = lot_at(vec2(100.0, 100.0), 30.0, 22.0);
+        let house = profiled_lot(ZoneKind::Residential, Density::Medium, lot, key);
+        let site = SiteInfo::default();
+        let chosen = placements_on_site(&models, &house, &site);
+        assert!(chosen.len() > 2);
+        let mut attempted = 0;
+        assert!(RenderedSite::load(&models, chosen.clone(), |_| {
+            attempted += 1;
+            (attempted != 2).then_some(false)
+        })
+        .is_none());
+        assert_eq!(attempted, 2);
+        models.mark_failed(chosen[1].model);
+        assert!(placements_on_site(&models, &house, &site).is_empty());
+    }
+
+    #[test]
+    fn quarter_turned_profiled_corner_fits_and_meets_the_frontage() {
+        init();
+        let models = BuildingModels::parse(&format!(
+            "corner\tresidential\tlow\t16\t16\t10\t{SHA}\t-\tbrick\t-\t-\t-y,+x"
+        ))
+        .unwrap();
+        let lot = lot_at(vec2(100.0, 100.0), 21.0, 18.0);
+        let house = profiled_lot(ZoneKind::Residential, Density::Low, lot, 1);
+        let site = SiteInfo {
+            front_roads: vec![1],
+            corner: Some((3, 0)),
+        };
+        let placed = placements_on_site(&models, &house, &site)[0];
+        let ground = lot.expand(-1.0);
+        let primary = placed.pos.xy() - Vec2::X * 8.0;
+        let frontage = placed.pos.xy() - Vec2::Y * 8.0;
+        assert!((primary.x - ground.corners[0].x).abs() < 1e-4);
+        assert!((frontage.y - ground.corners[0].y).abs() < 1e-4);
+        let door = house
+            .development()
+            .unwrap()
+            .frozen_shell
+            .as_ref()
+            .unwrap()
+            .fit()
+            .door();
+        assert!((frontage.y - door.y).abs() < 0.11);
+        assert!((frontage.x - door.x).abs() <= 8.0);
+    }
+
+    #[test]
+    fn frontage_is_independent_of_polyline_sampling() {
+        let lot = lot_at(Vec2::ZERO, 20.0, 20.0);
+        let points: Vec<_> = (-5..=5).map(|x| vec2(x as f32 * 2.0, -13.0).z0()).collect();
+        let probe = |points| RoadProbe {
+            id: 1,
+            width: 6.0,
+            points,
+        };
+        let coarse = [points[0], points[10]];
         assert_eq!(
-            models.block_style(ZoneKind::Residential, Density::Low, &[]),
-            None
+            site_info(&lot, &[probe(&points)]),
+            site_info(&lot, &[probe(&coarse)])
         );
-        assert_eq!(
-            models.block_style(ZoneKind::Industrial, Density::Low, &[3]),
-            None
-        );
+        assert_eq!(site_info(&lot, &[probe(&coarse)]).front_roads, vec![1]);
+        let disjoint = [
+            vec2(-9.0, -13.0).z0(),
+            vec2(-7.0, -13.0).z0(),
+            vec2(-7.0, -20.0).z0(),
+            vec2(7.0, -20.0).z0(),
+            vec2(7.0, -13.0).z0(),
+            vec2(9.0, -13.0).z0(),
+        ];
+        assert!(site_info(&lot, &[probe(&disjoint)]).front_roads.is_empty());
     }
 
     /// The style narrows the single-model pick when any candidate wears it, and leaves it
@@ -2423,7 +2672,7 @@ industrial_low	industrial	low	20	20	9	{SHA}	-
 
     /// A grown building on `lot`, the shell graded for a ground a metre inside it, the door on
     /// the lot's front edge.
-    fn profiled_lot(zone: ZoneKind, density: Density, lot: OBB, key: u64) -> Building {
+    pub(crate) fn profiled_lot(zone: ZoneKind, density: Density, lot: OBB, key: u64) -> Building {
         use common::saveload::{Bincode, Encoder};
         use prototypes::GrowableMassingStyle;
         use simulation::map::{

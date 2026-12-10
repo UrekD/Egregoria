@@ -84,13 +84,10 @@ def zone_and_density(name):
     raise SystemExit(f"{name}: cannot tell the zone from the name")
 
 
-def rows(blender_out):
-    manifest = json.loads((blender_out / "manifest.json").read_text())
-    # `glb` paths are relative to the parent of the `out/` directory.
-    root = blender_out.parent.parent
+def rows(manifest, root, matches):
     result = []
     for name, asset in manifest["assets"].items():
-        if asset["category"] not in ("procedural", "buildings"):
+        if not matches(name) or asset["category"] not in ("procedural", "buildings"):
             continue
         if asset["category"] == "procedural":
             zone, density = asset["zone"], asset["density"]
@@ -120,19 +117,19 @@ def rows(blender_out):
     return sorted(result, key=lambda row: row[0])
 
 
-def prop_rows(blender_out):
-    """(key, file under assets/models, source) of every prop kind, sorted by key."""
-    manifest = json.loads((blender_out / "manifest.json").read_text())
-    root = blender_out.parent.parent
+def prop_rows(manifest, root, matches):
+    """(key, file under assets/models, source) of the selected prop kinds, sorted by key."""
     result = []
     kinds = dict(manifest["prop_kinds"])
     for key in EXTRA_PROP_KINDS:
-        if key in kinds:
+        if key in kinds or not matches(key):
             continue
         if manifest["assets"].get(key, {}).get("category") != "props":
             raise SystemExit(f"prop {key}: not a props asset of the manifest")
         kinds[key] = manifest["assets"][key]["glb"]
     for key, path in kinds.items():
+        if not matches(key):
+            continue
         source = root / path
         if not source.is_file():
             raise SystemExit(f"prop {key}: missing {source}")
@@ -189,28 +186,28 @@ def main():
     args = parser.parse_args()
 
     def matches(name):
-        return any(fnmatch.fnmatch(name, pattern) for pattern in args.only)
+        return not args.only or any(fnmatch.fnmatch(name, pattern) for pattern in args.only)
+
+    manifest = json.loads((args.blender_out / "manifest.json").read_text())
+    # Export paths are relative to the parent of the out directory.
+    root = args.blender_out.parent.parent
+    selected_buildings = rows(manifest, root, matches)
+    selected_props = prop_rows(manifest, root, matches)
+    synced = len(selected_buildings) + len(selected_props)
+    if args.only and not synced:
+        raise SystemExit(f"--only matched nothing: {', '.join(args.only)}")
 
     kept_buildings = existing_rows(DEST / "manifest.tsv") if args.only else {}
     kept_props = existing_rows(PROPS / "manifest.tsv") if args.only else {}
-    lines = [HEADER]
+    buildings = dict(kept_buildings)
+    props = dict(kept_props)
     stale = []
     copied = 0
     expected = set()
-    synced = kept = 0
-    for name, zone, density, width, depth, height, source, noprops, style, row, open_side, frontages in rows(
-        args.blender_out
-    ):
-        if not matches(name):
-            line = kept_buildings.get(name)
-            if line is None:
-                continue
-            kept += 1
-            lines.append(line)
-            expected.add(Path("buildings") / f"{name}.glb")
-            if line.split("\t")[7] != "-":
-                expected.add(Path("buildings") / f"{name}.noprops.glb")
-            continue
+    for (
+        name, zone, density, width, depth, height, source, noprops, style, row, open_side, frontages
+    ) in selected_buildings:
+        kept_buildings.pop(name, None)
         digest = sha256(source)
         expected.add(Path("buildings") / f"{name}.glb")
         copied += copy_if_stale(source, DEST / f"{name}.glb", digest, args.check, stale, name)
@@ -231,40 +228,45 @@ def main():
         extras = [value or "-" for value in (style, row, open_side, frontages)]
         while extras and extras[-1] == "-":
             extras.pop()
-        lines.append(
-            "\t".join(
-                [
-                    name,
-                    zone,
-                    density,
-                    number(width),
-                    number(depth),
-                    number(height),
-                    digest,
-                    noprops_digest,
-                    *extras,
-                ]
-            )
+        buildings[name] = "\t".join(
+            [
+                name,
+                zone,
+                density,
+                number(width),
+                number(depth),
+                number(height),
+                digest,
+                noprops_digest,
+                *extras,
+            ]
         )
-        synced += 1
-    prop_lines = [PROPS_HEADER]
-    for key, file, source in prop_rows(args.blender_out):
-        if not matches(key):
-            line = kept_props.get(key)
-            if line is None:
-                continue
-            prop_lines.append(line)
-            expected.add(Path(line.split("\t")[1]))
-            continue
+    for key, file, source in selected_props:
+        kept_props.pop(key, None)
         digest = sha256(source)
         expected.add(Path(file))
         copied += copy_if_stale(
             source, DEST.parent / file, digest, args.check, stale, f"props/{key}"
         )
-        prop_lines.append("\t".join([key, file, digest]))
-        synced += 1
-    if args.only and not synced:
-        raise SystemExit(f"--only matched nothing: {', '.join(args.only)}")
+        props[key] = "\t".join([key, file, digest])
+
+    def retain(file, digest):
+        path = DEST.parent / file
+        expected.add(file)
+        if args.check and (not path.is_file() or sha256(path) != digest):
+            stale.append(str(file))
+
+    for name, line in kept_buildings.items():
+        fields = line.split("\t")
+        retain(Path("buildings") / f"{name}.glb", fields[6])
+        if fields[7] != "-":
+            retain(Path("buildings") / f"{name}.noprops.glb", fields[7])
+    for line in kept_props.values():
+        _, file, digest = line.split("\t")
+        retain(Path(file), digest)
+    kept = len(kept_buildings) + len(kept_props)
+    lines = [HEADER, *(buildings[key] for key in sorted(buildings))]
+    prop_lines = [PROPS_HEADER, *(props[key] for key in sorted(props))]
     left_over = orphans(DEST, expected) + orphans(PROPS, expected)
 
     text = "\n".join(lines) + "\n"

@@ -1,5 +1,8 @@
+use super::frontage::FrontageRoads;
 use crate::gui::zoning::{density_name, zone_cell_color, zone_color, zone_name, ZoningPreview};
-use crate::rendering::building_models::{self, BuildingModels};
+use crate::rendering::building_models::{
+    self, BuildingModels, ChunkBuildingSites, RenderedBuildingSites, RenderedSite,
+};
 use crate::rendering::building_props::{
     self, ChunkProps, PropCounts, PropKinds, PropLayer, PropPick, PropPoint,
     OPTIONAL_PROP_DISTANCE_M, PROP_LOD_DISTANCES_M, PROP_SHADOW_CASCADES,
@@ -42,8 +45,6 @@ use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::{Mul, Neg, Range};
 use std::path::Path;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -162,6 +163,7 @@ pub struct MapMeshHandler {
     builders: MapBuilders,
     cache: FastMap<SubscriberChunkID, CachedObj>,
     staged: FastMap<SubscriberChunkID, CachedObj>,
+    rendered_sites: RenderedBuildingSites,
     rebuilt_version: Option<u64>,
     zoning: ZoningMeshes,
     bus_stop_builder: SpriteBatchBuilder<false>,
@@ -179,6 +181,7 @@ type PropCell = (i32, i32);
 struct CachedObj {
     road: Vec<Arc<Mesh>>,
     build: Vec<Arc<dyn Drawable>>,
+    sites: Arc<ChunkBuildingSites>,
     /// The props the chunk places, and what the batches in `prop_cells` were built from.
     props: Arc<ChunkProps>,
     /// One batch set per prop cell, apart from `build`: a removed prop rebuilds its cell only.
@@ -251,9 +254,7 @@ struct MapBuilders {
     /// The zoned lots' generated models: this chunk's instances by model, and the builders of
     /// the models loaded so far (a model is read when a chunk first places it).
     model_instances: FastMap<usize, Vec<MeshInstance>>,
-    model_builders: FastMap<usize, InstancedMeshBuilder<false>>,
-    /// The props of the models whose props are not baked in, by model index.
-    model_props: FastMap<usize, Vec<PropPoint>>,
+    model_builders: FastMap<usize, LoadedBuildingModel>,
     /// One per prop model, `None` when its file did not load. This chunk's prop instances sit in
     /// the builders' cells, and what a hover needs to find them in `prop_picks`.
     prop_builders: Vec<Option<PropBuilders>>,
@@ -1495,15 +1496,21 @@ mod service_badge_tests {
     }
 }
 
+struct LoadedBuildingModel {
+    builder: InstancedMeshBuilder<false>,
+    props: Option<Vec<PropPoint>>,
+    baked: bool,
+}
+
 /// Loads the building model `index`: its mesh, and the props its file leaves to the renderer
-/// (`building_props::props_of`). A file that does not load (a clone without git-lfs) is logged
+/// (`building_props::props_of`). A file that does not load is logged
 /// once and recorded in the index: its lots keep the simulation's massing. A model whose props
 /// cannot all be drawn is drawn from its baked file instead, so its yard is never left empty.
 fn load_model(
     gfx: &mut GfxContext,
     index: usize,
     prop_builders: &[Option<PropBuilders>],
-) -> Option<(InstancedMeshBuilder<false>, Option<Vec<PropPoint>>)> {
+) -> Option<LoadedBuildingModel> {
     use engine::meshload::load_mesh_with_properties;
 
     let models = BuildingModels::get();
@@ -1514,22 +1521,26 @@ fn load_model(
         Ok((mesh, cpu)) => {
             let drawable = |kind| matches!(prop_builders.get(kind), Some(Some(_)));
             match building_props::props_of(&cpu.gltf_doc, PropKinds::get(), drawable) {
-                Ok(points) => Ok((mesh, points)),
+                Ok(points) => Ok((mesh, points, false)),
                 Err(reason) => {
                     log::error!(
                         "{}: {reason}; drawing it with its props baked in",
                         model.file
                     );
-                    load(gfx, &model.baked_file()).map(|(mesh, _)| (mesh, None))
+                    load(gfx, &model.baked_file()).map(|(mesh, _)| (mesh, None, true))
                 }
             }
         }
         Err(error) => Err(error),
     };
     match loaded {
-        Ok((mesh, points)) => {
+        Ok((mesh, props, baked)) => {
             let lod = LodSelect::Batch(vec![BUILDING_LOD_DISTANCE, BUILDING_LOD2_DISTANCE]);
-            Some((InstancedMeshBuilder::new(mesh).with_lod(lod), points))
+            Some(LoadedBuildingModel {
+                builder: InstancedMeshBuilder::new(mesh).with_lod(lod),
+                props,
+                baked,
+            })
         }
         Err(error) => {
             if models.mark_failed(index) {
@@ -1718,7 +1729,6 @@ impl MapMeshHandler {
             buildmeshes,
             model_instances: FastMap::default(),
             model_builders: FastMap::default(),
-            model_props: FastMap::default(),
             prop_builders: prewarm_props(gfx),
             prop_picks: Vec::new(),
             prop_counts: PropCounts::default(),
@@ -1738,6 +1748,7 @@ impl MapMeshHandler {
             tram_stop_mesh: None,
             cache: Default::default(),
             staged: Default::default(),
+            rendered_sites: Default::default(),
             rebuilt_version: None,
             zoning: ZoningMeshes {
                 updates: changes.subscribe(
@@ -1916,13 +1927,13 @@ impl MapMeshHandler {
         if kinds.contains(UpdateType::Building) {
             profiling::scope!("build building chunk");
 
-            // The site placements of the chunk's buildings, computed once per building and
-            // shared between the model loading and the draw below.
-            let models = BuildingModels::get();
-            let sites = chunk_sites(map, models, chunk);
             let b = &mut self.builders;
-            b.load_chunk_models(&sites, gfx);
-            b.buildings_mesh(map, &sites);
+            let (buildings, sites) =
+                stage_building_sites(map, BuildingModels::get(), chunk, |index| {
+                    b.ensure_model(gfx, index)
+                });
+            b.buildings_mesh(map, &buildings, &sites);
+            cached.sites = Arc::new(sites);
 
             cached.build.clear();
             cached.build.reserve(4);
@@ -1980,12 +1991,17 @@ impl MapMeshHandler {
 
     pub(super) fn promote(&mut self) {
         for (chunk, cached) in self.staged.drain() {
+            self.rendered_sites.replace(chunk, cached.sites.clone());
             if cached.is_empty() {
                 self.cache.remove(&chunk);
             } else {
                 self.cache.insert(chunk, cached);
             }
         }
+    }
+
+    pub(crate) fn rendered_sites(&self) -> RenderedBuildingSites {
+        self.rendered_sites.clone()
     }
 
     pub fn draw(
@@ -2021,121 +2037,49 @@ impl MapMeshHandler {
     }
 }
 
-/// How far past a lot's half diagonal the site's road probes reach: a road centre line that
-/// touches a lot edge runs about half a road width beyond it.
-const SITE_ROAD_REACH_M: f32 = 12.0;
-
-/// Counts [`site_placements`] calls, so a test can pin that a chunk rebuild computes them once
-/// per building instead of once per pass.
 #[cfg(test)]
-static SITE_PLACEMENT_CALLS: AtomicUsize = AtomicUsize::new(0);
-
-/// A road probe clipped to the query circle: one segment of the road's centre line inside it,
-/// with the road's key and width.
-struct ClippedRoad {
-    id: u64,
-    width: f32,
-    points: Vec<Vec3>,
+thread_local! {
+    static SITE_PLACEMENT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SITE_SEGMENTS_EXAMINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The part of one road segment inside a circle, its two ends with the height interpolated;
-/// None when the segment never reaches it. `site_info` only reads segments near the lot, so
-/// the rest of a long road's polyline never has to enter the probe.
-fn clip_segment_to_circle(a: Vec3, b: Vec3, center: Vec2, radius: f32) -> Option<[Vec3; 2]> {
-    let d = b - a;
-    let dd = d.x * d.x + d.y * d.y;
-    if dd <= f32::EPSILON {
-        return None; // zero length: it runs along nothing
-    }
-    let f = Vec2::new(a.x, a.y) - center;
-    let fd = f.x * d.x + f.y * d.y;
-    let disc = fd * fd - dd * (f.mag2() - radius * radius);
-    if disc < 0.0 {
-        return None;
-    }
-    let root = disc.sqrt();
-    let t0 = ((-fd - root) / dd).clamp(0.0, 1.0);
-    let t1 = ((-fd + root) / dd).clamp(0.0, 1.0);
-    if t0 > t1 {
-        return None;
-    }
-    Some([a + d * t0, a + d * t1])
-}
-
-/// The roads near a building for the corner, terrace and style picks: the ones whose footprint
-/// reaches the lot, each clipped to the query circle so a long road's far-away stretches never
-/// enter [`building_models::site_info`].
-fn site_probes(map: &RenderMap, building: &Building) -> Vec<ClippedRoad> {
-    let obb = &building.obb;
-    let [width, depth] = obb.axis().map(Vec2::mag);
-    let radius = (width * width + depth * depth).sqrt() * 0.5 + SITE_ROAD_REACH_M;
-    let center = obb.center();
-    let mut probes = Vec::new();
-    for object in map
-        .spatial_map()
-        .query_around(center, radius, ProjectFilter::ROAD)
-    {
-        let ProjectKind::Road(id) = object else {
-            continue;
-        };
-        let Some(road) = map.roads().get(id) else {
-            continue;
-        };
-        for pair in road.points().as_slice().windows(2) {
-            let &[from, to] = pair else {
-                continue;
-            };
-            if let Some(points) = clip_segment_to_circle(from, to, center, radius) {
-                probes.push(ClippedRoad {
-                    id: id.data().as_ffi(),
-                    width: road.width,
-                    points: points.to_vec(),
-                });
-            }
-        }
-    }
-    probes
-}
-
-/// The site pick of a building: what its nearby roads say about it, and the instances the
-/// model picker draws for it — the corner model, the terrace units or the single model.
-fn site_placements(
-    map: &RenderMap,
-    models: &BuildingModels,
-    building: &Building,
-) -> Vec<building_models::Placement> {
-    #[cfg(test)]
-    SITE_PLACEMENT_CALLS.fetch_add(1, Ordering::Relaxed);
-    let probes = site_probes(map, building);
-    let probes: Vec<building_models::RoadProbe> = probes
-        .iter()
-        .map(|probe| building_models::RoadProbe {
-            id: probe.id,
-            width: probe.width,
-            points: &probe.points,
-        })
-        .collect();
-    let site = building_models::site_info(&building.obb, &probes);
-    building_models::placements_on_site(models, building, &site)
-}
-
-/// The site placements of a chunk's buildings, computed once per building per chunk rebuild
-/// and shared between the model loading and the draw: both used to run their own spatial query
-/// and [`site_placements`] per building.
-fn chunk_sites<'a>(
+/// Select and load each site's models before any mesh or prop is drawn. A failed
+/// unit leaves the entire building to the shell path in `buildings_mesh`.
+fn stage_building_sites<'a>(
     map: &'a RenderMap,
     models: &BuildingModels,
     chunk: SubscriberChunkID,
-) -> Vec<(&'a Building, Vec<building_models::Placement>)> {
-    chunk_buildings(map, chunk)
-        .map(|building| {
-            if building.kind == BuildingKind::SiteRemnant {
-                (building, Vec::new())
-            } else {
-                (building, site_placements(map, models, building))
-            }
+    mut load: impl FnMut(usize) -> Option<bool>,
+) -> (Vec<&'a Building>, ChunkBuildingSites) {
+    let buildings: Vec<_> = chunk_buildings(map, chunk).collect();
+    let mut sites = ChunkBuildingSites::default();
+    let eligible = || {
+        buildings.iter().copied().filter(|building| {
+            building.kind != BuildingKind::SiteRemnant
+                && building.obb.corners.iter().all(|corner| corner.is_finite())
         })
-        .collect()
+    };
+    let bounds = eligible()
+        .map(|building| building.obb.bbox())
+        .reduce(AABB::union);
+    if let Some(bounds) = bounds {
+        let roads = FrontageRoads::new(map, bounds);
+        let mut segments = Vec::new();
+        for building in eligible() {
+            roads.query(building.obb.bbox(), &mut segments);
+            #[cfg(test)]
+            {
+                SITE_PLACEMENT_CALLS.with(|count| count.set(count.get() + 1));
+                SITE_SEGMENTS_EXAMINED.with(|count| count.set(count.get() + segments.len()));
+            }
+            let info = building_models::site_info_from_segments(&building.obb, &segments);
+            let placements = building_models::placements_on_site(models, building, &info);
+            if let Some(site) = RenderedSite::load(models, placements, &mut load) {
+                sites.insert(building.id, site);
+            }
+        }
+    }
+    (buildings, sites)
 }
 
 impl MapBuilders {
@@ -2230,45 +2174,22 @@ impl MapBuilders {
         }
     }
 
-    /// Reads the models the chunk's lots are drawn with that no chunk has needed yet, so
-    /// nothing is read from disk while drawing and a session only holds the models its map
-    /// uses. `stage` stops staging chunks once its frame budget is spent, so this is paid a
-    /// chunk at a time. A lot whose model did not load never gets an instance (`placement`)
-    /// and keeps the simulation's massing.
-    fn load_chunk_models(
-        &mut self,
-        sites: &[(&Building, Vec<building_models::Placement>)],
-        gfx: &mut GfxContext,
-    ) {
-        let started = Instant::now();
-        let before = self.model_builders.len();
-        for (_, placements) in sites {
-            for placed in placements {
-                if self.model_builders.contains_key(&placed.model) {
-                    continue;
-                }
-                if let Some((builder, points)) = load_model(gfx, placed.model, &self.prop_builders)
-                {
-                    self.model_builders.insert(placed.model, builder);
-                    if let Some(points) = points {
-                        self.model_props.insert(placed.model, points);
-                    }
-                }
+    /// Reuse a model across chunks and remember which file supplied its mesh.
+    fn ensure_model(&mut self, gfx: &mut GfxContext, index: usize) -> Option<bool> {
+        match self.model_builders.entry(index) {
+            Entry::Occupied(entry) => Some(entry.get().baked),
+            Entry::Vacant(entry) => {
+                let model = load_model(gfx, index, &self.prop_builders)?;
+                Some(entry.insert(model).baked)
             }
-        }
-        if self.model_builders.len() > before {
-            log::info!(
-                "loaded {} building models in {} ms",
-                self.model_builders.len() - before,
-                started.elapsed().as_millis()
-            );
         }
     }
 
     fn buildings_mesh(
         &mut self,
         map: &RenderMap,
-        sites: &[(&Building, Vec<building_models::Placement>)],
+        buildings: &[&Building],
+        sites: &ChunkBuildingSites,
     ) {
         self.power_markers.clear();
         for v in self.buildsprites.values_mut() {
@@ -2289,8 +2210,7 @@ impl MapBuilders {
         self.prop_picks.clear();
         self.prop_counts = PropCounts::default();
 
-        let models = BuildingModels::get();
-        for (building, placements) in sites {
+        for &building in buildings {
             if building.kind == BuildingKind::SiteRemnant {
                 if map.is_ruined(building.id) {
                     self.building_prism(building, Color::from_hex(0x64594d).into(), 0.65);
@@ -2311,14 +2231,14 @@ impl MapBuilders {
                     append_building_face(&face, LinearColor::gray(0.24), vertices, indices);
                 });
             }
-            let placements = placements.as_slice();
-            if !placements.is_empty() {
-                if placements[0].keeps_ground {
+            if let Some(site) = sites.get(&building.id) {
+                if site.placements[0].placement.keeps_ground {
                     if let Some(shell) = crate::gui::selectable::PreparedShell::new(building) {
                         growable_mesh::append_ground(&mut self.houses_mesh, &shell);
                     }
                 }
-                for placed in placements {
+                for (unit, rendered) in site.placements.iter().enumerate() {
+                    let placed = rendered.placement;
                     self.model_instances
                         .entry(placed.model)
                         .or_default()
@@ -2327,11 +2247,10 @@ impl MapBuilders {
                             dir: placed.dir,
                             tint: placed.tint,
                         });
-                    if let Some(points) = self.model_props.get(&placed.model) {
-                        let model: Arc<str> = models.model(placed.model).name().into();
+                    if let Some(points) = &self.model_builders[&placed.model].props {
                         let (props, counts) = building_props::place(
                             points,
-                            &model,
+                            &site.prop_key,
                             building.id,
                             placed.pos,
                             placed.dir,
@@ -2345,7 +2264,11 @@ impl MapBuilders {
                             self.prop_picks.push(PropPick {
                                 building: prop.building,
                                 model: prop.model,
-                                name: prop.name,
+                                name: if site.placements.len() > 1 {
+                                    building_props::terrace_prop_name(unit, &prop.name)
+                                } else {
+                                    prop.name
+                                },
                                 kind: prop.kind,
                                 optional: prop.optional,
                                 aabb: building_props::world_aabb(&prop.instance, &builders.local),
@@ -2453,9 +2376,7 @@ impl MapBuilders {
     fn build_models(&mut self, gfx: &mut GfxContext) -> Vec<InstancedMesh> {
         let mut built = Vec::with_capacity(self.model_instances.len());
         for (index, instances) in &mut self.model_instances {
-            let Some(builder) = self.model_builders.get_mut(index) else {
-                continue;
-            };
+            let builder = &mut self.model_builders.get_mut(index).unwrap().builder;
             std::mem::swap(&mut builder.instances, instances);
             built.extend(builder.build(gfx));
             builder.instances.clear();
@@ -3198,32 +3119,67 @@ mod tram_line_tests {
 mod site_tests {
     use super::*;
 
-    /// The road probes clip to the query circle: only the part of a segment inside it stays,
-    /// its height interpolated; a segment that misses it clips to nothing.
     #[test]
-    fn road_probes_clip_to_the_query_circle() {
-        let center = vec2(0.0, 0.0);
-        // A long road across the circle: only the middle 20 m of it stays.
-        let part =
-            clip_segment_to_circle(vec3(-100.0, 0.0, 0.0), vec3(100.0, 0.0, 20.0), center, 10.0)
-                .unwrap();
-        assert!((part[0].x + 10.0).abs() < 1e-3, "{part:?}");
-        assert!((part[1].x - 10.0).abs() < 1e-3, "{part:?}");
-        assert!(
-            (part[0].z - 9.0).abs() < 1e-3 && (part[1].z - 11.0).abs() < 1e-3,
-            "{part:?}"
-        );
-        // A segment that never reaches the circle clips to nothing.
-        let miss = [vec3(-100.0, 50.0, 0.0), vec3(100.0, 50.0, 0.0)];
-        assert!(clip_segment_to_circle(miss[0], miss[1], center, 10.0).is_none());
-        // A segment fully inside stays whole.
-        let inside = [vec3(-5.0, 0.0, 2.0), vec3(5.0, 0.0, 4.0)];
-        assert_eq!(
-            clip_segment_to_circle(inside[0], inside[1], center, 10.0).unwrap(),
-            inside
-        );
-        // A zero-length segment runs along nothing.
-        assert!(clip_segment_to_circle(inside[0], inside[0], center, 10.0).is_none());
+    fn a_road_only_edit_rebuilds_the_corner_across_a_chunk_border() {
+        use crate::gui::selectable::tests::map_with_buildings;
+        use crate::rendering::building_models::tests::{house_at, row_models};
+        use simulation::map::{Buildings, LanePatternBuilder, MapProject};
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let lot = OBB::new(vec2(1030.0, 200.0), Vec2::Y, 20.0, 20.0);
+        let mut buildings = Buildings::default();
+        let house = buildings.insert_with_key(|id| house_at(lot, id.data().as_ffi()));
+        let mut env = Environment::new(4, 4);
+        env.terrain_apply(env.bounds(), |_| 25.0);
+        let mut map = map_with_buildings(env, buildings);
+
+        let pattern = LanePatternBuilder::default().build();
+        let setback = pattern.width() * 0.5 + 1.0;
+        let endpoint = |x, y| MapProject {
+            pos: vec3(x, y, 25.0),
+            kind: ProjectKind::Ground,
+        };
+        map.make_connection(
+            endpoint(1030.0, 190.0 - setback),
+            endpoint(1200.0, 190.0 - setback),
+            None,
+            &pattern,
+        )
+        .unwrap();
+        let before = map.render_snapshot();
+        let side_x = 1020.0 - setback;
+        let (_, side) = map
+            .make_connection(
+                endpoint(side_x, 155.0),
+                endpoint(side_x, 260.0),
+                None,
+                &pattern,
+            )
+            .unwrap();
+        let corner = map.render_snapshot();
+        let road_chunk = SubscriberChunkID::new(corner.roads()[side].canonical_position());
+        let building_chunk = SubscriberChunkID::new(lot.center());
+        assert_ne!(road_chunk, building_chunk);
+
+        let models = row_models();
+        let picked = |render| {
+            let (_, sites) = stage_building_sites(render, &models, building_chunk, |_| Some(false));
+            let model = sites[&house].placements[0].placement.model;
+            models.model(model).name()
+        };
+        assert_eq!(picked(&before), "plain_low");
+        assert!(picked(&corner).starts_with("corner_low"));
+        map.remove_road(side).unwrap();
+        let after = map.render_snapshot();
+        assert_eq!(picked(&after), "plain_low");
+
+        for (old, new) in [(&before, &corner), (&corner, &after)] {
+            let mut dirty = BTreeMap::from([(road_chunk, UpdateType::Road)]);
+            super::super::frontage::dirty_frontages(old, new, &mut dirty);
+            assert!(dirty[&road_chunk].contains(UpdateType::Road));
+            assert!(dirty[&building_chunk].contains(UpdateType::Building));
+        }
     }
 
     /// A chunk rebuild computes each building's site placements once, shared between the model
@@ -3247,15 +3203,33 @@ mod site_tests {
         let render = fixture.sim.map().render_snapshot();
         let house = fixture.sim.map().get(homes[0]).unwrap().clone();
         let chunk = SubscriberChunkID::new(house.canonical_position());
-        let before = SITE_PLACEMENT_CALLS.load(Ordering::Relaxed);
-        let sites = chunk_sites(&render, BuildingModels::get(), chunk);
-        let calls = SITE_PLACEMENT_CALLS.load(Ordering::Relaxed) - before;
-        let buildings = sites
+        SITE_PLACEMENT_CALLS.with(|count| count.set(0));
+        SITE_SEGMENTS_EXAMINED.with(|count| count.set(0));
+        let mut loads = 0;
+        let (buildings, sites) =
+            stage_building_sites(&render, BuildingModels::get(), chunk, |_| {
+                loads += 1;
+                Some(false)
+            });
+        let eligible = buildings
             .iter()
-            .filter(|(building, _)| building.kind != BuildingKind::SiteRemnant)
+            .filter(|building| building.kind != BuildingKind::SiteRemnant)
             .count();
-        assert!(!sites.is_empty());
-        // Exactly one computation per building: staging and drawing share it.
-        assert_eq!(calls, buildings);
+        assert!(eligible > 0);
+        assert!(sites.contains_key(&house.id));
+        assert_eq!(SITE_PLACEMENT_CALLS.with(|count| count.get()), eligible);
+        assert_eq!(
+            loads,
+            sites.values().map(|site| site.placements.len()).sum::<usize>()
+        );
+        let total_segments: usize = render
+            .roads()
+            .values()
+            .map(|road| road.points().len() - 1)
+            .sum();
+        let examined = SITE_SEGMENTS_EXAMINED.with(|count| count.get());
+        assert!(examined > 0 && examined < eligible * total_segments);
+        let (_, failed) = stage_building_sites(&render, BuildingModels::get(), chunk, |_| None);
+        assert!(failed.is_empty());
     }
 }

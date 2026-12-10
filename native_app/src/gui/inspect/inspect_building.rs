@@ -36,9 +36,9 @@ use crate::gui::inspect::{
     inspect_utility, inspect_warehouse,
 };
 use crate::gui::item_icon_yakui;
+use crate::gui::selectable::VehiclePicker;
 use crate::gui::toolbox::building::BuildingIcons;
 use crate::gui::zoning::zone_name;
-use crate::rendering::building_models::{placement, BuildingModels};
 use crate::service_icon::ServiceIcon;
 use crate::uiworld::UiWorld;
 
@@ -240,13 +240,9 @@ pub fn inspect_building(uiworld: &UiWorld, sim: &Simulation, id: BuildingID) -> 
 
 /// The way back for the props the bulldozer took off the lot (MODELS-7).
 fn render_removed_props(uiworld: &UiWorld, sim: &Simulation, building: &Building) {
-    let models = BuildingModels::get();
-    let Some(placed) = placement(models, building) else {
-        return;
-    };
-    let count = sim
-        .read::<RemovedProps>()
-        .count(building.id, models.model(placed.model).name());
+    let count = uiworld
+        .read::<VehiclePicker>()
+        .removed_prop_count(building, &sim.read::<RemovedProps>());
     if count > 0
         && button_secondary(format!("Restore removed props ({count})"))
             .show()

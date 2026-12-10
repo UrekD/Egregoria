@@ -821,6 +821,16 @@ impl SpatialMap {
             .filter_map(|project| project.as_building())
     }
 
+    /// Find roads by footprint bounds for callers that test their centre-line segments.
+    pub fn road_candidates(&self, bounds: AABB) -> impl Iterator<Item = RoadID> + '_ {
+        self.broad
+            .query(bounds, false)
+            .filter_map(|(_, _, object)| match *object {
+                ProjectKind::Road(id) => Some(id),
+                _ => None,
+            })
+    }
+
     pub fn query<'a>(
         &'a self,
         shape: impl Intersect<ShapeEnum> + Intersect<AABB> + Clone + 'a,

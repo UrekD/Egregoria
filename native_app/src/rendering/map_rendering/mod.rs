@@ -18,6 +18,7 @@ use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::lamps::LampsRender;
 use crate::rendering::map_rendering::trees::TreesRender;
 
+mod frontage;
 mod lamps;
 mod map_mesh;
 mod placeholder_color;
@@ -25,6 +26,7 @@ mod terrain;
 mod trees;
 mod water;
 
+pub(crate) use frontage::dirty_frontages;
 pub(crate) use map_mesh::intersection_mesh;
 use water::WaterRender;
 pub(crate) use water::{water_color, WATER_OVERVIEW_POOL, WATER_TILE_PITCH};
