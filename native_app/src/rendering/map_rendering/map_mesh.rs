@@ -3191,21 +3191,26 @@ mod site_tests {
 
     #[test]
     fn a_large_road_edit_uses_multiple_staging_grants() {
-        use scenarios::{builders::grid_city, ScenarioCtx};
-        use simulation::{MapPreset, SimulationOptions};
+        use crate::gui::selectable::tests::map_with_buildings;
+        use simulation::map::{Buildings, LanePatternBuilder, MapProject};
 
         scenarios::ensure_repo_root_cwd();
         crate::init::init();
-        let mut city = ScenarioCtx::new(SimulationOptions {
-            terrain_size: 4,
-            save_replay: false,
-            preset: MapPreset::Flat,
-            ..SimulationOptions::LEGACY
-        });
-        let before = Arc::new(city.sim.map().render_snapshot());
-        grid_city(&mut city, vec2(700.0, 700.0), 6, 6, 160.0);
-        let after = city.sim.map().render_snapshot();
-        assert!(after.roads().len() > 32);
+        let mut env = Environment::new(4, 4);
+        env.terrain_apply(env.bounds(), |_| 25.0);
+        let mut map = map_with_buildings(env, Buildings::default());
+        let before = Arc::new(map.render_snapshot());
+        let pattern = LanePatternBuilder::default().build();
+        for i in 0..48 {
+            let endpoint = |x| MapProject {
+                pos: vec3(x, 100.0 + 30.0 * i as f32, 25.0),
+                kind: ProjectKind::Ground,
+            };
+            map.make_connection(endpoint(100.0), endpoint(240.0), None, &pattern)
+                .unwrap();
+        }
+        let after = map.render_snapshot();
+        assert_eq!(after.roads().len(), 48);
         let chunk =
             SubscriberChunkID::new(after.roads().values().next().unwrap().canonical_position());
         let dirty = BTreeMap::from([(chunk, UpdateType::Road)]);
