@@ -1,60 +1,135 @@
 use crate::rendering::building_models::{road_reach, FrontageSegment, EDGE_TOUCH_MARGIN_M};
 use flat_spatial::AABBGrid;
 use geom::{Intersect, PolyLine3, Segment, SegmentBounds, Shape, AABB};
-use simulation::map::{CanonicalPosition, RenderMap, Road, SubscriberChunkID, UpdateType};
+use simulation::map::{CanonicalPosition, RenderMap, Road, RoadID, SubscriberChunkID, UpdateType};
 use slotmapd::Key;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-/// Include the buildings near both versions of a changed road. Road mesh updates are
-/// journaled by the road's canonical chunk, which can be far from some of its frontages.
-pub(crate) fn dirty_frontages(
-    before: &RenderMap,
+/// Includes frontages near both versions of a changed road. The road's journaled
+/// canonical chunk can be far from some of them.
+pub(super) struct FrontageInvalidation {
+    before: Arc<RenderMap>,
+    scanning_additions: bool,
+    road: Option<RoadID>,
+    work: Option<RoadWork>,
+}
+
+enum RoadWork {
+    ComparePoints(usize),
+    MarkOld(usize),
+    MarkNew(usize),
+}
+
+impl FrontageInvalidation {
+    pub(super) fn new(before: Arc<RenderMap>) -> Self {
+        Self {
+            before,
+            scanning_additions: false,
+            road: None,
+            work: None,
+        }
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        after: &RenderMap,
+        dirty: &mut BTreeMap<SubscriberChunkID, UpdateType>,
+        can_continue: &mut impl FnMut() -> bool,
+    ) -> bool {
+        while can_continue() {
+            if let Some(work) = self.work.take() {
+                let id = self.road.unwrap();
+                self.work = match work {
+                    RoadWork::ComparePoints(start) => {
+                        let old = self.before.roads()[id].points().as_slice();
+                        let new = after.roads()[id].points().as_slice();
+                        let end = (start + 32).min(old.len());
+                        if old[start..end]
+                            .iter()
+                            .zip(&new[start..end])
+                            .any(|(a, b)| a.xy() != b.xy())
+                        {
+                            Some(RoadWork::MarkOld(0))
+                        } else {
+                            (end < old.len()).then_some(RoadWork::ComparePoints(end))
+                        }
+                    }
+                    RoadWork::MarkOld(index) => {
+                        if mark_segment(&self.before.roads()[id], index, after, dirty) {
+                            Some(RoadWork::MarkOld(index + 1))
+                        } else {
+                            after
+                                .roads()
+                                .contains_key(id)
+                                .then_some(RoadWork::MarkNew(0))
+                        }
+                    }
+                    RoadWork::MarkNew(index) => {
+                        mark_segment(&after.roads()[id], index, after, dirty)
+                            .then_some(RoadWork::MarkNew(index + 1))
+                    }
+                };
+                continue;
+            }
+
+            let map = if self.scanning_additions {
+                after
+            } else {
+                &self.before
+            };
+            self.road = map.spatial_map().next_road(self.road);
+            let Some(id) = self.road else {
+                if self.scanning_additions {
+                    return true;
+                }
+                self.scanning_additions = true;
+                continue;
+            };
+            self.work = if self.scanning_additions {
+                (!self.before.roads().contains_key(id)).then_some(RoadWork::MarkNew(0))
+            } else {
+                let old = &self.before.roads()[id];
+                match after.roads().get(id) {
+                    None => Some(RoadWork::MarkOld(0)),
+                    Some(new)
+                        if old.width != new.width || old.points().len() != new.points().len() =>
+                    {
+                        Some(RoadWork::MarkOld(0))
+                    }
+                    Some(new) if !old.points().shares_points(new.points()) => {
+                        Some(RoadWork::ComparePoints(0))
+                    }
+                    _ => None,
+                }
+            };
+        }
+        false
+    }
+}
+
+fn mark_segment(
+    road: &Road,
+    index: usize,
     after: &RenderMap,
     dirty: &mut BTreeMap<SubscriberChunkID, UpdateType>,
-) {
-    if !dirty.values().any(|kinds| kinds.contains(UpdateType::Road)) {
-        return;
-    }
-    let mut dirty_road = |road: &Road| {
-        let reach = road_reach(road.width);
-        for pair in road.points().array_windows::<2>() {
-            let line = Segment::new(pair[0].xy(), pair[1].xy());
-            for id in after
-                .spatial_map()
-                .building_candidates(line.bbox().expand(reach))
-            {
-                let building = &after.buildings()[id];
-                if line.intersects(&building.obb.bbox().expand(reach)) {
-                    let chunk = SubscriberChunkID::new(building.canonical_position());
-                    *dirty.entry(chunk).or_insert(UpdateType::empty()) |= UpdateType::Building;
-                }
-            }
-        }
+) -> bool {
+    let Some(pair) = road.points().as_slice().get(index..index + 2) else {
+        return false;
     };
-    for (id, old) in before.roads().iter() {
-        let Some(new) = after.roads().get(id) else {
-            dirty_road(old);
-            continue;
-        };
-        let old_points = old.points();
-        let new_points = new.points();
-        if old.width != new.width
-            || (!old_points.shares_points(new_points)
-                && (old_points.len() != new_points.len()
-                    || old_points
-                        .iter()
-                        .zip(new_points.iter())
-                        .any(|(a, b)| a.xy() != b.xy())))
-        {
-            dirty_road(old);
-            dirty_road(new);
+    let reach = road_reach(road.width);
+    let line = Segment::new(pair[0].xy(), pair[1].xy());
+    for id in after
+        .spatial_map()
+        .building_candidates(line.bbox().expand(reach))
+    {
+        let building = &after.buildings()[id];
+        if line.intersects(&building.obb.bbox().expand(reach)) {
+            let chunk = SubscriberChunkID::new(building.canonical_position());
+            *dirty.entry(chunk).or_insert(UpdateType::empty()) |= UpdateType::Building;
         }
     }
-    for (id, road) in after.roads().iter() {
-        if !before.roads().contains_key(id) {
-            dirty_road(road);
-        }
-    }
+    true
 }
 
 /// A chunk's nearby centre-line segments. The polyline's existing bounds skip remote

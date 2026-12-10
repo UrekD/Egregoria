@@ -38,7 +38,7 @@ use crate::gui::{render_newgui, GuiState, TimeAlways, Tool};
 use crate::inputmap::{Bindings, InputAction, InputMap, WorldInput};
 #[cfg(feature = "multiplayer")]
 use crate::network::NetworkState;
-use crate::rendering::{InstancedRender, MapRenderOptions, MapRenderer, OrbitCamera};
+use crate::rendering::{InstancedRender, MapRenderOptions, MapRenderer, MapStaging, OrbitCamera};
 use crate::session::save_coordinator::{SaveCoordinator, SavePermit};
 use crate::session::{
     self, CityProgress, Departure, DeparturePhase, DiscoveredSlots, FailedSnapshots, PreparedWorld,
@@ -110,7 +110,7 @@ pub struct State {
 
 struct StagedMap {
     input: MapPrepInput,
-    remaining: BTreeMap<SubscriberChunkID, UpdateType>,
+    staging: MapStaging,
     view: Arc<WorldView>,
     replacement: Option<MapRenderer>,
 }
@@ -898,15 +898,13 @@ impl State {
                         let chunk = SubscriberChunkID::new(input.source.canonical_position(object));
                         input.affected_chunks.insert(chunk, UpdateType::all());
                     }
-                } else if let Some(previous) = &self.prepared {
-                    crate::rendering::dirty_frontages(
-                        &previous.map,
-                        &input.source,
-                        &mut input.affected_chunks,
-                    );
                 }
+                let previous = self.prepared.as_ref().filter(|_| !full_refresh);
                 self.staged_map = Some(StagedMap {
-                    remaining: input.affected_chunks.clone(),
+                    staging: MapStaging::new(
+                        std::mem::take(&mut input.affected_chunks),
+                        previous.map(|frame| frame.map.clone()),
+                    ),
                     replacement: full_refresh
                         .then(|| MapRenderer::new(&mut ctx.gfx, &input.source)),
                     input,
@@ -933,13 +931,13 @@ impl State {
                 .as_mut()
                 .or(self.map_renderer.as_mut())
                 .unwrap();
-            renderer.stage(
+            if renderer.stage(
                 &staged.input.source,
-                &mut staged.remaining,
+                &mut staged.staging,
+                &mut staged.input.affected_chunks,
                 &mut ctx.gfx,
                 staged.input.full_refresh,
-            );
-            if staged.remaining.is_empty() {
+            ) {
                 let staged = self.staged_map.take().unwrap();
                 if let Some(replacement) = staged.replacement {
                     self.map_renderer = Some(replacement);

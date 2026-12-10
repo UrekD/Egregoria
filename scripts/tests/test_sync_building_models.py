@@ -109,6 +109,37 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(file.read_bytes(), b"changed")
                 file.write_bytes(original)
 
+    def test_filtered_sync_updates_all_keys_for_a_shared_prop_file(self):
+        self.prop("tree_round")
+        self.kinds["tree"] = self.kinds["tree_round"]
+        self.write_manifest()
+        source = self.root / self.kinds["tree"]
+        # A filtered install includes all export aliases for the selected file.
+        self.assertEqual(self.run_sync("--only", "tree"), 0)
+        self.assertEqual(self.run_sync("--only", "tree", "--check"), 0)
+        source.write_bytes(b"new tree")
+        # A partial export can omit an alias that the installed index still uses.
+        del self.kinds["tree_round"]
+        self.write_manifest()
+
+        self.assertEqual(self.run_sync("--only", "tree", "--check"), 1)
+        self.assertEqual(self.run_sync("--only", "tree"), 0)
+        rows = sync.existing_rows(self.props / "manifest.tsv")
+        for key in ("tree", "tree_round"):
+            self.assertEqual(rows[key].split("\t")[2], sync.sha256(source))
+        self.assertEqual(self.run_sync("--only", "tree", "--check"), 0)
+
+    def test_conflicting_shared_exports_are_rejected_before_copying(self):
+        self.prop("tree")
+        self.kinds["tree_round"] = self.export("extra/tree/tree.glb", b"different")
+        self.write_manifest()
+
+        for options in ((), ("--check",)):
+            with self.assertRaisesRegex(SystemExit, "conflicting exports for props/tree/tree.glb"):
+                self.run_sync("--only", "tree", "--only", "*_a", *options)
+            self.assertFalse(self.buildings.exists())
+            self.assertFalse(self.props.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,7 +5,7 @@
 //! from `manifest.tsv`, which lists each model's zone, density and footprint.
 use crate::rendering::service_mesh::instance_dir;
 use common::FastMap;
-use geom::{LinearColor, Segment, Vec2, Vec3, OBB};
+use geom::{LinearColor, Segment, Vec2, Vec3, AABB3, OBB};
 use prototypes::{try_prototype, GrowableCompanyID, GrowableZoneKind};
 use simulation::map::{
     Building, BuildingID, BuildingKind, CanonicalPosition, Density, RemovedProps,
@@ -743,11 +743,18 @@ pub struct Placement {
     pub keeps_ground: bool,
 }
 
+/// Picking metadata from the file actually loaded for rendering.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RenderedModel {
+    pub baked: bool,
+    pub pick_bounds: Option<AABB3>,
+}
+
 /// A placement whose mesh loaded during chunk staging.
 #[derive(Clone, Copy)]
 pub(crate) struct RenderedPlacement {
     pub placement: Placement,
-    pub baked: bool,
+    pub model: RenderedModel,
 }
 
 pub(crate) struct RenderedSite {
@@ -760,7 +767,7 @@ impl RenderedSite {
     pub(crate) fn load(
         models: &BuildingModels,
         placements: Vec<Placement>,
-        mut load_model: impl FnMut(usize) -> Option<bool>,
+        mut load_model: impl FnMut(usize) -> Option<RenderedModel>,
     ) -> Option<Self> {
         if placements.is_empty() {
             return None;
@@ -768,8 +775,8 @@ impl RenderedSite {
         let placements = placements
             .into_iter()
             .map(|placement| {
-                let baked = load_model(placement.model)?;
-                Some(RenderedPlacement { placement, baked })
+                let model = load_model(placement.model)?;
+                Some(RenderedPlacement { placement, model })
             })
             .collect::<Option<Vec<_>>>()?;
         let prop_key = match placements.as_slice() {
@@ -2490,7 +2497,7 @@ industrial_low	industrial	low	20	20	9	{SHA}	-
         let mut attempted = 0;
         assert!(RenderedSite::load(&models, chosen.clone(), |_| {
             attempted += 1;
-            (attempted != 2).then_some(false)
+            (attempted != 2).then(RenderedModel::default)
         })
         .is_none());
         assert_eq!(attempted, 2);

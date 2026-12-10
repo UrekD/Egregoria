@@ -450,7 +450,8 @@ impl SpatialMap {
         }
     }
 
-    pub(crate) fn next_road(&self, after: Option<RoadID>) -> Option<RoadID> {
+    /// Ordered traversal of indexed roads, with a cursor that can resume on the same snapshot.
+    pub fn next_road(&self, after: Option<RoadID>) -> Option<RoadID> {
         use std::ops::Bound::{Excluded, Included};
 
         let first = RoadID::from(slotmapd::KeyData::from_ffi(0));

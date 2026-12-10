@@ -1,7 +1,7 @@
 use super::frontage::FrontageRoads;
 use crate::gui::zoning::{density_name, zone_cell_color, zone_color, zone_name, ZoningPreview};
 use crate::rendering::building_models::{
-    self, BuildingModels, ChunkBuildingSites, RenderedBuildingSites, RenderedSite,
+    self, BuildingModels, ChunkBuildingSites, RenderedBuildingSites, RenderedModel, RenderedSite,
 };
 use crate::rendering::building_props::{
     self, ChunkProps, PropCounts, PropKinds, PropLayer, PropPick, PropPoint,
@@ -1499,7 +1499,7 @@ mod service_badge_tests {
 struct LoadedBuildingModel {
     builder: InstancedMeshBuilder<false>,
     props: Option<Vec<PropPoint>>,
-    baked: bool,
+    rendered: RenderedModel,
 }
 
 /// Loads the building model `index`: its mesh, and the props its file leaves to the renderer
@@ -1521,25 +1521,28 @@ fn load_model(
         Ok((mesh, cpu)) => {
             let drawable = |kind| matches!(prop_builders.get(kind), Some(Some(_)));
             match building_props::props_of(&cpu.gltf_doc, PropKinds::get(), drawable) {
-                Ok(points) => Ok((mesh, points, false)),
+                Ok(points) => Ok((mesh, cpu, points, false)),
                 Err(reason) => {
                     log::error!(
                         "{}: {reason}; drawing it with its props baked in",
                         model.file
                     );
-                    load(gfx, &model.baked_file()).map(|(mesh, _)| (mesh, None, true))
+                    load(gfx, &model.baked_file()).map(|(mesh, cpu)| (mesh, cpu, None, true))
                 }
             }
         }
         Err(error) => Err(error),
     };
     match loaded {
-        Ok((mesh, props, baked)) => {
+        Ok((mesh, cpu, props, baked)) => {
             let lod = LodSelect::Batch(vec![BUILDING_LOD_DISTANCE, BUILDING_LOD2_DISTANCE]);
             Some(LoadedBuildingModel {
                 builder: InstancedMeshBuilder::new(mesh).with_lod(lod),
                 props,
-                baked,
+                rendered: RenderedModel {
+                    baked,
+                    pick_bounds: cpu.base_bounds(),
+                },
             })
         }
         Err(error) => {
@@ -2049,7 +2052,7 @@ fn stage_building_sites<'a>(
     map: &'a RenderMap,
     models: &BuildingModels,
     chunk: SubscriberChunkID,
-    mut load: impl FnMut(usize) -> Option<bool>,
+    mut load: impl FnMut(usize) -> Option<RenderedModel>,
 ) -> (Vec<&'a Building>, ChunkBuildingSites) {
     let buildings: Vec<_> = chunk_buildings(map, chunk).collect();
     let mut sites = ChunkBuildingSites::default();
@@ -2175,12 +2178,12 @@ impl MapBuilders {
     }
 
     /// Reuse a model across chunks and remember which file supplied its mesh.
-    fn ensure_model(&mut self, gfx: &mut GfxContext, index: usize) -> Option<bool> {
+    fn ensure_model(&mut self, gfx: &mut GfxContext, index: usize) -> Option<RenderedModel> {
         match self.model_builders.entry(index) {
-            Entry::Occupied(entry) => Some(entry.get().baked),
+            Entry::Occupied(entry) => Some(entry.get().rendered),
             Entry::Vacant(entry) => {
                 let model = load_model(gfx, index, &self.prop_builders)?;
-                Some(entry.insert(model).baked)
+                Some(entry.insert(model).rendered)
             }
         }
     }
@@ -3147,7 +3150,7 @@ mod site_tests {
             &pattern,
         )
         .unwrap();
-        let before = map.render_snapshot();
+        let before = Arc::new(map.render_snapshot());
         let side_x = 1020.0 - setback;
         let (_, side) = map
             .make_connection(
@@ -3157,14 +3160,16 @@ mod site_tests {
                 &pattern,
             )
             .unwrap();
-        let corner = map.render_snapshot();
+        let corner = Arc::new(map.render_snapshot());
         let road_chunk = SubscriberChunkID::new(corner.roads()[side].canonical_position());
         let building_chunk = SubscriberChunkID::new(lot.center());
         assert_ne!(road_chunk, building_chunk);
 
         let models = row_models();
         let picked = |render| {
-            let (_, sites) = stage_building_sites(render, &models, building_chunk, |_| Some(false));
+            let (_, sites) = stage_building_sites(render, &models, building_chunk, |_| {
+                Some(RenderedModel::default())
+            });
             let model = sites[&house].placements[0].placement.model;
             models.model(model).name()
         };
@@ -3174,12 +3179,63 @@ mod site_tests {
         let after = map.render_snapshot();
         assert_eq!(picked(&after), "plain_low");
 
-        for (old, new) in [(&before, &corner), (&corner, &after)] {
-            let mut dirty = BTreeMap::from([(road_chunk, UpdateType::Road)]);
-            super::super::frontage::dirty_frontages(old, new, &mut dirty);
-            assert!(dirty[&road_chunk].contains(UpdateType::Road));
-            assert!(dirty[&building_chunk].contains(UpdateType::Building));
+        for (old, new) in [(before, corner.as_ref()), (corner.clone(), &after)] {
+            let dirty = BTreeMap::from([(road_chunk, UpdateType::Road)]);
+            let mut staging = super::super::MapStaging::new(dirty, Some(old));
+            let mut completed = BTreeMap::new();
+            assert!(staging.resume(new, &mut completed, || true, |_, _| {}));
+            assert!(completed[&road_chunk].contains(UpdateType::Road));
+            assert!(completed[&building_chunk].contains(UpdateType::Building));
         }
+    }
+
+    #[test]
+    fn a_large_road_edit_uses_multiple_staging_grants() {
+        use scenarios::{builders::grid_city, ScenarioCtx};
+        use simulation::{MapPreset, SimulationOptions};
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut city = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            save_replay: false,
+            preset: MapPreset::Flat,
+            ..SimulationOptions::LEGACY
+        });
+        let before = Arc::new(city.sim.map().render_snapshot());
+        grid_city(&mut city, vec2(700.0, 700.0), 6, 6, 160.0);
+        let after = city.sim.map().render_snapshot();
+        assert!(after.roads().len() > 32);
+        let chunk =
+            SubscriberChunkID::new(after.roads().values().next().unwrap().canonical_position());
+        let dirty = BTreeMap::from([(chunk, UpdateType::Road)]);
+        let mut staging = super::super::MapStaging::new(dirty.clone(), Some(before));
+        let mut completed = BTreeMap::new();
+        let mut frames = 0;
+        loop {
+            frames += 1;
+            assert!(frames < 256, "staging should finish");
+            let mut grant = 32usize;
+            if staging.resume(
+                &after,
+                &mut completed,
+                || {
+                    let available = grant > 0;
+                    grant = grant.saturating_sub(1);
+                    available
+                },
+                |_, _| {},
+            ) {
+                break;
+            }
+            assert!(
+                completed.is_empty(),
+                "chunks must wait for frontage invalidation"
+            );
+        }
+        assert!(frames > 1, "the road scan must yield to later frames");
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[&chunk].bits(), UpdateType::Road.bits());
     }
 
     /// A chunk rebuild computes each building's site placements once, shared between the model
@@ -3209,7 +3265,7 @@ mod site_tests {
         let (buildings, sites) =
             stage_building_sites(&render, BuildingModels::get(), chunk, |_| {
                 loads += 1;
-                Some(false)
+                Some(RenderedModel::default())
             });
         let eligible = buildings
             .iter()

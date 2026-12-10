@@ -1,5 +1,6 @@
 use engine::frame_profile::CpuPhase;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use engine::heightmap::{GroundOverlayDisc, GroundOverlayImage};
@@ -26,7 +27,7 @@ mod terrain;
 mod trees;
 mod water;
 
-pub(crate) use frontage::dirty_frontages;
+use frontage::FrontageInvalidation;
 pub(crate) use map_mesh::intersection_mesh;
 use water::WaterRender;
 pub(crate) use water::{water_color, WATER_OVERVIEW_POOL, WATER_TILE_PITCH};
@@ -61,6 +62,52 @@ fn client_max_ground_preview_restores_debug_disc() {
         Some(2.0)
     );
     assert!(active_overlay_preview(None, None).is_none());
+}
+
+/// Chunks and frontage work for a pinned, unpromoted render snapshot.
+pub(crate) struct MapStaging {
+    remaining: BTreeMap<SubscriberChunkID, UpdateType>,
+    frontages: Option<FrontageInvalidation>,
+}
+
+impl MapStaging {
+    pub(crate) fn new(
+        remaining: BTreeMap<SubscriberChunkID, UpdateType>,
+        previous: Option<Arc<RenderMap>>,
+    ) -> Self {
+        let frontages = previous
+            .filter(|_| {
+                remaining
+                    .values()
+                    .any(|kinds| kinds.contains(UpdateType::Road))
+            })
+            .map(FrontageInvalidation::new);
+        Self {
+            remaining,
+            frontages,
+        }
+    }
+
+    fn resume(
+        &mut self,
+        map: &RenderMap,
+        completed: &mut BTreeMap<SubscriberChunkID, UpdateType>,
+        mut can_continue: impl FnMut() -> bool,
+        mut stage_chunk: impl FnMut(SubscriberChunkID, UpdateType),
+    ) -> bool {
+        if let Some(scan) = &mut self.frontages {
+            if !scan.resume(map, &mut self.remaining, &mut can_continue) {
+                return false;
+            }
+            self.frontages = None;
+        }
+        while !self.remaining.is_empty() && can_continue() {
+            let (chunk, kinds) = self.remaining.pop_first().unwrap();
+            stage_chunk(chunk, kinds);
+            completed.insert(chunk, kinds);
+        }
+        self.remaining.is_empty()
+    }
 }
 
 /// Render the entire map including the terrain, trees, water etc
@@ -104,28 +151,33 @@ impl MapRenderer {
     pub(crate) fn stage(
         &mut self,
         map: &RenderMap,
-        remaining: &mut BTreeMap<SubscriberChunkID, UpdateType>,
+        staging: &mut MapStaging,
+        completed: &mut BTreeMap<SubscriberChunkID, UpdateType>,
         gfx: &mut GfxContext,
         full_refresh: bool,
-    ) {
+    ) -> bool {
         let deadline = Instant::now() + Duration::from_millis(4);
-        while let Some((chunk, kinds)) = remaining.pop_first() {
-            if kinds.intersects(UpdateType::Road | UpdateType::RoadSupport | UpdateType::Building) {
-                self.meshb.stage_chunk(map, chunk, kinds, gfx);
-            }
-            if kinds.contains(UpdateType::Terrain) {
-                self.trees.stage_chunk(map, chunk, gfx);
-                if full_refresh {
-                    self.terrain.upload_bucket(gfx, map, chunk);
+        staging.resume(
+            map,
+            completed,
+            || Instant::now() < deadline,
+            |chunk, kinds| {
+                if kinds
+                    .intersects(UpdateType::Road | UpdateType::RoadSupport | UpdateType::Building)
+                {
+                    self.meshb.stage_chunk(map, chunk, kinds, gfx);
                 }
-            }
-            if kinds.contains(UpdateType::Road) {
-                self.lamps.stage_chunk(map, chunk);
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-        }
+                if kinds.contains(UpdateType::Terrain) {
+                    self.trees.stage_chunk(map, chunk, gfx);
+                    if full_refresh {
+                        self.terrain.upload_bucket(gfx, map, chunk);
+                    }
+                }
+                if kinds.contains(UpdateType::Road) {
+                    self.lamps.stage_chunk(map, chunk);
+                }
+            },
+        )
     }
 
     pub(crate) fn promote(

@@ -38,8 +38,7 @@ if a committed file no longer matches a sha256 column, or if a GLB is left in ei
 that the manifest does not list (orphans are never deleted by this script).
 
 --only PATTERN (repeatable, fnmatch on the model name or the prop key) syncs just the
-matching assets and keeps the other TSV rows as they are: an incremental sync for a drop of
-new models, without re-copying the assets whose Blender export merely changed underneath.
+matching assets and any prop keys that share their files. Other TSV rows are kept as they are.
 """
 import argparse
 import fnmatch
@@ -118,25 +117,38 @@ def rows(manifest, root, matches):
 
 
 def prop_rows(manifest, root, matches):
-    """(key, file under assets/models, source) of the selected prop kinds, sorted by key."""
-    result = []
+    """Group the selected prop files with all their export aliases before copying."""
     kinds = dict(manifest["prop_kinds"])
     for key in EXTRA_PROP_KINDS:
-        if key in kinds or not matches(key):
+        if key in kinds:
             continue
-        if manifest["assets"].get(key, {}).get("category") != "props":
+        asset = manifest["assets"].get(key, {})
+        if asset.get("category") == "props":
+            kinds[key] = asset["glb"]
+        elif matches(key):
             raise SystemExit(f"prop {key}: not a props asset of the manifest")
-        kinds[key] = manifest["assets"][key]["glb"]
+    by_file = {}
     for key, path in kinds.items():
-        if not matches(key):
-            continue
-        source = root / path
-        if not source.is_file():
-            raise SystemExit(f"prop {key}: missing {source}")
         # out/egregoria/props/bench/bench.glb -> props/bench/bench.glb
         relative = Path(path)
-        result.append((key, str(Path("props") / relative.parent.name / relative.name), source))
-    return sorted(result)
+        file = Path("props") / relative.parent.name / relative.name
+        by_file.setdefault(file, {})[key] = root / relative
+
+    selected = {}
+    for file, aliases in sorted(by_file.items()):
+        if not any(matches(key) for key in aliases):
+            continue
+        digests = {}
+        for key, source in aliases.items():
+            if source not in digests:
+                if not source.is_file():
+                    raise SystemExit(f"prop {key}: missing {source}")
+                digests[source] = sha256(source)
+        if len(set(digests.values())) != 1:
+            raise SystemExit(f"conflicting exports for {file}: {', '.join(sorted(aliases))}")
+        source, digest = next(iter(digests.items()))
+        selected[file] = (aliases.keys(), source, digest)
+    return selected
 
 
 def orphans(folder, expected):
@@ -181,7 +193,7 @@ def main():
         default=[],
         metavar="PATTERN",
         help="sync just the assets matching this fnmatch pattern (repeatable); "
-        "other TSV rows are kept as they are",
+        "sync aliases of selected prop files too",
     )
     args = parser.parse_args()
 
@@ -193,7 +205,7 @@ def main():
     root = args.blender_out.parent.parent
     selected_buildings = rows(manifest, root, matches)
     selected_props = prop_rows(manifest, root, matches)
-    synced = len(selected_buildings) + len(selected_props)
+    synced = len(selected_buildings) + sum(len(keys) for keys, _, _ in selected_props.values())
     if args.only and not synced:
         raise SystemExit(f"--only matched nothing: {', '.join(args.only)}")
 
@@ -241,14 +253,12 @@ def main():
                 *extras,
             ]
         )
-    for key, file, source in selected_props:
-        kept_props.pop(key, None)
-        digest = sha256(source)
-        expected.add(Path(file))
-        copied += copy_if_stale(
-            source, DEST.parent / file, digest, args.check, stale, f"props/{key}"
-        )
-        props[key] = "\t".join([key, file, digest])
+    for file, (keys, source, digest) in selected_props.items():
+        expected.add(file)
+        copied += copy_if_stale(source, DEST.parent / file, digest, args.check, stale, str(file))
+        for key in keys:
+            kept_props.pop(key, None)
+            props[key] = "\t".join([key, str(file), digest])
 
     def retain(file, digest):
         path = DEST.parent / file
@@ -261,10 +271,18 @@ def main():
         retain(Path("buildings") / f"{name}.glb", fields[6])
         if fields[7] != "-":
             retain(Path("buildings") / f"{name}.noprops.glb", fields[7])
-    for line in kept_props.values():
+    kept = len(kept_buildings)
+    for key, line in kept_props.items():
         _, file, digest = line.split("\t")
-        retain(Path(file), digest)
-    kept = len(kept_buildings) + len(kept_props)
+        path = Path(file)
+        selected = selected_props.get(path)
+        if selected is None:
+            retain(path, digest)
+            kept += 1
+        else:
+            _, _, digest = selected
+            props[key] = "\t".join([key, file, digest])
+            synced += 1
     lines = [HEADER, *(buildings[key] for key in sorted(buildings))]
     prop_lines = [PROPS_HEADER, *(props[key] for key in sorted(props))]
     left_over = orphans(DEST, expected) + orphans(PROPS, expected)

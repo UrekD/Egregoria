@@ -3,7 +3,7 @@ use crate::gui::inspect::road_pick::{nearer, DeckProbe};
 use crate::gui::{InspectedBuilding, InspectedEntity, InspectedRoad, Tool};
 use crate::inputmap::{InputAction, InputMap, SurfaceHits, SurfaceProjection};
 use crate::rendering::building_models::{
-    placement, BuildingModels, Placement, RenderedBuildingSites, RenderedSite,
+    placement, BuildingModels, RenderedBuildingSites, RenderedSite,
 };
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::service_mesh::{instance_dir, render_asset};
@@ -265,7 +265,7 @@ impl HandTarget {
 
 pub(crate) struct VehiclePicker {
     presented: Option<(ViewStamp, Camera, Arc<RenderMap>)>,
-    rendered_sites: Option<RenderedBuildingSites>,
+    rendered_sites: RenderedBuildingSites,
     displayed: Arc<DisplayedActors>,
     pub(crate) hand_hit: Option<HandTarget>,
     hover_pick: RefCell<Option<HandPick>>,
@@ -288,7 +288,7 @@ impl Default for VehiclePicker {
     fn default() -> Self {
         Self {
             presented: None,
-            rendered_sites: None,
+            rendered_sites: RenderedBuildingSites::default(),
             displayed: Arc::default(),
             hand_hit: None,
             hover_pick: RefCell::default(),
@@ -311,7 +311,7 @@ impl VehiclePicker {
     pub(crate) fn reset(uiworld: &UiWorld, _generation: u64) {
         let mut picker = uiworld.write::<Self>();
         picker.presented = None;
-        picker.rendered_sites = None;
+        picker.rendered_sites = RenderedBuildingSites::default();
         picker.displayed = Arc::default();
         picker.hand_hit = None;
         *picker.hover_pick.get_mut() = None;
@@ -328,7 +328,7 @@ impl VehiclePicker {
         sites: Option<RenderedBuildingSites>,
     ) -> &mut DisplayedActors {
         self.presented = Some((stamp, camera, map));
-        self.rendered_sites = sites;
+        self.rendered_sites = sites.unwrap_or_default();
         if Arc::get_mut(&mut self.displayed).is_none() {
             self.displayed = Arc::default();
         }
@@ -344,11 +344,9 @@ impl VehiclePicker {
             .presented
             .as_ref()
             .and_then(|(_, _, map)| map.buildings().get(building.id));
-        displayed
-            .zip(self.rendered_sites.as_ref())
-            .map_or(0, |(building, sites)| {
-                sites.removed_count(building, removed)
-            })
+        displayed.map_or(0, |building| {
+            self.rendered_sites.removed_count(building, removed)
+        })
     }
 
     pub(crate) fn hand_pick(&self, ray: Ray3, generation: u64) -> Option<HandPick> {
@@ -487,7 +485,7 @@ impl VehiclePicker {
         self.building_before_in(
             map.spatial_map(),
             map.buildings(),
-            self.rendered_sites.as_ref(),
+            Some(&self.rendered_sites),
             ray,
             start,
             depth,
@@ -732,7 +730,7 @@ impl VehiclePicker {
             return self.building_before_in(
                 displayed.spatial_map(),
                 displayed.buildings(),
-                self.rendered_sites.as_ref(),
+                Some(&self.rendered_sites),
                 ray,
                 start,
                 end,
@@ -798,13 +796,27 @@ impl<'a> PickBuilding<'a> {
         }
     }
 
-    fn unit(self, index: usize, picker: &'a VehiclePicker) -> Option<(Transform, &'a PickMesh)> {
+    fn unit(
+        self,
+        index: usize,
+        picker: &'a VehiclePicker,
+        ray: Ray3,
+        range: RangeInclusive<f32>,
+    ) -> Option<(Ray3, &'a PickMesh)> {
         match self {
             Self::Site(site) => {
                 let unit = site.placements.get(index)?;
-                picker.placement_mesh(unit.placement, unit.baked)
+                let placed = unit.placement;
+                let local = instance_ray(ray, Transform::new_dir(placed.pos, placed.dir))?;
+                box_depth_in(local, unit.model.pick_bounds?, range)?;
+                Some((
+                    local,
+                    picker.placement_mesh(placed.model, unit.model.baked)?,
+                ))
             }
-            Self::Single(transform, mesh, _) if index == 0 => Some((transform, mesh)),
+            Self::Single(transform, mesh, _) if index == 0 => {
+                Some((instance_ray(ray, transform)?, mesh))
+            }
             _ => None,
         }
     }
@@ -830,7 +842,8 @@ impl VehiclePicker {
         // Direct, non-presented queries also serve fixtures and the pre-render UI.
         if sites.is_none() {
             if let Some(placed) = placement(BuildingModels::get(), building) {
-                if let Some((transform, mesh)) = self.placement_mesh(placed, false) {
+                if let Some(mesh) = self.placement_mesh(placed.model, false) {
+                    let transform = Transform::new_dir(placed.pos, placed.dir);
                     return PickBuilding::Single(transform, mesh, placed.keeps_ground);
                 }
             }
@@ -838,16 +851,16 @@ impl VehiclePicker {
         PickBuilding::Shell
     }
 
-    fn placement_mesh(&self, placed: Placement, baked: bool) -> Option<(Transform, &PickMesh)> {
+    fn placement_mesh(&self, index: usize, baked: bool) -> Option<&PickMesh> {
         let meshes = if baked {
             &self.baked_model_meshes
         } else {
             &self.model_meshes
         };
-        let mesh = meshes
-            .get(placed.model)?
+        meshes
+            .get(index)?
             .get_or_init(|| {
-                let model = BuildingModels::get().model(placed.model);
+                let model = BuildingModels::get().model(index);
                 let file = if baked {
                     Cow::Owned(model.baked_file())
                 } else {
@@ -855,8 +868,7 @@ impl VehiclePicker {
                 };
                 PickMesh::load(&self.model_assets, Path::new(file.as_ref()))
             })
-            .as_ref()?;
-        Some((Transform::new_dir(placed.pos, placed.dir), mesh))
+            .as_ref()
     }
 
     fn depth_of_building(
@@ -870,8 +882,8 @@ impl VehiclePicker {
             return building_shell_depth(building, ray, range);
         }
         let models = (0..drawn.units()).filter_map(|unit| {
-            let (transform, mesh) = drawn.unit(unit, self)?;
-            mesh.depth(instance_ray(ray, transform)?, range.clone())
+            let (local, mesh) = drawn.unit(unit, self, ray, range.clone())?;
+            mesh.depth(local, range.clone())
         });
         let ground = drawn
             .keeps_ground()
@@ -884,7 +896,7 @@ impl VehiclePicker {
 /// An unfinished click owns the geometry and actor poses from its displayed frame.
 pub(crate) struct HandPick {
     map: Arc<RenderMap>,
-    sites: Option<RenderedBuildingSites>,
+    sites: RenderedBuildingSites,
     world: Option<simulation::info_views::WorldToken>,
     displayed: Arc<DisplayedActors>,
     ray: Ray3,
@@ -1002,7 +1014,7 @@ impl HandPick {
                             let segment = ray_segment(ray, start, end);
                             let Poll::Ready(found) = search.buildings(
                                 map,
-                                self.sites.as_ref(),
+                                &self.sites,
                                 picker,
                                 ray,
                                 segment,
@@ -1225,7 +1237,7 @@ impl SpatialSearch {
     fn buildings(
         &mut self,
         map: &RenderMap,
-        sites: Option<&RenderedBuildingSites>,
+        sites: &RenderedBuildingSites,
         picker: &VehiclePicker,
         ray: Ray3,
         segment: Segment,
@@ -1250,7 +1262,7 @@ impl SpatialSearch {
                 return Poll::Ready(self.best.and_then(|(_, kind)| kind.as_building()));
             };
             let building = &map.buildings()[id];
-            let drawn = picker.building_geometry(building, sites);
+            let drawn = picker.building_geometry(building, Some(sites));
             let Poll::Ready(depth) =
                 self.building
                     .resume(building, drawn, picker, ray, segment, range.clone(), meter)
@@ -1371,10 +1383,12 @@ impl BuildingProbe {
                         if self.local_ray.is_none() && !meter.spend(WorkKind::Projection, 1) {
                             return Poll::Pending;
                         }
-                        if let Some((transform, mesh)) = drawn.unit(self.unit, picker) {
+                        if let Some((local_ray, mesh)) =
+                            drawn.unit(self.unit, picker, ray, range.clone())
+                        {
                             let local = self.local_ray.or_else(|| {
-                                let local = instance_ray(ray, transform)?;
-                                (box_depth(local, mesh.bounds)? <= *range.end()).then_some(local)
+                                box_depth_in(local_ray, mesh.bounds, range.clone())
+                                    .map(|_| local_ray)
                             });
                             if let Some(local) = local {
                                 self.local_ray = Some(local);
@@ -1558,9 +1572,12 @@ fn instance_depth(ray: Ray3, transform: Transform, bounds: AABB3) -> Option<f32>
 }
 
 pub(crate) fn box_depth(ray: Ray3, bounds: AABB3) -> Option<f32> {
+    box_depth_in(ray, bounds, 0.0..=f32::INFINITY)
+}
+
+fn box_depth_in(ray: Ray3, bounds: AABB3, range: RangeInclusive<f32>) -> Option<f32> {
     // Slabs parallel to the ray still admit points lying exactly on the box.
-    let mut start = 0.0_f32;
-    let mut end = f32::INFINITY;
+    let (mut start, mut end) = range.into_inner();
     for (origin, speed, low, high) in [
         (ray.from.x, ray.dir.x, bounds.ll.x, bounds.ur.x),
         (ray.from.y, ray.dir.y, bounds.ll.y, bounds.ur.y),
@@ -1648,9 +1665,7 @@ impl PickMesh {
     }
 
     fn depth(&self, ray: Ray3, range: RangeInclusive<f32>) -> Option<f32> {
-        if box_depth(ray, self.bounds)? > *range.end() {
-            return None;
-        }
+        box_depth_in(ray, self.bounds, range.clone())?;
         self.triangles
             .iter()
             .filter_map(|&[a, b, c]| triangle_hit(ray, a, b, c, true))
@@ -1995,6 +2010,7 @@ pub(crate) fn triangle_hit(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::rendering::building_models::{Placement, RenderedModel};
     use geom::vec3;
     use scenarios::ScenarioCtx;
     use simulation::map::{LanePatternBuilder, MapProject};
@@ -2374,8 +2390,106 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn displayed_picks_leave_missed_units_cold() {
+        use simulation::map::{CanonicalPosition, SubscriberChunkID};
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let models = BuildingModels::get();
+        let model = models
+            .models()
+            .iter()
+            .position(|m| m.row.as_deref() == Some("mid"))
+            .unwrap();
+        let mut buildings = Buildings::default();
+        let id = buildings.insert_with_key(|id| {
+            let footprint = OBB::new(vec2(90.0, 90.0), Vec2::Y, 20.0, 30.0);
+            profiled_house(id, footprint, ColoredMesh::default(), 0.0, 8.0)
+        });
+        let chunk = SubscriberChunkID::new(buildings[id].canonical_position());
+        let site = RenderedSite::load(
+            models,
+            vec![Placement {
+                model,
+                pos: vec3(82.0, 90.0, 8.0),
+                dir: Vec3::X,
+                tint: LinearColor::WHITE,
+                keeps_ground: false,
+            }],
+            |_| {
+                Some(RenderedModel {
+                    baked: true,
+                    pick_bounds: Some(AABB3::new(vec3(-5.0, -8.0, 0.0), vec3(5.0, 8.0, 16.0))),
+                })
+            },
+        )
+        .unwrap();
+        let mut sites = RenderedBuildingSites::default();
+        sites.replace(chunk, Arc::new([(id, site)].into_iter().collect()));
+        let map = Arc::new(map_with_buildings(dry_environment(), buildings).render_snapshot());
+        let stamp = ViewStamp {
+            generation: 1,
+            view_seq: 0,
+            completed_step: 0,
+            sample_time: std::time::Instant::now(),
+            map_epoch: 0,
+        };
+        let car_pos = vec3(98.0, 90.0, 2.0);
+        let camera = Camera::new(car_pos.up(26.0), 800.0, 600.0);
+        let ray = Ray3::new(car_pos.up(26.0), -Vec3::Z);
+        let mut sim = Simulation::new_authored_flat(2, 41).unwrap();
+        let car =
+            spawn_driving_vehicle(&mut sim, VehicleKind::Car, Transform::new(car_pos)).unwrap();
+        let hand_target = |picker: &VehiclePicker, ray| {
+            let mut click = picker.hand_pick(ray, stamp.generation).unwrap();
+            (0..256).find_map(|_| {
+                let mut meter = crate::gui::overlays::cache::reference_frame_meter();
+                match click.resume(picker, &mut meter) {
+                    Poll::Pending => None,
+                    Poll::Ready((_, _, target)) => Some(target),
+                }
+            })
+        };
+        for hover in [false, true] {
+            let mut picker = VehiclePicker::default();
+            picker.model_assets = test_assets().to_path_buf();
+            picker.baked_model_meshes = (0..=model).map(|_| OnceLock::new()).collect();
+            picker
+                .record_displayed(stamp, camera, map.clone(), Some(sites.clone()))
+                .extend([DisplayedVehicle {
+                    part: car.into(),
+                    entity: car.into(),
+                    kind: ActorKind::Car,
+                    transform: Transform::new(car_pos),
+                }]);
+            if hover {
+                assert_eq!(
+                    resume_displayed(&picker, ray, stamp.generation).map(|hit| hit.entity),
+                    Some(car.into())
+                );
+            } else {
+                assert!(
+                    matches!(hand_target(&picker, ray), Some(HandTarget::Vehicle(hit)) if hit.entity == car.into())
+                );
+            }
+            assert!(
+                picker.baked_model_meshes[model].get().is_none(),
+                "hover={hover}"
+            );
+            let roof = Ray3::new(vec3(82.0, 90.0, 28.0), -Vec3::Z);
+            assert!(
+                matches!(hand_target(&picker, roof), Some(HandTarget::Building(hit)) if hit == id)
+            );
+            assert!(matches!(
+                picker.baked_model_meshes[model].get(),
+                Some(Some(_))
+            ));
+        }
+    }
+
+    #[test]
     fn displayed_terrace_units_are_pickable_and_share_the_restore_count() {
-        use crate::rendering::building_models::{Placement, RenderedSite};
+        use crate::rendering::building_models::RenderedSite;
         use crate::rendering::building_props::terrace_prop_name;
         use simulation::map::{CanonicalPosition, SubscriberChunkID};
 
@@ -2400,7 +2514,13 @@ pub(crate) mod tests {
             tint: LinearColor::WHITE,
             keeps_ground: true,
         });
-        let site = RenderedSite::load(models, placements.to_vec(), |_| Some(true)).unwrap();
+        let site = RenderedSite::load(models, placements.to_vec(), |_| {
+            Some(RenderedModel {
+                baked: true,
+                pick_bounds: Some(AABB3::new(vec3(-2.0, -2.0, 0.0), vec3(2.0, 2.0, 0.0))),
+            })
+        })
+        .unwrap();
         let model_key = site.prop_key.clone();
         let chunk = SubscriberChunkID::new(building.canonical_position());
         let mut sites = RenderedBuildingSites::default();
