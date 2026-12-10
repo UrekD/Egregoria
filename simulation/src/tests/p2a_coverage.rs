@@ -16,7 +16,7 @@ use slotmapd::{Key, KeyData};
 
 const PERF_KINDS: [(ServiceKind, &str, u32); 6] = [
     (ServiceKind::Health, "clinic", 8),
-    (ServiceKind::Fire, "fire-station", 8),
+    (ServiceKind::Fire, "fire-station", 14),
     (ServiceKind::Police, "police-station", 8),
     (ServiceKind::School, "school", 6),
     (ServiceKind::Garbage, "garbage-depot", 6),
@@ -276,16 +276,21 @@ fn p2a_overlapping_providers_allocate_capacity_deterministically() {
         vec2(600.0, 400.0),
         LanePatternBuilder::new(),
     );
-    let first = house(&sim, road, vec2(300.0, 420.0), 1, 40);
-    let second = house(&sim, road, vec2(300.0, 380.0), 41, 40);
-    let third = house(&sim, road, vec2(440.0, 420.0), 81, 30);
+    let occupied = 20;
+    let first = house(&sim, road, vec2(300.0, 420.0), 1, occupied);
+    let second = house(&sim, road, vec2(300.0, 380.0), 21, occupied);
+    let third = house(&sim, road, vec2(440.0, 420.0), 41, occupied);
     let near = company(&mut sim, road, vec2(300.0, 440.0), "fire-station", 1);
     let adjacent = company(&mut sim, road, vec2(300.0, 455.0), "fire-station", 0);
     company(&mut sim, road, vec2(420.0, 440.0), "solar-panel", 0);
     assert!(first < second && near < adjacent);
 
     // Put both receivers at the same road station and the same distance from the centerline.
-    let (radius, capacity) = (900.0, 50.0);
+    let radius = 900.0;
+    // Each station has one of the fourteen stock workers, so each can serve
+    // one full house and part of the next one.
+    let capacity = 400.0 / 14.0;
+    let occupied = occupied as f32;
     {
         let mut map = sim.map_mut();
         for id in [first, second, third, near, adjacent] {
@@ -304,7 +309,7 @@ fn p2a_overlapping_providers_allocate_capacity_deterministically() {
         &mut active_providers(&sim, ServiceKind::Fire),
     );
     assert!((covered[&first] - near_score).abs() < 0.001);
-    let partial = near_score * (capacity - 40.0) / 40.0;
+    let partial = near_score * (capacity - occupied) / occupied;
     assert!((covered[&second] - partial).abs() < 0.001);
     assert!(!covered.contains_key(&third));
 
@@ -320,9 +325,10 @@ fn p2a_overlapping_providers_allocate_capacity_deterministically() {
     );
     assert!((covered[&first] - near_score).abs() < 0.001);
     let adjacent_score = 100.0 * (1.0 - 75.0 / radius);
-    let second_score = adjacent_score * 30.0 / 40.0;
+    let second_unserved = 2.0 * occupied - capacity;
+    let second_score = adjacent_score * second_unserved / occupied;
     assert!((covered[&second] - second_score).abs() < 0.001);
-    let third_score = 100.0 * (1.0 - 215.0 / radius) * (20.0 / 30.0);
+    let third_score = 100.0 * (1.0 - 215.0 / radius) * (capacity - second_unserved) / occupied;
     assert!((covered[&third] - third_score).abs() < 0.001);
 }
 
