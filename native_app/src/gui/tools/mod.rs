@@ -8,6 +8,7 @@ pub(crate) mod parkinglot;
 pub mod roadbuild;
 pub mod roadeditor;
 pub mod selectable;
+pub mod solarfarm;
 pub mod specialbuilding;
 pub(crate) mod surface_lot;
 pub mod terraforming;
@@ -113,6 +114,7 @@ pub(crate) fn close_tool(uiw: &UiWorld) {
         Tool::ParkingLot => {
             uiw.write::<surface_lot::SurfaceLotTool>().cancel();
         }
+        Tool::SolarFarm => uiw.write::<solarfarm::SolarFarmState>().cancel(),
         _ => {}
     }
     *tool = Tool::Hand;
@@ -146,6 +148,7 @@ pub enum ToolMode {
     Utilities,
     Services,
     Industry,
+    SolarFarm,
     BusStop,
     BusLine,
     Trains,
@@ -181,7 +184,10 @@ impl ToolCategory {
             ToolCategory::Zoning => &[ToolMode::Zoning],
             ToolCategory::Utilities => &[ToolMode::Utilities],
             ToolCategory::Services => &[ToolMode::Services],
-            ToolCategory::Industry => &[ToolMode::Industry],
+            ToolCategory::Industry => &[
+                ToolMode::Industry,
+                ToolMode::SolarFarm,
+            ],
             ToolCategory::Transport => &[
                 ToolMode::BusStop,
                 ToolMode::BusLine,
@@ -247,7 +253,7 @@ impl ToolMode {
             ToolMode::Zoning => ToolCategory::Zoning,
             ToolMode::Utilities => ToolCategory::Utilities,
             ToolMode::Services => ToolCategory::Services,
-            ToolMode::Industry => ToolCategory::Industry,
+            ToolMode::Industry | ToolMode::SolarFarm => ToolCategory::Industry,
             ToolMode::BusStop | ToolMode::BusLine | ToolMode::Trains | ToolMode::ParkingGarage => {
                 ToolCategory::Transport
             }
@@ -266,6 +272,7 @@ impl ToolMode {
             ToolMode::Intersections => Tool::RoadEditor,
             ToolMode::Zoning => Tool::Zoning,
             ToolMode::Utilities | ToolMode::Services | ToolMode::Industry => Tool::SpecialBuilding,
+            ToolMode::SolarFarm => Tool::SolarFarm,
             ToolMode::BusStop => Tool::TransitStop,
             ToolMode::BusLine => Tool::TransitLine,
             ToolMode::Trains => Tool::Train,
@@ -295,6 +302,7 @@ impl ToolMode {
             Tool::ParkingLot => ToolMode::ParkingLot,
             Tool::RoadEditor => ToolMode::Intersections,
             Tool::Zoning => ToolMode::Zoning,
+            Tool::SolarFarm => ToolMode::SolarFarm,
             Tool::SpecialBuilding => match tab {
                 BuildingTab::Utilities => ToolMode::Utilities,
                 BuildingTab::Services => ToolMode::Services,
@@ -321,6 +329,7 @@ impl ToolMode {
             ToolMode::BusLine => "Bus line",
             ToolMode::Trains => "Trains",
             ToolMode::ParkingGarage => "Parking garages",
+            ToolMode::SolarFarm => "Solar farm (area)",
             _ => self.category().label(),
         }
     }
@@ -333,6 +342,7 @@ impl ToolMode {
             ToolMode::Footpath => "roads/footpath",
             ToolMode::LocalOneWay => "roads/local-one-way",
             ToolMode::ParkingLot => "roads/parking-lot",
+            ToolMode::SolarFarm => "industry/solar-farm",
             ToolMode::BusStop => "transport/bus-stop",
             ToolMode::BusLine => "transport/bus-line",
             ToolMode::Trains => "transport/trains",

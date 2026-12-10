@@ -21,7 +21,7 @@ use simulation::{PopulationScale, Simulation};
 
 use crate::gui::specialbuilding::{SpecialBuildKind, SpecialBuildingResource};
 use crate::gui::textures::UiTextures;
-use crate::gui::{InspectedBuilding, InspectedEntity, PlacementPreview};
+use crate::gui::{InspectedBuilding, InspectedEntity, PlacementPreview, Tool, ToolCategory};
 use crate::rendering::service_mesh::render_asset;
 use crate::service_icon::ServiceIcon;
 use crate::uiworld::UiWorld;
@@ -62,7 +62,14 @@ pub fn special_building_properties(uiw: &UiWorld, sim: &Simulation) {
     uiw.write::<InspectedBuilding>().e = None;
     uiw.write::<InspectedEntity>().e = None;
     let tab = *uiw.read::<BuildingTab>();
-    minrow(0.0, || building_choices(uiw, sim, tab));
+    if tab == BuildingTab::Industry && ToolCategory::Industry.modes().len() > 1 {
+        mincolumn(3.0, || {
+            super::industry_mode_row(uiw, sim, Tool::SpecialBuilding);
+            building_choices(uiw, sim, tab);
+        });
+    } else {
+        minrow(0.0, || building_choices(uiw, sim, tab));
+    }
 }
 
 fn building_choices(uiw: &UiWorld, sim: &Simulation, tab: BuildingTab) {

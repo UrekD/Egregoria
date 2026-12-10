@@ -257,7 +257,10 @@ struct MapBuilders {
     prop_picks: Vec<PropPick>,
     prop_counts: PropCounts,
     houses_mesh: MeshBuilder<false>,
-    zonemeshes: FastMap<BuildingKind, (MeshBuilder<false>, InstancedMeshBuilder<false>, bool)>,
+    zonemeshes: FastMap<
+        BuildingKind,
+        (MeshBuilder<false>, InstancedMeshBuilder<false>, bool, [f32; 2]),
+    >,
     arrow_builder: SpriteBatchBuilder<false>,
     crosswalk_builder: MeshBuilder<false>,
     mesh_map: MeshBuilder<false>,
@@ -1417,6 +1420,9 @@ fn mesh_height(mesh: &Mesh) -> f32 {
     mesh.lods.iter().map(|lod| lod.aabb3.ur.z).fold(0.0, f32::max)
 }
 
+/// Default lattice step of zone filler instances, in metres.
+const DEFAULT_FILLER_STEP: f32 = 4.0;
+
 fn zone_exclusion_hull(building: &Building) -> Option<Polygon> {
     let mut hull = building
         .mesh
@@ -1679,7 +1685,15 @@ impl MapMeshHandler {
             if let Some(height) = power_marker_heights.get_mut(&kind) {
                 *height = height.max(mesh_height(&m));
             }
-            zonemeshes.insert(kind, (floor_mesh, filler_mesh, z.randomize_filler));
+            zonemeshes.insert(
+                kind,
+                (
+                    floor_mesh,
+                    filler_mesh,
+                    z.randomize_filler,
+                    z.filler_step.unwrap_or([DEFAULT_FILLER_STEP, DEFAULT_FILLER_STEP]),
+                ),
+            );
         }
 
         let crosswalk_tex = gfx.texture("assets/sprites/crosswalk.png", "crosswalk");
@@ -1963,7 +1977,7 @@ impl MapMeshHandler {
             let zonemeshes = b
                 .zonemeshes
                 .values_mut()
-                .flat_map(|(a, b, _)| a.build(gfx).zip(b.build(gfx)))
+                .flat_map(|(a, b, _, _)| a.build(gfx).zip(b.build(gfx)))
                 .collect::<Vec<_>>();
             if !zonemeshes.is_empty() {
                 cached.build.push(Arc::new(zonemeshes));
@@ -2418,11 +2432,16 @@ impl MapBuilders {
         let Some(bzone) = &building.zone else {
             return;
         };
-        let Some((zone_mesh, filler, randomize)) = self.zonemeshes.get_mut(&building.kind) else {
+        let Some((zone_mesh, filler, randomize, step)) = self.zonemeshes.get_mut(&building.kind)
+        else {
             return;
         };
         let zone = &bzone.poly;
         let randomize = *randomize;
+        let step = [
+            step[0].max(0.5),
+            step[1].max(0.5),
+        ];
 
         let hull = zone_exclusion_hull(building);
 
@@ -2444,11 +2463,16 @@ impl MapBuilders {
 
         // No valid zone can span more than half its perimeter in any direction.
         let limit = simulation::map::MAX_ZONE_PERIMETER * 0.5;
-        for principal_offset in (0..=extent.x.min(limit) as i32).step_by(4) {
-            for secondary_offset in (0..=extent.y.min(limit) as i32).step_by(4) {
+        let mut principal_offset = 0.0;
+        while principal_offset <= extent.x.min(limit) {
+            let mut secondary_offset = 0.0;
+            while secondary_offset <= extent.y.min(limit) {
+                let offsets = vec2(principal_offset, secondary_offset);
+                // Advance before the early exits below so they cannot stall the lattice.
+                secondary_offset += step[1];
                 let mut pos = min
-                    + principal_axis * principal_offset as f32
-                    + secondary_axis * secondary_offset as f32;
+                    + principal_axis * offsets.x
+                    + secondary_axis * offsets.y;
                 if randomize {
                     pos = pos
                         + vec2(
@@ -2474,6 +2498,7 @@ impl MapBuilders {
                     tint: LinearColor::WHITE,
                 });
             }
+            principal_offset += step[0];
         }
 
         let avg = -zone.0.iter().sum::<Vec2>() / zone.len() as f32;

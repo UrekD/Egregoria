@@ -63,6 +63,7 @@ pub fn run_ui_systems(sim: &Simulation, uiworld: &UiWorld) {
     surface_lot::update(sim, uiworld);
     roadeditor::roadeditor(sim, uiworld);
     specialbuilding::specialbuilding(sim, uiworld);
+    solarfarm::solarfarm(sim, uiworld);
     addtrain::addtrain(sim, uiworld);
     zoneedit::zoneedit(sim, uiworld);
     zoning::zoning(sim, uiworld);
@@ -177,6 +178,7 @@ pub enum Tool {
     Train,
     Terraforming,
     Zoning,
+    SolarFarm,
     TransitStop,
     TransitLine,
     ParkingGarage,

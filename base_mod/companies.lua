@@ -84,23 +84,32 @@ data:extend {
         type = "solar-panel",
         order = "b-1",
         name = "solar-panel",
-        label = "Solar Panelm",
-        max_power = "1kW",
+        label = "Solar farm",
         bgen = {
             kind = "centered_door",
             vertical_factor = 1.0,
         },
         kind = "factory",
+        -- Solar farms run unstaffed: with n_workers = 0 the power output is not
+        -- gated by staffing (see SiteLoad in simulation/src/map_dynamic/utilities.rs).
         n_workers = 0,
         size = 120.0,
         asset = "assets/sprites/cement.jpg",
-        price = 0,
+        price = 1000,
         zone = {
             floor = "assets/sprites/cement.jpg",
-            filler = "solarpanel.glb",
-            price_per_area = 10,
+            filler = "props/solar_panel_row_tile/solar_panel_row_tile.glb",
+            -- The filler lattice steps by the tile footprint (depth, row length)
+            -- instead of the default 4 m grid.
+            filler_step = {4.104, 9.6},
+            -- zone_cost scales this by area / MAX_ZONE_AREA, so a maximum-size
+            -- farm (50 000 m2) costs 10 000 plus the flat price.
+            price_per_area = 10000,
         },
-        power_production = "10kW",
+        -- Output scales with the zone area: power_production * area / MAX_ZONE_AREA.
+        -- A maximum-size farm therefore produces 3 MW (60 W/m2 of land), a bit
+        -- above the coal plant's 2.46 MW, with no fuel, staff or pollution.
+        power_production = "3MW",
     },
     {
         type = "goods-company",
