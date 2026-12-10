@@ -34,10 +34,11 @@ impl Drop for TestRoot {
 
 #[test]
 fn area1_imports_recorded_parent_slots_and_resaves_with_the_live_registry() {
-    use crate::map::Zone;
+    use crate::economy::Government;
+    use crate::map::{BuildingKind, Zone};
     use crate::world_command::WorldCommand;
     use geom::{vec2, Polygon, Vec2, OBB};
-    use prototypes::Money;
+    use prototypes::{GoodsCompanyID, Money};
 
     crate::tests::init_test_simulation();
     let installed = prototypes::prototypes();
@@ -81,7 +82,7 @@ fn area1_imports_recorded_parent_slots_and_resaves_with_the_live_registry() {
                 .is_active(),
             has_households,
         );
-        if has_households {
+        let resize_quotes = if has_households {
             fs::write(&paths.replay, sidecar).unwrap();
             assert!(matches!(
                 Simulation::load_replay_from_slot(&root.0, &original),
@@ -107,12 +108,9 @@ fn area1_imports_recorded_parent_slots_and_resaves_with_the_live_registry() {
             let refund = Money::new_inner(768 * Money::new_bucks(10).inner() / 50_000);
             assert!(refund > Money::ZERO);
             assert_eq!(command.preview(&city).unwrap().cost, -refund);
-            let money = city.read::<crate::economy::Government>().money;
+            let money = city.read::<Government>().money;
             city.apply_commands([&command]);
-            assert_eq!(
-                city.read::<crate::economy::Government>().money,
-                money + refund
-            );
+            assert_eq!(city.read::<Government>().money, money + refund);
             assert_eq!(
                 city.map()
                     .get(building)
@@ -123,7 +121,44 @@ fn area1_imports_recorded_parent_slots_and_resaves_with_the_live_registry() {
                     .area,
                 2304.0
             );
-        }
+
+            let road = city.map().get(building).unwrap().connected_road.unwrap();
+            let proto = GoodsCompanyID::new("solar-panel").prototype();
+            let kind = BuildingKind::GoodsCompany(proto.id);
+            let center = vec2(320.0, 152.0);
+            let footprint = OBB::new(center, Vec2::X, 64.0, 48.0);
+            let purchase = WorldCommand::MapBuildSpecialBuilding {
+                pos: footprint,
+                kind,
+                gen: proto.bgen,
+                zone: Some(Zone::new(
+                    Polygon::from(footprint.corners.as_slice()),
+                    Vec2::X,
+                )),
+                connected_road: Some(road),
+            };
+            let cost = purchase.preview(&city).unwrap().cost;
+            let money = city.read::<Government>().money;
+            city.apply_commands([&purchase]);
+            assert_eq!(city.read::<Government>().money, money - cost);
+            let new_building = city
+                .map()
+                .buildings()
+                .values()
+                .find(|b| b.kind == kind && b.id != building)
+                .unwrap()
+                .id;
+            let new_shrink = OBB::new(center, Vec2::X, 48.0, 48.0);
+            let old_shrink = OBB::new(vec2(232.0, 152.0), Vec2::X, 32.0, 48.0);
+            let paid_rate = proto.zone.as_ref().unwrap().price_per_area;
+            let new_refund = Money::new_inner(768 * paid_rate.inner() / 50_000);
+            Some([
+                (building, old_shrink, refund),
+                (new_building, new_shrink, new_refund),
+            ])
+        } else {
+            None
+        };
 
         assert!(matches!(
             city.save_to_slot(&root.0, &resaved, SnapshotRevision::new(2))
@@ -135,9 +170,21 @@ fn area1_imports_recorded_parent_slots_and_resaves_with_the_live_registry() {
             Simulation::compressed_snapshot_header(&fs::read(&saved.zip).unwrap()).unwrap();
         assert_eq!(header.registry_fingerprint(), Some(live));
         assert!(!saved.replay.exists());
-        let reopened = Simulation::load_from_slot(&root.0, &resaved).unwrap();
+        let mut reopened = Simulation::load_from_slot(&root.0, &resaved).unwrap();
         assert_eq!(reopened.hashes(), city.hashes());
         assert_eq!(fs::read(&paths.zip).unwrap(), bytes);
+        if let Some(quotes) = resize_quotes {
+            for (building, footprint, refund) in quotes {
+                let shrink = WorldCommand::UpdateZone {
+                    building,
+                    zone: Zone::new(Polygon::from(footprint.corners.as_slice()), Vec2::X),
+                };
+                assert_eq!(shrink.preview(&reopened).unwrap().cost, -refund);
+                let money = reopened.read::<Government>().money;
+                reopened.apply_commands([&shrink]);
+                assert_eq!(reopened.read::<Government>().money, money + refund);
+            }
+        }
     }
 }
 

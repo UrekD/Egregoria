@@ -18,7 +18,7 @@ use crate::services::garbage::AccessDependency;
 use geom::OBB;
 use geom::{Circle, Intersect, PolyLine3, Shape, Vec2, Vec3, AABB};
 use ordered_float::OrderedFloat;
-use prototypes::{BuildingGen, GrowableCompanyID, Tick};
+use prototypes::{BuildingGen, GrowableCompanyID, Money, Tick};
 use serde::{Deserialize, Serialize};
 use slotmapd::{new_key_type, HopSlotMap, Key, SlotMap};
 use std::collections::{BTreeMap, BTreeSet};
@@ -159,6 +159,10 @@ pub(crate) struct PreparedSpecialBuilding {
 }
 
 impl PreparedSpecialBuilding {
+    pub(crate) fn set_solar_purchase_rate(&mut self, rate: Money) {
+        self.building.set_solar_purchase_rate(rate);
+    }
+
     pub(crate) fn surface_pad(&self) -> Option<super::building_parking::LotFootprint> {
         self.surface.as_ref().map(|surface| surface.pad)
     }
@@ -1777,6 +1781,7 @@ impl Map {
         }
         let original = building.clone();
         building.kind = BuildingKind::SiteRemnant;
+        building.solar_purchase_rate = None;
         if let Some(disconnected) = &mut self.disconnected_homes {
             disconnected.remove(&id);
         }

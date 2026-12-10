@@ -422,6 +422,7 @@ fn register_systems_and_resources() {
     register_resource_default::<DailyEconomyMetrics, Bincode>("daily_economy_metrics");
     register_lot_layout();
     register_road_frontage();
+    register_solar_purchase_rates();
     register_cargo_progress();
     register_closure_sweeps();
     register_service_demand();
@@ -791,6 +792,41 @@ fn register_road_frontage() {
             save: Box::new(|sim, output| Bincode::encode_writer(&sim.map().no_frontage, output)),
             load: Box::new(|sim, data| {
                 sim.map_mut().no_frontage = Bincode::decode(data)?;
+                Ok(())
+            }),
+        });
+    }
+}
+
+// The optional entry keeps the existing positional map and building layouts.
+fn register_solar_purchase_rates() {
+    type PaidRates = BTreeMap<crate::map::BuildingID, prototypes::Money>;
+
+    unsafe {
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "solar_purchase_rates",
+            optional: true,
+            hash_default: Some(Bincode::encode(&PaidRates::new()).unwrap()),
+            save: Box::new(|sim, output| {
+                let rates: PaidRates = sim
+                    .map()
+                    .buildings()
+                    .iter()
+                    .filter_map(|(id, building)| building.solar_purchase_rate.map(|rate| (id, rate)))
+                    .collect();
+                Bincode::encode_writer(&rates, output)
+            }),
+            load: Box::new(|sim, data| {
+                let rates: PaidRates = Bincode::decode_bounded(data)?;
+                let mut map = sim.map_mut();
+                for (id, rate) in rates {
+                    let building = map
+                        .buildings
+                        .get_mut(id)
+                        .filter(|building| building.kind.is_solar_farm() && building.zone.is_some())
+                        .ok_or_else(|| io::Error::other("solar purchase rate has no matching farm"))?;
+                    building.solar_purchase_rate = Some(rate);
+                }
                 Ok(())
             }),
         });

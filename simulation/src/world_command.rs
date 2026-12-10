@@ -5104,7 +5104,7 @@ impl WorldCommand {
             connected_road,
         } = self
         {
-            let building = map.prepare_special_building_with_siting(
+            let mut building = map.prepare_special_building_with_siting(
                 *pos,
                 *kind,
                 *gen,
@@ -5114,6 +5114,13 @@ impl WorldCommand {
             )?;
             if kind.is_solar_farm() {
                 map.validate_solar_placement(pos, zone.as_ref(), *connected_road)?;
+                let rate = kind
+                    .as_goods_company()
+                    .and_then(try_prototype)
+                    .and_then(|proto| proto.zone.as_ref())
+                    .ok_or(Rejection::InvalidZone)?
+                    .price_per_area;
+                building.set_solar_purchase_rate(rate);
             }
             let (apron, extra) = if is_fire_station(*kind) {
                 let (road, door, footprint) = building.fire_frontage();

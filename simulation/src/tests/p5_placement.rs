@@ -569,6 +569,16 @@ fn area1_solar_farm_output_scales_with_its_zone_area() {
         (produced - expected).abs() <= 1.0,
         "{produced} W produced, expected {expected} W"
     );
+    drop(infos);
+    drop(map);
+
+    let shrink = WorldCommand::UpdateZone {
+        building: id,
+        zone: Zone::new(Polygon::from(obb.corners.as_slice()), Vec2::X),
+    };
+    assert_eq!(shrink.preview(&test.g).unwrap().cost, -cost);
+    test.apply(&[shrink]);
+    assert_eq!(test.g.read::<Government>().money, before);
 }
 
 #[test]

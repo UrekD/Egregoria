@@ -8,7 +8,7 @@ use egui_inspect::debug_inspect_impl;
 use geom::{Color, Polygon, Shape, Vec2, Vec3, AABB, OBB};
 use prototypes::{
     BuildingGen, FreightStationPrototypeID, GoodsCompanyID, GrowableCompanyID, GrowableZoneKind,
-    ResidencePrototypeID, MAX_PROFILED_SLOTS,
+    Money, ResidencePrototypeID, MAX_PROFILED_SLOTS,
 };
 use serde::{Deserialize, Serialize};
 use slotmapd::new_key_type;
@@ -248,6 +248,10 @@ impl PreparedBuilding {
         &self.0
     }
 
+    pub(in crate::map) fn set_solar_purchase_rate(&mut self, rate: Money) {
+        self.0.solar_purchase_rate = Some(rate);
+    }
+
     pub(in crate::map) fn connected_road(&self) -> Option<RoadID> {
         self.0.connected_road
     }
@@ -314,6 +318,9 @@ pub struct Building {
     pub height: f32,
     pub zone: Option<Zone>,
     pub connected_road: Option<RoadID>,
+    // Saved in the optional solar_purchase_rates snapshot resource.
+    #[serde(skip)]
+    pub(crate) solar_purchase_rate: Option<Money>,
     #[serde(default)]
     pub(in crate::map) development: Option<GrowableDevelopment>,
 }
@@ -492,6 +499,8 @@ impl Building {
             }
         };
 
+        // Raw placement pays nothing. A paid command supplies the quoted land rate.
+        let solar_purchase_rate = (zone.is_some() && kind.is_solar_farm()).then_some(Money::ZERO);
         Some(PreparedBuilding(Self {
             id: BuildingID::default(),
             mesh,
@@ -501,6 +510,7 @@ impl Building {
             height,
             zone,
             connected_road,
+            solar_purchase_rate,
             development,
         }))
     }
