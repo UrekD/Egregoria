@@ -671,16 +671,16 @@ fn area1_commands_share_frontage_and_clearance_checks() {
     );
 
     test.g
-        .carve_river(&[vec2(60.0, 169.0), vec2(145.0, 169.0)], 32.0, 2.0)
+        .carve_river(&[vec2(24.0, 135.0), vec2(56.0, 135.0)], 32.0, 2.0)
         .unwrap();
     rejected(
         &test,
-        build(rect(vec2(130.0, 160.0), 24.0, 20.0), Some(near)),
+        build(rect(vec2(66.0, 135.0), 24.0, 20.0), Some(near)),
         Rejection::WetFootprint,
     );
     rejected(
         &test,
-        resize(rect(vec2(184.0, 140.0), 140.0, 48.0)),
+        resize(rect(vec2(146.0, 135.0), 212.0, 32.0)),
         Rejection::WetFootprint,
     );
 }
