@@ -346,25 +346,7 @@ impl<'de> Deserialize<'de> for Itinerary {
                 ItineraryKind::PedestrianEgress(egress)
             }
         };
-        if !crate::transportation::tram_grant::tram_snapshot_motion_allowed()
-            && (matches!(
-                kind,
-                ItineraryKind::Route(_, PathKind::Tram)
-                    | ItineraryKind::WaitForReroute {
-                        kind: PathKind::Tram,
-                        ..
-                    }
-            ) || matches!(
-                road_approach,
-                RoadApproach::Joining {
-                    kind: PathKind::Tram,
-                    ..
-                }
-            ))
-        {
-            return Err(serde::de::Error::custom("disabled tram itinerary mode"));
-        }
-        Ok(Self {
+        let itinerary = Self {
             kind,
             reversed_local_path,
             road_approach,
@@ -373,7 +355,13 @@ impl<'de> Deserialize<'de> for Itinerary {
             accepted_motion: true,
             freight_motion_tick: None,
             departing_parking: false,
-        })
+        };
+        if !crate::transportation::tram_grant::tram_snapshot_motion_allowed()
+            && itinerary.has_tram_mode()
+        {
+            return Err(serde::de::Error::custom("disabled tram itinerary mode"));
+        }
+        Ok(itinerary)
     }
 }
 
@@ -756,6 +744,17 @@ impl Itinerary {
             ItineraryKind::Route(_, kind) | ItineraryKind::WaitForReroute { kind, .. } => Some(kind),
             _ => None,
         }
+    }
+
+    pub(crate) fn has_tram_mode(&self) -> bool {
+        self.road_path_kind() == Some(PathKind::Tram)
+            || matches!(
+                self.road_approach,
+                RoadApproach::Joining {
+                    kind: PathKind::Tram,
+                    ..
+                }
+            )
     }
 
     fn retry_tram_route(
@@ -2836,7 +2835,12 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             }
         });
         let mut admission = user
-            .filter(|_| checks_entries || observing || !tram_sweeps.is_empty())
+            .filter(|_| {
+                kind == Some(RoadUserKind::Tram)
+                    || checks_entries
+                    || observing
+                    || !tram_sweeps.is_empty()
+            })
             .map(|user| MovementAdmission {
                 frame: &mut junction_frame,
                 state: &mut junction_state,
@@ -3087,7 +3091,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
     // Inert itineraries only matter to the traversal index and to traffic
     // observation, both of which see every vehicle.
     let visit_inert = observed.is_some() || movement.is_some();
-    let grid = (!tram_sweeps.is_empty()).then(|| resources.read::<TransportGrid>());
+    let grid = resources.read::<TransportGrid>();
     let mut step = |id: crate::VehicleID, vehicle: &mut crate::VehicleEnt| {
         if vehicle.it.is_inert() {
             if let (Some(traffic), Some(transit)) = (movement.as_deref_mut(), transit.as_deref()) {
@@ -3127,9 +3131,10 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             Some(kind),
             Some(MovingOwner {
                 owner: EntryOwner::Vehicle(id),
-                half_extent: grid
-                    .as_ref()
-                    .and_then(|grid| vehicle.collider.and_then(|handle| grid.get(handle.0)))
+                half_extent: vehicle
+                    .collider
+                    .filter(|_| kind == RoadUserKind::Tram || !tram_sweeps.is_empty())
+                    .and_then(|handle| grid.get(handle.0))
                     .map_or_else(
                         || vehicle.vehicle.kind.body_length() * 0.5,
                         |(_, state)| state.radius,

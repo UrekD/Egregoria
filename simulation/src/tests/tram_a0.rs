@@ -47,8 +47,9 @@ fn tram_a0_appended_formats() {
 }
 
 #[test]
-fn tram_a0_commands_are_inert() {
+fn tram_a0_commands_respect_build_opt_in() {
     super::init_test_simulation();
+    let enabled = crate::map_dynamic::transit::tram_enabled();
     let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
     let stock = LanePatternBuilder::new().parking(false).build();
     let mut tram = stock.clone();
@@ -84,18 +85,27 @@ fn tram_a0_commands_are_inert() {
             vec![(0, 1, None, stock.clone()), (1, 2, None, tram.clone())],
         ),
     ] {
-        sim.apply_commands([&command]);
-        assert!(sim
-            .read::<CommandOutcomes>()
-            .rejections_for(0)
-            .iter()
-            .any(|(_, reason)| { *reason == Rejection::TransitNotImplemented }));
-        assert_eq!(sim.hashes(), before);
+        if enabled {
+            assert_ne!(
+                command.preview(&sim).err(),
+                Some(Rejection::TransitNotImplemented)
+            );
+        } else {
+            sim.apply_commands([&command]);
+            assert!(sim
+                .read::<CommandOutcomes>()
+                .rejections_for(0)
+                .iter()
+                .any(|(_, reason)| { *reason == Rejection::TransitNotImplemented }));
+            assert_eq!(sim.hashes(), before);
+        }
     }
-    assert!(sim
-        .map_mut()
-        .make_connection(projects[0], projects[1], None, &tram)
-        .is_none());
+    if !enabled {
+        assert!(sim
+            .map_mut()
+            .make_connection(projects[0], projects[1], None, &tram)
+            .is_none());
+    }
     assert_eq!(sim.hashes(), before);
 
     sim.apply_commands([&WorldCommand::MapMakeConnection {
@@ -130,11 +140,13 @@ fn tram_a0_commands_are_inert() {
             change,
             quote,
         };
-        assert!(matches!(
-            command.preview(&sim),
-            Err(Rejection::TransitNotImplemented)
-        ));
-        sim.apply_commands([&command]);
+        assert_eq!(
+            command.preview(&sim).err() == Some(Rejection::TransitNotImplemented),
+            !enabled
+        );
+        if !enabled {
+            sim.apply_commands([&command]);
+        }
         assert_eq!(sim.hashes(), before);
     }
 }
@@ -256,7 +268,9 @@ fn tram_a0_migrates_embedded_recordings() {
     for (_, version, recorded) in ARCHIVES {
         let mut old = snapshot();
         old._header.version = PRE_TRAM_RELEASE.into();
-        old.res.remove("passenger_tram");
+        for name in ["passenger_tram", "mode_costs", "removed_props"] {
+            assert!(old.res.remove(name).is_some());
+        }
         let registry = prototypes::prototypes().fingerprint();
         let commands = if recorded {
             r#"[[1,"MapLoadParis"]]"#
@@ -289,6 +303,67 @@ fn tram_a0_migrates_embedded_recordings() {
                 assert_eq!(old_resources[&resource], bytes, "{resource}");
             }
         }
+    }
+}
+
+#[test]
+fn tram_a0_released_slots_discard_active_recordings_and_continue() {
+    #[derive(serde::Deserialize)]
+    struct ReleasedRecording {
+        version: String,
+        enabled: bool,
+        commands: Vec<serde::de::IgnoredAny>,
+    }
+
+    super::init_test_simulation();
+    // Both slots were written by the tagged release's save pipeline on a one-chunk
+    // procedural map with recording enabled. Each records a road build and two ticks.
+    for (release, identity, bytes) in [
+        (
+            "0.15.0",
+            "0.15.0+commands.9",
+            include_bytes!("fixtures/v0150-recorded-slot.zip").as_slice(),
+        ),
+        (
+            "0.15.1",
+            "0.15.1+commands.9",
+            include_bytes!("fixtures/v0151-recorded-slot.zip").as_slice(),
+        ),
+    ] {
+        let plain = crate::decompress_snapshot(bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
+        let (header, payload) = crate::snapshot_header(&plain).unwrap();
+        assert_eq!(header.version, release);
+        let snapshot: SimulationDeser = Bincode::decode(payload).unwrap();
+        for name in ["passenger_tram", "mode_costs", "removed_props"] {
+            assert!(!snapshot.res.contains_key(name), "{release}: {name}");
+        }
+        let replay: ReleasedRecording =
+            JSON::decode(&snapshot.res[ReplayJson::RESOURCE_NAME]).unwrap();
+        assert_eq!(replay.version, identity);
+        assert!(replay.enabled && !replay.commands.is_empty(), "{release}");
+
+        let mut sim = Simulation::load_compressed_snapshot(bytes, crate::MAX_SNAPSHOT_BYTES)
+            .unwrap_or_else(|error| panic!("{release}: {error}"));
+        assert_eq!(
+            *sim.read::<crate::map_dynamic::mode_choice::ModeCosts>(),
+            Default::default(),
+            "{release}",
+        );
+        assert_eq!(
+            *sim.read::<crate::map::RemovedProps>(),
+            Default::default(),
+            "{release}",
+        );
+        let tick = sim.get_tick();
+        let roads = sim.map().roads().len();
+        assert!(roads > 0, "{release}");
+        let mut schedule = Simulation::schedule();
+        for _ in 0..16 {
+            sim.tick(&mut schedule, &[]);
+        }
+        assert_eq!(sim.get_tick(), tick + 16, "{release}");
+        assert_eq!(sim.map().roads().len(), roads, "{release}");
+        assert_migrated(&sim, true);
     }
 }
 
@@ -365,6 +440,9 @@ fn tram_a0_legacy_schemas_accept_saves_only_without_the_overlay() {
     ] {
         let mut old = Bincode::decode::<SimulationDeser>(&bytes).unwrap();
         old._header.version = version.into();
+        for name in ["mode_costs", "removed_props"] {
+            assert!(old.res.remove(name).is_some());
+        }
         let fingerprint = schema.registry().unwrap();
         old.res.insert(
             "prototype_registry".into(),

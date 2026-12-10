@@ -466,7 +466,7 @@ impl SelectionView {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ActorKind {
     Pedestrian,
     Car,
@@ -475,21 +475,8 @@ pub(crate) enum ActorKind {
     /// A fire station's engine. The simulation drives it as a `Truck`.
     FireTruck,
     RollingStock(RollingStockID),
-    TramSection { length: f32 },
-}
-
-// INT-B: `TramSection` carries an f32 length, so Eq/Hash are hand-rolled instead of
-// derived (master derived them before the tram variant existed; selectable keys a
-// FastMap by ActorKind).
-impl Eq for ActorKind {}
-
-impl std::hash::Hash for ActorKind {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
-        if let ActorKind::TramSection { length } = self {
-            length.to_bits().hash(state);
-        }
-    }
+    // Keep the exact section length in a discrete key for picking and rendering.
+    TramSection { length_bits: u32 },
 }
 
 pub(crate) struct ActorSample {
@@ -655,7 +642,7 @@ impl EntitySamples {
                             self.actors.push(ActorSample {
                                 id: ActorId::TramSection(id, index as u8),
                                 kind: ActorKind::TramSection {
-                                    length,
+                                    length_bits: length.to_bits(),
                                 },
                                 pose: MeshInstance {
                                     pos: pose.pos,
@@ -734,6 +721,25 @@ impl ViewStamp {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn int_b_f_tram_section_keys_use_the_same_representation_for_eq_and_hash() {
+        use std::collections::HashSet;
+
+        let section = |length: f32| ActorKind::TramSection {
+            length_bits: length.to_bits(),
+        };
+        let nan = section(f32::NAN);
+        let positive_zero = section(0.0);
+        let negative_zero = section(-0.0);
+        let mut keys = HashSet::new();
+        assert!(keys.insert(nan));
+        assert!(keys.contains(&nan));
+        assert!(!keys.insert(nan));
+        assert!(keys.insert(positive_zero));
+        assert!(keys.insert(negative_zero));
+        assert!(positive_zero != negative_zero);
+    }
 
     #[test]
     fn scale_t2_map_journal_retains_repeated_edits_and_pins_a_full_source() {

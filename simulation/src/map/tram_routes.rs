@@ -424,7 +424,7 @@ mod tests {
         let a = map.add_intersection(vec3(100.0, 100.0, 10.0));
         let b = map.add_intersection(vec3(250.0, 100.0, 10.0));
         let c = map.add_intersection(vec3(400.0, 100.0, 10.0));
-        // Direct road assembly is the fixture entry. The live tool remains disabled.
+        // Assemble the fixture directly so routing can be tested in both build modes.
         let first = map
             .connect(a, b, &pattern, crate::map::RoadSegmentKind::Straight)
             .unwrap();
@@ -481,13 +481,14 @@ mod tests {
             projected.can_reach(from, to),
             Err(TramRouteError::EndpointNotTram)
         );
-        assert!(map
+        let built = map
             .make_connection(
                 MapProject::ground(vec3(100.0, 300.0, 10.0)),
                 MapProject::ground(vec3(400.0, 300.0, 10.0)),
                 None,
                 &pattern
             )
-            .is_none());
+            .is_some();
+        assert_eq!(built, crate::map_dynamic::transit::tram_enabled());
     }
 }
