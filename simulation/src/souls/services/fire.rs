@@ -4816,7 +4816,10 @@ mod tests {
         kernel::SWEEP_RADIUS,
     };
     use super::*;
-    use crate::tests::p9_fire::{fire_station_on_parking_loop, staffed_fire_at_alarm};
+    use crate::tests::p9_fire::{
+        fire_station_on_parking_loop, fire_station_on_parking_loop_with, load_legacy_fire_prototypes,
+        staff_fire_for_alarm, staffed_fire_at_alarm,
+    };
     use crate::tests::p9_staff::{power_and_hire, seat_worker, two_crew_station, TwoCrewStation};
     use crate::transportation::junction_admission::EntryOwner;
     use crate::transportation::road::{vehicle_decision_system, vehicle_state_update_system};
@@ -4968,6 +4971,15 @@ mod tests {
         .unwrap()
     }
 
+    fn legacy_fire_station(name: &str) -> Option<(crate::tests::TestCtx, BuildingID)> {
+        if !crate::tests::in_prototype_fixture_process(module_path!(), name) {
+            return None;
+        }
+        let context = crate::tests::TestCtx::new_fast();
+        load_legacy_fire_prototypes();
+        Some(fire_station_on_parking_loop_with(context, 1))
+    }
+
     #[test]
     fn p9b_fix3_legacy_live_search_survives_candidate_clearance() {
         use crate::souls::demolition::{demolition_quote, demolition_update};
@@ -4975,7 +4987,12 @@ mod tests {
         use crate::world_command::WorldCommand;
         use prototypes::{GameTime, TICKS_PER_MINUTE};
 
-        let (mut test, station, target, _) = staffed_fire_at_alarm();
+        let Some((test, station)) =
+            legacy_fire_station("p9b_fix3_legacy_live_search_survives_candidate_clearance")
+        else {
+            return;
+        };
+        let (mut test, station, target, _) = staff_fire_for_alarm(test, station);
         events_update(&mut test.g);
         let road = test.g.map().get(station).unwrap().connected_road.unwrap();
         test.g
@@ -5135,7 +5152,11 @@ mod tests {
     fn p9b_fix2_legacy_bulldoze_leaves_more_records_than_buildings() {
         use crate::souls::events::force_ignite;
 
-        let (mut test, station) = fire_station_on_parking_loop();
+        let Some((mut test, station)) =
+            legacy_fire_station("p9b_fix2_legacy_bulldoze_leaves_more_records_than_buildings")
+        else {
+            return;
+        };
         let (road, scene) = {
             let map = test.g.map();
             let road = map.get(station).unwrap().connected_road.unwrap();
@@ -6497,7 +6518,12 @@ mod tests {
 
     #[test]
     fn p9b_dispatch_preserves_fire_fleet_wire_and_rebuilds_moving_wakes() {
-        let (mut test, station, original, _) = staffed_fire_at_alarm();
+        let Some((test, station)) =
+            legacy_fire_station("p9b_dispatch_preserves_fire_fleet_wire_and_rebuilds_moving_wakes")
+        else {
+            return;
+        };
+        let (mut test, station, original, _) = staff_fire_for_alarm(test, station);
         let mut schedule = Simulation::schedule();
         for _ in 0..4000 {
             if service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Outbound)
