@@ -288,7 +288,7 @@ fn build_feedback(
 ) -> (Cow<'static, str>, Option<WorldCommand>) {
     let zone = Zone::new(Polygon::from(rect.corners.as_slice()), Vec2::X);
     let area = zone.area;
-    let connected_road = map.solar_access_road(&zone);
+    let connected_road = map.solar_access_road(rect, &zone, prototype.bgen);
     let command = WorldCommand::MapBuildSpecialBuilding {
         pos: *rect,
         kind: BuildingKind::GoodsCompany(solar_company()),

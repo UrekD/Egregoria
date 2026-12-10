@@ -1568,7 +1568,11 @@ impl Map {
                     )
                     .map_err(|error| Rejection::water_connection_error(error.into()))?;
                     if pad.map_or_else(
-                        || polygon.intersects(&building.obb),
+                        || {
+                            building
+                                .physical_obb()
+                                .is_some_and(|obb| polygon.intersects(obb))
+                        },
                         |pad| pad.blocks().any(|block| polygon.intersects(&block)),
                     ) || building
                         .zone
@@ -1743,7 +1747,11 @@ impl Map {
             .map_err(|_| ClearanceBlocker::WorkLimit)?;
         self.authorize_land_effects(super::PreparedEffects::Building(id))
             .map_err(ClearanceBlocker::Land)?;
-        if !Building::dry_footprint(&self.environment, &building.obb, building.zone.as_ref()) {
+        if !Building::dry_site(
+            &self.environment,
+            building.physical_obb(),
+            building.zone.as_ref(),
+        ) {
             return Err(ClearanceBlocker::Water);
         }
         self.authorize_projected_construction_cuts(&BTreeSet::from([id.into()]), &[], remaining)
@@ -3086,7 +3094,7 @@ impl Map {
             return Err(Rejection::InvalidZone);
         }
         self.authorize_zone_change(id, zone)?;
-        if !Building::dry_footprint(&self.environment, &b.obb, Some(zone)) {
+        if !Building::dry_site(&self.environment, b.physical_obb(), Some(zone)) {
             return Err(Rejection::WetFootprint);
         }
         if b.kind.is_solar_farm() {

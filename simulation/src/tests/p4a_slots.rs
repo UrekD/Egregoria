@@ -189,6 +189,52 @@ fn area1_imports_recorded_parent_slots_and_resaves_with_the_live_registry() {
 }
 
 #[test]
+fn area1_slots_reject_unrecognized_solar_purchase_rates() {
+    use crate::map::{BuildingKind, Zone};
+    use geom::{vec2, Polygon, Vec2, OBB};
+    use prototypes::{GoodsCompanyID, Money};
+    use std::collections::BTreeMap;
+
+    crate::tests::init_test_simulation();
+    let city = Simulation::new_authored_flat(1, 0).unwrap();
+    let solar = GoodsCompanyID::new("solar-panel").prototype();
+    let kind = BuildingKind::GoodsCompany(solar.id);
+    let shape = OBB::new(vec2(220.0, 150.0), Vec2::X, 64.0, 32.0);
+    let zone = Zone::new(Polygon::from(shape.corners.as_slice()), Vec2::X);
+    let farm = city
+        .map_mut()
+        .build_special_building(&shape, kind, solar.bgen, Some(zone), None)
+        .unwrap();
+    let snapshot = Bincode::encode(&city).unwrap();
+    let installed = solar.zone.as_ref().unwrap().price_per_area;
+    for (rate, valid) in [
+        (Money::ZERO, true),
+        (installed, true),
+        (Money::new_bucks(-1), false),
+        (Money::new_inner(installed.inner() + 1), false),
+        (Money::MAX, false),
+    ] {
+        let mut decoded: crate::SimulationDeser = Bincode::decode(&snapshot).unwrap();
+        decoded.res.insert(
+            "solar_purchase_rates".into(),
+            Bincode::encode(&BTreeMap::from([(farm, rate)])).unwrap(),
+        );
+        let loaded = decoded.into_sim();
+        if valid {
+            assert_eq!(
+                loaded.unwrap().map().get(farm).unwrap().solar_purchase_rate,
+                Some(rate)
+            );
+        } else {
+            assert!(
+                matches!(loaded, Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains("solar_purchase_rates")),
+                "unexpected result for rate {rate:?}",
+            );
+        }
+    }
+}
+
+#[test]
 fn area1_projection_preserves_custom_solar_values_and_rejects_parent_slots() {
     if !crate::tests::in_prototype_fixture_process(
         module_path!(),

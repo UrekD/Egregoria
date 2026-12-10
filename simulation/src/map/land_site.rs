@@ -56,7 +56,7 @@ impl Map {
                 self.mutable_object(id.into())?;
                 let b = self.get(id).ok_or(LandDenial::RequiresMutableAccess)?;
                 self.authorize_site(
-                    &b.obb,
+                    b.physical_obb(),
                     b.zone.as_ref(),
                     b.connected_road,
                     b.door_pos.xy(),
@@ -222,7 +222,9 @@ impl Map {
                         let vertices = building.zone.as_ref().map_or(0, |zone| zone.poly.len());
                         spend(work, vertices.saturating_add(8).saturating_pow(2))?;
                     }
-                    polygons_overlap(points, &building.obb.corners)
+                    building
+                        .physical_obb()
+                        .is_some_and(|obb| polygons_overlap(points, &obb.corners))
                         || building
                             .zone
                             .as_ref()
@@ -239,7 +241,7 @@ impl Map {
 
     fn authorize_site(
         &self,
-        shape: &OBB,
+        shape: Option<&OBB>,
         zone: Option<&Zone>,
         access: Option<RoadID>,
         door: Vec2,
@@ -249,7 +251,14 @@ impl Map {
         if !self.land_ownership().is_tiled() {
             return Ok(());
         }
-        self.authorize_land_footprint_with_deck(&shape.corners, purchased, None, work.as_deref_mut())?;
+        if let Some(shape) = shape {
+            self.authorize_land_footprint_with_deck(
+                &shape.corners,
+                purchased,
+                None,
+                work.as_deref_mut(),
+            )?;
+        }
         if let Some(zone) = zone {
             self.authorize_zone_polygon(zone)?;
         }
@@ -257,16 +266,29 @@ impl Map {
             self.authorize_land_point(door, work.as_deref_mut())?;
         }
         if let Some(road) = access {
-            self.mutable_object(road.into())?;
-            let road = self.get(road).ok_or(LandDenial::RequiresMutableAccess)?;
-            if let Some(work) = work.as_deref_mut() {
-                super::spend_water_work(work, road.points().len())
-                    .map_err(|_| LandDenial::WorkLimit)?;
-            }
-            let street = road.points().project_2d(door).xy();
-            self.authorize_connector(door, street, 1.5, purchased, work)?;
+            self.authorize_site_access(road, door, purchased, work)?;
         }
         Ok(())
+    }
+
+    pub(super) fn authorize_site_access(
+        &self,
+        id: RoadID,
+        door: Vec2,
+        purchased: Option<LandTileId>,
+        mut work: Option<&mut usize>,
+    ) -> Result<(), LandDenial> {
+        if !self.land_ownership().is_tiled() {
+            return Ok(());
+        }
+        self.mutable_object(id.into())?;
+        let road = self.get(id).ok_or(LandDenial::RequiresMutableAccess)?;
+        if let Some(work) = work.as_deref_mut() {
+            super::spend_water_work(work, road.points().len())
+                .map_err(|_| LandDenial::WorkLimit)?;
+        }
+        let street = road.points().project_2d(door).xy();
+        self.authorize_connector(door, street, 1.5, purchased, work)
     }
 
     fn authorize_connector(
@@ -302,7 +324,7 @@ impl Map {
         work: Option<&mut usize>,
     ) -> Result<(), LandDenial> {
         let front = (shape.corners[0] + shape.corners[1]) * 0.5;
-        self.authorize_site(shape, None, Some(road), front, purchased, work)
+        self.authorize_site(Some(shape), None, Some(road), front, purchased, work)
     }
 
     fn authorize_zone_polygon(&self, zone: &Zone) -> Result<(), LandDenial> {
@@ -330,7 +352,7 @@ impl Map {
             return Ok(());
         }
         let door = Building::door_position(shape, gen, self.environment());
-        self.authorize_site(shape, zone, road, door.xy(), None, None)?;
+        self.authorize_site(Some(shape), zone, road, door.xy(), None, None)?;
         if let Some(zone) = zone {
             self.authorize_displaced_lots(zone.poly.clone())?;
         } else {

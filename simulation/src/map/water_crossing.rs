@@ -2182,13 +2182,14 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
             let parcel = self
                 .map
                 .lot_origin(id)
-                .map_or(building.obb, |lot| lot.shape);
+                .map(|lot| lot.shape)
+                .or_else(|| building.physical_obb().copied());
             let newly_touched = |shape: &geom::ShapeEnum| {
                 footprint.intersects(shape) && previous.is_none_or(|old| !old.intersects(shape))
             };
             self.work.charge(16)?;
             if !preview.building_frontages.contains(&id)
-                && newly_touched(&geom::ShapeEnum::OBB(parcel))
+                && parcel.is_some_and(|parcel| newly_touched(&geom::ShapeEnum::OBB(parcel)))
             {
                 preview.building_frontages.insert(id);
             }

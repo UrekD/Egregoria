@@ -625,7 +625,12 @@ fn area1_commands_share_frontage_and_clearance_checks() {
     let shape = rect(vec2(220.0, 135.0), 64.0, 32.0);
     // Both streets are in range. The closer driving frontage wins even though
     // its road was added last. Nearby rail does not supply driving access.
-    assert_eq!(test.g.map().solar_access_road(&zone(shape)), Some(near));
+    assert_eq!(
+        test.g
+            .map()
+            .solar_access_road(&shape, &zone(shape), solar.bgen),
+        Some(near)
+    );
     assert!(build(shape, Some(far)).preview(&test.g).is_ok());
     rejected(
         &test,
@@ -693,4 +698,153 @@ fn area1_commands_share_frontage_and_clearance_checks() {
         resize(rect(vec2(146.0, 135.0), 212.0, 32.0)),
         Rejection::WetFootprint,
     );
+}
+
+#[test]
+fn area1_shrinking_a_farm_releases_land_for_another_farm() {
+    use crate::map::Zone;
+    use common::saveload::{Bincode, Encoder};
+    use geom::{Polygon, Shape, Vec2, OBB};
+
+    let mut test = TestCtx::new_fast();
+    test.g = crate::Simulation::new_authored_flat(1, 0).unwrap();
+    let road = connect(
+        &test,
+        vec3(100.0, 100.0, 0.0),
+        vec3(400.0, 100.0, 0.0),
+        &street(),
+    );
+    let solar = GoodsCompanyID::new("solar-panel").prototype();
+    let kind = BuildingKind::GoodsCompany(solar.id);
+    let zone = |shape: OBB| Zone::new(Polygon::from(shape.corners.as_slice()), Vec2::X);
+    let build = |shape| WorldCommand::MapBuildSpecialBuilding {
+        pos: shape,
+        kind,
+        gen: solar.bgen,
+        zone: Some(zone(shape)),
+        connected_road: Some(road),
+    };
+
+    let original = OBB::new(vec2(220.0, 150.0), Vec2::X, 128.0, 48.0);
+    let strip = OBB::new(vec2(262.0, 150.0), Vec2::X, 32.0, 48.0);
+    test.apply(&[build(original)]);
+    let farm = test
+        .g
+        .map()
+        .buildings()
+        .values()
+        .find(|b| b.kind == kind)
+        .unwrap()
+        .id;
+    assert_eq!(
+        build(strip).preview(&test.g).err(),
+        Some(Rejection::BuildingOverlap)
+    );
+
+    let smaller = OBB::new(vec2(196.0, 150.0), Vec2::X, 80.0, 48.0);
+    let resize = WorldCommand::UpdateZone {
+        building: farm,
+        zone: zone(smaller),
+    };
+    assert!(resize.preview(&test.g).is_ok());
+    test.apply(&[resize]);
+    let purchase = build(strip);
+    purchase.preview(&test.g).unwrap();
+
+    // Reloading reconstructs the spatial index from the saved geometry.
+    let mut reloaded: crate::Simulation =
+        Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+    let regrow = WorldCommand::UpdateZone {
+        building: farm,
+        zone: zone(original),
+    };
+    for city in [&mut test.g, &mut reloaded] {
+        assert!(!city
+            .map()
+            .spatial_map()
+            .building_candidates(strip.bbox())
+            .any(|id| id == farm));
+        city.apply_commands([&purchase]);
+        assert_eq!(regrow.preview(city).err(), Some(Rejection::BuildingOverlap));
+        let map = city.map();
+        assert_eq!(map.get(farm).unwrap().zone.as_ref().unwrap().area, 3840.0);
+        assert_eq!(
+            map.buildings().values().filter(|b| b.kind == kind).count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn area1_tiled_frontage_skips_the_nearest_road_when_its_connector_is_unowned() {
+    use crate::map::{LandDenial, LandOwnership, LandTileId, OwnedTileRect, TileExtent, Zone};
+    use geom::{Polygon, Vec2, OBB};
+
+    let mut test = TestCtx::new_fast();
+    test.g = crate::Simulation::new_authored_flat(4, 0).unwrap();
+    let pattern = LanePatternBuilder::new()
+        .one_way(true)
+        .parking(false)
+        .sidewalks(false)
+        .build();
+    let near = connect(
+        &test,
+        vec3(1036.0, 632.0, 0.0),
+        vec3(1036.0, 912.0, 0.0),
+        &pattern,
+    );
+    let far = connect(
+        &test,
+        vec3(900.0, 632.0, 0.0),
+        vec3(900.0, 912.0, 0.0),
+        &pattern,
+    );
+    let solar = GoodsCompanyID::new("solar-panel").prototype();
+    let shape = OBB::new(vec2(970.0, 752.0), Vec2::X, 32.0, 64.0);
+    let zone = Zone::new(Polygon::from(shape.corners.as_slice()), Vec2::X);
+    let build = |road| WorldCommand::MapBuildSpecialBuilding {
+        pos: shape,
+        kind: BuildingKind::GoodsCompany(solar.id),
+        gen: solar.bgen,
+        zone: Some(zone.clone()),
+        connected_road: Some(road),
+    };
+    assert_eq!(
+        test.g.map().solar_access_road(&shape, &zone, solar.bgen),
+        Some(near)
+    );
+    let unowned = LandTileId { x: 2, y: 1 };
+    test.g.map_mut().install_land_ownership(
+        LandOwnership::tiled(
+            TileExtent {
+                width: 4,
+                height: 4,
+            },
+            OwnedTileRect {
+                origin: LandTileId { x: 1, y: 1 },
+                width: 1,
+                height: 1,
+            },
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        build(near).preview(&test.g).err(),
+        Some(Rejection::LandDenied(LandDenial::Unowned(unowned)))
+    );
+    assert!(build(far).preview(&test.g).is_ok());
+    let selected = test
+        .g
+        .map()
+        .solar_access_road(&shape, &zone, solar.bgen)
+        .unwrap();
+    assert_eq!(selected, far);
+    test.apply(&[build(selected)]);
+    assert!(test
+        .g
+        .map()
+        .buildings()
+        .values()
+        .any(|b| b.kind.is_solar_farm() && b.connected_road == Some(far)));
 }

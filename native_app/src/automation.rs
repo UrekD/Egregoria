@@ -272,6 +272,7 @@ enum Assertion {
     BuildingCount {
         prototype: String,
         count: usize,
+        zone_area: Option<f32>,
     },
     RoadRemovals {
         before: String,
@@ -1559,18 +1560,29 @@ impl Assertion {
                     ));
                 }
             }
-            Self::BuildingCount { prototype, count } => {
+            Self::BuildingCount {
+                prototype,
+                count,
+                zone_area,
+            } => {
                 let kind = BuildingKind::GoodsCompany(GoodsCompanyID::new(&prototype));
-                let actual = sim
-                    .map()
-                    .buildings()
-                    .values()
-                    .filter(|b| b.kind == kind)
-                    .count();
+                let map = sim.map();
+                let buildings = map.buildings().values().filter(|b| b.kind == kind);
+                let actual = buildings.clone().count();
                 if actual != count {
                     return Err(format!(
                         "expected {count} {prototype:?} buildings, found {actual}"
                     ));
+                }
+                if let Some(expected) = zone_area {
+                    for building in buildings {
+                        let actual = building.zone.as_ref().map(|zone| zone.area);
+                        if actual != Some(expected) {
+                            return Err(format!(
+                                "expected {prototype:?} zone area {expected} m², found {actual:?}"
+                            ));
+                        }
+                    }
                 }
             }
             Self::RoadRemovals {
@@ -1919,6 +1931,7 @@ mod tests {
             r#"{"Assert":"ServicesTab"}"#,
             r#"{"Assert":"HouseInspector"}"#,
             r#"{"Assert":{"BuildingCount":{"prototype":"water-pump","count":1}}}"#,
+            r#"{"Assert":{"BuildingCount":{"prototype":"solar-panel","count":1,"zone_area":7744}}}"#,
         ] {
             assert!(JSON::decode::<Step>(json.as_bytes()).is_ok(), "{json}");
         }

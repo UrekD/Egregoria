@@ -800,7 +800,9 @@ fn register_road_frontage() {
 
 // The optional entry keeps the existing positional map and building layouts.
 fn register_solar_purchase_rates() {
-    type PaidRates = BTreeMap<crate::map::BuildingID, prototypes::Money>;
+    use prototypes::{try_prototype, Money};
+
+    type PaidRates = BTreeMap<crate::map::BuildingID, Money>;
 
     unsafe {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
@@ -825,6 +827,17 @@ fn register_solar_purchase_rates() {
                         .get_mut(id)
                         .filter(|building| building.kind.is_solar_farm() && building.zone.is_some())
                         .ok_or_else(|| io::Error::other("solar purchase rate has no matching farm"))?;
+                    // This resource belongs to the live registry. A recorded rate
+                    // is either the registry's purchase price or zero for an authored farm.
+                    let installed_rate = building
+                        .kind
+                        .as_goods_company()
+                        .and_then(try_prototype)
+                        .and_then(|proto| proto.zone.as_ref())
+                        .map(|zone| zone.price_per_area);
+                    if rate < Money::ZERO || (rate != Money::ZERO && Some(rate) != installed_rate) {
+                        return Err(io::Error::other("invalid solar purchase rate"));
+                    }
                     building.solar_purchase_rate = Some(rate);
                 }
                 Ok(())

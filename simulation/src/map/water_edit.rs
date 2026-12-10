@@ -241,7 +241,11 @@ impl Map {
                 match object {
                     ProjectKind::Building(id) => {
                         let building = &self.buildings[id];
-                        if overlaps(&building.obb.corners, 0)?
+                        if building
+                            .physical_obb()
+                            .map(|obb| overlaps(&obb.corners, 0))
+                            .transpose()?
+                            .unwrap_or(false)
                             || building
                                 .zone
                                 .as_ref()
@@ -808,12 +812,16 @@ impl DryingFrontage<'_> {
                 }
                 ProjectKind::Building(id) => {
                     let building = &self.map.buildings[id];
-                    if let Some(zone) = &building.zone {
+                    let zone_overlap = if let Some(zone) = &building.zone {
                         spend_water_work(remaining, zone.poly.len().saturating_mul(5))?;
-                        shape.intersects(&zone.poly) || shape.intersects(&building.obb)
+                        shape.intersects(&zone.poly)
                     } else {
-                        shape.intersects(&building.obb)
-                    }
+                        false
+                    };
+                    zone_overlap
+                        || building
+                            .physical_obb()
+                            .is_some_and(|obb| shape.intersects(obb))
                 }
                 ProjectKind::Lot(id) => shape.intersects(&self.map.lots[id].shape),
                 ProjectKind::Ground => false,

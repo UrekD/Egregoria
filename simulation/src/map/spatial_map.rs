@@ -1015,7 +1015,7 @@ impl SpatialMap {
         Ok(())
     }
 
-    /// A zoned building has separate bounds for its polygon and physical footprint.
+    /// A zoned building can have separate bounds for its polygon and physical footprint.
     pub(crate) fn construction_candidates(
         &self,
         bounds: AABB,
@@ -1151,7 +1151,8 @@ impl SpatialMapObject for Building {
     }
 
     fn additional_occupancy(&self) -> Option<AABB> {
-        self.zone.as_ref().map(|_| self.obb.bbox())
+        self.zone.as_ref()?;
+        self.physical_obb().map(Shape::bbox)
     }
 
     fn cut_influence(&self) -> Option<AABB> {

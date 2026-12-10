@@ -5118,8 +5118,9 @@ impl WorldCommand {
                     .as_goods_company()
                     .and_then(try_prototype)
                     .and_then(|proto| proto.zone.as_ref())
-                    .ok_or(Rejection::InvalidZone)?
-                    .price_per_area;
+                    .map(|zone| zone.price_per_area)
+                    .filter(|&rate| rate >= Money::ZERO)
+                    .ok_or(Rejection::InvalidZone)?;
                 building.set_solar_purchase_rate(rate);
             }
             let (apron, extra) = if is_fire_station(*kind) {

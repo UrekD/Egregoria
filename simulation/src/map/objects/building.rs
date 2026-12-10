@@ -353,6 +353,12 @@ impl Serialize for Building {
 }
 
 impl Building {
+    /// A zoned solar farm occupies its live zone. Its placement rectangle
+    /// still defines the building's anchor, door and terrain grade.
+    pub(in crate::map) fn physical_obb(&self) -> Option<&OBB> {
+        (!(self.kind.is_solar_farm() && self.zone.is_some())).then_some(&self.obb)
+    }
+
     pub fn development(&self) -> Option<&GrowableDevelopment> {
         self.development.as_ref()
     }
@@ -444,8 +450,16 @@ impl Building {
     }
 
     pub(crate) fn dry_footprint(env: &Environment, obb: &OBB, zone: Option<&Zone>) -> bool {
+        Self::dry_site(env, Some(obb), zone)
+    }
+
+    pub(in crate::map) fn dry_site(
+        env: &Environment,
+        obb: Option<&OBB>,
+        zone: Option<&Zone>,
+    ) -> bool {
         !env.has_water_configuration()
-            || (!env.intersects_water(&Polygon(obb.corners.to_vec()))
+            || (obb.is_none_or(|obb| !env.intersects_water(&Polygon::from(obb.corners.as_slice())))
                 && zone.is_none_or(|zone| !env.intersects_water(&zone.poly)))
     }
 
