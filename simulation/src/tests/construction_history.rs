@@ -717,7 +717,7 @@ fn construction_history_moves_an_owned_park() {
 }
 
 #[test]
-fn construction_history_moves_a_staffed_fire_station_with_its_truck() {
+fn construction_history_moves_a_staffed_fire_station_with_its_trucks() {
     use crate::map_dynamic::BuildingInfos;
     use crate::souls::desire::{Work, WorkKind};
     use crate::souls::goods_company::company_soul;
@@ -728,7 +728,14 @@ fn construction_history_moves_a_staffed_fire_station_with_its_truck() {
     use crate::SoulID;
 
     let (mut test, site) = super::p9_fire::fire_station_on_parking_loop();
-    let frontage = test.g.map().get(site).unwrap().connected_road;
+    let frontage = test
+        .g
+        .map()
+        .roads()
+        .values()
+        .find(|road| road.points().first().y == 410.0 && road.points().last().y == 410.0)
+        .unwrap()
+        .id;
     let owner = company_soul(
         &mut test.g,
         site,
@@ -744,32 +751,47 @@ fn construction_history_moves_a_staffed_fire_station_with_its_truck() {
         human.work = Some(Work::new(site, WorkKind::Worker, 0.0));
         human.location = Location::Building(site);
     });
-    test.g.world.companies[company].workers.0.push(employee);
+    super::staff(&mut test.g, company, employee);
     {
         let mut infos = test.g.write::<BuildingInfos>();
         infos.get_out(home, SoulID::Human(employee));
         infos.get_in(site, SoulID::Human(employee));
     }
-    let truck = service_station(&test.g, site).unwrap().truck;
-    let old_bay = test.g.world.vehicles[truck].trans.pos;
+    let trucks = |sim: &Simulation| -> Vec<_> {
+        service_station(sim, site)
+            .unwrap()
+            .units
+            .into_iter()
+            .map(|unit| unit.truck)
+            .collect()
+    };
+    let original_trucks = trucks(&test.g);
+    assert_eq!(original_trucks.len(), 2);
+    let bays = |sim: &Simulation| -> Vec<_> {
+        original_trucks
+            .iter()
+            .map(|&truck| sim.world.vehicles[truck].trans.pos)
+            .collect()
+    };
+    let old_bays = bays(&test.g);
     let old_door = test.g.map().get(site).unwrap().door_pos;
     let command = WorldCommand::MoveBuilding {
         building: site,
         destination: BuildingMove::Site {
-            center: geom::vec2(338.0, 127.0),
-            facing: geom::Vec2::Y,
-            frontage,
+            center: geom::vec2(220.0, 378.0),
+            facing: -geom::Vec2::Y,
+            frontage: Some(frontage),
         },
     };
     apply(&mut test.g, &[command]);
     assert_eq!(test.g.read::<CommandOutcomes>().rejections_for(0), []);
-    let new_bay = test.g.world.vehicles[truck].trans.pos;
+    let new_bays = bays(&test.g);
     let new_door = test.g.map().get(site).unwrap().door_pos;
-    assert_ne!(old_bay, new_bay);
+    assert!(old_bays.iter().zip(&new_bays).all(|(old, new)| old != new));
     assert_ne!(old_door, new_door);
-    let check = |sim: &Simulation, bay, door| {
-        assert_eq!(service_station(sim, site).unwrap().truck, truck);
-        assert_eq!(sim.world.vehicles[truck].trans.pos, bay);
+    let check = |sim: &Simulation, expected_bays: &[geom::Vec3], door| {
+        assert_eq!(trucks(sim), original_trucks);
+        assert_eq!(bays(sim), expected_bays);
         assert_eq!(sim.read::<BuildingInfos>().owner(site), Some(owner));
         assert!(sim
             .read::<BuildingInfos>()
@@ -783,11 +805,11 @@ fn construction_history_moves_a_staffed_fire_station_with_its_truck() {
         assert_eq!(worker.trans.pos, door);
         assert_eq!(worker.work.as_ref().unwrap().workplace, site);
     };
-    check(&test.g, new_bay, new_door);
+    check(&test.g, &new_bays, new_door);
     apply(&mut test.g, &[WorldCommand::UndoConstruction]);
-    check(&test.g, old_bay, old_door);
+    check(&test.g, &old_bays, old_door);
     apply(&mut test.g, &[WorldCommand::RedoConstruction]);
-    check(&test.g, new_bay, new_door);
+    check(&test.g, &new_bays, new_door);
 }
 
 #[test]
