@@ -24,7 +24,7 @@ Changes since v0.15.1.
 
 ### Saves and replays
 
-City saves from v0.12.0 through v0.15.1 remain loadable. Existing cities keep the earlier hiring system with households disabled. The game discards older recordings embedded in a city save. Standalone replays require the version that recorded them, and multiplayer peers must use the current game version.
+City saves from v0.12.0 through v0.15.1 remain loadable. They keep the earlier hiring system with households disabled. Stock fire stations in v0.15.0 and v0.15.1 saves keep their assigned crews and gain open jobs for the expanded shifts. The game discards older recordings embedded in a city save. Use the original game version to play a v0.15.x standalone replay. Multiplayer peers must use the current game version.
 
 ## v0.15.1
 
