@@ -158,12 +158,15 @@ pub struct Replay {
     #[serde(default)]
     pub version: String,
     pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Always encoded: bincode is positional, and skipping a None here would
+    // desynchronise every field after it (the deferred_topology hazard).
+    #[serde(default)]
     pub(crate) registry: Option<u64>,
     #[serde(deserialize_with = "deserialize_replay_commands")]
     commands: ReplayCommands,
     pub last_tick_recorded: Tick,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Always encoded for the same positional reason as `registry`.
+    #[serde(default)]
     timeline: Option<ReplayTimeline>,
     #[serde(skip)]
     obsolete_recording_discarded: bool,
@@ -1523,4 +1526,24 @@ fn scalemem_rejects_parent_house_replay() {
         Err(SaveLoadError::IncompatibleReplay { version }) if version == parent.version
     ));
     assert!(Simulation::try_from_replay(parent).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn replay_bincode_round_trip_keeps_none_options_positional() {
+    // bincode is positional: a `skip_serializing_if` on an Option field would
+    // desynchronise every field after a None (the deferred_topology hazard the
+    // batch field already pays for), so both Option fields always encode.
+    let mut replay = Replay::default();
+    replay.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
+    replay.enabled = true;
+    assert!(replay.registry.is_none());
+    assert!(replay.timeline.is_none());
+    let bytes = common::saveload::Bincode::encode(&replay).unwrap();
+    let decoded: Replay = common::saveload::Bincode::decode(&bytes).unwrap();
+    assert_eq!(decoded.version, replay.version);
+    assert_eq!(decoded.enabled, replay.enabled);
+    assert_eq!(decoded.last_tick_recorded, replay.last_tick_recorded);
+    assert!(decoded.registry.is_none());
+    assert!(decoded.timeline.is_none());
 }

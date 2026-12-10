@@ -11,10 +11,14 @@ Integration branch `int-v016`; the player-facing release notes are finalised in 
 - **Households (P10-A).** Optional household, job-tier, district, income and goal save resources; new games run the household life course and match workers to jobs by education tier. Saves from v0.15.x and earlier load as cities without households, matched by the earlier job matcher.
 
 ### Changed
+- **Mode choice (MS-K).** A measured mode-choice cost kernel with saved `ModeCosts` and car-overhead hooks ranks walk/drive/transit options per trip; the curb-rescue lookup runs as a persisted search stage and no longer depends on the unsaved radius cache.
 - **Infill (INFILL I0–I3).** Blocks are derived faces of the road graph and the space left over between roads and lots is filled with native infill from kit recipes.
 - **Scale and multithreading (SCALE-S6).** Adaptive serial/parallel kernels with startup calibration, pooled route-search batches and fixed item-count chunking speed up large cities.
 - Capacity-only residence edits no longer restart a utility network's pipe-demand scan, so a large water network can finish its staffing check while its homes change.
 - Reloading a city now restores the route-search revision counters even when no search was pending, so a search started after a reload matches the uninterrupted run.
+
+### Fixed
+- The numeric intersection interface averages both side-point distances instead of one, so junction geometry reads the same from either approach.
 
 ## v0.15.1
 
