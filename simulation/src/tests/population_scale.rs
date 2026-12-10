@@ -20,8 +20,16 @@ fn mark_legacy(snapshot: &mut SimulationDeser, schema: crate::SnapshotSchema, ve
     snapshot.res.remove("service_incidents");
     snapshot.res.remove("site_remnants");
     snapshot.res.remove("fire_fleet");
-    // No older layout has passenger resources.
-    for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram"] {
+    // No older layout has passenger or household resources.
+    for name in [
+        "passenger_journey_stats",
+        "passenger_rail",
+        "passenger_rail_refresh",
+        "passenger_tram",
+    ]
+    .into_iter()
+    .chain(crate::HOUSEHOLD_RESOURCES)
+    {
         snapshot.res.remove(name);
     }
     snapshot.res.insert(
@@ -312,6 +320,8 @@ fn population_scale_fixed_agents_preserve_economy_growth_and_history_hashes() {
             progression: ProgressionMode::Guided,
             ..small_options(n)
         });
+        // The households' `people` figures scale with the setting by design.
+        ctx.g.deactivate_households();
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(300.0, 100.0, 0.0)]);
         let house = ctx.build_house_near(vec2(200.0, 100.0));
         assert!(spawn_human(&mut ctx.g, house).is_some());

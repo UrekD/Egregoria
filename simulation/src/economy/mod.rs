@@ -27,6 +27,10 @@ pub mod cargo;
 mod citystats;
 mod demand;
 mod ecostats;
+pub mod goals;
+pub mod income;
+pub mod jobtiers;
+pub mod labor;
 mod government;
 mod market;
 pub mod population;
@@ -283,12 +287,26 @@ pub(crate) fn warm_walking_components(world: &World, resources: &Resources) {
 }
 
 pub fn market_update(world: &mut World, resources: &mut Resources) {
+    let tiered = resources.read::<jobtiers::JobTiers>().indexed;
+    settle_market(world, resources, tiered);
+}
+
+/// P10-A schedules this market entry point after activating the lifecycle writers.
+pub fn market_update_tiered(world: &mut World, resources: &mut Resources) {
+    settle_market(world, resources, true);
+}
+
+fn settle_market(world: &mut World, resources: &Resources, tiered: bool) {
     profiling::scope!("economy::market_update");
     let mut m = resources.write::<Market>();
     let job_opening = ItemID::new("job-opening");
     let tick = resources.read::<GameTime>().tick;
 
-    let mut trades = m.prepare_job_matches(world, resources, job_opening, tick);
+    let mut tiers = tiered.then(|| resources.write::<jobtiers::JobTiers>());
+    let mut trades = match tiers.as_deref_mut() {
+        Some(tiers) => m.prepare_job_matches(world, resources, job_opening, tick, tiers),
+        None => m.prepare_legacy_job_matches(world, resources, job_opening, tick),
+    };
     let freights = &world.freight_stations;
     let map = resources.read::<Map>();
     let infos = resources.read::<BuildingInfos>();
@@ -371,7 +389,7 @@ pub fn market_update(world: &mut World, resources: &mut Resources) {
                     == components.lane_component(&map, seller_lane)
             })
         },
-        &BTreeMap::new(),
+        tiered,
     ));
     drop((m, map, infos, components, freight_policy));
 
@@ -395,7 +413,11 @@ pub fn market_update(world: &mut World, resources: &mut Resources) {
         if trade.kind == job_opening {
             if let SoulID::GoodsCompany(id) = trade.seller.0 {
                 let comp = world.companies.get_mut(id).unwrap();
-                comp.workers.0.push(trade.buyer.0.try_into().unwrap());
+                let human = trade.buyer.0.try_into().unwrap();
+                comp.workers.0.push(human);
+                if let Some(tiers) = tiers.as_deref_mut() {
+                    jobtiers::on_hired(tiers, id, human);
+                }
                 crate::info_views::fields::regional_address_changed(resources, comp.comp.building);
             }
         }
@@ -425,6 +447,9 @@ pub fn market_update(world: &mut World, resources: &mut Resources) {
             }
             SoulID::FreightStation(_) => {}
         }
+    }
+    if let Some(tiers) = tiers.as_deref() {
+        tiers.assert_settled(world);
     }
     trades.retain(|trade| trade.kind != retail || !matches!(trade.buyer.0, SoulID::Human(_)));
     resources.write::<EcoStats>().advance(tick.0, &trades);

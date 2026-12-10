@@ -60,6 +60,7 @@ pub mod procgen {
 mod authored;
 pub mod blocks;
 mod change_detection;
+pub mod districts;
 mod electricity_cache;
 mod height_override;
 pub mod import;
@@ -77,7 +78,6 @@ mod reachability;
 mod removed_props;
 pub mod road_edit;
 mod serializing;
-pub(crate) use serializing::CurrentSnapshotMap;
 mod spatial_map;
 pub mod building_parking;
 pub mod special_placement;

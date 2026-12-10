@@ -1519,7 +1519,7 @@ mod tests {
             panic!("could not start outlet");
         };
         let worker = spawn_human(sim, house).unwrap();
-        sim.world.companies[company].workers.0.push(worker);
+        crate::tests::staff(sim, company, worker);
 
         let refresh = |sim: &mut Simulation, tick| {
             *sim.write::<GameTime>() = GameTime::new(Tick(tick));

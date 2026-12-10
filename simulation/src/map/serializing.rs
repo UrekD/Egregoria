@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 
+use common::saveload::{Bincode, Encoder};
 use geom::{Shape, Vec2};
 use serde::{Deserialize, Serialize};
 use slotmapd::Key;
@@ -101,15 +103,40 @@ impl Serialize for Map {
 
 impl<'de> Deserialize<'de> for Map {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserialize_map(deserializer, true)
+        let mut map = deserialize_map(deserializer, true)?;
+        map.restore_prototype_indexes();
+        Ok(map)
     }
 }
 
-pub(crate) struct CurrentSnapshotMap(pub(crate) Map);
+struct SnapshotMap<const MIGRATE_ROUNDABOUT_CLIPS: bool>(Map);
 
-impl<'de> Deserialize<'de> for CurrentSnapshotMap {
+impl<'de, const MIGRATE_ROUNDABOUT_CLIPS: bool> Deserialize<'de>
+    for SnapshotMap<MIGRATE_ROUNDABOUT_CLIPS>
+{
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserialize_map(deserializer, false).map(Self)
+        deserialize_map(deserializer, MIGRATE_ROUNDABOUT_CLIPS).map(Self)
+    }
+}
+
+impl Map {
+    /// Decode geometry now and let the simulation restore prototype indexes after validation.
+    pub(crate) fn decode_snapshot(data: &[u8], migrate_roundabout_clips: bool) -> io::Result<Self> {
+        if migrate_roundabout_clips {
+            Bincode::decode::<SnapshotMap<true>>(data).map(|snapshot| snapshot.0)
+        } else {
+            Bincode::decode::<SnapshotMap<false>>(data).map(|snapshot| snapshot.0)
+        }
+    }
+
+    pub(crate) fn restore_prototype_indexes(&mut self) {
+        self.fire_cohorts = self
+            .buildings
+            .values()
+            .filter(|building| crate::souls::events::can_burn(building.kind))
+            .map(|building| crate::souls::events::cohort_key(building.id))
+            .collect();
+        self.water_services = super::WaterServiceCache::from_map(self);
     }
 }
 
@@ -401,10 +428,6 @@ impl SerializedMap {
             junction.index_crosswalks();
         }
         let spatial_map = mk_spatial_map(&self);
-        let fire_cohorts = self.buildings.values()
-            .filter(|building| crate::souls::events::can_burn(building.kind))
-            .map(|building| crate::souls::events::cohort_key(building.id))
-            .collect();
         let mut lots_by_road = BTreeMap::<_, std::collections::BTreeSet<_>>::new();
         for (id, lot) in self.lots.iter() {
             lots_by_road.entry(lot.parent).or_default().insert(id);
@@ -416,7 +439,6 @@ impl SerializedMap {
             .count();
         let mut m = Map {
             surface_lot_count,
-            fire_cohorts,
             roads: self.roads.into(),
             lanes: self.lanes.into(),
             intersections: self.intersections.into(),
@@ -519,7 +541,6 @@ impl SerializedMap {
                 m.electricity.remove_object(building.id);
             }
         }
-        m.water_services = super::WaterServiceCache::from_map(&m);
         Ok(m)
     }
 }

@@ -264,6 +264,7 @@ pub fn company_soul(
         sim.map_mut()
             .set_growable_business_state(build_id, GrowableBusinessState::Open);
     }
+    crate::economy::jobtiers::on_slots_changed(sim, id, sim.world.companies[id].comp.max_workers);
     Some(soul)
 }
 
@@ -325,6 +326,11 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
     let mut rosters = res.write::<JobRosters>();
     rosters.forget_removed_companies(world);
     let mut assignments = FleetAssignments::default();
+
+    let demo = res.read::<crate::souls::demography::Demography>();
+    #[cfg(debug_assertions)]
+    let tiers = res.read::<crate::economy::jobtiers::JobTiers>();
+    let may_dispatch = |worker| crate::economy::labor::may_dispatch(demo.lives.get(&worker));
 
     world.companies.iter_mut().for_each(|(me, c)| {
         let soul = SoulID::GoodsCompany(me);
@@ -460,6 +466,10 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
             );
         } else {
             for &worker in &c.workers.0 {
+                #[cfg(debug_assertions)]
+                if tiers.indexed {
+                    debug_assert_eq!(tiers.assign.get(&worker).map(|job| job.company), Some(me));
+                }
                 if world
                     .humans
                     .get(worker)
@@ -479,7 +489,7 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
             rosters.mark_staffed(me, &c.workers.0, world.humans.work_released());
         }
         if proto.storage.is_some() {
-            assignments.assign(me, c, &mut world.humans, &world.vehicles, &staffing);
+            assignments.assign(me, c, &mut world.humans, &world.vehicles, &staffing, &may_dispatch);
             return;
         }
         if c.comp.driver.is_some_and(|driver| {
@@ -506,11 +516,16 @@ pub fn company_system(world: &mut World, res: &mut Resources) {
                 || c.comp.trucks.len() > 1
                 || late_driver)
         {
-            let driver = assignments.assign(me, c, &mut world.humans, &world.vehicles, &staffing);
+            let driver =
+                assignments.assign(me, c, &mut world.humans, &world.vehicles, &staffing, &may_dispatch);
             c.comp.driver = c.comp.driver.or(driver);
         }
 
-        if let Some(driver) = c.comp.driver.filter(|_| !c.sold.0.is_empty()) {
+        if let Some(driver) = c
+            .comp
+            .driver
+            .filter(|&driver| !c.sold.0.is_empty() && may_dispatch(driver))
+        {
             world.humans.edit(driver, |human| {
                 let Some(WorkKind::Driver {
                     truck,
@@ -627,7 +642,9 @@ struct FleetAssignments {
 impl FleetAssignments {
     /// Pairs idle staff with trucks that have no driver. Staff at the depot are
     /// served first, then those with the shortest commute, then ID order. A parked
-    /// truck whose driver is late goes to a worker who is already there.
+    /// truck whose driver is late goes to a worker who is already there. Workers
+    /// the demography retires or marks pending retirement are not dispatched
+    /// (P10-A `may_dispatch`); without a demography every worker is dispatchable.
     fn assign(
         &mut self,
         id: crate::CompanyID,
@@ -635,6 +652,7 @@ impl FleetAssignments {
         humans: &mut HumanStorage,
         vehicles: &slotmapd::HopSlotMap<VehicleID, VehicleEnt>,
         staffing: &FleetStaffing,
+        may_dispatch: &dyn Fn(HumanID) -> bool,
     ) -> Option<HumanID> {
         if company.comp.trucks.is_empty() || company.workers.0.is_empty() {
             return None;
@@ -665,7 +683,7 @@ impl FleetAssignments {
                 .and_then(|human| human.work.as_ref())
                 .filter(|work| work.workplace == building);
             match work.map(|work| work.kind) {
-                Some(WorkKind::Worker) => idle.push(worker),
+                Some(WorkKind::Worker) if may_dispatch(worker) => idle.push(worker),
                 Some(WorkKind::Driver { truck, .. })
                     if company.comp.trucks.contains(&truck) && vehicles.contains_key(truck) =>
                 {
@@ -769,6 +787,9 @@ mod tests {
 
     fn fixture() -> Fixture {
         let mut ctx = TestCtx::new_fast();
+        // Legacy roster mechanics: these fixtures seat workers by hand, and a
+        // hand-staffed roster is not in the tiered job book (P10-A).
+        ctx.g.deactivate_households();
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(500.0, 100.0, 0.0)]);
         let ProjectKind::Road(road) = ctx
             .g

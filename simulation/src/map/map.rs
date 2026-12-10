@@ -13,6 +13,7 @@ use crate::map::{
     SpatialMapObject, TerraformKind, TerrainChunkID, TurnID, TurnKind, UpdateType, WaterEditError,
     Zone, ZoneCell, MAX_DECK_TILE_TESTS, ROAD_Z_OFFSET,
 };
+use crate::map_dynamic::{home_search_cell, HomeChanges};
 use geom::OBB;
 use geom::{Intersect, PolyLine3, Shape, Vec2, Vec3, AABB};
 use ordered_float::OrderedFloat;
@@ -263,6 +264,9 @@ pub struct Map {
     pub(crate) walking_topology_generation: u64,
     pub(super) walking_edit_revision: u64,
     pub(super) walking_watchers: Mutex<Vec<Weak<Mutex<WalkingEdits>>>>,
+    // Enabled by the residential vacancy index when it starts scanning. Splits
+    // and merges keep their buildings connected, so only removals queue changes.
+    pub(crate) disconnected_homes: Option<HomeChanges>,
     pub(crate) driving_policy_generation: u64,
     pub(super) junction_policy_revision: u64,
     pub(super) roundabouts: BTreeSet<IntersectionID>,
@@ -285,6 +289,8 @@ pub struct Map {
     pub(crate) no_frontage: BTreeSet<RoadID>,
 
     pub electricity: ElectricityCache,
+    // Road removals since the job matcher last refreshed its donor index.
+    pub(super) orphaned_buildings: BTreeSet<BuildingID>,
     pub(super) environment: SharedGeometry<Environment>,
     pub parking: ParkingSpots,
     pub subscribers: MapSubscribers,
@@ -509,6 +515,7 @@ impl Map {
             walking_topology_generation: 0,
             walking_edit_revision: 0,
             walking_watchers: Mutex::default(),
+            disconnected_homes: None,
             service_frontages: BTreeMap::new(),
             active_service_frontages: BTreeSet::new(),
             driving_policy_generation: 0,
@@ -526,6 +533,7 @@ impl Map {
             lot_layout: LotLayout::default(),
             no_frontage: BTreeSet::new(),
             electricity: Default::default(),
+            orphaned_buildings: BTreeSet::new(),
             pending_construction_cuts: BTreeSet::new(),
             construction_cut_revision: 0,
             water_services: super::WaterServiceCache::default(),
@@ -657,6 +665,10 @@ impl Map {
         } else {
             UtilityProofStatus::Pending
         }
+    }
+
+    pub(crate) fn take_orphaned_buildings(&mut self) -> BTreeSet<BuildingID> {
+        std::mem::take(&mut self.orphaned_buildings)
     }
 
     /// Borrow the live terrain. Water edits go through the simulation dispatcher.
@@ -1660,6 +1672,9 @@ impl Map {
         }
         let original = building.clone();
         building.kind = BuildingKind::SiteRemnant;
+        if let Some(disconnected) = &mut self.disconnected_homes {
+            disconnected.remove(&id);
+        }
         self.fire_cohorts.remove(&crate::souls::events::cohort_key(id));
         self.water_services.building_removed(&self.environment, id);
         self.electricity.remove_object(id);
@@ -1774,6 +1789,10 @@ impl Map {
                 .or_insert_with(|| self.lot_origins.get(&id).copied());
         }
         let b = self.buildings.remove(id)?;
+        self.orphaned_buildings.remove(&id);
+        if let Some(disconnected) = &mut self.disconnected_homes {
+            disconnected.remove(&id);
+        }
         if self.ruins.remove(&id) {
             self.update_ruin_land_value(b.obb.center(), false);
         }
@@ -2931,7 +2950,11 @@ impl Map {
         if !Building::dry_footprint(&self.environment, &b.obb, Some(&zone)) {
             return None;
         }
-        *b.zone.as_mut()? = zone;
+        let current = b.zone.as_mut()?;
+        if current.area != zone.area {
+            self.electricity.pipe_building_changed(id);
+        }
+        *current = zone;
         queue_construction_cut(&mut self.pending_construction_cuts, &self.environment, b);
         self.subscribers.dispatch(UpdateType::Building, b);
 
@@ -3903,6 +3926,13 @@ impl Map {
         for &building_id in &road.connected_buildings {
             let building = &mut self.buildings[building_id];
             building.connected_road = None;
+            self.orphaned_buildings.insert(building_id);
+            self.electricity.pipe_building_changed(building_id);
+            if let Some(disconnected) = &mut self.disconnected_homes {
+                if building.has_residential_use() {
+                    disconnected.insert(building_id, Some(home_search_cell(building.door_pos.xy())));
+                }
+            }
             self.water_services
                 .building_changed(&self.environment, &self.roads, building);
         }
@@ -5703,8 +5733,22 @@ impl MapObj for IntersectionID {
 impl MapObj for BuildingID {
     type Obj = Building;
     fn get(self, map: &Map) -> Option<&Building> {
+        #[cfg(test)]
+        BUILDING_LOOKUPS.with(|count| count.set(count.get() + 1));
         map.buildings.get(self)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BUILDING_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn count_building_lookups(run: impl FnOnce()) -> usize {
+    BUILDING_LOOKUPS.set(0);
+    run();
+    BUILDING_LOOKUPS.get()
 }
 
 impl MapObj for LotID {

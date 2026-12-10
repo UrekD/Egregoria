@@ -457,6 +457,10 @@ pub(crate) struct RerouteFailures {
 }
 
 impl RerouteFailures {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     fn sync_map(&mut self, map: &Map) {
         let revision = (
             map.identity(),

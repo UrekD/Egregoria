@@ -253,6 +253,195 @@ impl Encoder for Bincode {
     }
 }
 
+/// A decoding error in a bounded Bincode resource.
+pub type WireError = io::Error;
+
+pub trait WireDecode: Sized {
+    fn decode(reader: &mut WireReader<'_>) -> std::result::Result<Self, WireError>;
+}
+
+/// Reads Bincode 1 DefaultOptions encodings while tracking the actual bytes
+/// remaining before allocating strings or admitting collection entries.
+pub struct WireReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireReader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    pub fn decode<T: WireDecode>(bytes: &'a [u8]) -> Result<T> {
+        let mut reader = Self::new(bytes);
+        let value = T::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.bytes.len() - self.pos
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        if len > self.remaining() {
+            return Err(io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "truncated wire data",
+            ));
+        }
+        let start = self.pos;
+        self.pos += len;
+        Ok(&self.bytes[start..self.pos])
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self.take(N)?.try_into().unwrap())
+    }
+
+    pub fn u8(&mut self) -> Result<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    pub fn u16(&mut self) -> Result<u16> {
+        self.u64()?
+            .try_into()
+            .map_err(|_| invalid_wire("u16 out of range"))
+    }
+
+    pub fn u32(&mut self) -> Result<u32> {
+        self.u64()?
+            .try_into()
+            .map_err(|_| invalid_wire("u32 out of range"))
+    }
+
+    pub fn u64(&mut self) -> Result<u64> {
+        match self.u8()? {
+            small @ 0..=250 => Ok(u64::from(small)),
+            251 => Ok(u64::from(u16::from_le_bytes(self.array()?))),
+            252 => Ok(u64::from(u32::from_le_bytes(self.array()?))),
+            253 => Ok(u64::from_le_bytes(self.array()?)),
+            _ => Err(invalid_wire("invalid u64 marker")),
+        }
+    }
+
+    pub fn i16(&mut self) -> Result<i16> {
+        self.i64()?
+            .try_into()
+            .map_err(|_| invalid_wire("i16 out of range"))
+    }
+
+    pub fn i32(&mut self) -> Result<i32> {
+        self.i64()?
+            .try_into()
+            .map_err(|_| invalid_wire("i32 out of range"))
+    }
+
+    pub fn i64(&mut self) -> Result<i64> {
+        let encoded = self.u64()?;
+        Ok((encoded >> 1) as i64 ^ -((encoded & 1) as i64))
+    }
+
+    pub fn bool(&mut self) -> Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid_wire("invalid bool tag")),
+        }
+    }
+
+    pub fn f32(&mut self) -> Result<f32> {
+        Ok(f32::from_le_bytes(self.array()?))
+    }
+
+    pub fn enum_tag(&mut self, variants: u32) -> Result<u32> {
+        let tag = self.u32()?;
+        if tag >= variants {
+            return Err(invalid_wire("invalid enum tag"));
+        }
+        Ok(tag)
+    }
+
+    pub fn option<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
+        if self.bool()? {
+            read(self).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn string(&mut self, max_bytes: usize) -> Result<String> {
+        let len = self.seq_len(1)?;
+        if len > max_bytes {
+            return Err(invalid_wire("wire string exceeds its byte limit"));
+        }
+        let bytes = self.take(len)?;
+        std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|_| invalid_wire("wire string is not UTF-8"))
+    }
+
+    pub fn seq_len(&mut self, min_record_bytes: usize) -> Result<usize> {
+        let len =
+            usize::try_from(self.u64()?).map_err(|_| invalid_wire("wire length out of range"))?;
+        let limit = self
+            .remaining()
+            .checked_div(min_record_bytes)
+            .ok_or_else(|| invalid_wire("zero minimum record size"))?;
+        if len > limit {
+            return Err(invalid_wire("wire length exceeds remaining bytes"));
+        }
+        Ok(len)
+    }
+
+    pub fn map_entries<K: Ord, V>(
+        &mut self,
+        min_record_bytes: usize,
+        mut read: impl FnMut(&mut Self) -> Result<(K, V)>,
+    ) -> Result<std::collections::BTreeMap<K, V>> {
+        let len = self.seq_len(min_record_bytes)?;
+        let mut entries = std::collections::BTreeMap::new();
+        for _ in 0..len {
+            let (key, value) = read(self)?;
+            if entries
+                .last_key_value()
+                .is_some_and(|(last, _)| last >= &key)
+            {
+                return Err(invalid_wire("wire map keys must be strictly ascending"));
+            }
+            entries.insert(key, value);
+        }
+        Ok(entries)
+    }
+
+    pub fn set_entries<T: Ord>(
+        &mut self,
+        min_record_bytes: usize,
+        mut read: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<std::collections::BTreeSet<T>> {
+        let len = self.seq_len(min_record_bytes)?;
+        let mut entries = std::collections::BTreeSet::new();
+        for _ in 0..len {
+            let value = read(self)?;
+            if entries.last().is_some_and(|last| last >= &value) {
+                return Err(invalid_wire("wire set keys must be strictly ascending"));
+            }
+            entries.insert(value);
+        }
+        Ok(entries)
+    }
+
+    pub fn finish(self) -> Result<()> {
+        if self.remaining() != 0 {
+            return Err(invalid_wire("trailing wire data"));
+        }
+        Ok(())
+    }
+}
+
+fn invalid_wire(reason: &'static str) -> WireError {
+    io::Error::new(ErrorKind::InvalidData, reason)
+}
 /// Command compatibility is versioned separately from the snapshot schema.
 pub const COMMAND_PROTOCOL_REVISION: &str = "commands.10";
 
@@ -453,5 +642,53 @@ mod backup_tests {
             "unreadable"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod p10_wire_tests {
+    use super::{Bincode, Encoder, WireReader};
+
+    #[test]
+    fn p10_wire_scalars_match_bincode() {
+        let value = (
+            u8::MAX,
+            u16::MAX,
+            u32::MAX,
+            u64::MAX,
+            i16::MIN,
+            i32::MIN,
+            i64::MIN,
+            true,
+            -0.0_f32,
+            "Süd",
+        );
+        let bytes = Bincode::encode(&value).unwrap();
+        let mut reader = WireReader::new(&bytes);
+        assert_eq!(reader.remaining(), bytes.len());
+        assert_eq!(reader.u8().unwrap(), value.0);
+        assert_eq!(reader.u16().unwrap(), value.1);
+        assert_eq!(reader.u32().unwrap(), value.2);
+        assert_eq!(reader.u64().unwrap(), value.3);
+        assert_eq!(reader.i16().unwrap(), value.4);
+        assert_eq!(reader.i32().unwrap(), value.5);
+        assert_eq!(reader.i64().unwrap(), value.6);
+        assert_eq!(reader.bool().unwrap(), value.7);
+        assert_eq!(reader.f32().unwrap().to_bits(), value.8.to_bits());
+        assert_eq!(reader.string(4).unwrap(), value.9);
+        reader.finish().unwrap();
+    }
+
+    #[test]
+    fn p10_wire_rejects_invalid_scalars_and_lengths() {
+        assert!(WireReader::new(&[2]).bool().is_err());
+        assert!(WireReader::new(&[2]).enum_tag(2).is_err());
+        assert!(WireReader::new(&[254]).u64().is_err());
+        assert!(WireReader::new(&[251, 0]).u64().is_err());
+        assert!(WireReader::new(&[252, 0, 0, 1, 0]).u16().is_err());
+        assert!(WireReader::new(&[1, 0xff]).string(1).is_err());
+        assert!(WireReader::new(&[2, b'x', b'y']).string(1).is_err());
+        assert!(WireReader::new(&[2, 0, 0, 0]).seq_len(2).is_err());
+        assert!(WireReader::new(&[0]).seq_len(0).is_err());
     }
 }

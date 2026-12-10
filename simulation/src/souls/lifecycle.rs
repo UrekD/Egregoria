@@ -1,6 +1,6 @@
 use crate::economy::cargo::{
-    cancel_removed, owns_truck_assignment, stored_items, CargoBook, CargoRemoval, Endpoint,
-    FreightFailure, FreightTrace, LoadId,
+    cancel_departing_drivers, cancel_removed, owns_truck_assignment, stored_items, CargoBook,
+    CargoRemoval, Endpoint, FreightFailure, FreightTrace, LoadId,
 };
 use geom::{Transform, Vec3};
 use itertools::Itertools;
@@ -8,13 +8,17 @@ use prototypes::{GameTime, GoodsCompanyID, ItemID, TICKS_PER_HOUR};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::economy::{BasketFailure, Market, Trade};
+use crate::economy::{
+    jobtiers::{self, JobTiers},
+    labor, BasketFailure, Market, Trade, TripPurpose,
+};
 use crate::map::{Building, BuildingID, BuildingKind, GrowableBusinessState, Map, PathKind};
 use crate::map_dynamic::transit::elapsed_ticks;
 use crate::map_dynamic::{
     BuildingInfos, DispatchID, Dispatcher, Itinerary, ParkingManagement, SpotReservation,
     NEAR_PARKING_RADIUS, OBJECTIVE_OK_DIST,
 };
+use crate::souls::demography::{Demography, RETIRED, RETIRE_GRACE_SLICES, RETIRE_PENDING};
 use crate::souls::desire::WorkKind;
 use crate::souls::freight_station::FreightTrainState;
 use crate::souls::household::{cancel_visit, household_items, HouseholdClaims};
@@ -401,8 +405,196 @@ fn remove_building(
     departing
 }
 
+/// Finish an age event or retry a pending driver in the current Events slice.
+pub(super) fn retire_worker(sim: &mut Simulation, id: HumanID) {
+    let Some(human) = sim.get(id) else {
+        sim.write::<Demography>().stale_events += 1;
+        return;
+    };
+    let in_flight = human.work.as_ref().is_some_and(|work| {
+        matches!(work.kind, WorkKind::Driver { deliver_order, load, .. }
+            if deliver_order.is_some() || load.is_some())
+    });
+    {
+        let mut demo = sim.write::<Demography>();
+        let slice = demo.slice;
+        let Some(life) = demo.lives.get_mut(&id).filter(|life| life.flags != RETIRED) else {
+            return;
+        };
+        if let Some(key) = life.retire_event.take() {
+            demo.due.remove(&key);
+        }
+        if in_flight {
+            let deadline = demo.retiring.entry(id).or_insert_with(|| {
+                slice
+                    .checked_add(RETIRE_GRACE_SLICES)
+                    .expect("valid retirement deadline")
+            });
+            if slice < *deadline {
+                demo.lives.get_mut(&id).unwrap().flags = RETIRE_PENDING;
+                return;
+            }
+        }
+    }
+
+    let job = ItemID::new("job-opening");
+    let workplace = human.work.as_ref().map(|work| work.workplace);
+    let company = sim
+        .read::<JobTiers>()
+        .assign
+        .get(&id)
+        .map(|job| job.company)
+        .or_else(|| human.work.as_ref().and_then(|work| work.employer))
+        .or_else(|| {
+            let SoulID::GoodsCompany(company) = sim.read::<BuildingInfos>().owner(workplace?)?
+            else {
+                return None;
+            };
+            Some(company)
+        })
+        .or_else(|| {
+            human
+                .bought
+                .0
+                .get(&job)?
+                .iter()
+                .find_map(|trade| trade.seller.0.try_into().ok())
+        });
+    let firm = company.and_then(|company| sim.get(company));
+    let company_truck = firm
+        .filter(|firm| firm.comp.driver == Some(id))
+        .and_then(|firm| firm.comp.trucks.first().copied());
+    let truck = driver_truck(human).or(company_truck);
+    let load = human.work.as_ref().and_then(|work| match work.kind {
+        WorkKind::Driver { load, .. } => load,
+        WorkKind::Worker => None,
+    });
+    if truck.is_some() || firm.is_some_and(|firm| firm.comp.driver == Some(id)) {
+        cancel_removed(sim, CargoRemoval::Driver(id));
+    }
+    if let Some(truck) = truck {
+        stop_freight_driver(sim, id, truck, |human| {
+            matches!(
+                human.router.trip_purpose,
+                TripPurpose::FreightOutbound | TripPurpose::FreightReturn
+            ) || human.decision.kind.references_vehicle(truck)
+                || load.is_some_and(|token| human.decision.kind.references_load(token))
+        });
+        sim.write::<Dispatcher>()
+            .free(DispatchID::SmallTruck(truck));
+        if let Some(company) = truck_company(sim, truck) {
+            recall_company_truck(sim, truck, company, truck_is_away(sim, truck, company));
+        }
+    }
+
+    labor::withdraw_application(&sim.resources, id);
+    if let Some(company) = company {
+        release_employer(sim, company, id);
+    }
+    let (world, resources) = sim.world_res();
+    world.edit_human(id, |human| {
+        human.bought.0.remove(&job);
+        human.work = None;
+        human.household.attended_shift = None;
+
+        if human.router.trip_purpose == TripPurpose::Work
+            && (human.router.target_dest.is_some() || human.router.has_route_step())
+        {
+            cancel_trip(
+                id,
+                human,
+                resources,
+                &mut resources.write::<ParkingManagement>(),
+            );
+            if human.location.is_transit() {
+                human.router.cancel_at_alight();
+            }
+        }
+        remove_work_decisions(&mut human.decision.kind);
+    });
+    sim.write::<Demography>().record_retirement(id);
+}
+
+fn remove_work_decisions(decision: &mut HumanDecisionKind) {
+    match decision {
+        HumanDecisionKind::GoWork { .. } => *decision = HumanDecisionKind::Yield,
+        HumanDecisionKind::MultiStack(steps) => {
+            steps.retain(|step| !matches!(step, HumanDecisionKind::GoWork { .. }));
+            steps.iter_mut().for_each(remove_work_decisions);
+        }
+        _ => {}
+    }
+}
+
+fn release_employer(sim: &mut Simulation, company: CompanyID, worker: HumanID) {
+    let Some(entity) = sim.world.companies.get_mut(company) else {
+        return;
+    };
+    if entity.comp.driver == Some(worker) {
+        entity.comp.driver = None;
+    }
+    let count = entity.workers.0.len();
+    entity.workers.0.retain(|&id| id != worker);
+    if entity.workers.0.len() == count {
+        return;
+    }
+    let building = entity.comp.building;
+    let capacity = entity.comp.max_workers;
+    // P12: the regional address index tracks who works where.
+    crate::info_views::fields::regional_address_changed(&sim.resources, building);
+    jobtiers::on_released(&mut sim.write::<JobTiers>(), worker);
+    if !jobtiers::on_slots_changed(sim, company, capacity) {
+        if let Some(building) = sim.map().get(building) {
+            let soul = SoulID::GoodsCompany(company);
+            let job = ItemID::new("job-opening");
+            let mut market = sim.write::<Market>();
+            market.produce(soul, job, 1);
+            market.sell_all(soul, building.door_pos.xy(), job, 0);
+        }
+    }
+}
+
 pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut HumanEnt) {
-    cancel_removed(sim, CargoRemoval::Driver(id));
+    super::demography::on_human_removed(sim, id, human);
+    super::service_dispatch::on_human_removed(sim, id);
+    let index = sim.read::<JobTiers>();
+    let assigned = index.assign.get(&id).map(|job| job.company);
+    let indexed = index.indexed;
+    drop(index);
+    let departure = sim
+        .world
+        .departing
+        .as_ref()
+        .and_then(|batch| batch.pending.get(&id));
+    let unbatched_employers = departure.is_none().then(|| {
+        if indexed {
+            assigned.into_iter().collect()
+        } else {
+            sim.world
+                .companies
+                .iter()
+                .filter_map(|(company, entity)| {
+                    (entity.comp.driver == Some(id) || entity.workers.0.contains(&id))
+                        .then_some(company)
+                })
+                .collect::<Vec<_>>()
+        }
+    });
+    let demographic = departure.is_some_and(|entry| entry.demographic);
+    let cargo_cancelled = departure.is_some_and(|entry| entry.cargo_cancelled);
+    let cancel_driver = departure.map_or_else(
+        || {
+            driver_truck(human).is_some()
+                || unbatched_employers
+                    .iter()
+                    .flatten()
+                    .any(|&company| sim.world.companies[company].comp.driver == Some(id))
+        },
+        |entry| entry.driver && !entry.cargo_cancelled,
+    );
+    if cancel_driver {
+        cancel_removed(sim, CargoRemoval::Driver(id));
+    }
     crate::map_dynamic::transit::forget_rail_rider(sim, id, &human.location);
     sim.write::<crate::map_dynamic::transit::JourneyStats>()
         .forget(id);
@@ -423,10 +615,13 @@ pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut Human
             market.forget_human_buyer(trade.seller.0, id);
         }
     }
+    // The vehicle sink releases the bay or driveway claim during a demographic drain.
     let removed_car = human.router.personal_car.filter(|&car| {
-        !sim.write::<crate::transportation::DrivewayTraffic>()
-            .properties
-            .owner_dropped(car)
+        demographic
+            || !sim
+                .write::<crate::transportation::DrivewayTraffic>()
+                .properties
+                .owner_dropped(car)
     });
     if let Some(car) = removed_car {
         sim.read::<ParCommandBuffer<VehicleEnt>>().kill(car);
@@ -448,45 +643,48 @@ pub(crate) fn human_dropped(sim: &mut Simulation, id: HumanID, human: &mut Human
     }
     let employers = clear_soul_references(sim, SoulID::Human(id));
     if let (Some(_), Some(car), Some(batch)) = (&employers, removed_car, &mut sim.world.departing) {
-        batch.removed_cars.insert(car);
+        batch.removed_vehicles.insert(car);
     }
-
-    if let Some(WorkKind::Driver { truck, .. }) = human.work.as_ref().map(|work| work.kind) {
+    let employers = employers
+        .or(unbatched_employers)
+        .expect("departure employers");
+    let truck = driver_truck(human).or_else(|| {
+        employers.iter().find_map(|&company| {
+            let entity = sim.get(company)?;
+            (entity.comp.driver == Some(id))
+                .then_some(entity.comp.trucks.first())
+                .flatten()
+                .copied()
+        })
+    });
+    if let Some(truck) = truck {
         sim.write::<Dispatcher>()
             .free(DispatchID::SmallTruck(truck));
-        return_truck_to_depot(sim, truck);
-    }
-    let (world, resources) = sim.world_res();
-    let map = resources.read::<Map>();
-    let mut market = resources.write::<Market>();
-    let job = ItemID::new("job-opening");
-    let mut remove_worker = |company, entity: &mut CompanyEnt| {
-        if entity.comp.driver == Some(id) {
-            entity.comp.driver = None;
-        }
-        let worker_count = entity.workers.0.len();
-        entity.workers.0.retain(|&worker| worker != id);
-        if entity.workers.0.len() == worker_count {
-            return;
-        }
-        crate::info_views::fields::regional_address_changed(resources, entity.comp.building);
-
-        if let Some(building) = map.get(entity.comp.building) {
-            let soul = SoulID::GoodsCompany(company);
-            market.produce(soul, job, 1);
-            market.sell_all(soul, building.door_pos.xy(), job, 0);
-        }
-    };
-    if let Some(employers) = employers {
-        for company in employers {
-            if let Some(entity) = world.companies.get_mut(company) {
-                remove_worker(company, entity);
+        let fleet_owner = employers.iter().copied().find(|&company| {
+            sim.get(company)
+                .is_some_and(|entity| entity.comp.trucks.contains(&truck))
+        });
+        if let Some(company) = fleet_owner {
+            if cargo_cancelled {
+                recall_company_truck(sim, truck, company, truck_is_away(sim, truck, company));
+                if !sim.world.companies[company].comp.trucks.contains(&truck) {
+                    let batch = sim
+                        .world
+                        .departing
+                        .as_mut()
+                        .expect("prepared demographic departure");
+                    batch.cancelled_trucks.insert(truck);
+                    batch.removed_vehicles.insert(truck);
+                }
+            } else {
+                return_company_truck_to_depot(sim, truck, company);
             }
+        } else if !indexed {
+            return_truck_to_depot(sim, truck);
         }
-    } else {
-        for (company, entity) in world.companies.iter_mut() {
-            remove_worker(company, entity);
-        }
+    }
+    for company in employers {
+        release_employer(sim, company, id);
     }
 }
 
@@ -565,10 +763,11 @@ pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: Comp
     // Its worker roster already contains these residents.
     {
         let (world, resources) = sim.world_res();
-        let mut market = resources.write::<Market>();
+        let mut tiers = resources.write::<JobTiers>();
         let job = ItemID::new("job-opening");
         let seller = SoulID::GoodsCompany(id);
         for &worker in &company.workers.0 {
+            jobtiers::on_released(&mut tiers, worker);
             world.edit_human(worker, |human| {
                 let Some(orders) = human.bought.0.get_mut(&job) else {
                     return;
@@ -577,11 +776,12 @@ pub(crate) fn company_dropped(sim: &mut Simulation, id: CompanyID, company: Comp
                 if orders.is_empty() {
                     human.bought.0.remove(&job);
                     if human.work.is_none() {
-                        market.buy(SoulID::Human(worker), human.trans.pos.xy(), job, 1);
+                        labor::apply_for_job(resources, worker, human.trans.pos.xy());
                     }
                 }
             });
         }
+        jobtiers::on_company_removed(&mut tiers, id);
     }
     clear_soul_references(sim, SoulID::GoodsCompany(id));
     if shared_address {
@@ -607,12 +807,7 @@ fn clear_company_workers(sim: &mut Simulation, id: CompanyID, company: &CompanyE
 
             human.work = None;
             human.household.attended_shift = None;
-            resources.write::<Market>().buy(
-                SoulID::Human(worker),
-                human.trans.pos.xy(),
-                ItemID::new("job-opening"),
-                1,
-            );
+            labor::apply_for_job(resources, worker, human.trans.pos.xy());
             if human.router.commutes_for(id) {
                 cancel_trip(worker, human, resources, &mut parking);
             } else if human.decision.kind.references_employer(id) {
@@ -695,22 +890,41 @@ pub(crate) fn freight_station_dropped(
     }
 }
 
-pub(crate) fn vehicle_dropped(sim: &mut Simulation, id: VehicleID, position: Vec3) {
-    cancel_removed(sim, CargoRemoval::Truck(id));
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DEPARTURE_ROUTE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn vehicle_dropped(
+    sim: &mut Simulation,
+    id: VehicleID,
+    position: Vec3,
+    kind: VehicleKind,
+) {
+    if matches!(kind, VehicleKind::Truck)
+        && sim
+            .world
+            .departing
+            .as_ref()
+            .is_none_or(|batch| !batch.cancelled_trucks.contains(&id))
+    {
+        cancel_removed(sim, CargoRemoval::Truck(id));
+    }
     detach_transit_vehicle(sim, id, position);
     let (world, resources) = sim.world_res();
     resources.write::<RandomVehicles>().vehicles.remove(&id);
     let indexed = world.departing.as_mut().and_then(|batch| {
-        if !batch.removed_cars.contains(&id) {
+        if !batch.removed_vehicles.contains(&id) {
             return None;
         }
         let references = batch.vehicle_references.get_or_insert_with(|| {
-            VehicleDepartureReferences::new(&batch.removed_cars, &world.humans, &world.companies)
+            VehicleDepartureReferences::new(
+                &batch.removed_vehicles,
+                &world.humans,
+                &world.companies,
+            )
         });
-        references
-            .by_vehicle
-            .remove(&id)
-            .map(|entry| (entry, &references.active_routes))
+        references.by_vehicle.remove(&id)
     });
 
     let mut parking = resources.write::<ParkingManagement>();
@@ -744,12 +958,10 @@ pub(crate) fn vehicle_dropped(sim: &mut Simulation, id: VehicleID, position: Vec
         }
     };
 
-    if let Some((references, active_routes)) = &indexed {
-        for &(_, human_id) in references
-            .humans
-            .iter()
-            .merge_by(active_routes.iter(), |a, b| a.0 < b.0)
-        {
+    if let Some(references) = &indexed {
+        for &human_id in &references.humans {
+            #[cfg(test)]
+            DEPARTURE_ROUTE_CHECKS.set(DEPARTURE_ROUTE_CHECKS.get() + 1);
             if world.humans.get(human_id).is_some_and(affected) {
                 world.humans.edit(human_id, |human| clear_human(human_id, human));
             }
@@ -772,7 +984,7 @@ pub(crate) fn vehicle_dropped(sim: &mut Simulation, id: VehicleID, position: Vec
             company.comp.driver = None;
         }
     };
-    if let Some((references, _)) = indexed {
+    if let Some(references) = indexed {
         for company in references.companies {
             if let Some(company) = world.companies.get_mut(company) {
                 clear_company(company);
@@ -822,7 +1034,8 @@ pub(crate) fn train_dropped(sim: &mut Simulation, id: TrainID) {
 pub(crate) struct DepartureReferences {
     pending: BTreeMap<HumanID, Departure>,
     removed_souls: BTreeSet<SoulID>,
-    removed_cars: BTreeSet<VehicleID>,
+    removed_vehicles: BTreeSet<VehicleID>,
+    cancelled_trucks: BTreeSet<VehicleID>,
     vehicle_references: Option<VehicleDepartureReferences>,
 }
 
@@ -831,17 +1044,19 @@ struct Departure {
     human_buyers: Vec<HumanID>,
     company_traders: Vec<CompanyID>,
     employers: Vec<CompanyID>,
+    demographic: bool,
+    driver: bool,
+    cargo_cancelled: bool,
 }
 
 struct VehicleDepartureReferences {
     by_vehicle: BTreeMap<VehicleID, VehicleReferences>,
     vehicle_range: Option<(VehicleID, VehicleID)>,
-    active_routes: Vec<(usize, HumanID)>,
 }
 
 #[derive(Default)]
 struct VehicleReferences {
-    humans: Vec<(usize, HumanID)>,
+    humans: Vec<HumanID>,
     companies: Vec<CompanyID>,
 }
 
@@ -858,7 +1073,6 @@ impl VehicleDepartureReferences {
         Self {
             by_vehicle,
             vehicle_range,
-            active_routes: Vec::new(),
         }
     }
 
@@ -868,20 +1082,15 @@ impl VehicleDepartureReferences {
         companies: &slotmapd::HopSlotMap<CompanyID, CompanyEnt>,
     ) -> Self {
         let mut references = Self::for_vehicles(vehicles.iter().copied());
-        for (order, (id, human)) in humans.iter().enumerate() {
-            if human.router.target_dest.is_some() || human.router.cur_step().is_some() {
-                // Active routes may contain a previous selected vehicle.
-                references.active_routes.push((order, id));
-            } else {
-                references.record_human(order, id, human, false);
-            }
+        for (id, human) in humans.iter() {
+            references.record_human(id, human);
         }
         references.record_companies(humans, companies);
         references
     }
 
     #[inline]
-    fn record_human(&mut self, order: usize, id: HumanID, human: &HumanEnt, include_steps: bool) {
+    fn record_human(&mut self, id: HumanID, human: &HumanEnt) {
         let Some((first, last)) = self.vehicle_range else {
             return;
         };
@@ -890,8 +1099,8 @@ impl VehicleDepartureReferences {
                 return;
             }
             if let Some(refs) = self.by_vehicle.get_mut(&vehicle) {
-                if refs.humans.last() != Some(&(order, id)) {
-                    refs.humans.push((order, id));
+                if refs.humans.last() != Some(&id) {
+                    refs.humans.push(id);
                 }
             }
         };
@@ -904,9 +1113,8 @@ impl VehicleDepartureReferences {
             record(vehicle);
         }
         decision_vehicles(&human.decision.kind, &mut record);
-        if include_steps {
-            human.router.step_vehicles().for_each(record);
-        }
+        // A planned step may still name a previously selected vehicle.
+        human.router.step_vehicles().for_each(record);
     }
 
     fn record_companies(
@@ -1089,6 +1297,44 @@ pub(crate) fn clear_abandoned_home_references(sim: &mut Simulation, homes: &[(Bu
     prepare_human_departures(sim, departing, None);
 }
 
+/// Remove one batch and drain its vehicle callbacks before the next batch starts.
+pub(super) fn flush_demographic_departures(sim: &mut Simulation, ids: &[HumanID]) {
+    let departing: BTreeMap<_, _> = ids
+        .iter()
+        .copied()
+        .filter(|&id| sim.get(id).is_some())
+        .map(|id| {
+            (
+                id,
+                Departure {
+                    demographic: true,
+                    ..Departure::default()
+                },
+            )
+        })
+        .collect();
+    if !departing.is_empty() {
+        prepare_human_departures(sim, departing, None);
+        let batch = sim
+            .world
+            .departing
+            .as_mut()
+            .expect("prepared demographic departure");
+        let drivers: BTreeSet<_> = batch
+            .pending
+            .iter_mut()
+            .filter_map(|(&id, entry)| {
+                entry.cargo_cancelled = entry.driver;
+                entry.driver.then_some(id)
+            })
+            .collect();
+        cancel_departing_drivers(sim, &drivers);
+    }
+    sim.read::<ParCommandBuffer<HumanEnt>>().kill_all(ids);
+    crate::utils::scheduler::drain_commands(sim);
+    debug_assert!(sim.world.departing.is_none());
+}
+
 fn prepare_human_departures(
     sim: &mut Simulation,
     mut departing: BTreeMap<HumanID, Departure>,
@@ -1097,6 +1343,16 @@ fn prepare_human_departures(
     let departing_range = *departing.first_key_value().expect("departure batch").0
         ..=*departing.last_key_value().expect("departure batch").0;
     let (world, resources) = sim.world_res();
+    let tiers = resources.read::<JobTiers>();
+    for (&id, entry) in &mut departing {
+        entry.driver = world.humans.get(id).and_then(driver_truck).is_some();
+        if let Some(job) = tiers.assign.get(&id) {
+            if let Some(entity) = world.companies.get(job.company) {
+                entry.employers.push(job.company);
+                entry.driver |= entity.comp.driver == Some(id);
+            }
+        }
+    }
     // During a single house closure, all three indexes need the same residents.
     // Build them before the command drain while the routes and cars still exist.
     let mut vehicle_references = closed_home.map(|_| {
@@ -1106,14 +1362,14 @@ fn prepare_human_departures(
     }).filter(|references| !references.by_vehicle.is_empty());
     let check_baskets = closed_home.is_some() && !resources.read::<HouseholdClaims>().baskets.is_empty();
     let mut site_humans = Vec::new();
-    for (order, (buyer, human)) in world.humans.iter().enumerate() {
+    for (buyer, human) in world.humans.iter() {
         if let Some((site, door)) = closed_home {
             if building_references(human, |id| id == site, |id| (id == site).then_some(door), check_baskets).is_some() {
                 site_humans.push(buyer);
             }
         }
         if let Some(references) = &mut vehicle_references {
-            references.record_human(order, buyer, human, true);
+            references.record_human(buyer, human);
         }
         for soul in human.bought.0.values().flatten().flat_map(|trade| [trade.buyer.0, trade.seller.0]) {
             let entry = match soul {
@@ -1138,11 +1394,16 @@ fn prepare_human_departures(
                 entry.company_traders.push(company);
             }
         }
-        let mut workers: BTreeSet<_> = entity.workers.0.iter().copied().collect();
-        workers.extend(entity.comp.driver);
-        for id in workers {
-            if let Some(entry) = departing.get_mut(&id) {
-                entry.employers.push(company);
+        if !tiers.indexed {
+            let mut workers: BTreeSet<_> = entity.workers.0.iter().copied().collect();
+            workers.extend(entity.comp.driver);
+            for id in workers {
+                if let Some(entry) = departing.get_mut(&id) {
+                    if entry.employers.last() != Some(&company) {
+                        entry.employers.push(company);
+                    }
+                    entry.driver |= entity.comp.driver == Some(id);
+                }
             }
         }
     }
@@ -1176,7 +1437,10 @@ fn finish_human_departures(sim: &mut Simulation) {
     }
     batch.pending.clear();
     batch.removed_souls.clear();
-    if batch.removed_cars.len() > 1 || (batch.vehicle_references.is_some() && !batch.removed_cars.is_empty()) {
+    if batch.removed_vehicles.len() > 1
+        || !batch.cancelled_trucks.is_empty()
+        || (batch.vehicle_references.is_some() && !batch.removed_vehicles.is_empty())
+    {
         world.departing = Some(batch);
         resources
             .read::<ParCommandBuffer<VehicleEnt>>()
@@ -1263,12 +1527,7 @@ fn clear_references(
             if buildings.contains_key(&work.workplace) {
                 human.work = None;
                 human.household.attended_shift = None;
-                resources.write::<Market>().buy(
-                    SoulID::Human(human_id),
-                    human.trans.pos.xy(),
-                    ItemID::new("job-opening"),
-                    1,
-                );
+                labor::apply_for_job(resources, human_id, human.trans.pos.xy());
                 cancel = true;
             } else if let WorkKind::Driver {
                 deliver_order,
@@ -1472,15 +1731,19 @@ pub(crate) fn recover_empty_truck(sim: &mut Simulation, driver: HumanID, truck: 
         human.router.selected_vehicle() == Some(truck)
             || human.decision.kind.references_vehicle(truck)
     });
-    let depot = truck_company(sim, truck).and_then(|company| {
-        sim.map()
-            .get(sim.get(company)?.comp.building)
-            .map(|b| b.door_pos)
-    });
-    let away = sim.get(truck).is_some_and(|vehicle| {
+    if let Some(company) = truck_company(sim, truck) {
+        recall_company_truck(sim, truck, company, truck_is_away(sim, truck, company));
+    }
+}
+
+fn truck_is_away(sim: &Simulation, truck: VehicleID, company: CompanyID) -> bool {
+    let depot = sim
+        .map()
+        .get(sim.world.companies[company].comp.building)
+        .map(|building| building.door_pos);
+    sim.get(truck).is_some_and(|vehicle| {
         depot.is_none_or(|door| vehicle.trans.pos.distance(door) > NEAR_PARKING_RADIUS)
-    });
-    recall_truck(sim, truck, away);
+    })
 }
 
 fn stop_freight_driver(
@@ -1516,6 +1779,12 @@ fn stop_freight_driver(
 /// Returns a truck to its depot. A truck that is parked, parking or left off the
 /// road away from the depot is replaced by a new one there.
 fn recall_truck(sim: &mut Simulation, truck: VehicleID, away: bool) {
+    if let Some(company) = truck_company(sim, truck) {
+        recall_company_truck(sim, truck, company, away);
+    }
+}
+
+fn recall_company_truck(sim: &mut Simulation, truck: VehicleID, company: CompanyID, away: bool) {
     if away
         && sim.get(truck).is_some_and(|vehicle| {
             matches!(
@@ -1529,7 +1798,7 @@ fn recall_truck(sim: &mut Simulation, truck: VehicleID, away: bool) {
     {
         return;
     }
-    return_truck_to_depot(sim, truck);
+    return_company_truck_to_depot(sim, truck, company);
 }
 
 /// Replaces `truck` with a new one parked at its company's depot.
@@ -1547,6 +1816,12 @@ fn replace_truck_at_depot(sim: &mut Simulation, truck: VehicleID) -> bool {
 }
 
 fn return_truck_to_depot(sim: &mut Simulation, truck: VehicleID) {
+    if let Some(company) = truck_company(sim, truck) {
+        return_company_truck_to_depot(sim, truck, company);
+    }
+}
+
+fn return_company_truck_to_depot(sim: &mut Simulation, truck: VehicleID, company: CompanyID) {
     let Some(vehicle) = sim.get(truck) else {
         return;
     };
@@ -1561,9 +1836,6 @@ fn return_truck_to_depot(sim: &mut Simulation, truck: VehicleID) {
     ) {
         return;
     }
-    let Some(company) = truck_company(sim, truck) else {
-        return;
-    };
     let map = sim.map();
     let building = sim.get(company).unwrap().comp.building;
     let Some(depot) = map.get(building) else {
@@ -1598,7 +1870,7 @@ fn return_truck_to_depot(sim: &mut Simulation, truck: VehicleID) {
             stopped_ticks: 0,
         };
     } else {
-        respawn_truck_at_depot(sim, truck, spot);
+        respawn_company_truck_at_depot(sim, truck, spot, company);
     }
 }
 
@@ -1656,6 +1928,15 @@ fn respawn_truck_at_depot(sim: &mut Simulation, truck: VehicleID, spot: SpotRese
         sim.read::<ParCommandBuffer<VehicleEnt>>().kill(truck);
         return;
     };
+    respawn_company_truck_at_depot(sim, truck, spot, company);
+}
+
+fn respawn_company_truck_at_depot(
+    sim: &mut Simulation,
+    truck: VehicleID,
+    spot: SpotReservation,
+    company: CompanyID,
+) {
     let replacement = spawn_parked_vehicle_with_spot(sim, VehicleKind::Truck, spot)
         .expect("reserved depot parking spot");
     replace_truck(sim, company, truck, replacement);
@@ -1790,4 +2071,381 @@ pub(crate) fn settle_transport_edit(sim: &mut Simulation, id: HumanID, fallback:
 
 fn detach_transit_vehicle(sim: &mut Simulation, id: VehicleID, position: Vec3) {
     crate::map_dynamic::transit::on_vehicle_dropped(sim, id, position);
+}
+
+#[cfg(test)]
+mod p10_retirement_tests {
+    use super::*;
+    use crate::economy::{jobtiers::JobTiers, labor};
+    use crate::map_dynamic::{Destination, LineID, RoutingStep, StopID};
+    use crate::souls::demography::{self, Demography, LifeEvent, RETIRED};
+    use crate::souls::desire::Work;
+    use crate::souls::{goods_company, human::spawn_human};
+    use crate::tests::TestCtx;
+    use geom::{vec2, vec3, Vec2, OBB};
+    use prototypes::BuildingGen;
+
+    fn staffed_city() -> (TestCtx, HumanID, CompanyID, BuildingID) {
+        staffed_city_with_company("coal-power-plant")
+    }
+
+    fn staffed_city_with_company(name: &str) -> (TestCtx, HumanID, CompanyID, BuildingID) {
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(450.0, 100.0, 0.0)]);
+        let home = ctx.build_house_near(vec2(150.0, 130.0));
+        ctx.g.write::<Demography>().start_at(0);
+        let human = spawn_human(&mut ctx.g, home).unwrap();
+        let proto = GoodsCompanyID::new(name);
+        let company_site = {
+            let mut map = ctx.g.map_mut();
+            let road = map.roads().keys().next().unwrap();
+            map.build_special_building(
+                &OBB::new(vec2(310.0, 65.0), Vec2::X, 20.0, 20.0),
+                BuildingKind::GoodsCompany(proto),
+                BuildingGen::CenteredDoor {
+                    vertical_factor: 1.0,
+                },
+                None,
+                Some(road),
+            )
+            .unwrap()
+        };
+        let SoulID::GoodsCompany(company) =
+            goods_company::company_soul(&mut ctx.g, company_site, proto).unwrap()
+        else {
+            unreachable!()
+        };
+        hire(&mut ctx.g);
+        assert_eq!(ctx.g.world.companies[company].workers.0, [human]);
+        (ctx, human, company, company_site)
+    }
+
+    fn hire(sim: &mut Simulation) {
+        let (world, resources) = sim.world_res();
+        crate::economy::market_update_tiered(world, resources);
+    }
+
+    fn retire_now(sim: &mut Simulation, human: HumanID) {
+        {
+            let mut demo = sim.write::<Demography>();
+            let life = demo.lives.get_mut(&human).unwrap();
+            let old = life.retire_event.unwrap();
+            let key = (0, old.1);
+            life.born_life_day = -65 * i64::from(demography::LIFE_YEAR_DAYS);
+            life.retire_event = Some(key);
+            demo.due.remove(&old);
+            demo.due.insert(key, LifeEvent::Retire(human));
+        }
+        demography::demography_update(sim);
+    }
+
+    fn job_capital(sim: &Simulation, soul: SoulID) -> i32 {
+        sim.read::<Market>()
+            .capital(soul, ItemID::new("job-opening"))
+    }
+
+    #[test]
+    fn retirement_before_work_assignment_reopens_exact_opening() {
+        let (mut ctx, human, company, _) = staffed_city();
+        let company_soul = SoulID::GoodsCompany(company);
+        let before = job_capital(&ctx.g, company_soul);
+        assert!(ctx.g.get(human).unwrap().work.is_none());
+        assert_eq!(labor::workforce_counts(&ctx.g).pending_hires, 1);
+
+        retire_now(&mut ctx.g, human);
+
+        assert!(ctx.g.world.companies[company].workers.0.is_empty());
+        assert!(!ctx.g.read::<JobTiers>().assign.contains_key(&human));
+        assert_eq!(job_capital(&ctx.g, company_soul), before + 1);
+        assert_eq!(job_capital(&ctx.g, SoulID::Human(human)), 0);
+        assert!(!ctx
+            .g
+            .get(human)
+            .unwrap()
+            .bought
+            .0
+            .contains_key(&ItemID::new("job-opening")));
+        assert_eq!(
+            labor::workforce_counts(&ctx.g),
+            labor::Workforce {
+                retired: 1,
+                ..Default::default()
+            }
+        );
+        assert!(!labor::apply_for_job(
+            &ctx.g.resources,
+            human,
+            vec2(150.0, 100.0)
+        ));
+
+        let retired_hashes = ctx.g.hashes();
+        retire_worker(&mut ctx.g, human);
+        assert_eq!(ctx.g.hashes(), retired_hashes);
+
+        let other_home = ctx.build_house_near(vec2(220.0, 130.0));
+        let replacement = spawn_human(&mut ctx.g, other_home).unwrap();
+        hire(&mut ctx.g);
+        assert_eq!(ctx.g.world.companies[company].workers.0, [replacement]);
+        assert_eq!(job_capital(&ctx.g, company_soul), before);
+    }
+
+    #[test]
+    fn p10_fix_retirement_reopens_an_active_civic_worker_slot() {
+        let (mut ctx, worker, clinic, site) = staffed_city_with_company("clinic");
+        let before = job_capital(&ctx.g, SoulID::GoodsCompany(clinic));
+        ctx.g.world.edit_human(worker, |human| {
+            let mut work = Work::new(site, WorkKind::Worker, 0.0);
+            work.employer = Some(clinic);
+            human.work = Some(work);
+            human.bought.0.remove(&ItemID::new("job-opening"));
+        });
+        retire_now(&mut ctx.g, worker);
+        assert!(ctx.g.world.companies[clinic].workers.0.is_empty());
+        assert_eq!(
+            job_capital(&ctx.g, SoulID::GoodsCompany(clinic)),
+            before + 1
+        );
+
+        let home = ctx.build_house_near(vec2(225.0, 130.0));
+        let replacement = spawn_human(&mut ctx.g, home).unwrap();
+        hire(&mut ctx.g);
+        assert_eq!(ctx.g.world.companies[clinic].workers.0, [replacement]);
+        let tiers = ctx.g.read::<JobTiers>();
+        assert!(!tiers.assign.contains_key(&worker));
+        assert_eq!(tiers.assign[&replacement].company, clinic);
+        assert_eq!(job_capital(&ctx.g, SoulID::GoodsCompany(clinic)), before);
+    }
+
+    #[test]
+    fn retirement_cancels_the_walk_and_preserves_a_nonwork_trip() {
+        for commuting in [true, false] {
+            let (mut ctx, human, company, worksite) = staffed_city();
+            let job = ItemID::new("job-opening");
+            ctx.g.world.edit_human(human, |resident| {
+                let mut work = Work::new(worksite, WorkKind::Worker, 0.0);
+                work.employer = Some(company);
+                resident.work = Some(work);
+                resident.bought.0.remove(&job);
+                let destination = if commuting {
+                    worksite
+                } else {
+                    resident.home.house
+                };
+                if commuting {
+                    resident.router.go_to_work(destination, Some(company));
+                    resident.decision.kind = HumanDecisionKind::GoWork {
+                        workplace: worksite,
+                        employer: Some(company),
+                    };
+                } else {
+                    resident.router.go_home(destination);
+                    resident.decision.kind = HumanDecisionKind::GoHome(destination);
+                }
+                resident.router.set_test_route(
+                    Destination::Building(destination),
+                    vec![RoutingStep::WalkTo(vec3(200.0, 100.0, 0.0))],
+                );
+            });
+
+            retire_now(&mut ctx.g, human);
+
+            let resident = ctx.g.get(human).unwrap();
+            assert!(resident.work.is_none());
+            assert_eq!(ctx.g.read::<Demography>().lives[&human].flags, RETIRED);
+            if commuting {
+                assert!(resident.router.target_dest.is_none());
+                assert!(resident.router.cur_step().is_none());
+                assert!(matches!(resident.decision.kind, HumanDecisionKind::Yield));
+            } else {
+                assert_eq!(
+                    resident.router.target_dest,
+                    Some(Destination::Building(resident.home.house))
+                );
+                assert!(matches!(
+                    resident.router.cur_step(),
+                    Some(RoutingStep::WalkTo(_))
+                ));
+                assert!(matches!(
+                    resident.decision.kind,
+                    HumanDecisionKind::GoHome(_)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn p10_fix_departure_checks_only_routes_referencing_each_removed_car() {
+        use crate::transportation::{spawn_parked_vehicle, VehicleKind};
+
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(450.0, 100.0, 0.0)]);
+        let home = ctx.build_house_near(vec2(150.0, 130.0));
+        ctx.g
+            .write::<crate::souls::residence::Residences>()
+            .by_building
+            .get_mut(&home)
+            .unwrap()
+            .capacity = 12;
+        ctx.g.write::<Demography>().start_at(0);
+        let mut departing = Vec::new();
+        let mut removed = Vec::new();
+        for offset in [0.0, 40.0, 80.0] {
+            let id = spawn_human(&mut ctx.g, home).unwrap();
+            let car = ctx
+                .g
+                .get(id)
+                .unwrap()
+                .router
+                .personal_car
+                .or_else(|| {
+                    spawn_parked_vehicle(
+                        &mut ctx.g,
+                        VehicleKind::Car,
+                        vec3(150.0 + offset, 100.0, 0.0),
+                    )
+                })
+                .unwrap();
+            ctx.g.world.humans[id].router.personal_car = Some(car);
+            departing.push(id);
+            removed.push(car);
+        }
+        let mut related = Vec::new();
+        let mut unrelated = Vec::new();
+        for car in removed
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_n(VehicleID::default(), 6))
+        {
+            let id = spawn_human(&mut ctx.g, home).unwrap();
+            let (step, group) = if car == VehicleID::default() {
+                (RoutingStep::WalkTo(vec3(205.0, 100.0, 0.0)), &mut unrelated)
+            } else {
+                (RoutingStep::GetInVehicle(car), &mut related)
+            };
+            ctx.g.world.edit_human(id, |resident| {
+                resident.router.set_test_route(
+                    Destination::Building(home),
+                    vec![RoutingStep::GetOutBuilding(home), step],
+                );
+            });
+            group.push(id);
+        }
+
+        DEPARTURE_ROUTE_CHECKS.set(0);
+        ctx.g.write::<Demography>().departures.extend(departing);
+        demography::demography_update(&mut ctx.g);
+
+        assert!(removed.iter().all(|&car| ctx.g.get(car).is_none()));
+        assert!(related
+            .iter()
+            .all(|&id| ctx.g.get(id).unwrap().router.cur_step().is_none()));
+        assert!(unrelated
+            .iter()
+            .all(|&id| ctx.g.get(id).unwrap().router.cur_step().is_some()));
+        assert_eq!(DEPARTURE_ROUTE_CHECKS.get(), related.len());
+    }
+
+    #[test]
+    fn p10_fix_retirement_after_shared_address_closure_clears_the_onward_route() {
+        let (mut ctx, worksite, company) = crate::map_dynamic::accounting_site(true);
+        let home = ctx.build_house_near(vec2(300.0, 130.0));
+        ctx.g.write::<Demography>().start_at(0);
+        let human = spawn_human(&mut ctx.g, home).unwrap();
+        hire(&mut ctx.g);
+        assert!(ctx.g.world.companies[company].workers.0.contains(&human));
+        let bus = VehicleID::default();
+        ctx.g.world.edit_human(human, |resident| {
+            let mut work = Work::new(worksite, WorkKind::Worker, 0.0);
+            work.employer = Some(company);
+            resident.work = Some(work);
+            resident.location = Location::Transit(bus);
+            resident.router.go_to_work(worksite, Some(company));
+            resident.router.set_test_route(
+                Destination::Building(worksite),
+                vec![
+                    RoutingStep::RideTransit {
+                        line: LineID::default(),
+                        alight: StopID::default(),
+                    },
+                    RoutingStep::WalkTo(vec3(220.0, 100.0, 0.0)),
+                ],
+            );
+        });
+        assert!(close_business(&mut ctx.g, company));
+        ctx.g.apply_commands([]);
+        assert!(ctx.g.map().get(worksite).is_some());
+        assert!(ctx.g.get(company).is_none());
+        assert!(ctx.g.get(human).unwrap().work.is_none());
+
+        retire_now(&mut ctx.g, human);
+
+        let resident = ctx.g.get(human).unwrap();
+        assert_eq!(resident.location, Location::Transit(bus));
+        assert!(matches!(
+            resident.router.cur_step(),
+            Some(RoutingStep::RideTransit { .. })
+        ));
+        let (world, resources) = ctx.g.world_res();
+        world.edit_human(human, |resident| {
+            crate::map_dynamic::Router::alight(resident, vec3(215.0, 100.0, 0.0), resources);
+        });
+        crate::map_dynamic::routing_changed_system(world, resources);
+        crate::map_dynamic::routing_update_system(world, resources);
+        let router = &ctx.g.get(human).unwrap().router;
+        assert!(router.target_dest.is_none());
+        assert!(router.cur_step().is_none());
+        assert!(!router.references_building(worksite));
+    }
+
+    #[test]
+    fn retirement_keeps_an_onboard_commuter_on_the_ride_until_alighting() {
+        let (mut ctx, human, company, worksite) = staffed_city();
+        let bus = VehicleID::default();
+        ctx.g.world.edit_human(human, |resident| {
+            let mut work = Work::new(worksite, WorkKind::Worker, 0.0);
+            work.employer = Some(company);
+            resident.work = Some(work);
+            resident.bought.0.remove(&ItemID::new("job-opening"));
+            resident.location = Location::Transit(bus);
+            resident.router.go_to_work(worksite, Some(company));
+            resident.router.set_test_route(
+                Destination::Building(worksite),
+                vec![
+                    RoutingStep::RideTransit {
+                        line: LineID::default(),
+                        alight: StopID::default(),
+                    },
+                    RoutingStep::WalkTo(vec3(220.0, 100.0, 0.0)),
+                ],
+            );
+            resident.decision.kind = HumanDecisionKind::MultiStack(vec![
+                HumanDecisionKind::SetVehicle(None),
+                HumanDecisionKind::GoWork {
+                    workplace: worksite,
+                    employer: Some(company),
+                },
+            ]);
+        });
+
+        retire_now(&mut ctx.g, human);
+
+        let resident = ctx.g.get(human).unwrap();
+        assert_eq!(resident.location, Location::Transit(bus));
+        assert!(matches!(
+            resident.router.cur_step(),
+            Some(RoutingStep::RideTransit { .. })
+        ));
+        assert!(resident.work.is_none());
+        assert!(resident.router.target_dest.is_none());
+        assert!(matches!(&resident.decision.kind,
+            HumanDecisionKind::MultiStack(steps)
+                if matches!(steps.as_slice(), [HumanDecisionKind::SetVehicle(None)])));
+        let (world, resources) = ctx.g.world_res();
+        world.edit_human(human, |resident| {
+            crate::map_dynamic::Router::alight(resident, vec3(220.0, 100.0, 0.0), resources);
+        });
+        let resident = ctx.g.get(human).unwrap();
+        assert_eq!(resident.location, Location::Outside);
+        assert!(resident.router.cur_step().is_none());
+    }
 }

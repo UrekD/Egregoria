@@ -1,6 +1,7 @@
 use crate::economy::ZoneDemand;
 use crate::map::ZoneKind;
 use crate::map_dynamic::{transit::elapsed_ticks, BuildingInfos, VacancyTarget};
+use crate::souls::demography::Demography;
 use crate::souls::freight_station::freight_station_soul;
 use crate::souls::goods_company::company_soul;
 use crate::souls::human::spawn_human;
@@ -10,6 +11,8 @@ use crate::Simulation;
 #[macro_use]
 pub mod desire;
 
+pub mod demography;
+pub mod education;
 pub mod demolition;
 pub mod development;
 pub mod events;
@@ -36,7 +39,19 @@ pub(crate) fn add_souls_to_empty_buildings(sim: &mut Simulation) {
         .values
         .get(&ZoneKind::Residential)
         .is_some_and(|&demand| demand > 0.0);
-    let empty_buildings = infos.vacant_buildings(&map, &residences, immigrating, now);
+    let mut empty_buildings = infos.vacant_buildings(&map, &residences, immigrating, now);
+    let demography = sim.read::<Demography>();
+    if immigrating && !demography.waiting.is_empty() {
+        // A search can span several ticks. Keep nearby vacancies available to
+        // waiting graduates even when this tick's placement budget ran out.
+        empty_buildings.retain(|target| match *target {
+            VacancyTarget::Residence(id) => !map
+                .get(id)
+                .is_some_and(|home| demography.graduate_has_priority(home.door_pos.xy())),
+            _ => true,
+        });
+    }
+    drop(demography);
     drop(infos);
     drop(map);
     drop(residences);

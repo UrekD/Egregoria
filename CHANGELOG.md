@@ -8,10 +8,13 @@ Integration branch `int-v016`; the player-facing release notes are finalised in 
 - **Trams (TRAM-TRE).** A new passenger transit mode: lay validated tram track and place tram stop turnouts, run scheduled tram lines with fleet upkeep from the transit lines window, and street-running trams that reserve junction approaches while sharing roads with traffic. Live junction edits and vehicle reservations stay loadable across saves; the mode stays behind the developer build opt-in for v0.16.
 - **Road traffic inspection (P12).** A traffic overlay reads published, measured lane rows; the road window leads with who is on a road and what passed, with live legend counts; road repair is guarded and reports before/after with player-facing text; freight manifests are exposed as indexed live assignments.
 - **Per-building prop editing (MODELS-7/8).** Single props of a placed building can be bulldozed and restored from the inspector, with undo and redo through the construction history. 845 building models are synced (64 mixed-use, 9 redone) and the street lamp, fire hydrant, midi bus and compact fire engine are drawn.
+- **Households (P10-A).** Optional household, job-tier, district, income and goal save resources; new games run the household life course and match workers to jobs by education tier. Saves from v0.15.x and earlier load as cities without households, matched by the earlier job matcher.
 
 ### Changed
 - **Infill (INFILL I0–I3).** Blocks are derived faces of the road graph and the space left over between roads and lots is filled with native infill from kit recipes.
 - **Scale and multithreading (SCALE-S6).** Adaptive serial/parallel kernels with startup calibration, pooled route-search batches and fixed item-count chunking speed up large cities.
+- Capacity-only residence edits no longer restart a utility network's pipe-demand scan, so a large water network can finish its staffing check while its homes change.
+- Reloading a city now restores the route-search revision counters even when no search was pending, so a search started after a reload matches the uninterrupted run.
 
 ## v0.15.1
 
@@ -44,6 +47,8 @@ Changes since v0.14.2.
 - **Freight capacity.** Freight buildings get curb loading bays, and a building can claim an extra bay for a truck that finds every bay busy. Warehouses collect with their own trucks, full producers export, and depots hire commute-aware drivers.
 - **Bulldozer confirmation** is optional in the settings.
 
+- **Households (P10-A).** Optional household, job-tier, district, income and goal save resources; new games run the household life course and match workers to jobs by education tier.
+
 ### Changed
 - Saves from v0.12.0 to v0.14.2 load. Replays recorded by v0.14.2 or earlier are discarded on load, and peers on older releases are refused (command protocol `commands.9`).
 - Houses keep their saved exterior and entrance when they upgrade; the walls and roof scale between residence levels instead of being regenerated.
@@ -64,6 +69,8 @@ Changes since v0.14.2.
 ## v0.14.2
 
 Changes since v0.14.1.
+
+- **Households (P10-A).** Optional household, job-tier, district, income and goal save resources; new games run the household life course and match workers to jobs by education tier.
 
 ### Changed
 - **Roundabout merges.** Drivers on converging entry lanes are ranked by how far their noses are from the hold line, not by where the centres of their bodies are, so a bus no longer loses to the cars of the other lane for being long. The driver that has waited longest goes first among those level with each other, and the clock it waited by is kept, and saved, from the hold line until it has merged. Before, the clock was dropped as the driver entered its turn and the merge fell back to vehicle IDs. On saturated rings of two lanes per arm the longest a queue head waited at its hold line before it drove onto the ring fell from 1,640 to 649 ticks (4 arms), 1,599 to 1,113 (5 arms) and 3,384 to 1,695 (7 arms), the vehicles that stood over 500 ticks from 9 to 0, 61 to 28 and 160 to 111, and the longest stop from 942 to 382, 1,298 to 1,023 and 2,643 to 1,402 (below the 2,000 of a lock).
@@ -86,6 +93,8 @@ Changes since v0.14.1.
 
 Changes since v0.14.0.
 
+- **Households (P10-A).** Optional household, job-tier, district, income and goal save resources; new games run the household life course and match workers to jobs by education tier.
+
 ### Changed
 - **Roundabouts.** Staged merges and crossing gaps, bounded ring checks and reused ring geometry. Drivers stopped on converging entry lanes merge in the order they began to wait. In the soak tests rings of 3 to 7 arms do not lock under random traffic or pedestrian crowds. The road tool refuses a ring, or an arm added to one, that the roads around it would leave smaller than the minimum radius for its arms, so a ring it builds is still a ring after a save and a load. See Known issues for what the crowds still do.
 - **Small imported rings.** A ring that the surrounding roads leave smaller than the road tool's minimum for its arm count, such as Lesce Town's only ring (7.9 m round four arms), loads and imports as an ordinary junction instead of locking.
@@ -104,6 +113,10 @@ Changes since v0.14.0.
 - Cars parked on a street survive a road split: they take the nearest bay on the same curb or are released to drive away.
 - Lots, garages and driveways can use the second curb of a one-way street.
 - Road commands with coordinates beyond the largest map, or links too long to check, are refused before they are walked, so a crafted command cannot stall the simulation.
+- New games now run the household life course and match workers to jobs by education tier. Saves from v0.15.x and earlier supported versions load as cities without households, matched by the earlier job matcher; the save version is 0.16.0 and the command protocol is commands.10.
+- Capacity-only residence edits no longer restart a utility network's pipe-demand scan, so a large water network can finish its staffing check while its homes change.
+- Reloading a city now restores the route-search revision counters even when no search was pending, so a search started after a reload matches the uninterrupted run.
+
 
 ## v0.14.0
 

@@ -1821,6 +1821,10 @@ mod pathpark_driveway {
         facilities: Vec<Facility>,
         #[serde(skip)]
         pub(crate) properties: crate::map::building_parking::BuildingParking,
+        /// The route-search revision a load decoded, for `into_sim` to reapply
+        /// once the map rebuilds are done.
+        #[serde(skip)]
+        pub(crate) loaded_revision: Option<(u64, u64)>,
     }
 
     #[derive(Deserialize)]
