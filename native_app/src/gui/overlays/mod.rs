@@ -1923,6 +1923,7 @@ pub(crate) mod tests {
             });
         }
         world.companies[operator].workers.0 = residents[..6].to_vec();
+        simulation::economy::jobtiers::migrate_filled_jobs(&sim);
         (sim, depot, generator)
     }
 
@@ -1941,6 +1942,7 @@ pub(crate) mod tests {
                     | "itinerary_update"
                     | "road_throughput_update"
                     | "budget_update"
+                    | "service_demand_update"
                     | "garbage_update"
                     | "update_map"
             )
