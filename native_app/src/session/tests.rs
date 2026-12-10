@@ -58,6 +58,20 @@ fn p9_recorded_p6_snapshot_warns_and_requires_new_slot() {
         "passenger_rail",
         "passenger_rail_refresh",
         "passenger_tram",
+        "mode_costs",
+        "removed_props",
+        "closure_sweeps",
+        "service_demand",
+        "fleet_garbage",
+        "fleet_health",
+        "fleet_police",
+        "demography",
+        "job_tiers",
+        "districts",
+        "goals",
+        "demand_p10",
+        "citystats_p10",
+        "income_snapshot",
     ] {
         assert!(resources.remove(name).is_some());
     }
