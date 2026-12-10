@@ -382,6 +382,8 @@ pub struct RoadUpgradePreview {
     pub quote: RoadQuote,
     pub cost: Money,
     pub deck: PolyLine3,
+    /// The proposed lanes in the deck's source-to-destination orientation.
+    pub pattern: LanePattern,
     pub retained_lanes: Vec<LaneID>,
     pub attached_buildings: usize,
     pub attached_lots: usize,
@@ -865,6 +867,7 @@ pub(crate) fn prepare_upgrade(
             quote,
             cost,
             deck,
+            pattern: pattern.clone(),
             retained_lanes,
             attached_buildings,
             attached_lots,

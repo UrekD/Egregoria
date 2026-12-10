@@ -8,7 +8,8 @@ use simulation::map::road_edit::{
 };
 use simulation::map::{
     LaneKind, LanePattern, LanePatternBuilder, Map, MapProject, ProjectFilter, ProjectKind,
-    PylonPosition, RoadDrawnSpan, RoadID, MAX_WATER_BATCH_WORK, ROAD_Z_OFFSET, ZONE_CELL_SIZE,
+    PylonPosition, RoadDrawnSpan, RoadID, SmallRoadPreset, MAX_WATER_BATCH_WORK, ROAD_Z_OFFSET,
+    ZONE_CELL_SIZE,
 };
 use simulation::world_command::{
     ActionPreview, PrepareBudget, Rejection, WorldCommand, WorldCommands,
@@ -305,16 +306,9 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         }
     }
     let build_pattern = || {
-        if let Some(pattern) = &tram_pattern {
-            pattern.clone()
-        } else if tool == Tool::LocalOneWay {
-            simulation::map::SmallRoadPreset::LocalOneWay {
-                curb_parking: state.local_curb_parking,
-            }
-            .lane_pattern()
-        } else {
-            builder.build()
-        }
+        tram_pattern
+            .clone()
+            .unwrap_or_else(|| state.lane_pattern(tool))
     };
     let build_args = match state.build_state {
         StartCurved(selected_proj) if !cur_proj.is_ground() => {
@@ -946,6 +940,20 @@ pub(super) fn placement_refusal(
 }
 
 impl RoadBuildResource {
+    fn lane_pattern(&self, tool: Tool) -> LanePattern {
+        let builder = self.pattern_builder;
+        if tool == Tool::LocalOneWay {
+            SmallRoadPreset::LocalOneWay {
+                curb_parking: self.local_curb_parking,
+            }
+            .lane_pattern()
+        } else if builder.n_lanes == 0 && !builder.rail {
+            SmallRoadPreset::PedestrianStreet.lane_pattern()
+        } else {
+            builder.build()
+        }
+    }
+
     fn preview_retrofit(
         &mut self,
         sim: &Simulation,
@@ -1477,6 +1485,48 @@ mod tests {
     use super::*;
     use geom::{vec2, vec3};
     use simulation::map::Environment;
+
+    #[test]
+    fn roadtools_p11_uses_the_wide_preset_in_straight_and_curved_placement() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let wide = SmallRoadPreset::PedestrianStreet.lane_pattern();
+        let start = MapProject::ground(vec3(100.0, 100.0, 0.0));
+        let endpoint = vec3(200.0, 150.0, 0.0);
+        let control = vec2(150.0, 100.0);
+        for (tool, build_state, expected_control) in [
+            (Tool::RoadbuildStraight, Start(start), None),
+            (Tool::RoadbuildCurved, Curved(control, start), Some(control)),
+        ] {
+            let mut sim = Simulation::new_authored_flat(1, 6042).unwrap();
+            let ui = ui(tool);
+            {
+                let mut state = ui.write::<RoadBuildResource>();
+                state.pattern_builder = LanePatternBuilder::new().n_lanes(0);
+                state.build_state = build_state;
+            }
+            {
+                let mut input = ui.write::<InputMap>();
+                input.unprojected = Some(endpoint);
+                input.act.insert(InputAction::NoSnapping);
+                input.just_act.insert(InputAction::Select);
+            }
+            roadbuild(&sim, &ui);
+
+            let commands = ui.commands();
+            let [command @ WorldCommand::MapMakeConnection { inter, pat, .. }] = commands.as_ref()
+            else {
+                panic!("expected one pedestrian street placement");
+            };
+            assert_eq!((*inter, pat), (expected_control, &wide));
+            let preview = command.preview(&sim).unwrap().road.unwrap();
+            sim.apply_commands([command]);
+            let map = sim.map();
+            let road = map.roads().values().next().unwrap();
+            assert_eq!(road.pattern(map.lanes()), wide);
+            assert_eq!(preview.deck.as_slice(), road.points().as_slice());
+        }
+    }
 
     #[test]
     fn roadtools_preview_keeps_the_curved_quote_between_refreshes() {

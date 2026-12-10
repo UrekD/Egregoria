@@ -2046,15 +2046,13 @@ impl Map {
         if super::validate_tram_options(pattern).is_err()
             || interpoint.is_some_and(|point| !point.is_finite())
             || pattern.lanes().next().is_none()
+            || !pattern.has_finite_positive_speeds()
         {
             return false;
         }
         for lanes in [&pattern.lanes_forward, &pattern.lanes_backward] {
-            if lanes
-                .iter()
-                .any(|&(_, speed)| !speed.is_finite() || speed <= 0.0)
-                || (lanes.iter().any(|&(kind, _)| kind == LaneKind::Parking)
-                    && !lanes.iter().any(|&(kind, _)| kind == LaneKind::Driving))
+            if lanes.iter().any(|&(kind, _)| kind == LaneKind::Parking)
+                && !lanes.iter().any(|&(kind, _)| kind == LaneKind::Driving)
             {
                 return false;
             }

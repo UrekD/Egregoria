@@ -126,8 +126,8 @@ impl SmallRoadPreset {
                 local_one_way: false,
             },
             Self::PedestrianStreet => LanePattern {
-                lanes_forward: vec![(LaneKind::Walking, 1.4)],
-                lanes_backward: vec![(LaneKind::Walking, 1.4)],
+                lanes_forward: vec![(LaneKind::Walking, 4.0)],
+                lanes_backward: vec![(LaneKind::Walking, 4.0)],
                 local_one_way: false,
             },
             Self::LocalOneWay { curb_parking } => {
@@ -175,11 +175,22 @@ impl LanePattern {
         lanes.peek().is_some() && lanes.all(|(kind, _, _)| kind == LaneKind::Walking)
     }
 
-    /// Whether this is the pedestrian-street preset, ignoring lane speeds.
-    pub(crate) fn is_pedestrian_street(&self) -> bool {
+    /// The two-way pedestrian-street layout, independent of stored speeds.
+    fn is_pedestrian_street(&self) -> bool {
         !self.local_one_way
             && matches!(self.lanes_forward.as_slice(), [(LaneKind::Walking, _)])
             && matches!(self.lanes_backward.as_slice(), [(LaneKind::Walking, _)])
+    }
+
+    pub(crate) fn has_finite_positive_speeds(&self) -> bool {
+        self.lanes()
+            .all(|(_, _, speed)| speed.is_finite() && speed > 0.0)
+    }
+
+    /// Ordinary road placement supports walking-only roads with one lane in each direction.
+    pub(crate) fn has_valid_player_walking_layout(&self) -> bool {
+        !self.is_walking_only()
+            || (self.is_pedestrian_street() && self.has_finite_positive_speeds())
     }
 
     pub(crate) fn is_walking_path(&self) -> bool {
@@ -197,8 +208,12 @@ impl LanePattern {
 
     /// This pattern with curb parking and sidewalks on the given sides. Traffic lanes, their
     /// speeds and the speeds of curb lanes that stay are kept. `None` for a rail pattern, or
-    /// where parking is asked for beside a side without a driving lane.
+    /// where parking is asked for beside a side without a driving lane. Local
+    /// one-way streets keep sidewalks on both sides.
     pub fn with_curbs(&self, parking: RoadSides, sidewalks: RoadSides) -> Option<LanePattern> {
+        if self.local_one_way && sidewalks != RoadSides::Both {
+            return None;
+        }
         if self.has_tram() {
             return (parking == RoadSides::None
                 && sidewalks == RoadSides::Both
@@ -531,51 +546,61 @@ impl Lane {
         }
     }
 
-    pub fn gen_pos(&mut self, parent_road: &Road) {
-        let dist_from_bottom = self.dist_from_bottom;
-        let lane_dist = lane_centre_offset(self.kind, dist_from_bottom, parent_road.width);
-
-        let middle_points = parent_road.interfaced_points();
-
-        let src_nor = -unwrap_retlog!(
-            middle_points.first_dir(),
-            "not enough points in interfaced points"
-        )
-        .perp_up();
-        self.points
-            .clear_push(middle_points.first() + src_nor * lane_dist);
-        self.points.reserve(middle_points.n_points() - 1);
-
-        for [a, elbow, c] in middle_points.array_windows::<3>() {
-            let x = unwrap_contlog!((elbow - a).xy().try_normalize(), "elbow too close to a");
-            let y = unwrap_contlog!((elbow - c).xy().try_normalize(), "elbow too close to c");
-
-            let dir = match (x + y).try_normalize() {
-                Some(v) => {
-                    let d = x.perp_dot(y);
-                    if d.abs() < 0.01 {
-                        -x.perpendicular()
-                    } else if d < 0.0 {
-                        -v
-                    } else {
-                        v
-                    }
-                }
-                None => -x.perpendicular(),
-            };
-
-            let mul = 1.0 + (1.0 + x.dot(y).min(0.0)) * (std::f32::consts::SQRT_2 - 1.0);
-
-            let nor = mul * lane_dist * dir;
-            self.points.push(elbow + nor.z0());
+    /// The lane centre at a vertex of the source-to-destination deck. Offset uses
+    /// the sign convention of `lane_centre_offset`. Neighbours come from the full
+    /// deck so callers can skip vertices without changing the elbow geometry.
+    pub fn centre_point(deck: &PolyLine3, index: usize, offset: f32) -> Option<Vec3> {
+        let point = *deck.get(index)?;
+        if index == 0 {
+            return Some(point + (-deck.first_dir()?.perp_up()) * offset);
+        }
+        if index == deck.len() - 1 {
+            return Some(point + (-deck.last_dir()?.perp_up()) * offset);
         }
 
-        let dst_nor = -unwrap_retlog!(
-            middle_points.last_dir(),
+        let x = (point - deck[index - 1]).xy().try_normalize()?;
+        let y = (point - deck[index + 1]).xy().try_normalize()?;
+        let dir = match (x + y).try_normalize() {
+            Some(v) => {
+                let d = x.perp_dot(y);
+                if d.abs() < 0.01 {
+                    -x.perpendicular()
+                } else if d < 0.0 {
+                    -v
+                } else {
+                    v
+                }
+            }
+            None => -x.perpendicular(),
+        };
+        let mul = 1.0 + (1.0 + x.dot(y).min(0.0)) * (std::f32::consts::SQRT_2 - 1.0);
+        let normal = mul * offset * dir;
+        Some(point + normal.z0())
+    }
+
+    pub fn gen_pos(&mut self, parent_road: &Road) {
+        let offset = lane_centre_offset(self.kind, self.dist_from_bottom, parent_road.width);
+        let deck = parent_road.interfaced_points();
+        let first = unwrap_retlog!(
+            Self::centre_point(deck, 0, offset),
             "not enough points in interfaced points"
-        )
-        .perp_up();
-        self.points.push(middle_points.last() + dst_nor * lane_dist);
+        );
+        self.points.clear_push(first);
+        self.points.reserve(deck.len() - 1);
+
+        let last_index = deck.len() - 1;
+        for index in 1..last_index {
+            let point = unwrap_contlog!(
+                Self::centre_point(deck, index, offset),
+                "elbow too close to an adjacent point"
+            );
+            self.points.push(point);
+        }
+        let last = unwrap_retlog!(
+            Self::centre_point(deck, last_index, offset),
+            "not enough points in interfaced points"
+        );
+        self.points.push(last);
 
         if self.dst == parent_road.src {
             self.points.reverse();

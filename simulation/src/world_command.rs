@@ -4995,7 +4995,7 @@ impl WorldCommand {
                 inter,
                 pat,
             } => {
-                if pat.is_walking_only() && !pat.is_pedestrian_street() {
+                if !pat.has_valid_player_walking_layout() {
                     return Err(Rejection::InvalidConnection);
                 }
                 let map = sim.map();
@@ -5301,7 +5301,7 @@ impl WorldCommand {
 
         if links
             .iter()
-            .any(|(_, _, _, pattern)| pattern.is_walking_only() && !pattern.is_pedestrian_street())
+            .any(|(_, _, _, pattern)| !pattern.has_valid_player_walking_layout())
         {
             return Err(Rejection::InvalidConnection);
         }
