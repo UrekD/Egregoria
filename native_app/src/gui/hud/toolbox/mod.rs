@@ -8,7 +8,7 @@ use goryak::{
     blur_bg, button_primary, button_secondary, checkbox_value, constrained_viewport, fixed_spacer,
     icon_button, image_button, mincolumn, minrow, monospace, on_primary, on_secondary_container,
     outline, padxy, primary, primary_container, primary_link, round_rect, secondary_container,
-    tooltip,
+    textc, tooltip,
 };
 use simulation::economy::progression::{can_build, BuildCapability, LockedUntil};
 use simulation::Simulation;
@@ -189,6 +189,17 @@ fn tool_properties(uiw: &UiWorld, sim: &Simulation, yakui_width: f32) -> bool {
         Tool::SpecialBuilding => {
             building::special_building_properties(uiw, sim);
         }
+        Tool::SolarFarm => {
+            mincolumn(0.0, || {
+                padxy(12.0, 6.0, || {
+                    industry_mode_row(uiw, sim, tool);
+                });
+                textc(
+                    on_secondary_container(),
+                    "Drag a rectangle on the 8 m grid to build a solar farm whose output scales with its area. Drag a corner of an existing zone to resize it.",
+                );
+            });
+        }
         Tool::Terraforming => {
             terraforming::terraform_properties(uiw);
         }
@@ -235,6 +246,17 @@ fn toggle_lines_panel(uiw: &UiWorld) -> bool {
     };
     *open = !*open;
     true
+}
+
+/// Mode buttons of the Industry shelf: the building cards and the solar farm tool.
+pub(crate) fn industry_mode_row(uiw: &UiWorld, sim: &Simulation, active: Tool) {
+    minrow(6.0, || {
+        for &mode in ToolCategory::Industry.modes() {
+            if mode_button(uiw, sim, mode, active == mode.tool()) {
+                select_mode(uiw, mode);
+            }
+        }
+    });
 }
 
 /// A mode button inside a shelf. Locked modes show when they unlock.

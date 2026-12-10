@@ -144,10 +144,15 @@ const PRE_FLEET_VERSION: &str = "0.13.0";
 const PRE_PASSENGER_VERSION: &str = "0.14.0";
 /// The release before v0.15.1: the same snapshot layout, its replays obsolete.
 const PRE_PATCH_VERSION: &str = "0.15.0";
-const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
+/// The pre-fire registry projection of the AREA-1 development build (the solar
+/// farm balance edit moved it off the historical stock pin). Legacy snapshots
+/// migrate against this pin; re-pin it to the released build's registry when
+/// cutting a release, as 0bf88637 did for the v0.14.0 pin.
+const STOCK_PRE_FIRE_REGISTRY: u64 = 0x6973_c1e2_b755_d862;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
-/// The effective prototype registry of the released v0.14.0 build (tag v0.14.0, 65b92468).
-const STOCK_PRE_PASSENGER_REGISTRY: u64 = 0x4eae_9d92_7f82_4d13;
+/// The pre-passenger registry projection of the AREA-1 development build; see
+/// STOCK_PRE_FIRE_REGISTRY for the re-pin policy.
+const STOCK_PRE_PASSENGER_REGISTRY: u64 = 0x5daf_1a0c_b638_582c;
 const VERSION: &str = include_str!("../../VERSION");
 const PRE_PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.1";
 const PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.2";

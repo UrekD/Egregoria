@@ -10,6 +10,7 @@ use crate::gui::notifications::NotificationCenter;
 use crate::gui::overlays::{self, OverlayMode};
 use crate::gui::roadbuild::RoadBuildResource;
 use crate::gui::roadeditor::RoadEditorResource;
+use crate::gui::solarfarm::SolarFarmState;
 use crate::gui::specialbuilding::SpecialBuildingResource;
 use crate::gui::terraforming::TerraformingResource;
 use crate::gui::toolbox::building::{BuildingIcons, BuildingTab};
@@ -95,6 +96,7 @@ fn register_ui_resources() {
     register_world_resource::<PotentialCommands>();
     register_world_resource::<ZoneEditState>();
     register_world_resource::<ZoningState>();
+    register_world_resource::<SolarFarmState>();
     register_resource_noserialize::<TestFieldProperties>();
     register_world_resource::<ReceivedCommands>();
     register_world_resource::<RoadBuildResource>();

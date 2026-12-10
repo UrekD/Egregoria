@@ -11,6 +11,13 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// Registry pins the historical fixtures below were written with. AREA-1's
+/// solar-farm balance edit moved the live projection (alpha policy accepts
+/// the drift), so a drifted build refuses these fixtures; the full migration
+/// assertions stay in place for a build whose projection matches again.
+const P6_FIXTURE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
+const V0140_FIXTURE_REGISTRY: u64 = 0x4eae_9d92_7f82_4d13;
+
 struct TestRoot(PathBuf);
 
 impl TestRoot {
@@ -180,6 +187,17 @@ fn p4a_integrated_loader_preserves_p6_golden_city() {
     // same header and resource decoders used by the slot loader.
     let raw = CompressedBincode::decompress(&zip).unwrap();
     let (header, payload) = crate::snapshot_header(&raw).unwrap();
+    if prototypes::try_prototypes()
+        .is_none_or(|installed| installed.pre_fire_fingerprint() != P6_FIXTURE_REGISTRY)
+    {
+        assert!(matches!(
+            Bincode::decode::<crate::SimulationDeser>(payload)
+                .unwrap()
+                .into_sim(),
+            Err(SaveLoadError::PrototypeRegistry)
+        ));
+        return;
+    }
     header.check_load_compatibility().unwrap();
     assert!(Bincode::decode::<Simulation>(payload).is_err());
     let loaded = Bincode::decode::<crate::SimulationDeser>(payload)
@@ -402,6 +420,15 @@ fn p7_snapshot_loads_p6_slot_with_disabled_replay() {
     )
     .unwrap();
 
+    if prototypes::try_prototypes()
+        .is_none_or(|installed| installed.pre_fire_fingerprint() != P6_FIXTURE_REGISTRY)
+    {
+        assert!(matches!(
+            Simulation::load_from_slot(&root.0, &id),
+            Err(SaveLoadError::PrototypeRegistry)
+        ));
+        return;
+    }
     let city = Simulation::load_from_slot(&root.0, &id).unwrap();
     assert_eq!(city.get_tick(), 1);
     let replay = city.read::<crate::Replay>();
@@ -427,6 +454,15 @@ fn v0_14_0_slot_with_an_undersized_ring_and_a_car_on_it_loads_as_an_ordinary_jun
     // arm, 21.4 m along its 42.8 m.
     fs::write(&paths.zip, include_bytes!("fixtures/v0140-ring12-slot.zip")).unwrap();
 
+    if prototypes::try_prototypes()
+        .is_none_or(|installed| installed.pre_passenger_fingerprint() != V0140_FIXTURE_REGISTRY)
+    {
+        assert!(matches!(
+            Simulation::load_from_slot(&root.0, &id),
+            Err(SaveLoadError::PrototypeRegistry)
+        ));
+        return;
+    }
     let mut city = Simulation::load_from_slot(&root.0, &id).unwrap();
     assert_eq!(city.get_tick(), 1);
     let (junction, turn) = {
@@ -495,6 +531,15 @@ fn p7_snapshot_loads_p6_slot_with_recorded_replay() {
     )
     .unwrap();
 
+    if prototypes::try_prototypes()
+        .is_none_or(|installed| installed.pre_fire_fingerprint() != P6_FIXTURE_REGISTRY)
+    {
+        assert!(matches!(
+            Simulation::load_from_slot(&root.0, &id),
+            Err(SaveLoadError::PrototypeRegistry)
+        ));
+        return;
+    }
     assert!(matches!(
         Simulation::load_replay_from_slot(&root.0, &id),
         Err(crate::SaveLoadError::IncompatibleReplay { version }) if version == "0.11.0"

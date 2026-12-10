@@ -499,3 +499,56 @@ fn warehouse_meshes_stay_inside_their_snapped_footprint_on_both_road_sides() {
         }
     }
 }
+
+#[test]
+fn area1_solar_farm_output_scales_with_its_zone_area() {
+    use crate::map::{Zone, MAX_ZONE_AREA};
+    use crate::map_dynamic::{active_business, effective_load, BuildingInfos};
+    use geom::{OBB, Polygon, Vec2};
+
+    let mut test = TestCtx::new_fast();
+    let road = connect(
+        &test,
+        vec3(100.0, 100.0, 0.0),
+        vec3(400.0, 100.0, 0.0),
+        &LanePatternBuilder::new().parking(false).build(),
+    );
+    let proto = GoodsCompanyID::new("solar-panel").prototype();
+    let kind = BuildingKind::GoodsCompany(proto.id);
+    // A 200 × 100 m farm covers 20 000 m², 40 % of MAX_ZONE_AREA, beside the road.
+    let obb = OBB::new(vec2(200.0, 170.0), Vec2::X, 200.0, 100.0);
+    let zone = Zone::new(Polygon::from(obb.corners.as_slice()), Vec2::X);
+    let zone_area = zone.area;
+    let command = WorldCommand::MapBuildSpecialBuilding {
+        pos: obb,
+        kind,
+        gen: proto.bgen,
+        zone: Some(zone),
+        connected_road: Some(road),
+    };
+    assert!(command.validate_and_price(&test.g).is_ok());
+    test.apply(&[command]);
+    crate::souls::add_souls_to_empty_buildings(&mut test.g);
+
+    let map = test.g.map();
+    let building = map
+        .buildings()
+        .values()
+        .find(|b| b.kind == kind)
+        .expect("the farm was placed");
+    let infos = test.g.read::<BuildingInfos>();
+    let load = effective_load(
+        building,
+        None,
+        active_business(building, &infos, test.g.world()),
+    );
+    // The tool readout repeats this formula: power_production × area / MAX_ZONE_AREA,
+    // unstaffed (n_workers = 0 ⇒ staffing 1).
+    let per_area = proto.power_production.expect("a solar farm produces").watts() as f64;
+    let expected = per_area * f64::from(zone_area) / f64::from(MAX_ZONE_AREA);
+    let produced = load.power_production.watts() as f64;
+    assert!(
+        (produced - expected).abs() <= 1.0,
+        "{produced} W produced, expected {expected} W"
+    );
+}
