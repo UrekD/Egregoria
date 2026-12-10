@@ -543,3 +543,73 @@ fn p8_tram_map_conflicts_are_symmetric_and_budgeted() {
         Err(Rejection::TransitWorkLimit)
     ));
 }
+
+#[test]
+fn p8_tram_fix_tram_lane_edit_beyond_the_budget_is_rejected_without_mutation() {
+    use crate::economy::Government;
+    use crate::map::road_edit::{preview_road_upgrade, road_edit_stamp, RoadUpgrade};
+    use crate::world_command::{
+        with_tram_commands_fixture, CommandOutcomes, PrepareBudget, Rejection,
+    };
+    use prototypes::Money;
+
+    // INT-T1: a road edit that would add a tram lane on an unaffordable city must
+    // come back as a budget rejection (never a panic) and leave the world untouched.
+    init_test_simulation();
+    let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+    let stock = LanePatternBuilder::new().parking(false).build();
+    sim.apply_commands([&WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec2(156.0, 281.0).z(10.0)),
+        to: MapProject::ground(vec2(356.0, 281.0).z(10.0)),
+        inter: None,
+        pat: stock,
+    }]);
+    let road = sim.map().roads().keys().next().unwrap();
+    let mut budget = PrepareBudget::for_preview(4_194_304);
+    let stamp = road_edit_stamp(&sim, road, &mut budget).unwrap();
+    let tram = LanePatternBuilder::tram(1).unwrap();
+    let preview = preview_road_upgrade(&sim, road, stamp, &RoadUpgrade::TramEdit(tram.clone()), &mut budget).unwrap();
+    assert!(preview.cost > Money::ZERO, "a tram lane must be priced");
+    let quote = preview.quote;
+
+    // The city cannot afford the quote.
+    sim.write::<Government>().money = Money::ZERO;
+    let before = sim.hashes();
+    with_tram_commands_fixture(|| {
+        sim.apply_commands([&WorldCommand::MapUpgradeRoad {
+            road,
+            expected: stamp,
+            change: RoadUpgrade::TramEdit(tram),
+            quote,
+        }]);
+    });
+    let rejected = {
+        let outcomes = sim.read::<CommandOutcomes>();
+        outcomes.rejections_for(0).first().copied()
+    };
+    assert!(
+        matches!(rejected, Some((_, Rejection::InsufficientFunds))),
+        "expected InsufficientFunds, got {rejected:?}",
+    );
+    assert_eq!(sim.hashes(), before, "a rejected edit must not touch the world");
+    assert!(
+        !sim.map().get(road).unwrap().lanes_iter().any(|(_, kind)| kind.is_tram()),
+        "no tram lane may appear on a rejected edit",
+    );
+
+    // The same edit succeeds once the city can pay: the rejection is about funds, not the pattern.
+    sim.write::<Government>().money = preview.cost * 2;
+    with_tram_commands_fixture(|| {
+        sim.apply_commands([&WorldCommand::MapUpgradeRoad {
+            road,
+            expected: stamp,
+            change: RoadUpgrade::TramEdit(LanePatternBuilder::tram(1).unwrap()),
+            quote,
+        }]);
+    });
+    assert!(
+        sim.read::<CommandOutcomes>().rejections_for(0).is_empty(),
+        "a funded tram lane edit must be accepted",
+    );
+    assert!(sim.map().get(road).unwrap().lanes_iter().any(|(_, kind)| kind.is_tram()));
+}
