@@ -557,9 +557,20 @@ fn tram_street_rebases_an_existing_garage_and_dispatches_bus_service() {
 
     let (mut ctx, garage) = crate::world_command::street_with_a_public_garage();
     let before = ctx.g.building_parking(garage).unwrap().entrance;
-    let road = before.road;
-    add_stop(&mut ctx.g, road, |_| 100.0);
-    add_stop(&mut ctx.g, road, |_| 200.0);
+    assert_eq!(
+        preview(&ctx.g, before.road, tram_pattern(&ctx.g, before.road)).err(),
+        Some(Rejection::BuildingOverlap),
+    );
+
+    // This street shares the garage's junction. Widening it changes the
+    // garage road's clip while leaving room for the garage's driveway.
+    let road = {
+        let map = ctx.g.map();
+        let junction = &map.intersections()[map.roads()[before.road].src];
+        *junction.roads.iter().find(|&&id| id != before.road).unwrap()
+    };
+    add_stop(&mut ctx.g, road, |_| 50.0);
+    add_stop(&mut ctx.g, road, |_| 110.0);
     let stops: Vec<_> = ctx.g.read::<Transit>().stops.keys().collect();
     ctx.apply(&[WorldCommand::TransitCreateLine { stops }]);
     let line = ctx.g.read::<Transit>().lines.keys().next().unwrap();
