@@ -256,7 +256,7 @@ impl BuildingCandidateCursor {
                     return None;
                 }
                 let primary_bounds = map.broad.objects[map.ids[&object.obj]].aabb;
-                (!bounds.intersects(&primary_bounds)).then_some(id)
+                (!primary_bounds.intersects(&bounds)).then_some(id)
             },
         )
     }
@@ -1389,7 +1389,7 @@ fn building_candidate_cursor_matches_both_grids_with_one_unit_grants() {
 
     let rect = |x1, y1, x2, y2| AABB::new_ll_ur(vec2(x1, y1), vec2(x2, y2));
     let mut ids = slotmapd::HopSlotMap::<BuildingID, ()>::with_key();
-    let [first, both, additional, miss] = [(); 4].map(|()| ids.insert(()));
+    let [first, both, additional, miss, boundary] = [(); 5].map(|()| ids.insert(()));
     let mut map = SpatialMap::default();
     for building in [
         BuildingBounds(first, rect(40., 4., 110., 12.), None),
@@ -1407,29 +1407,38 @@ fn building_candidate_cursor_matches_both_grids_with_one_unit_grants() {
     ] {
         map.insert(&building);
     }
-    let bounds = rect(49., 0., 555., 20.);
-    let expected: Vec<_> = map.building_candidates(bounds).collect();
-    assert_eq!(expected, [first, both, additional]);
+    let compare = |map: &SpatialMap, bounds, expected: &[BuildingID]| {
+        let original: Vec<_> = map.building_candidates(bounds).collect();
+        assert_eq!(original, expected);
 
-    let mut cursor = BuildingCandidateCursor::new(&map, bounds);
-    let mut next = || {
-        let mut grant = Some(());
-        cursor.next(&map, &mut || grant.take().is_some())
-    };
-    assert_eq!(next(), Poll::Pending, "the first grant visits a cell");
-    assert_eq!(next(), Poll::Ready(Some(first)));
-    let mut hits = vec![first];
-    for _ in 0..64 {
-        match next() {
-            Poll::Ready(Some(id)) => hits.push(id),
-            Poll::Pending => {}
-            Poll::Ready(None) => {
-                assert_eq!(hits, expected);
-                return;
+        let mut cursor = BuildingCandidateCursor::new(map, bounds);
+        let mut next = || {
+            let mut grant = Some(());
+            cursor.next(map, &mut || grant.take().is_some())
+        };
+        assert_eq!(next(), Poll::Pending, "the first grant visits a cell");
+        let mut hits = Vec::new();
+        for _ in 0..64 {
+            match next() {
+                Poll::Ready(Some(id)) => hits.push(id),
+                Poll::Pending => {}
+                Poll::Ready(None) => {
+                    assert_eq!(hits, original, "cursor results for {bounds:?}");
+                    return;
+                }
             }
         }
-    }
-    panic!("the cursor must complete both grid scans");
+        panic!("the cursor must complete both grid scans");
+    };
+    compare(&map, rect(49., 0., 555., 20.), &[first, both, additional]);
+
+    // The primary box starts in the next cell. Only the physical footprint can yield this ID.
+    map.insert(&BuildingBounds(
+        boundary,
+        rect(100., 15., 120., 25.),
+        Some(rect(97., 22., 117., 42.)),
+    ));
+    compare(&map, rect(29., 14.5, 99.999992, 25.5), &[boundary]);
 }
 
 #[cfg(test)]
