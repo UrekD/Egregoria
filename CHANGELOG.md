@@ -5,9 +5,9 @@
 Changes since v0.15.1.
 
 ### Added
-- **Road traffic inspection.** The traffic overlay counts vehicles by lane. The road window shows who is on a road and what passed through, including freight assignments. Repair previews show what will change, and the road window reports the result after you apply an edit.
+- **Road traffic inspection.** The traffic overlay counts vehicles by lane. The road window shows who is on a road, what passed through, and what trucks carry. Repair previews show what will change, and the repair window reports the result after you apply an edit.
 - **Building props.** Bulldoze individual props on placed buildings and restore them from the building inspector. Prop edits support undo and redo. The update adds or refreshes 845 building models and draws street lamps, fire hydrants, midi buses and compact fire engines.
-- **Fire station staffing.** Stations can run several crews per shift, dispatch up to four trucks per bay and send out patrols. The station inspector shows crews, trucks and open calls. A patrol leaves at least one crew at the station. New stock stations have two truck bays and fourteen jobs, enough to staff two crews per shift and cover shift changes.
+- **Fire station staffing.** Stations can run several crews per shift, dispatch up to four trucks at once and send out patrols. The station inspector shows crews, trucks and open calls. A patrol leaves at least one crew at the station. New stock stations have two truck bays and fourteen jobs, enough to staff two crews per shift and cover shift changes.
 - **Households.** In new cities, residents form households and progress through life stages. Hiring takes education into account. Cities also save their districts, income and goals.
 - **Infill.** Roads form blocks, and infill adds pieces such as fences to open spaces between roads and lots.
 
@@ -17,9 +17,9 @@ Changes since v0.15.1.
 - Changing a home's capacity no longer restarts a water network's pipe-demand scan. Route searches started after a reload produce the same results as in an uninterrupted city.
 
 ### Fixed
-- Construction undo and redo restore every commissioned fire-station bay. Moving a station preserves its fleet when the new site fits all of its bays.
+- Construction undo and redo restore every fire-station bay and its truck apron. Moving a station preserves its fleet when the new site fits all of its bays.
 - Undoing a bulldozer operation that removed a building and individual props restores the recorded prop removals. Redo applies them again.
-- Junction geometry uses both sides of a connecting road to set the interface distance.
+- Junction geometry uses both sides of a connecting road when it places the point where the two roads meet.
 - Residents with severe medical cases can still receive an ambulance when they cannot walk to a clinic. Transit selections survive edits, and transit tools validate changes when released.
 
 ### Saves and replays
