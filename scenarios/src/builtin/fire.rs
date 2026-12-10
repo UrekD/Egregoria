@@ -200,12 +200,12 @@ fn response_district(
     one_way: bool,
 ) -> Result<ResponseDistrict, String> {
     use geom::{vec3, Vec2, OBB};
-    use prototypes::{BuildingGen, GoodsCompanyID};
+    use prototypes::{try_prototype, BuildingGen, GoodsCompanyID, ServiceID};
     use simulation::map::{LanePatternBuilder, ProjectFilter};
     use simulation::souls::desire::{Work, WorkKind};
     use simulation::souls::goods_company::company_soul;
     use simulation::souls::human::spawn_human;
-    use simulation::{SoulID, World};
+    use simulation::SoulID;
 
     let pattern = LanePatternBuilder::default()
         .speed_limit(12.5)
@@ -286,14 +286,19 @@ fn response_district(
         .ok_or("could not place the response district power supply")?;
     company_soul(&mut ctx.sim, generator, solar).ok_or("no power operator")?;
 
-    let mut staff = Vec::new();
-    for index in 0..8 {
+    // Staff every shift and the relief seats before taking a response checkpoint.
+    let roster_seats = try_prototype(ServiceID::from(proto))
+        .and_then(|service| service.fire)
+        .ok_or("station has no fire staffing recipe")?
+        .roster_seats();
+    let mut staff = Vec::with_capacity(roster_seats);
+    for index in 0..roster_seats {
         let home = ctx
             .sim
             .write::<simulation::map::Map>()
             .build_special_building(
                 &OBB::new(
-                    origin + vec2(100.0 + index as f32 * 48.0, 65.0),
+                    origin + vec2(100.0 + index as f32 * 28.0, 65.0),
                     Vec2::Y,
                     20.0,
                     20.0,
@@ -315,11 +320,9 @@ fn response_district(
         });
         staff.push(id);
     }
-    let world: &mut World = ctx.sim.world_mut_unchecked();
+    let world = ctx.sim.world_mut_unchecked();
     world.companies[operator].workers.0.clone_from(&staff);
-    // The crew joined the roster by hand: seat it in the tiered job book with the
-    // legacy-city migration (production loads validate the book instead), so the
-    // city passes save validation at activation.
+    // Register the authored crew in the job book and settle its vacancies.
     simulation::economy::jobtiers::migrate_filled_jobs(&ctx.sim);
     let site = |x| {
         ctx.sim
@@ -1023,34 +1026,9 @@ fn prepare_scale_city(ctx: &mut ScenarioCtx) -> Result<Vec<ResponseDistrict>, St
             160.0 + (i % 8) as f32 * 750.0,
             160.0 + (i / 8) as f32 * 475.0,
         );
-        districts.push(scale_response_district(ctx, origin)?);
+        districts.push(response_district(ctx, origin, 342.0, false)?);
     }
     Ok(districts)
-}
-
-fn scale_response_district(
-    ctx: &mut ScenarioCtx,
-    origin: geom::Vec2,
-) -> Result<ResponseDistrict, String> {
-    use prototypes::ItemID;
-    use simulation::economy::Market;
-    use simulation::map_dynamic::BuildingInfos;
-    use simulation::SoulID;
-
-    let district = response_district(ctx, origin, 342.0, false)?;
-    let Some(employer @ SoulID::GoodsCompany(_)) =
-        ctx.sim.read::<BuildingInfos>().owner(district.station)
-    else {
-        return Err("scale district lost its fire station operator".into());
-    };
-    // The company posts one vacancy per job at creation, but the fixture seats
-    // the authored crew directly. Retire one vacancy per authored hire so the
-    // job market cannot hire outsiders into seats the crew already holds.
-    let hired = i32::try_from(district.staff.len()).map_err(|error| error.to_string())?;
-    ctx.sim
-        .write::<Market>()
-        .produce(employer, ItemID::new("job-opening"), -hired);
-    Ok(district)
 }
 
 #[cfg(test)]
@@ -1067,7 +1045,7 @@ fn p9b_fs_scale_crew_keeps_every_station_seat() {
     assert_eq!(housing.roads.len(), 2 * 4 * 3);
     let houses = fill_houses(&mut ctx, 24);
     assert!(!houses.is_empty());
-    let district = scale_response_district(&mut ctx, vec2(160.0, 160.0)).unwrap();
+    let district = response_district(&mut ctx, vec2(160.0, 160.0), 342.0, false).unwrap();
     // Job seekers who would be hired into the station's stale vacancies.
     let seekers: Vec<_> = houses
         .iter()

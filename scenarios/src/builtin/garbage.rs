@@ -1,5 +1,6 @@
 use geom::{vec2, vec3, Vec2, OBB};
 use prototypes::{BuildingGen, GoodsCompanyID, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE};
+use simulation::economy::jobtiers::migrate_filled_jobs;
 use simulation::garbage::ServiceTripPhase;
 use simulation::garbage::{elapsed_ticks, GarbageFleet, WasteBook, WasteLedger, UNLOAD_TIMEOUT};
 use simulation::map::{BuildingID, BuildingKind, LanePatternBuilder, Map, ProjectFilter, RoadID};
@@ -176,6 +177,7 @@ fn prepare(ctx: &mut ScenarioCtx, depots: &[f32]) -> Result<Town, String> {
         }
         world.companies[operator].workers.0 = crew.to_vec();
     }
+    migrate_filled_jobs(&ctx.sim);
     Ok(Town {
         depots: sites.into_iter().map(|(site, _)| site).collect(),
         power_road: roads[1],

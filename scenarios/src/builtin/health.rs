@@ -3,6 +3,7 @@ use prototypes::{
     try_prototype, BuildingGen, GameTime, GoodsCompanyID, ServiceID, ServiceKind, Tick,
     TICKS_PER_HOUR, TICKS_PER_MINUTE,
 };
+use simulation::economy::jobtiers::migrate_filled_jobs;
 use simulation::economy::{budget_update, Budget, BudgetCategory};
 use simulation::garbage::{elapsed_ticks, ServiceTripPhase};
 use simulation::health::{
@@ -194,6 +195,7 @@ fn prepare(ctx: &mut ScenarioCtx, longer: bool) -> Result<Town, String> {
         crew.push(person);
     }
     hire(sim, clinic, company, &crew);
+    migrate_filled_jobs(sim);
     commission_ambulances(sim, clinic).map_err(|error| format!("clinic frontage: {error:?}"))?;
 
     let mut patients = Vec::new();
@@ -658,6 +660,7 @@ fn check_attendance(ctx: &ScenarioCtx, town: &Town) -> Result<(), String> {
     healthy.world_mut_unchecked().companies[town.company]
         .workers
         .0 = clinic_hires.to_vec();
+    migrate_filled_jobs(&healthy);
     let mut sick = reopen(&healthy)?;
     register(&sick, clinic_hires[0], Severity::Moderate)?;
     register(&sick, office_hires[0], Severity::Moderate)?;
