@@ -404,22 +404,22 @@
   {
     "label": "zones2-core-fixture",
     "game_days": 7.000006944444444,
-    "agents": 703,
-    "people": 805,
+    "agents": 688,
+    "people": 787,
     "inputs": {
-      "agents": 703,
-      "burden_homes": 703,
+      "agents": 688,
+      "burden_homes": 688,
       "coverage_share": null,
-      "dependency_numerator": 102,
+      "dependency_numerator": 99,
       "districts_with_tax_delta": 0,
       "employed": 651,
       "jobs_indexed": true,
-      "median_burden": 48,
-      "people": 805,
+      "median_burden": 16,
+      "people": 787,
       "professional_enabled": false,
       "school_age_children": 0,
       "seat_coverage_share": null,
-      "secondary": 209,
+      "secondary": 203,
       "slots_open_total": [
         [
           0,
@@ -434,7 +434,7 @@
           0
         ]
       ],
-      "workforce": 703
+      "workforce": 688
     },
     "goals": [
       {
@@ -443,7 +443,7 @@
         "threshold": 1000,
         "streak_days": 1,
         "min_denominator": 0,
-        "reading": 805
+        "reading": 787
       },
       {
         "id": 2,
@@ -451,7 +451,7 @@
         "threshold": 5000,
         "streak_days": 1,
         "min_denominator": 0,
-        "reading": 805
+        "reading": 787
       },
       {
         "id": 3,
@@ -459,7 +459,7 @@
         "threshold": 900,
         "streak_days": 3,
         "min_denominator": 50,
-        "reading": 926
+        "reading": 946
       },
       {
         "id": 4,
@@ -483,7 +483,7 @@
         "threshold": 400,
         "streak_days": 3,
         "min_denominator": 50,
-        "reading": 297
+        "reading": 295
       },
       {
         "id": 7,
@@ -491,7 +491,7 @@
         "threshold": 350,
         "streak_days": 3,
         "min_denominator": 20,
-        "reading": 48
+        "reading": 16
       },
       {
         "id": 8,
@@ -515,7 +515,7 @@
         "threshold": 0,
         "streak_days": 5,
         "min_denominator": 50,
-        "reading": 145
+        "reading": 143
       },
       {
         "id": 11,

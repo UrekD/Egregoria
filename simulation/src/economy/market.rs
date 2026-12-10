@@ -1072,6 +1072,9 @@ impl TieredMatcher<'_> {
         self.applicant_start = self.work.applicant_inspections;
         self.work.scan_budget = (self.applicant_start + self.applicant_budget).min(MATCH_SCAN);
         self.work.hire_budget = (self.work.hires + self.employer_budget).min(MATCH_HIRES);
+        // P10-8b: offer Mixed Use in-building Basic seats to their residents
+        // before the descending windows consume the applicant pool.
+        self.run_local_first();
         // Visit higher-tier openings first across the city, so a lower ID
         // Basic opening cannot take the only graduate from a Skilled opening.
         let mut employers_left = self.employer_budget;
@@ -1096,6 +1099,82 @@ impl TieredMatcher<'_> {
                 }
             }
         }
+    }
+
+    /// P10-8b: local-first pass over the Basic openings of Mixed Use buildings.
+    ///
+    /// MX residents are mostly Secondary-educated, so the Skilled window would
+    /// employ them at Office/Commercial/Industrial seats before the Basic
+    /// window queries the in-building MX seats — the same-building pickup the
+    /// zones2 Mixed Use shopping/commute benefit needs never happens (see the
+    /// ShoppingGate comment in scenarios/src/builtin/zones2.rs). This pre-pass
+    /// queries exactly those openings while the residents are still in the
+    /// pool, reusing `match_company`/`hire` unchanged: no new scoring or
+    /// tie-breaks, and the ordinary descending loop follows with the same
+    /// budget caps, so correctness never depends on the pre-pass finishing.
+    ///
+    /// Budget: an own slice of the per-pass allowance — a quarter of the
+    /// employers and a quarter of the applicant-scan allowance — with the rest
+    /// left for the ordinary windows. The window cursor is the existing
+    /// persisted `match_cursor` (design asked for a non-persisted cursor, but
+    /// a cursor restarting at the set head every pass would only ever cover
+    /// the first slice of the Basic set and permanently starve the tail).
+    ///
+    /// Transparency: the pass returns before touching anything in a city
+    /// without a Mixed Use employer with Basic openings — no rotation write,
+    /// no queries — so such cities keep bit-identical trajectories. In a city
+    /// that does have them, the pre-pass advances the shared cursor like the
+    /// ordinary windows do (a read-only cursor was measured to distort the
+    /// Mixed Use district's growth equilibrium instead).
+    fn run_local_first(&mut self) {
+        let employers = self.employer_budget / 4;
+        if employers == 0 {
+            return;
+        }
+        let mixed_use = || {
+            self.tiers.openings_by_tier[JobTier::Basic as usize]
+                .iter()
+                .any(|&company| {
+                    self.openings(company)
+                        .is_some_and(|(_, workplace, offered)| {
+                            offered[JobTier::Basic as usize] > 0
+                                && self
+                                    .map
+                                    .get(workplace)
+                                    .is_some_and(|building| building.is_mixed_use())
+                        })
+                })
+        };
+        if !mixed_use() {
+            return;
+        }
+        let scan_budget = self.work.scan_budget;
+        self.work.scan_budget = (self.applicant_start + self.applicant_budget / 4).min(scan_budget);
+        let companies = Self::employer_window(
+            &self.tiers.openings_by_tier[JobTier::Basic as usize],
+            self.tiers.match_cursor,
+            employers,
+        );
+        self.work.inspections += companies.len();
+        for company in companies {
+            if self.out_of_hires() {
+                break;
+            }
+            let in_building = self
+                .openings(company)
+                .is_some_and(|(_, workplace, offered)| {
+                    offered[JobTier::Basic as usize] > 0
+                        && self
+                            .map
+                            .get(workplace)
+                            .is_some_and(|building| building.is_mixed_use())
+                });
+            if in_building && self.match_company(company, JobTier::Basic).is_err() {
+                break;
+            }
+            self.tiers.match_cursor = Some(company);
+        }
+        self.work.scan_budget = scan_budget;
     }
 
     fn run_reverse(&mut self) -> bool {
@@ -3415,16 +3494,26 @@ fn calculate_prices(price_multiplier: f32) -> BTreeMap<ItemID, Money> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::OnceCell;
+    use std::collections::{BTreeMap, BTreeSet};
+
     use geom::{vec2, Vec2};
     use prototypes::test_prototypes;
     use prototypes::ItemID;
 
+    use crate::economy::jobtiers::{self, JobMatchWork, JobTiers};
+    use crate::economy::labor;
     use crate::economy::WORKER_CONSUMPTION_PER_MINUTE;
+    use crate::map::{BuildingKind, Map};
+    use crate::map_dynamic::{BuildingInfos, ElectricityFlow};
+    use crate::souls::demography::{Demography, EduLevel};
+    use crate::souls::residence::Residences;
     use crate::tests::in_prototype_fixture_process;
+    use crate::tests::TestCtx;
     use crate::world::CompanyID;
     use crate::{FreightStationID, SoulID};
 
-    use super::Market;
+    use super::{open_employer, Market, TieredMatcher, MATCH_HIRES, MATCH_SCAN};
 
     fn mk_ent(id: u64) -> CompanyID {
         CompanyID::from(slotmapd::KeyData::from_ffi(id))
@@ -3713,6 +3802,308 @@ mod tests {
             .nearest(JobTier::Basic, Vec2::ZERO, &mut roomy, indexed_home(&pools))
             .is_ok());
         assert!(roomy.applicant_inspections < 3 * count as usize);
+    }
+
+    /// P10-8b fixture: a Mixed Use building with a company (all-Basic seats),
+    /// an overqualified Secondary-educated resident of that building, a
+    /// city-wide Basic applicant, and a Skilled-opening shop elsewhere. The MX
+    /// company is created first, so it leads the Basic window order.
+    struct MixedScene {
+        test: TestCtx,
+        mx: crate::CompanyID,
+        shop: crate::CompanyID,
+        resident: crate::HumanID,
+        distant: crate::HumanID,
+    }
+
+    fn mixed_scene() -> MixedScene {
+        use crate::map::{Density, ZoneCell, ZoneKind};
+        use crate::souls::goods_company::company_soul;
+        use crate::souls::growth::check_growable_lot;
+        use crate::souls::human::spawn_human;
+        use geom::vec3;
+        use prototypes::GoodsCompanyID;
+
+        let mut test = TestCtx::new_fast();
+        test.build_roads(&[vec3(60.0, 250.0, 0.0), vec3(490.0, 250.0, 0.0)]);
+        let mixed = ZoneCell {
+            kind: ZoneKind::MixedUse,
+            density: Density::Medium,
+        };
+        let mx_lot = {
+            let map = test.g.map();
+            map.lots()
+                .values()
+                .find(|lot| check_growable_lot(&map, lot, mixed).is_ok())
+                .unwrap()
+                .id
+        };
+        let placed = test.g.place_zoned_growable(mx_lot, mixed).unwrap();
+        let proto = test
+            .g
+            .map()
+            .get(placed.building)
+            .unwrap()
+            .kind
+            .as_goods_company()
+            .unwrap();
+        let SoulID::GoodsCompany(mx) = company_soul(&mut test.g, placed.building, proto).unwrap()
+        else {
+            panic!("the Mixed Use building must open a company");
+        };
+        // A Secondary-educated resident of the Mixed Use building:
+        // overqualified for the in-building Basic seat, and the Skilled window
+        // would consume them at a city-wide seat before the Basic window ever
+        // queries the MX seat (the P10-8 starvation measurement).
+        let resident = spawn_human(&mut test.g, placed.building).unwrap();
+        test.g
+            .write::<Demography>()
+            .lives
+            .get_mut(&resident)
+            .unwrap()
+            .edu = EduLevel::Secondary;
+        // A city-wide Basic applicant, far enough from the MX building that
+        // the locality trade gives the overqualified resident the in-building
+        // seat (d² > LOCALITY_WEIGHT).
+        let house = test.build_house_near(vec2(420.0, 250.0));
+        let distant = spawn_human(&mut test.g, house).unwrap();
+        test.g
+            .write::<Demography>()
+            .lives
+            .get_mut(&distant)
+            .unwrap()
+            .edu = EduLevel::None;
+        // A Skilled opening elsewhere: commercial-l1 offers Skilled seats.
+        let shop_proto = GoodsCompanyID::new("commercial-l1").prototype();
+        let shop_lot = {
+            let map = test.g.map();
+            map.lots()
+                .values()
+                .min_by_key(|lot| lot.shape.center().distance2(vec2(320.0, 250.0)) as u32)
+                .unwrap()
+                .id
+        };
+        let shop_building = test
+            .g
+            .map_mut()
+            .place_growable(shop_lot, BuildingKind::GoodsCompany(shop_proto.id))
+            .unwrap();
+        let SoulID::GoodsCompany(shop) =
+            company_soul(&mut test.g, shop_building, shop_proto.id).unwrap()
+        else {
+            panic!("the shop must open a company");
+        };
+        let door = test.g.map().get(placed.building).unwrap().door_pos.xy();
+        let house_door = test.g.map().get(house).unwrap().door_pos.xy();
+        let (world, resources) = test.g.world_res();
+        assert!(labor::apply_for_job(resources, resident, door));
+        assert!(labor::apply_for_job(resources, distant, house_door));
+        drop((world, resources));
+        MixedScene {
+            test,
+            mx,
+            shop,
+            resident,
+            distant,
+        }
+    }
+
+    /// Which company employs each scene applicant, after applying the matcher's
+    /// trades the way `settle_market` does.
+    fn employers_of(scene: &MixedScene) -> (Option<crate::CompanyID>, Option<crate::CompanyID>) {
+        let employer = |test: &crate::Simulation, human| {
+            test.world
+                .companies
+                .iter()
+                .find(|(_, company)| company.workers.0.contains(&human))
+                .map(|(id, _)| id)
+        };
+        (
+            employer(&scene.test.g, scene.resident),
+            employer(&scene.test.g, scene.distant),
+        )
+    }
+
+    /// Runs the ordinary matcher directly with controlled budgets, mirroring
+    /// `prepare_job_matches` (indexing, applicant pool, per-pass work, trade
+    /// settlement) so a test can starve the local-first pre-pass on purpose.
+    fn run_ordinary_with_budgets(test: &mut TestCtx, employers: usize, applicant_scan: usize) {
+        let job = ItemID::new("job-opening");
+        let (world, resources) = test.g.world_res();
+        let mut work = resources.write::<JobMatchWork>();
+        *work = JobMatchWork::default();
+        let mut tiers = resources.write::<JobTiers>();
+        tiers.continuation.get_or_insert_with(Default::default);
+        let demo = resources.read::<Demography>();
+        let map = resources.read::<Map>();
+        let infos = resources.read::<BuildingInfos>();
+        let electricity = resources.read::<ElectricityFlow>();
+        let residences = resources.write::<Residences>();
+        if !tiers.indexed {
+            work.inspections += world.companies.len() * 2 + tiers.assign.len();
+            tiers.rebuild(world, &map);
+            let mut market = resources.write::<Market>();
+            for (id, company) in &world.companies {
+                if let Some(building) = open_employer(world, &map, &infos, id) {
+                    market.sync_job_openings(
+                        id,
+                        building.door_pos.xy(),
+                        tiers.offered(id, company).into_iter().sum(),
+                    );
+                }
+            }
+        }
+        {
+            let mut market = resources.write::<Market>();
+            if market.m(job).applicants.is_none() {
+                work.inspections += market.m(job).buy_orders.len();
+                market.rebuild_job_applicants(&demo);
+            }
+        }
+        work.scan_budget = applicant_scan.min(MATCH_SCAN);
+        work.hire_budget = employers.min(MATCH_HIRES - 1);
+        let mut market_guard = resources.write::<Market>();
+        let market = market_guard.m(job);
+        let mut matcher = TieredMatcher {
+            world,
+            market,
+            tiers: &mut tiers,
+            work: &mut work,
+            job,
+            map: &map,
+            infos: &infos,
+            demo: &demo,
+            electricity: &electricity,
+            residences: &residences,
+            staffing: BTreeMap::new(),
+            sampled_pipes: BTreeSet::new(),
+            trades: Vec::new(),
+            employer_budget: employers,
+            donor_budget: 0,
+            applicant_budget: applicant_scan,
+            applicant_start: 0,
+            max_pipe_demand: OnceCell::new(),
+        };
+        matcher.run_ordinary();
+        let trades = std::mem::take(&mut matcher.trades);
+        assert!(matcher.work.hires <= matcher.work.hire_budget);
+        drop(matcher);
+        drop((
+            market_guard,
+            work,
+            tiers,
+            demo,
+            map,
+            infos,
+            electricity,
+            residences,
+        ));
+        // Settle the job trades like `settle_market` does, so fixtures see hires.
+        for &trade in &trades {
+            let SoulID::GoodsCompany(id) = trade.seller.0 else {
+                unreachable!("the ordinary matcher only trades job openings");
+            };
+            let human: crate::HumanID = trade.buyer.0.try_into().unwrap();
+            test.g.world.companies[id].workers.0.push(human);
+            test.g
+                .world
+                .edit_human(human, |h| h.bought.0.entry(job).or_default().push(trade));
+            {
+                let mut tiers = test.g.write::<JobTiers>();
+                jobtiers::on_hired(&mut tiers, id, human);
+            }
+        }
+        let tiers = test.g.read::<JobTiers>();
+        tiers.assert_settled(test.g.world());
+        let demo = test.g.read::<Demography>();
+        tiers
+            .validate(&test.g, &demo)
+            .expect("a consistent job book after an ordinary pass");
+    }
+
+    #[test]
+    fn p10_jobs_local_first_pass_offers_mx_seats_before_the_skilled_window() {
+        // P10-8b: the in-building Basic seat must reach the resident before
+        // the Skilled window consumes them at the city-wide shop. Without the
+        // local-first pre-pass the resident is employed at the shop and the
+        // Mixed Use building never sees its own resident (the P10-8
+        // measurement this task fixes). The budgets come from the helper
+        // because a two-company fixture would derive an employer budget of one
+        // (slice zero, pre-pass off) from the company count.
+        let mut scene = mixed_scene();
+        run_ordinary_with_budgets(&mut scene.test, 8, 64);
+        let (resident, distant) = employers_of(&scene);
+        assert_eq!(
+            resident,
+            Some(scene.mx),
+            "the local-first pass must offer the in-building seat first"
+        );
+        assert_eq!(
+            distant,
+            Some(scene.mx),
+            "the ordinary Basic window takes the remaining seat"
+        );
+        assert!(
+            !scene.test.g.world.companies[scene.shop]
+                .workers
+                .0
+                .contains(&scene.resident),
+            "the Skilled window must not consume the resident"
+        );
+    }
+
+    #[test]
+    fn p10_jobs_local_first_prepass_budget_exhaustion_leaves_the_ordinary_windows_complete() {
+        // A scan slice too small for the composite query interrupts the
+        // pre-pass cleanly: the interrupted company is left for the next pass,
+        // the scan allowance is restored, and the ordinary windows run to
+        // completion with it (the resident at the Skilled shop, the distant
+        // Basic applicant at an ordinary Basic opening).
+        let mut scene = mixed_scene();
+        run_ordinary_with_budgets(&mut scene.test, 8, 8);
+        let (resident, distant) = employers_of(&scene);
+        assert_eq!(
+            resident,
+            Some(scene.shop),
+            "the ordinary Skilled window completes despite the interrupted pre-pass"
+        );
+        assert!(
+            distant.is_some(),
+            "the ordinary Basic window still employs the non-MX applicant"
+        );
+    }
+
+    #[test]
+    fn p10_jobs_local_first_prepass_slice_reaches_the_unbudgeted_result() {
+        // A slice that fits the queries completes the pre-pass exactly like an
+        // effectively unbudgeted pass: the resident takes the in-building seat
+        // and the distant Basic applicant the remaining seat, under both a
+        // tight and a generous budget.
+        let tight = {
+            let mut scene = mixed_scene();
+            run_ordinary_with_budgets(&mut scene.test, 8, 64);
+            let employers = employers_of(&scene);
+            (employers, scene.mx)
+        };
+        let generous = {
+            let mut scene = mixed_scene();
+            run_ordinary_with_budgets(&mut scene.test, 128, 100_000);
+            employers_of(&scene)
+        };
+        let ((resident, distant), mx) = tight;
+        assert_eq!(
+            resident,
+            Some(mx),
+            "the pre-pass slice takes the resident in-building"
+        );
+        assert_eq!(
+            tight.0, generous,
+            "a fitting slice equals an unbudgeted pass"
+        );
+        assert!(
+            distant.is_some(),
+            "the ordinary window employs the Basic applicant"
+        );
     }
 
     #[test]
