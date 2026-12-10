@@ -1027,6 +1027,7 @@ pub(crate) enum PreparedAction<'a> {
         Option<(Polygon, u64)>,
     ),
     Move {
+        site: BuildingID,
         source: crate::map::PreparedBuildingRemoval,
         target: crate::map::PreparedSpecialBuilding,
         aprons: Option<Vec<FireApronPreview>>,
@@ -1285,12 +1286,17 @@ impl PreparedAction<'_> {
                 outcomes.junction_edits.insert(index, Ok(receipt));
             }
             Self::Move {
+                site,
                 source,
                 target,
                 aprons,
                 parking,
                 cost,
             } => {
+                if let Some(aprons) = &aprons {
+                    crate::souls::lifecycle::check_site_move(sim, site)?;
+                    crate::services::fire::check_relocation(sim, site, aprons)?;
+                }
                 let id = sim.map_mut().commit_building_move(source, target);
                 if let Some(aprons) = aprons {
                     relocate_station(sim, id, aprons);
@@ -1563,6 +1569,50 @@ mod tests {
     use super::*;
     use crate::tests::TestCtx;
     use crate::{ParCommandBuffer, VehicleEnt, VehicleID};
+
+    #[test]
+    fn p9_fire_move_refuses_a_curb_reserved_after_preparation() {
+        let (mut test, station) = crate::tests::p9_fire::fire_station_on_parking_loop();
+        let sim = &mut test.g;
+        let road = sim
+            .map()
+            .roads()
+            .values()
+            .find(|road| road.points().first().y == 410.0 && road.points().last().y == 410.0)
+            .unwrap()
+            .id;
+        let command = WorldCommand::MoveBuilding {
+            building: station,
+            destination: BuildingMove::Site {
+                center: geom::vec2(220.0, 378.0),
+                facing: -Vec2::Y,
+                frontage: Some(road),
+            },
+        };
+        let mut budget = PrepareBudget::for_preview(MAX_WATER_BATCH_WORK);
+        let prepared = command.prepare_single(sim, &mut budget).unwrap();
+        let PreparedAction::Move {
+            aprons: Some(aprons),
+            ..
+        } = &prepared
+        else {
+            panic!("expected a prepared station move");
+        };
+        let spot = aprons[0].parking_displacements[0];
+        let reservation = sim.write::<ParkingManagement>().reserve_exact(spot).unwrap();
+        let before = sim.hashes();
+        assert_eq!(
+            prepared.commit(sim, BudgetCategory::Construction, &mut budget),
+            Err(Rejection::FireAccess(AccessError::OccupiedCurb))
+        );
+        assert_eq!(sim.hashes(), before);
+        sim.write::<ParkingManagement>().free(reservation);
+        command
+            .prepare_single(sim, &mut budget)
+            .and_then(|prepared| prepared.commit(sim, BudgetCategory::Construction, &mut budget))
+            .unwrap();
+        assert_eq!(sim.map().get(station).unwrap().connected_road, Some(road));
+    }
 
     #[test]
     fn p12_r2_valid_guard_keeps_one_construction_undo() {
@@ -3558,6 +3608,7 @@ impl WorldCommand {
                 .map(Money::new_inner),
         )?;
         Ok(PreparedAction::Move {
+            site: source,
             source: removal,
             target,
             aprons,

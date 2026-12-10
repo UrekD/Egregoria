@@ -786,7 +786,7 @@ impl Entry {
         {
             return Err(Rejection::ConstructionTrafficInUse);
         }
-        check_construction_aprons(sim, &self.aprons, from, to)?;
+        check_construction_aprons(sim, &self.aprons, to)?;
         Ok(preserve_open)
     }
 }

@@ -1763,8 +1763,11 @@ pub(crate) fn prepare_new_apron(
     replacing: Option<BuildingID>,
     remaining: &mut usize,
 ) -> Result<(FireApronPreview, Money), Rejection> {
-    let apron = prepare_apron(sim, road, door, Some(footprint), replacing, remaining)?;
-    check_station_claims(sim, BuildingID::default(), &apron)?;
+    let apron = prepare_apron(sim, road, door, Some(footprint), remaining)?;
+    // Relocation checks all destination bays together once they have been selected.
+    if replacing.is_none() {
+        check_station_claims(sim, BuildingID::default(), &apron)?;
+    }
     let quote = apron_quote(&apron);
     Ok((apron, quote.price))
 }
@@ -1793,7 +1796,6 @@ pub(crate) fn prepare_retrofit(
         building.connected_road,
         building.door_pos,
         None,
-        Some(site),
         remaining,
     )?;
     if apron_quote(&apron) != quote {
@@ -1808,7 +1810,6 @@ fn prepare_apron(
     road: Option<RoadID>,
     door: Vec3,
     footprint: Option<geom::OBB>,
-    _replacing: Option<BuildingID>,
     remaining: &mut usize,
 ) -> Result<FireApronPreview, Rejection> {
     // P9B: the station-count admission cap is gone; decode bounds cover DoS.
@@ -2277,6 +2278,14 @@ impl FireFleet {
         self.stations.get(&id).map(Station::aprons)
     }
 
+    fn bay_owners(&self, site: BuildingID) -> impl Iterator<Item = ClaimOwner> {
+        let count = self
+            .stations
+            .get(&site)
+            .map_or(0, |station| station.units.len());
+        (0..count).map(move |bay| bay_owner(site, bay as u8))
+    }
+
     fn unindex_station_road(&mut self, site: BuildingID, road: RoadID) {
         if let Some(sites) = self.road_stations.get_mut(&road) {
             sites.remove(&site);
@@ -2330,16 +2339,14 @@ impl FireFleet {
 pub(crate) fn check_construction_aprons(
     sim: &Simulation,
     patch: &RecordPatch<BuildingID, Vec<FireApronPreview>>,
-    from: usize,
     to: usize,
 ) -> Result<(), Rejection> {
+    let fleet = sim.read::<FireFleet>();
     let mut released = BTreeSet::new();
     let mut keys = Vec::new();
     let mut geometry = Vec::new();
     for (&site, sides) in &patch.0 {
-        if let Some(aprons) = &sides[from] {
-            released.extend((0..aprons.len()).map(|bay| bay_owner(site, bay as u8)));
-        }
+        released.extend(fleet.bay_owners(site));
         if let Some(aprons) = &sides[to] {
             for (bay, apron) in aprons.iter().enumerate() {
                 let owner = bay_owner(site, bay as u8);
@@ -2375,10 +2382,6 @@ pub(crate) fn prepare_relocation(
         .get(&site)
         .map_or(1, |station| station.units.len());
     let mut aprons = vec![first];
-    if count == 1 {
-        return Ok(aprons);
-    }
-
     let mut reserved = vec![footprint];
     reserved.extend(aprons[0].protected_footprints());
     for _ in 1..count {
@@ -2392,19 +2395,39 @@ pub(crate) fn prepare_relocation(
         reserved.extend(apron.protected_footprints());
         aprons.push(apron);
     }
+    check_relocation(sim, site, &aprons)?;
+    Ok(aprons)
+}
+
+/// Checks all destination bays against the current curb and frontage claims.
+pub(crate) fn check_relocation(
+    sim: &Simulation,
+    site: BuildingID,
+    aprons: &[FireApronPreview],
+) -> Result<(), Rejection> {
+    let released: BTreeSet<_> = sim.read::<FireFleet>().bay_owners(site).collect();
+    let released_curbs: BTreeSet<_> = released
+        .iter()
+        .map(|owner| curb_owner(site, owner.bay))
+        .collect();
+    let parking = sim.read::<ParkingManagement>();
     let mut keys = Vec::new();
     let mut geometry = Vec::new();
     for (bay, apron) in aprons.iter().enumerate() {
-        let owner = bay_owner(BuildingID::default(), bay as u8);
+        if !parking.can_replace_service_curb(&apron.parking_displacements, |owner| {
+            released_curbs.contains(&owner)
+        }) {
+            return Err(Rejection::FireAccess(AccessError::OccupiedCurb));
+        }
+        let owner = bay_owner(site, bay as u8);
         keys.extend(curb_claims(apron, owner));
         geometry.extend(apron_claims(apron, owner));
     }
     sim.read::<ClaimRegistry>()
         .read()
         .unwrap()
-        .check(&keys, &geometry)
-        .map_err(|_| Rejection::FireAccess(AccessError::OccupiedCurb))?;
-    Ok(aprons)
+        .check_replacing_frontages(&keys, &geometry, &released)
+        .map_err(|_| Rejection::FireAccess(AccessError::OccupiedCurb))
 }
 
 /// Moves the existing trucks in bay order and records their original aprons.
@@ -4964,8 +4987,7 @@ mod tests {
     #[test]
     fn p9_fire_construction_undo_restores_the_second_bay_after_a_road_edit() {
         use crate::map::{LanePatternBuilder, MapProject, ProjectFilter, ProjectKind};
-        use crate::tests::p9_fire::fire_station_on_parking_loop_with;
-        use crate::tests::p9_staff::two_crew_prototypes;
+        use crate::souls::events::offer_fixture_fire;
         use crate::world_command::{CommandOutcomes, WorldCommand, WorldCommands};
 
         if !crate::tests::in_prototype_fixture_process(
@@ -4974,9 +4996,12 @@ mod tests {
         ) {
             return;
         }
-        let test = crate::tests::TestCtx::new_fast();
-        two_crew_prototypes(false);
-        let (mut test, site) = fire_station_on_parking_loop_with(test, 1);
+        let TwoCrewStation {
+            mut test,
+            station: site,
+            ..
+        } = two_crew_station();
+        test.tick_fast();
         let aprons = |sim: &Simulation| sim.read::<FireFleet>().construction_apron(site).unwrap();
         let before = aprons(&test.g);
         assert_eq!(before.len(), 2);
@@ -5017,6 +5042,50 @@ mod tests {
         assert!(crate::map::same_record(Some(&before), Some(&aprons(&test.g))));
         apply(&mut test.g, WorldCommand::RedoConstruction);
         assert!(crate::map::same_record(Some(&after), Some(&aprons(&test.g))));
+
+        let target = test
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(330.0, 129.0), Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, -9.0),
+                },
+                None,
+                Some(after[0].road),
+            )
+            .unwrap();
+        assert!(offer_fixture_fire(&test.g, target));
+        let phase = (0..1_000).find_map(|_| {
+            test.tick_fast();
+            service_station(&test.g, site).unwrap().phase
+        });
+        assert_eq!(
+            phase,
+            Some(ServiceTripPhase::Boarding),
+            "response blocker: {:?}",
+            fire_response_blocker(&test.g, target)
+        );
+        // Isolate the fleet check from the active frontage check.
+        test.g
+            .map_mut()
+            .active_service_frontages
+            .retain(|&(_, owner, _)| owner != site);
+        let road_count = test.g.map().roads().len();
+        let mut undo = WorldCommands::from(vec![WorldCommand::UndoConstruction]);
+        undo.track_construction(&test.g);
+        test.g.apply_commands(undo.iter());
+        assert_eq!(
+            test.g.read::<CommandOutcomes>().rejections_for(0),
+            &[("UndoConstruction", Rejection::ConstructionSiteInUse)]
+        );
+        assert_eq!(test.g.map().roads().len(), road_count);
+        assert!(crate::map::same_record(Some(&after), Some(&aprons(&test.g))));
+        assert_eq!(
+            service_station(&test.g, site).unwrap().phase,
+            Some(ServiceTripPhase::Boarding)
+        );
     }
 
     #[test]
@@ -5066,6 +5135,13 @@ mod tests {
         };
         let before = bays(&test.g);
         assert_eq!(before.len(), 2);
+        // The batch's before image can predate the second bay's commission.
+        let aprons = test.g.read::<FireFleet>().construction_apron(site).unwrap();
+        let recorded = RecordPatch(BTreeMap::from([(
+            site,
+            [Some(vec![aprons[0].clone()]), Some(aprons)],
+        )]));
+        assert_eq!(check_construction_aprons(&test.g, &recorded, 1), Ok(()));
         apply(
             &mut test.g,
             WorldCommand::MoveBuilding {
