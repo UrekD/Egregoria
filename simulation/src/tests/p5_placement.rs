@@ -502,9 +502,11 @@ fn warehouse_meshes_stay_inside_their_snapped_footprint_on_both_road_sides() {
 
 #[test]
 fn area1_solar_farm_output_scales_with_its_zone_area() {
+    use crate::economy::Government;
     use crate::map::{Zone, MAX_ZONE_AREA};
     use crate::map_dynamic::{active_business, effective_load, BuildingInfos};
     use geom::{OBB, Polygon, Vec2};
+    use prototypes::Money;
 
     let mut test = TestCtx::new_fast();
     let road = connect(
@@ -530,12 +532,28 @@ fn area1_solar_farm_output_scales_with_its_zone_area() {
     test.apply(&[command]);
     crate::souls::add_souls_to_empty_buildings(&mut test.g);
 
-    let map = test.g.map();
-    let building = map
+    let id = test
+        .g
+        .map()
         .buildings()
         .values()
         .find(|b| b.kind == kind)
-        .expect("the farm was placed");
+        .unwrap()
+        .id;
+    let grown = OBB::new(vec2(200.0, 180.0), Vec2::X, 200.0, 120.0);
+    let command = WorldCommand::UpdateZone {
+        building: id,
+        zone: Zone::new(Polygon::from(grown.corners.as_slice()), Vec2::X),
+    };
+    let cost = Money::new_bucks(800);
+    let before = test.g.read::<Government>().money;
+    assert_eq!(command.preview(&test.g).unwrap().cost, cost);
+    test.apply(&[command]);
+    assert_eq!(test.g.read::<Government>().money, before - cost);
+
+    let map = test.g.map();
+    let building = map.get(id).unwrap();
+    assert_eq!(building.zone.as_ref().unwrap().area, zone_area + 4000.0);
     let infos = test.g.read::<BuildingInfos>();
     let load = effective_load(
         building,
@@ -545,10 +563,124 @@ fn area1_solar_farm_output_scales_with_its_zone_area() {
     // The tool readout repeats this formula: power_production × area / MAX_ZONE_AREA,
     // unstaffed (n_workers = 0 ⇒ staffing 1).
     let per_area = proto.power_production.expect("a solar farm produces").watts() as f64;
-    let expected = per_area * f64::from(zone_area) / f64::from(MAX_ZONE_AREA);
+    let expected = per_area * f64::from(zone_area + 4000.0) / f64::from(MAX_ZONE_AREA);
     let produced = load.power_production.watts() as f64;
     assert!(
         (produced - expected).abs() <= 1.0,
         "{produced} W produced, expected {expected} W"
+    );
+}
+
+#[test]
+fn area1_commands_share_frontage_and_clearance_checks() {
+    use crate::map::Zone;
+    use geom::{Polygon, Vec2, OBB};
+
+    let mut test = TestCtx::new_fast();
+    test.g = crate::Simulation::new_authored_flat(1, 0).unwrap();
+    let far = connect(
+        &test,
+        vec3(100.0, 205.0, 0.0),
+        vec3(400.0, 205.0, 0.0),
+        &street(),
+    );
+    let rail = connect(
+        &test,
+        vec3(100.0, 166.0, 0.0),
+        vec3(400.0, 166.0, 0.0),
+        &LanePatternBuilder::new().rail(true).build(),
+    );
+    let near = connect(
+        &test,
+        vec3(100.0, 100.0, 0.0),
+        vec3(400.0, 100.0, 0.0),
+        &street(),
+    );
+    let solar = GoodsCompanyID::new("solar-panel").prototype();
+    let kind = BuildingKind::GoodsCompany(solar.id);
+    let rect = |center, width, height| OBB::new(center, Vec2::X, width, height);
+    let zone = |shape: OBB| Zone::new(Polygon::from(shape.corners.as_slice()), Vec2::X);
+    let build = |shape, road| WorldCommand::MapBuildSpecialBuilding {
+        pos: shape,
+        kind,
+        gen: solar.bgen,
+        zone: Some(zone(shape)),
+        connected_road: road,
+    };
+    let rejected = |test: &TestCtx, command: WorldCommand, reason| {
+        assert_eq!(command.preview(&test.g).err(), Some(reason));
+        assert_eq!(command.validate_and_price(&test.g), Err(reason));
+    };
+
+    let shape = rect(vec2(220.0, 135.0), 64.0, 32.0);
+    // Both streets are in range. The closer driving frontage wins even though
+    // its road was added last. Nearby rail does not supply driving access.
+    assert_eq!(test.g.map().solar_access_road(&zone(shape)), Some(near));
+    assert!(build(shape, Some(far)).preview(&test.g).is_ok());
+    rejected(
+        &test,
+        build(shape, Some(rail)),
+        Rejection::InvalidConnection,
+    );
+    rejected(&test, build(shape, None), Rejection::InvalidConnection);
+    rejected(
+        &test,
+        build(rect(vec2(220.0, 100.0), 64.0, 32.0), Some(near)),
+        Rejection::RoadOverlap,
+    );
+    test.apply(&[build(shape, Some(near))]);
+    let farm = test
+        .g
+        .map()
+        .buildings()
+        .values()
+        .find(|b| b.kind == kind)
+        .unwrap()
+        .id;
+    let resize = |shape| WorldCommand::UpdateZone {
+        building: farm,
+        zone: zone(shape),
+    };
+    rejected(
+        &test,
+        resize(rect(vec2(220.0, 122.0), 64.0, 56.0)),
+        Rejection::RoadOverlap,
+    );
+    rejected(
+        &test,
+        resize(rect(vec2(250.0, 135.0), 16.0, 16.0)),
+        Rejection::InvalidZone,
+    );
+
+    let store = GoodsCompanyID::new("supermarket").prototype();
+    let other = rect(vec2(278.0, 142.0), 24.0, 12.0);
+    let store = WorldCommand::MapBuildSpecialBuilding {
+        pos: other,
+        kind: BuildingKind::GoodsCompany(store.id),
+        gen: store.bgen,
+        zone: None,
+        connected_road: Some(near),
+    };
+    assert!(store.preview(&test.g).is_ok());
+    test.apply(&[store]);
+    rejected(&test, build(other, Some(near)), Rejection::BuildingOverlap);
+    rejected(
+        &test,
+        resize(rect(vec2(242.0, 135.0), 100.0, 32.0)),
+        Rejection::BuildingOverlap,
+    );
+
+    test.g
+        .carve_river(&[vec2(60.0, 169.0), vec2(145.0, 169.0)], 32.0, 2.0)
+        .unwrap();
+    rejected(
+        &test,
+        build(rect(vec2(130.0, 160.0), 24.0, 20.0), Some(near)),
+        Rejection::WetFootprint,
+    );
+    rejected(
+        &test,
+        resize(rect(vec2(184.0, 140.0), 140.0, 48.0)),
+        Rejection::WetFootprint,
     );
 }

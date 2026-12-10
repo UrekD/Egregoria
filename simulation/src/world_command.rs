@@ -3440,10 +3440,7 @@ impl WorldCommand {
                 {
                     return Err(Rejection::InvalidZone);
                 }
-                map.authorize_zone_change(*building, zone)?;
-                if !Building::dry_footprint(map.environment(), &b.obb, Some(zone)) {
-                    return Err(Rejection::WetFootprint);
-                }
+                map.validate_zone_change(*building, zone)?;
                 true
             }
             ZonePaint {
@@ -5115,6 +5112,9 @@ impl WorldCommand {
                 *connected_road,
                 budget.preview_siting,
             )?;
+            if kind.is_solar_farm() {
+                map.validate_solar_placement(pos, zone.as_ref(), *connected_road)?;
+            }
             let (apron, extra) = if is_fire_station(*kind) {
                 let (road, door, footprint) = building.fire_frontage();
                 let (apron, price) = prepare_new_apron(

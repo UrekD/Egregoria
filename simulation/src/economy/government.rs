@@ -68,7 +68,14 @@ impl Government {
                 let description = proto.zone.as_ref()?;
                 let old_area = b.zone.as_ref()?.area;
                 let new_area = zone.validated_area()?;
-                Self::zone_cost(description.price_per_area, new_area - old_area)
+                // Imported solar farms paid the pre-AREA-1 land rate. Use it
+                // as the refund ceiling so the quote needs no purchase history.
+                let rate = if b.kind.is_solar_farm() && new_area < old_area {
+                    description.price_per_area.min(Money::new_bucks(10))
+                } else {
+                    description.price_per_area
+                };
+                Self::zone_cost(rate, new_area - old_area)
             }
             WorldCommand::MapMakeMultipleConnections(projects, links) => {
                 let map = sim.map();

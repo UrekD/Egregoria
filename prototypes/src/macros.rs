@@ -45,6 +45,7 @@ macro_rules! gen_prototypes {
             pub(crate) pathpark_fingerprint: u64,
             pub(crate) pre_passenger_fingerprint: u64,
             pub(crate) pre_tram_fingerprint: u64,
+            pub(crate) pre_solar_fingerprint: Option<u64>,
             declared_types: std::collections::BTreeMap<String, &'static str>,
             conflicting_declarations: std::collections::BTreeSet<String>,
         }

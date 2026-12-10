@@ -1,5 +1,5 @@
 use crate::gui::{
-    overlays::land_tiles::preview_edit, ErrorTooltip, InspectedBuilding, PotentialCommands,
+    overlays::land_tiles::preview_edit, ErrorTooltip, InspectedBuilding, PotentialCommands, Tool,
 };
 use crate::inputmap::{InputAction, InputMap};
 use crate::rendering::immediate::ImmediateDraw;
@@ -22,8 +22,12 @@ pub struct ZoneEditState {
 /// Allows to edit the zone of a building like a farm field or solarpanel field
 pub fn zoneedit(sim: &Simulation, uiworld: &UiWorld) {
     profiling::scope!("gui::zoneedit");
-    let mut inspected_b = uiworld.write::<InspectedBuilding>();
     let mut state = uiworld.write::<ZoneEditState>();
+    if *uiworld.read::<Tool>() == Tool::SolarFarm {
+        *state = ZoneEditState::default();
+        return;
+    }
+    let mut inspected_b = uiworld.write::<InspectedBuilding>();
     let mut potentialcommand = uiworld.write::<PotentialCommands>();
 
     let Some(bid) = inspected_b.e else {

@@ -1,0 +1,435 @@
+{
+  "revision": 1,
+  "version": "0.16.0+commands.10",
+  "enabled": true,
+  "registry": 5634826800909754043,
+  "commands": [
+    [
+      1,
+      {
+        "Init": {
+          "terrain_size": 1,
+          "save_replay": true,
+          "preset": "Procedural",
+          "seed": 0,
+          "starting_money_bucks": 150000,
+          "progression": "FreeBuild",
+          "land_mode": "Unrestricted",
+          "land_recipe": "Unrestricted",
+          "persons_per_agent": 1
+        }
+      }
+    ],
+    [
+      1,
+      {
+        "MapMakeMultipleConnections": [
+          [
+            {
+              "pos": [
+                4343.2334,
+                6262.846,
+                0.0
+              ],
+              "kind": "Ground"
+            },
+            {
+              "pos": [
+                4222.163,
+                6318.7007,
+                0.0
+              ],
+              "kind": "Ground"
+            },
+            {
+              "pos": [
+                2024.0668,
+                147.33333,
+                0.0
+              ],
+              "kind": {
+                "Intersection": {
+                  "idx": 2,
+                  "version": 1
+                }
+              }
+            },
+            {
+              "pos": [
+                2831.1282,
+                2172.9182,
+                0.0
+              ],
+              "kind": "Ground"
+            },
+            {
+              "pos": [
+                4098.609,
+                4876.7466,
+                0.0
+              ],
+              "kind": "Ground"
+            },
+            {
+              "pos": [
+                4180.8335,
+                5765.297,
+                0.0
+              ],
+              "kind": "Ground"
+            },
+            {
+              "pos": [
+                4312.9233,
+                5982.129,
+                0.0
+              ],
+              "kind": "Ground"
+            },
+            {
+              "pos": [
+                4418.4004,
+                6150.2427,
+                0.0
+              ],
+              "kind": "Ground"
+            },
+            {
+              "pos": [
+                4080.5332,
+                6242.0093,
+                0.0
+              ],
+              "kind": "Ground"
+            },
+            {
+              "pos": [
+                4134.9575,
+                5988.7896,
+                0.0
+              ],
+              "kind": "Ground"
+            }
+          ],
+          [
+            [
+              0,
+              1,
+              null,
+              {
+                "lanes_forward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "lanes_backward": [],
+                "local_one_way": false
+              }
+            ],
+            [
+              2,
+              3,
+              4972985476040057325,
+              {
+                "lanes_forward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "lanes_backward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "local_one_way": false
+              }
+            ],
+            [
+              3,
+              4,
+              5005986054842354977,
+              {
+                "lanes_forward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "lanes_backward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "local_one_way": false
+              }
+            ],
+            [
+              4,
+              5,
+              5008381821963615703,
+              {
+                "lanes_forward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "lanes_backward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "local_one_way": false
+              }
+            ],
+            [
+              5,
+              6,
+              5009042048632353377,
+              {
+                "lanes_forward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "lanes_backward": [],
+                "local_one_way": false
+              }
+            ],
+            [
+              6,
+              7,
+              5010742073997638941,
+              {
+                "lanes_forward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "lanes_backward": [],
+                "local_one_way": false
+              }
+            ],
+            [
+              7,
+              0,
+              5010861869225921041,
+              {
+                "lanes_forward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "lanes_backward": [],
+                "local_one_way": false
+              }
+            ],
+            [
+              1,
+              8,
+              5008055507530249597,
+              {
+                "lanes_forward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "lanes_backward": [],
+                "local_one_way": false
+              }
+            ],
+            [
+              8,
+              9,
+              5007338222221478024,
+              {
+                "lanes_forward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "lanes_backward": [],
+                "local_one_way": false
+              }
+            ],
+            [
+              9,
+              5,
+              5008608536108168175,
+              {
+                "lanes_forward": [
+                  [
+                    "Rail",
+                    9.0
+                  ]
+                ],
+                "lanes_backward": [],
+                "local_one_way": false
+              }
+            ]
+          ]
+        ]
+      }
+    ],
+    [
+      1,
+      {
+        "MapBuildSpecialBuilding": {
+          "pos": {
+            "corners": [
+              5010057980197058898,
+              5010739497017993874,
+              5009490559183158337,
+              5008809038067256064
+            ]
+          },
+          "kind": {
+            "RailFreightStation": 9010703082962909221
+          },
+          "gen": {
+            "NoWalkway": {
+              "door_pos": 0
+            }
+          },
+          "zone": null,
+          "connected_road": null
+        }
+      }
+    ],
+    [
+      1,
+      {
+        "AddTrain": {
+          "dist": 150.0,
+          "n_wagons": 7,
+          "lane": {
+            "idx": 3,
+            "version": 1
+          }
+        }
+      }
+    ],
+    [
+      1,
+      {
+        "MapMakeConnection": {
+          "from": {
+            "pos": [
+              100.0,
+              100.0,
+              0.0
+            ],
+            "kind": "Ground"
+          },
+          "to": {
+            "pos": [
+              400.0,
+              100.0,
+              0.0
+            ],
+            "kind": "Ground"
+          },
+          "inter": null,
+          "pat": {
+            "lanes_forward": [
+              [
+                "Driving",
+                9.0
+              ],
+              [
+                "Parking",
+                9.0
+              ],
+              [
+                "Walking",
+                9.0
+              ]
+            ],
+            "lanes_backward": [
+              [
+                "Driving",
+                9.0
+              ],
+              [
+                "Parking",
+                9.0
+              ],
+              [
+                "Walking",
+                9.0
+              ]
+            ],
+            "local_one_way": false
+          }
+        }
+      }
+    ],
+    [
+      2,
+      {
+        "MapBuildSpecialBuilding": {
+          "pos": {
+            "corners": [
+              4850376799805243392,
+              4850376799802097664,
+              4866139398497894400,
+              4866139398501040128
+            ]
+          },
+          "kind": {
+            "GoodsCompany": 7759206203148193615
+          },
+          "gen": {
+            "CenteredDoor": {
+              "vertical_factor": 1.0
+            }
+          },
+          "zone": {
+            "poly": [
+              4850376799805243392,
+              4850376799802097664,
+              4866139398497894400,
+              4866139398501040128
+            ],
+            "area": 3072.0,
+            "filldir": 4575657221408423936
+          },
+          "connected_road": {
+            "idx": 7,
+            "version": 3
+          }
+        }
+      }
+    ]
+  ],
+  "last_tick_recorded": 3,
+  "timeline": {
+    "constructor_end": 4,
+    "steps": 2,
+    "batches": [
+      {
+        "step": 0,
+        "end": 5,
+        "steps_systems": true,
+        "deferred_topology": null
+      },
+      {
+        "step": 1,
+        "end": 6,
+        "steps_systems": true,
+        "deferred_topology": null
+      }
+    ]
+  },
+  "migrated_city": false
+}

@@ -313,18 +313,8 @@ impl Map {
         if points.len() < 3 || points.iter().any(|point| !point.is_finite()) {
             return Err(LandDenial::OutsideMap);
         }
-        use geom::Intersect;
-        let edges: Vec<_> = zone.poly.segments().collect();
-        for (i, edge) in edges.iter().enumerate() {
-            if edge.src == edge.dst
-                || edges
-                    .iter()
-                    .enumerate()
-                    .skip(i + 2)
-                    .any(|(j, other)| (i != 0 || j + 1 != edges.len()) && edge.intersects(other))
-            {
-                return Err(LandDenial::OutsideMap);
-            }
+        if !zone.has_simple_boundary() {
+            return Err(LandDenial::OutsideMap);
         }
         self.authorize_land_effects(PreparedEffects::Footprint(points))
     }

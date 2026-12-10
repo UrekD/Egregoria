@@ -591,7 +591,7 @@ impl ReplayJson {
         Ok(Replay {
             obsolete_recording_discarded: discarded,
             migrated_city: true,
-            migrated_from_legacy_slot: true,
+            migrated_from_legacy_slot: schema != crate::SnapshotSchema::PreSolar,
             ..Replay::default()
         })
     }

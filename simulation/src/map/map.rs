@@ -3049,11 +3049,8 @@ impl Map {
 
     pub fn update_zone(&mut self, id: BuildingID, zone: Zone) -> Option<()> {
         let zone = zone.normalized()?;
-        self.authorize_zone_change(id, &zone).ok()?;
-        let b = self.buildings.get_mut(id).filter(|building| building.kind != BuildingKind::SiteRemnant)?;
-        if !Building::dry_footprint(&self.environment, &b.obb, Some(&zone)) {
-            return None;
-        }
+        self.validate_zone_change(id, &zone).ok()?;
+        let b = self.buildings.get_mut(id)?;
         let current = b.zone.as_mut()?;
         if current.area != zone.area {
             self.electricity.pipe_building_changed(id);
@@ -3071,6 +3068,26 @@ impl Map {
 
         self.check_invariants();
         Some(())
+    }
+
+    pub(crate) fn validate_zone_change(
+        &self,
+        id: BuildingID,
+        zone: &Zone,
+    ) -> Result<(), crate::world_command::Rejection> {
+        use crate::world_command::Rejection;
+        let b = self.get(id).ok_or(Rejection::MissingReference)?;
+        if b.kind == BuildingKind::SiteRemnant {
+            return Err(Rejection::InvalidZone);
+        }
+        self.authorize_zone_change(id, zone)?;
+        if !Building::dry_footprint(&self.environment, &b.obb, Some(zone)) {
+            return Err(Rejection::WetFootprint);
+        }
+        if b.kind.is_solar_farm() {
+            self.validate_solar_zone(zone, b.obb.center(), Some(id))?;
+        }
+        Ok(())
     }
 
     pub fn build_special_building(

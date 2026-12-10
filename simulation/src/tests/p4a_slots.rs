@@ -32,6 +32,162 @@ impl Drop for TestRoot {
     }
 }
 
+#[test]
+fn area1_imports_recorded_parent_slots_and_resaves_with_the_live_registry() {
+    use crate::map::Zone;
+    use crate::world_command::WorldCommand;
+    use geom::{vec2, Polygon, Vec2, OBB};
+    use prototypes::Money;
+
+    crate::tests::init_test_simulation();
+    let installed = prototypes::prototypes();
+    let live = installed.fingerprint();
+    let sidecar = include_bytes!("fixtures/v0160-recorded-solar-replay.json");
+    let root = TestRoot::new();
+    let original = SlotId::new("recorded").unwrap();
+    let paths = slot_paths(&root.0, &original).unwrap();
+    let resaved = SlotId::new("resaved").unwrap();
+
+    for (release, bytes, registry, has_households) in [
+        (
+            "0.15.1",
+            include_bytes!("fixtures/v0151-recorded-slot.zip").as_slice(),
+            installed.pre_tram_fingerprint(),
+            false,
+        ),
+        (
+            "0.16.0",
+            include_bytes!("fixtures/v0160-recorded-solar-slot.zip").as_slice(),
+            installed.pre_solar_fingerprint().unwrap(),
+            true,
+        ),
+    ] {
+        assert_ne!(registry, live);
+        let header = Simulation::compressed_snapshot_header(bytes).unwrap();
+        assert_eq!(header.version, release);
+        assert_eq!(header.registry_fingerprint(), Some(registry));
+        header.check_compatibility().unwrap();
+        fs::write(&paths.zip, bytes).unwrap();
+        let mut city = Simulation::load_from_slot(&root.0, &original).unwrap();
+        {
+            let replay = city.read::<Replay>();
+            assert!(replay.migrated_city() && replay.obsolete_recording_discarded());
+            assert_eq!(replay.migrated_from_legacy_slot(), !has_households);
+            assert!(!replay.enabled);
+            assert_eq!(replay.command_count(), 0);
+        }
+        assert_eq!(
+            city.read::<crate::souls::demography::Demography>()
+                .is_active(),
+            has_households,
+        );
+        if has_households {
+            fs::write(&paths.replay, sidecar).unwrap();
+            assert!(matches!(
+                Simulation::load_replay_from_slot(&root.0, &original),
+                Err(SaveLoadError::PrototypeRegistry)
+            ));
+            let recording: Replay = common::saveload::JSON::decode(sidecar).unwrap();
+            assert!(recording.enabled && recording.command_count() > 0);
+            assert!(Simulation::try_from_replay(recording).is_err());
+
+            let building = city
+                .map()
+                .buildings()
+                .values()
+                .find(|b| b.kind.is_solar_farm())
+                .unwrap()
+                .id;
+            let shrink = OBB::new(vec2(232.0, 152.0), Vec2::X, 48.0, 48.0);
+            let command = WorldCommand::UpdateZone {
+                building,
+                zone: Zone::new(Polygon::from(shrink.corners.as_slice()), Vec2::X),
+            };
+            // 768 m² at the original rate of $10 per 50,000 m², rounded down.
+            let refund = Money::new_inner(768 * Money::new_bucks(10).inner() / 50_000);
+            assert!(refund > Money::ZERO);
+            assert_eq!(command.preview(&city).unwrap().cost, -refund);
+            let money = city.read::<crate::economy::Government>().money;
+            city.apply_commands([&command]);
+            assert_eq!(
+                city.read::<crate::economy::Government>().money,
+                money + refund
+            );
+            assert_eq!(
+                city.map()
+                    .get(building)
+                    .unwrap()
+                    .zone
+                    .as_ref()
+                    .unwrap()
+                    .area,
+                2304.0
+            );
+        }
+
+        assert!(matches!(
+            city.save_to_slot(&root.0, &resaved, SnapshotRevision::new(2))
+                .unwrap(),
+            SavePhase::Complete
+        ));
+        let saved = slot_paths(&root.0, &resaved).unwrap();
+        let header =
+            Simulation::compressed_snapshot_header(&fs::read(&saved.zip).unwrap()).unwrap();
+        assert_eq!(header.registry_fingerprint(), Some(live));
+        assert!(!saved.replay.exists());
+        let reopened = Simulation::load_from_slot(&root.0, &resaved).unwrap();
+        assert_eq!(reopened.hashes(), city.hashes());
+        assert_eq!(fs::read(&paths.zip).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn area1_projection_preserves_custom_solar_values_and_rejects_parent_slots() {
+    if !crate::tests::in_prototype_fixture_process(
+        module_path!(),
+        "area1_projection_preserves_custom_solar_values_and_rejects_parent_slots",
+    ) {
+        return;
+    }
+    crate::tests::init_test_simulation();
+    let stock = prototypes::prototypes();
+    let bytes = include_bytes!("fixtures/v0160-recorded-solar-slot.zip");
+    let header = Simulation::compressed_snapshot_header(bytes).unwrap();
+    let raw = CompressedBincode::decompress(bytes).unwrap();
+    let (_, payload) = crate::snapshot_header(&raw).unwrap();
+
+    for edit in [
+        "p.price = 1001",
+        "p.power_production = '2999kW'",
+        "p.zone.filler_step = {4.104, 9.5}",
+        "p.zone.randomize_filler = true",
+    ] {
+        prototypes::test_prototypes(&format!(
+            "package.path = '../base_mod/?.lua'\n{}\nfor _, p in ipairs(data) do if p.name == 'solar-panel' then {edit} end end",
+            include_str!("../../../base_mod/data.lua"),
+        ));
+        let custom = prototypes::prototypes();
+        assert_ne!(stock.fingerprint(), custom.fingerprint(), "{edit}");
+        assert_ne!(
+            stock.pre_solar_fingerprint(),
+            custom.pre_solar_fingerprint(),
+            "{edit}"
+        );
+        assert!(
+            matches!(
+                header.check_compatibility(),
+                Err(SaveLoadError::PrototypeRegistry)
+            ),
+            "{edit}"
+        );
+        let decoded: crate::SimulationDeser = Bincode::decode(payload).unwrap();
+        assert!(
+            matches!(decoded.into_sim(), Err(SaveLoadError::PrototypeRegistry)),
+            "{edit}"
+        );
+    }
+}
+
 fn options() -> NewGameOptions {
     drop(super::TestCtx::new());
     NewGameOptions {

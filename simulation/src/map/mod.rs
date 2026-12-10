@@ -78,6 +78,7 @@ mod reachability;
 mod removed_props;
 pub mod road_edit;
 mod serializing;
+mod solar_siting;
 mod spatial_map;
 pub mod building_parking;
 pub mod special_placement;

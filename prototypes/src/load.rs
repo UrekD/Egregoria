@@ -1,7 +1,8 @@
 use crate::validation::ValidationError;
 use crate::{
-    validation, GoodsCompanyID, GrowableCompanyID, GrowableParking, Prototypes,
-    ResidencePrototypeID, ServiceID, PROTOTYPES,
+    validation, BuildingPrototype, BuildingPrototypeID, GoodsCompanyID, GoodsCompanyPrototype,
+    GrowableCompanyID, GrowableParking, Money, Power, Prototypes, ResidencePrototypeID, ServiceID,
+    SolarPanelID, PROTOTYPES,
 };
 use common::error::MultiError;
 use mlua::{Lua, Table};
@@ -62,7 +63,7 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
     p.fingerprint = p
         .compute_fingerprint()
         .map_err(PrototypeLoadError::Fingerprint)?;
-    p.compute_legacy_fingerprints()
+    p.compute_solar_legacy_fingerprints()
         .map_err(PrototypeLoadError::Fingerprint)?;
 
     p.compute_orderings();
@@ -73,6 +74,65 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
 }
 
 impl Prototypes {
+    fn compute_solar_legacy_fingerprints(&mut self) -> io::Result<()> {
+        let solar_id = SolarPanelID::new("solar-panel");
+        let company_id = GoodsCompanyID::from(solar_id);
+        let building_id = BuildingPrototypeID::new("solar-panel");
+        let stock_building = |building: &BuildingPrototype| {
+            building.label == "Solar farm"
+                && building.price == Money::new_bucks(1_000)
+                && building.power_production == Some(Power::new(3_000_000))
+        };
+        let stock_company = |company: &GoodsCompanyPrototype| {
+            stock_building(&company.base)
+                && company.zone.as_ref().is_some_and(|zone| {
+                    zone.filler == "props/solar_panel_row_tile/solar_panel_row_tile.glb"
+                        && zone.price_per_area == Money::new_bucks(10_000)
+                        && zone.filler_step == Some([4.104, 9.6])
+                })
+        };
+        let (Some(solar), Some(company), Some(building)) = (
+            self.solar
+                .get_mut(&solar_id)
+                .filter(|solar| stock_company(&solar.base)),
+            self.goods_company
+                .get_mut(&company_id)
+                .filter(|company| stock_company(company)),
+            self.building
+                .get_mut(&building_id)
+                .filter(|building| stock_building(building)),
+        ) else {
+            return self.compute_legacy_fingerprints();
+        };
+        let live = (solar.clone(), company.clone(), building.clone());
+        let project_building = |building: &mut BuildingPrototype| {
+            building.base.label = "Solar Panelm".into();
+            building.price = Money::ZERO;
+            building.power_production = Some(Power::new(10_000));
+        };
+        let project_company = |company: &mut GoodsCompanyPrototype| {
+            project_building(&mut company.base);
+            let zone = company.zone.as_mut().unwrap();
+            zone.filler = "solarpanel.glb".into();
+            zone.price_per_area = Money::new_bucks(10);
+            zone.filler_step = None;
+        };
+        project_company(&mut solar.base);
+        project_company(company);
+        project_building(building);
+
+        // The v0.16.0 parent already has the current fire recipe. Project it
+        // separately for the older layouts below.
+        let result = self.compute_fingerprint().and_then(|fingerprint| {
+            self.pre_solar_fingerprint = Some(fingerprint);
+            self.compute_legacy_fingerprints()
+        });
+        *self.solar.get_mut(&solar_id).unwrap() = live.0;
+        *self.goods_company.get_mut(&company_id).unwrap() = live.1;
+        *self.building.get_mut(&building_id).unwrap() = live.2;
+        result
+    }
+
     fn compute_legacy_fingerprints(&mut self) -> io::Result<()> {
         let station = ServiceID::new("fire-station");
         let company = GoodsCompanyID::from(station);
@@ -218,6 +278,11 @@ impl Prototypes {
     /// Registry encoding used by v0.15 saves before the v0.16 service changes.
     pub fn pre_tram_fingerprint(&self) -> u64 {
         self.pre_tram_fingerprint
+    }
+
+    /// Full v0.16 registry with the stock solar balance projected back for city imports.
+    pub fn pre_solar_fingerprint(&self) -> Option<u64> {
+        self.pre_solar_fingerprint
     }
 }
 

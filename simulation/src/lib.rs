@@ -194,6 +194,8 @@ fn pathpark_preview_snapshot(version: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SnapshotSchema {
     Current,
+    /// Full v0.16 layout with a recording from before stock solar was rebalanced.
+    PreSolar,
     /// Current layout before passenger journeys, rail and their saved search work.
     PrePassenger,
     P9Wave1,
@@ -233,24 +235,31 @@ impl SnapshotSchema {
             version: version.to_owned(),
         })?;
         // The unreleased P9 Wave 1 build shared the v0.13.0 version string.
-        let schema = if version == PRE_FLEET_VERSION
-            && Self::P9Wave1.check_registry(fingerprint).is_ok()
-        {
-            Self::P9Wave1
-        } else {
-            schema
-        };
+        let schema =
+            if version == PRE_FLEET_VERSION && Self::P9Wave1.check_registry(fingerprint).is_ok() {
+                Self::P9Wave1
+            } else if schema == Self::Current
+                && Self::Current.check_registry(fingerprint).is_err()
+                && Self::PreSolar.check_registry(fingerprint).is_ok()
+            {
+                Self::PreSolar
+            } else {
+                schema
+            };
         schema.check_registry(fingerprint)?;
         Ok(schema)
     }
 
     /// Snapshots written with the current map, parking and incident layout.
     fn has_current_layout(self) -> bool {
-        matches!(self, Self::Current | Self::PreTram | Self::PrePassenger)
+        matches!(
+            self,
+            Self::Current | Self::PreSolar | Self::PreTram | Self::PrePassenger
+        )
     }
 
     fn has_tram_overlay(self) -> bool {
-        matches!(self, Self::Current)
+        matches!(self, Self::Current | Self::PreSolar)
     }
 
     /// The 0.14 map layout: the current layout minus the passenger and tram overlays.
@@ -271,6 +280,9 @@ impl SnapshotSchema {
         let projection = installed.pre_fire_fingerprint();
         match self {
             Self::Current => Ok(installed.fingerprint()),
+            Self::PreSolar => installed
+                .pre_solar_fingerprint()
+                .ok_or(SaveLoadError::PrototypeRegistry),
             Self::PreTram => Ok(installed.pre_tram_fingerprint()),
             Self::PrePassenger => Ok(installed.pre_passenger_fingerprint()),
             Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
@@ -301,6 +313,7 @@ impl SnapshotSchema {
     fn accepts_legacy_replay(self, version: &str, snapshot_version: &str) -> bool {
         match self {
             Self::Current => false,
+            Self::PreSolar => matches!(version, "0.16.0+commands.10" | "0.15.0+commands.8"),
             Self::PreTram => PRE_TRAM_IDENTITIES.contains(&version),
             Self::PrePassenger => matches!(
                 version.split_once('+'),
@@ -2802,22 +2815,19 @@ impl SimulationDeser {
         // household resources exist only in the current layout, which requires all
         // of them; every older layout (PreTram included) loads as a city without
         // households, matched by the earlier job matcher.
-        let has_passengers = matches!(schema, SnapshotSchema::Current | SnapshotSchema::PreTram);
+        let has_current_resources = schema.has_tram_overlay();
+        let has_passengers = has_current_resources || schema == SnapshotSchema::PreTram;
         // Waste, care and patrol fleets belong to the current layout only: a legacy
         // profile must not carry them, and the current layout must not miss them.
         for resource in NEW_SERVICE_RESOURCES {
             let present = self.res.contains_key(resource);
-            let invalid = match schema {
-                SnapshotSchema::Current => !present,
-                _ => present,
-            };
-            if invalid {
+            if present != has_current_resources {
                 return Err(corrupt(format!(
                     "Unexpected presence or absence of resource {resource}"
                 )));
             }
         }
-        let has_households = schema == SnapshotSchema::Current;
+        let has_households = has_current_resources;
         for (resource, required) in [
             ("service_incidents", has_incidents),
             ("site_remnants", has_incidents),
@@ -2880,7 +2890,9 @@ impl SimulationDeser {
                         match l.name {
                             "service_incidents" | "site_remnants" if !has_incidents => continue,
                             "fire_fleet" if !schema.has_current_layout() => continue,
-                            name if HOUSEHOLD_RESOURCES.contains(&name) => continue,
+                            name if !has_households && HOUSEHOLD_RESOURCES.contains(&name) => {
+                                continue
+                            }
                             "site_remnants" if schema == SnapshotSchema::P9Wave1 => {
                                 let remnants =
                                     crate::souls::demolition::decode_wave1(&self.res[l.name])

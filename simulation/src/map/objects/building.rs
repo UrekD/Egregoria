@@ -32,6 +32,10 @@ pub enum BuildingKind {
 }
 
 impl BuildingKind {
+    pub fn is_solar_farm(self) -> bool {
+        self == Self::GoodsCompany(GoodsCompanyID::new("solar-panel"))
+    }
+
     pub fn as_goods_company(&self) -> Option<GoodsCompanyID> {
         match self {
             BuildingKind::GoodsCompany(id) => Some(*id),
@@ -137,6 +141,20 @@ impl Zone {
             && perimeter <= MAX_ZONE_PERIMETER
             && valid_building_index_bounds(self.poly.bbox()))
         .then_some(area)
+    }
+
+    pub(in crate::map) fn has_simple_boundary(&self) -> bool {
+        use geom::Intersect;
+
+        let edges: Vec<_> = self.poly.segments().collect();
+        edges.iter().enumerate().all(|(i, edge)| {
+            edge.src != edge.dst
+                && edges
+                    .iter()
+                    .enumerate()
+                    .skip(i + 2)
+                    .all(|(j, other)| (i == 0 && j + 1 == edges.len()) || !edge.intersects(other))
+        })
     }
 }
 

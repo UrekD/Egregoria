@@ -46,6 +46,9 @@ use std::time::{Duration, Instant};
 
 #[path = "growable_mesh.rs"]
 mod growable_mesh;
+#[path = "solar_mesh.rs"]
+mod solar_mesh;
+use solar_mesh::SolarMeshes;
 
 // A true result consumes the building before the legacy renderer.
 fn append_profiled_building(mesh: &mut MeshBuilder<false>, building: &Building) -> bool {
@@ -261,6 +264,7 @@ struct MapBuilders {
         BuildingKind,
         (MeshBuilder<false>, InstancedMeshBuilder<false>, bool, [f32; 2]),
     >,
+    solar_meshes: Option<SolarMeshes>,
     arrow_builder: SpriteBatchBuilder<false>,
     crosswalk_builder: MeshBuilder<false>,
     mesh_map: MeshBuilder<false>,
@@ -1653,6 +1657,7 @@ impl MapMeshHandler {
             );
         }
 
+        let mut solar_meshes = None;
         for descr in GoodsCompanyPrototype::iter() {
             let Some(ref z) = descr.zone else { continue };
             let floor = &z.floor;
@@ -1682,6 +1687,9 @@ impl MapMeshHandler {
             let filler_mesh = InstancedMeshBuilder::new_ref(&m);
 
             let kind = BuildingKind::GoodsCompany(descr.id);
+            if kind.is_solar_farm() && filler == solar_mesh::ROW_TILE {
+                solar_meshes = SolarMeshes::new(gfx, &m);
+            }
             if let Some(height) = power_marker_heights.get_mut(&kind) {
                 *height = height.max(mesh_height(&m));
             }
@@ -1734,6 +1742,7 @@ impl MapMeshHandler {
             prop_picks: Vec::new(),
             prop_counts: PropCounts::default(),
             zonemeshes,
+            solar_meshes,
             mesh_lots: MeshBuilder::new(gfx.tess_material),
             tram_lines: std::array::from_fn(|_| MeshBuilder::new(gfx.tess_material)),
         };
@@ -1976,11 +1985,21 @@ impl MapMeshHandler {
 
             let zonemeshes = b
                 .zonemeshes
-                .values_mut()
-                .flat_map(|(a, b, _, _)| a.build(gfx).zip(b.build(gfx)))
+                .iter_mut()
+                .filter_map(|(kind, (floor, filler, _, _))| {
+                    let floor = floor.build(gfx)?;
+                    let filler = filler.build(gfx);
+                    (kind.is_solar_farm() || filler.is_some()).then_some((floor, filler))
+                })
                 .collect::<Vec<_>>();
             if !zonemeshes.is_empty() {
                 cached.build.push(Arc::new(zonemeshes));
+            }
+            if let Some(solar) = &mut b.solar_meshes {
+                let props = solar.build(gfx);
+                if !props.is_empty() {
+                    cached.build.push(Arc::new(props));
+                }
             }
         }
     }
@@ -2171,6 +2190,9 @@ impl MapBuilders {
         for v in self.zonemeshes.values_mut() {
             v.0.clear();
             v.1.instances.clear();
+        }
+        if let Some(solar) = &mut self.solar_meshes {
+            solar.clear();
         }
         self.houses_mesh.clear();
         self.model_instances.clear();
@@ -2443,62 +2465,68 @@ impl MapBuilders {
             step[1].max(0.5),
         ];
 
-        let hull = zone_exclusion_hull(building);
-
         let Some(filldir) = bzone.unit_fill_direction() else {
             return;
         };
         let principal_axis = building.obb.axis()[0].normalize().rotated_by(filldir);
 
-        let Some((min, max)) = minmax(zone.iter().map(|x| x.rotated_by(principal_axis.flipy())))
-        else {
-            return;
-        };
-        let extent = max - min;
-        if !extent.is_finite() {
-            return;
-        }
-        let min = min.rotated_by(principal_axis);
-        let secondary_axis = -principal_axis.perpendicular();
-
-        // No valid zone can span more than half its perimeter in any direction.
-        let limit = simulation::map::MAX_ZONE_PERIMETER * 0.5;
-        let mut principal_offset = 0.0;
-        while principal_offset <= extent.x.min(limit) {
-            let mut secondary_offset = 0.0;
-            while secondary_offset <= extent.y.min(limit) {
-                let offsets = vec2(principal_offset, secondary_offset);
-                // Advance before the early exits below so they cannot stall the lattice.
-                secondary_offset += step[1];
-                let mut pos = min
-                    + principal_axis * offsets.x
-                    + secondary_axis * offsets.y;
-                if randomize {
-                    pos = pos
-                        + vec2(
-                            common::rand::rand3(pos.x, pos.y, 10.0),
-                            common::rand::rand3(pos.x, pos.y, 20.0),
-                        ) * 2.0
-                        - 1.0 * Vec2::XY;
-                }
-
-                if !zone.contains(pos) {
-                    continue;
-                }
-                if zone.distance(pos) < 3.0 {
-                    continue;
-                }
-                if hull.as_ref().is_some_and(|hull| hull.contains(pos)) {
-                    continue;
-                }
-
-                filler.instances.push(MeshInstance {
-                    pos: pos.z(building.height),
-                    dir: principal_axis.perpendicular().z0(),
-                    tint: LinearColor::WHITE,
-                });
+        let solar = self
+            .solar_meshes
+            .as_mut()
+            .filter(|_| building.kind.is_solar_farm());
+        if let Some(solar) = solar {
+            solar.append(building, zone, principal_axis, step, filler);
+        } else {
+            let hull = zone_exclusion_hull(building);
+            let Some((min, max)) =
+                minmax(zone.iter().map(|x| x.rotated_by(principal_axis.flipy())))
+            else {
+                return;
+            };
+            let extent = max - min;
+            if !extent.is_finite() {
+                return;
             }
-            principal_offset += step[0];
+            let min = min.rotated_by(principal_axis);
+            let secondary_axis = -principal_axis.perpendicular();
+
+            // No valid zone can span more than half its perimeter in any direction.
+            let limit = simulation::map::MAX_ZONE_PERIMETER * 0.5;
+            let mut principal_offset = 0.0;
+            while principal_offset <= extent.x.min(limit) {
+                let mut secondary_offset = 0.0;
+                while secondary_offset <= extent.y.min(limit) {
+                    let offsets = vec2(principal_offset, secondary_offset);
+                    // Advance before the early exits below so they cannot stall the lattice.
+                    secondary_offset += step[1];
+                    let mut pos = min + principal_axis * offsets.x + secondary_axis * offsets.y;
+                    if randomize {
+                        pos = pos
+                            + vec2(
+                                common::rand::rand3(pos.x, pos.y, 10.0),
+                                common::rand::rand3(pos.x, pos.y, 20.0),
+                            ) * 2.0
+                            - 1.0 * Vec2::XY;
+                    }
+
+                    if !zone.contains(pos) {
+                        continue;
+                    }
+                    if zone.distance(pos) < 3.0 {
+                        continue;
+                    }
+                    if hull.as_ref().is_some_and(|hull| hull.contains(pos)) {
+                        continue;
+                    }
+
+                    filler.instances.push(MeshInstance {
+                        pos: pos.z(building.height),
+                        dir: principal_axis.perpendicular().z0(),
+                        tint: LinearColor::WHITE,
+                    });
+                }
+                principal_offset += step[0];
+            }
         }
 
         let avg = -zone.0.iter().sum::<Vec2>() / zone.len() as f32;

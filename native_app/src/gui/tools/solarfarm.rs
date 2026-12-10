@@ -13,14 +13,13 @@ use crate::gui::{ErrorTooltip, PlacementPreview, PotentialCommands, Tool};
 use crate::inputmap::{InputAction, InputMap};
 use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
-use geom::{vec2, Polygon, Vec2, OBB};
+use geom::{vec2, Polygon, Vec2, AABB, OBB};
 use ordered_float::OrderedFloat;
 use prototypes::{try_prototype, GoodsCompanyID, GoodsCompanyPrototype, Power};
 use simulation::map::{
-    BuildingID, BuildingKind, Map, ProjectFilter, ProjectKind, RoadID, Zone, ZONE_CELL_SIZE,
-    MAX_ZONE_AREA, MAX_ZONE_PERIMETER,
+    BuildingID, BuildingKind, Map, Zone, MAX_ZONE_AREA, MAX_ZONE_PERIMETER, ZONE_CELL_SIZE,
 };
-use simulation::world_command::WorldCommand;
+use simulation::world_command::{Rejection, WorldCommand};
 use simulation::Simulation;
 use std::borrow::Cow;
 
@@ -33,8 +32,6 @@ pub fn solar_company() -> GoodsCompanyID {
 const HANDLE_SNAP_M: f32 = 8.0;
 /// Smallest drag rectangle: 2 × 2 grid cells = 16 × 16 m.
 const MIN_SIDE_CELLS: f32 = 2.0;
-/// How far a road may be from the rectangle for road access.
-const ROAD_REACH_M: f32 = 24.0;
 
 #[derive(Debug, Default)]
 pub struct SolarFarmState {
@@ -48,9 +45,8 @@ pub struct SolarFarmState {
 struct ResizeDrag {
     building: BuildingID,
     vertex: usize,
-    filldir: Vec2,
-    /// The dragged corner, snapped to the 8 m grid.
-    moved: Vec2,
+    original: Zone,
+    start_cell: Vec2,
 }
 
 impl SolarFarmState {
@@ -65,61 +61,24 @@ impl SolarFarmState {
 }
 
 impl ResizeDrag {
-    /// The dragged corner moves to `moved`; for a rectangular zone the two
-    /// adjacent corners slide along their edges so the facility stays an
-    /// axis-aligned rectangle on the grid. Any other polygon moves the single
-    /// vertex (fine edits stay with the zone edit tool).
-    fn polygon(&self, zone: &Zone) -> Polygon {
-        let points = zone.poly.as_slice();
-        let n = points.len();
-        if n == 4 {
-            let dragged = points[self.vertex];
-            let next = points[(self.vertex + 1) % n];
-            let prev = points[(self.vertex + n - 1) % n];
-            return Polygon(
-                points
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &p)| {
-                        if i == self.vertex {
-                            self.moved
-                        } else if i == (self.vertex + 1) % n {
-                            if p.y == dragged.y {
-                                vec2(p.x, self.moved.y)
-                            } else {
-                                vec2(self.moved.x, p.y)
-                            }
-                        } else if i == (self.vertex + n - 1) % n {
-                            if p.x == dragged.x {
-                                vec2(self.moved.x, p.y)
-                            } else {
-                                vec2(p.x, self.moved.y)
-                            }
-                        } else {
-                            p
-                        }
-                    })
-                    .collect(),
-            );
+    fn polygon(&self, moved: Vec2) -> Polygon {
+        let points = self.original.poly.as_slice();
+        let corner = points[self.vertex];
+        let mut points = points.to_vec();
+        for point in &mut points {
+            if point.x == corner.x {
+                point.x = moved.x;
+            }
+            if point.y == corner.y {
+                point.y = moved.y;
+            }
         }
-        points
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| {
-                if i == self.vertex {
-                    self.moved
-                } else {
-                    p
-                }
-            })
-            .collect()
+        Polygon(points)
     }
 
-    fn command(&self, zone: &Zone) -> WorldCommand {
-        WorldCommand::UpdateZone {
-            building: self.building,
-            zone: Zone::new(self.polygon(zone), self.filldir),
-        }
+    fn is_current(&self, zone: &Zone) -> bool {
+        self.original.poly.as_slice() == zone.poly.as_slice()
+            && self.original.filldir == zone.filldir
     }
 }
 
@@ -162,47 +121,40 @@ fn obb_size(rect: &OBB) -> Vec2 {
 /// The grid-aligned rectangle spanned by two cells, clipped to the map bounds.
 fn drag_rect(start: Vec2, end: Vec2, map: &Map) -> Option<OBB> {
     let bounds = map.environment().bounds();
-    let ll = (start.min(end) * ZONE_CELL_SIZE)
-        .max((bounds.ll / ZONE_CELL_SIZE).ceil() * ZONE_CELL_SIZE);
+    let ll =
+        (start.min(end) * ZONE_CELL_SIZE).max((bounds.ll / ZONE_CELL_SIZE).ceil() * ZONE_CELL_SIZE);
     let ur = ((start.max(end) + Vec2::splat(1.0)) * ZONE_CELL_SIZE)
         .min((bounds.ur / ZONE_CELL_SIZE).floor() * ZONE_CELL_SIZE);
     let size = ur - ll;
     (size.x > 0.0 && size.y > 0.0).then(|| OBB::new((ll + ur) * 0.5, Vec2::X, size.x, size.y))
 }
 
-fn nearest_driving_road(map: &Map, rect: &OBB) -> Option<RoadID> {
-    // Reach scales with the rectangle so big farms can still find a road, the
-    // same way the special-building snap uses half the footprint diagonal.
-    let reach = obb_size(rect).mag() * 0.5 + ROAD_REACH_M;
-    let reach_rect = rect.expand(reach);
-    map.spatial_map()
-        .query(reach_rect, ProjectFilter::ROAD)
-        .filter_map(|project| match project {
-            ProjectKind::Road(id) => Some(id),
-            _ => None,
-        })
-        .find(|&id| !map.roads()[id].is_walking_path())
+fn axis_aligned_rect(poly: &Polygon) -> bool {
+    let [a, b, c, d] = poly.as_slice() else {
+        return false;
+    };
+    (a.x != c.x && a.y != c.y)
+        && ((a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y)
+            || (a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x))
 }
 
-/// Zone corners of existing zoned facilities within the handle snap radius.
-fn zone_corner_near(map: &Map, pointer: Vec2) -> Option<(BuildingID, usize, Vec2)> {
-    let mut best: Option<(OrderedFloat<f32>, BuildingID, usize, Vec2)> = None;
-    for building in map.buildings().values() {
-        let Some(zone) = building.zone.as_ref() else {
-            continue;
-        };
-        for (i, &corner) in zone.poly.iter().enumerate() {
-            let distance = corner.distance2(pointer);
-            if distance <= HANDLE_SNAP_M * HANDLE_SNAP_M
-                && best
-                    .as_ref()
-                    .is_none_or(|(best_distance, ..)| distance < best_distance.0)
-            {
-                best = Some((OrderedFloat(distance), building.id, i, zone.filldir));
-            }
-        }
-    }
-    best.map(|(_, id, vertex, filldir)| (id, vertex, filldir))
+fn zone_corner_near(map: &Map, pointer: Vec2) -> Option<(BuildingID, usize, &Zone)> {
+    let search = AABB::centered(pointer, Vec2::splat(2.0 * HANDLE_SNAP_M));
+    map.spatial_map()
+        .building_candidates(search)
+        .filter_map(|id| {
+            let building = map.get(id)?;
+            let zone = building.zone.as_ref()?;
+            (building.kind.is_solar_farm() && axis_aligned_rect(&zone.poly)).then_some((id, zone))
+        })
+        .flat_map(|(id, zone)| {
+            zone.poly.iter().enumerate().map(move |(vertex, corner)| {
+                (OrderedFloat(corner.distance2(pointer)), id, vertex, zone)
+            })
+        })
+        .filter(|(distance, ..)| distance.0 <= HANDLE_SNAP_M * HANDLE_SNAP_M)
+        .min_by_key(|&(distance, id, vertex, _)| (distance, id, vertex))
+        .map(|(_, id, vertex, zone)| (id, vertex, zone))
 }
 
 pub fn solarfarm(sim: &Simulation, uiworld: &UiWorld) {
@@ -222,47 +174,41 @@ pub fn solarfarm(sim: &Simulation, uiworld: &UiWorld) {
     };
 
     let input = uiworld.read::<InputMap>();
+    let map = sim.map();
     let over_ui = goryak::pointer_over_ui(input.screen.x, input.screen.y)
         || engine::pointer_over_egui(input.screen);
     let pointer = input
         .unprojected
         .filter(|p| p.is_finite())
         .map(|p| p.xy())
-        .filter(|_| !over_ui);
-    let pressed =
-        input.just_act.contains(&InputAction::Select) && !over_ui && uiworld.can_author();
+        .filter(|&p| !over_ui && map.environment().bounds().contains(p));
+    let pressed = input.just_act.contains(&InputAction::Select) && !over_ui && uiworld.can_author();
     let held = input.act.contains(&InputAction::Select);
-    let map = sim.map();
     let mut draw = uiworld.write::<ImmediateDraw>();
 
-    // Corner resize of an existing facility.
-    if let Some(resize) = state.resize.as_mut() {
-        let Some(building) = map.get(resize.building) else {
+    if let Some(resize) = state.resize.as_ref() {
+        let Some((pointer, building)) = pointer.zip(map.get(resize.building)).filter(|(_, b)| {
+            b.kind.is_solar_farm() && b.zone.as_ref().is_some_and(|zone| resize.is_current(zone))
+        }) else {
             state.resize = None;
             return;
         };
-        let Some(zone) = building.zone.clone() else {
-            state.resize = None;
-            return;
-        };
-        if let Some(pointer) = pointer {
-            resize.moved = snap(pointer);
-        }
-        let command = resize.command(&zone);
-        let height = map
-            .environment()
-            .height(building.obb.center())
-            .unwrap_or(0.0);
-        let poly = resize.polygon(&zone);
-        let (message, valid) = resize_feedback(sim, &poly, &command);
-        draw_zone(&mut draw, &poly, height, valid);
-        if let Some(message) = message {
+        let target = snap(pointer);
+        if cell(pointer) != resize.start_cell && target != resize.original.poly[resize.vertex] {
+            let poly = resize.polygon(target);
+            let (message, command) = resize_feedback(
+                sim,
+                resize.building,
+                Zone::new(poly.clone(), resize.original.filldir),
+                prototype,
+            );
+            draw_zone(&mut draw, &poly, building.height, command.is_some());
             *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(message);
+            if !held && uiworld.can_author() {
+                uiworld.commands().extend(command);
+            }
         }
         if !held {
-            if valid {
-                uiworld.commands().push(command);
-            }
             state.resize = None;
         }
         return;
@@ -276,70 +222,51 @@ pub fn solarfarm(sim: &Simulation, uiworld: &UiWorld) {
         };
         let end = cell(pointer);
         let moved = start != end;
-        let feedback = match drag_rect(start, end, &map) {
-            Some(rect)
-                if moved
-                    && obb_size(&rect).x >= MIN_SIDE_CELLS * ZONE_CELL_SIZE
-                    && obb_size(&rect).y >= MIN_SIDE_CELLS * ZONE_CELL_SIZE =>
+        let (message, command) = if let Some(rect) = drag_rect(start, end, &map) {
+            let size = obb_size(&rect);
+            let (message, command) = if moved
+                && size.x >= MIN_SIDE_CELLS * ZONE_CELL_SIZE
+                && size.y >= MIN_SIDE_CELLS * ZONE_CELL_SIZE
             {
-                let height = map.environment().height(rect.center()).unwrap_or(0.0);
-                let (message, valid, command) = build_feedback(sim, &map, &rect, prototype);
-                if let Some(WorldCommand::MapBuildSpecialBuilding { pos, .. }) = &command {
-                    draw_rect(&mut draw, *pos, height, valid);
-                }
-                (message, valid, command)
-            }
-            Some(_) => (
-                Cow::Borrowed("Drag a bigger rectangle: a solar farm needs at least 16 × 16 m"),
-                false,
-                None,
-            ),
-            None => (
-                Cow::Borrowed("The rectangle is outside the map"),
-                false,
-                None,
-            ),
+                build_feedback(sim, &map, &rect, prototype)
+            } else {
+                (
+                    Cow::Borrowed("Drag a bigger rectangle: a solar farm needs at least 16 × 16 m"),
+                    None,
+                )
+            };
+            let height = map.environment().height(rect.center()).unwrap_or(0.0);
+            draw_rect(&mut draw, rect, height, command.is_some());
+            (message, command)
+        } else {
+            (Cow::Borrowed("The rectangle is outside the map"), None)
         };
-        let (message, valid, command) = feedback;
         *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(message);
         if !held {
-            if let Some(command) = command.filter(|_| valid) {
-                uiworld.commands().push(command);
+            if uiworld.can_author() {
+                uiworld.commands().extend(command);
             }
             state.drag_start = None;
         }
         return;
     }
 
-    // Idle: offer corner handles on existing zones, then start a new drag.
     let Some(pointer) = pointer else {
         return;
     };
-    if let Some((building, vertex, filldir)) = zone_corner_near(&map, pointer) {
-        let height = map
-            .get(building)
-            .and_then(|b| b.zone.as_ref())
-            .map_or(0.0, |zone| {
-                map.environment()
-                    .height(zone.poly.barycenter())
-                    .unwrap_or(0.0)
-            });
-        if let Some(corner) = map
-            .get(building)
-            .and_then(|b| b.zone.as_ref())
-            .and_then(|zone| zone.poly.as_slice().get(vertex).copied())
-        {
-            draw.circle(corner.z(height + 0.3), 5.0).color(simulation::colors().gui_success);
-        }
+    if let Some((building, vertex, zone)) = zone_corner_near(&map, pointer) {
+        let height = map.buildings()[building].height;
+        draw.circle(zone.poly[vertex].z(height + 0.3), 5.0)
+            .color(simulation::colors().gui_success);
         *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(Cow::Borrowed(
-            "Drag this corner to resize the facility (8 m grid)",
+            "Drag this corner to resize the solar farm (8 m grid)",
         ));
         if pressed {
             state.resize = Some(ResizeDrag {
                 building,
                 vertex,
-                filldir,
-                moved: snap(pointer),
+                original: zone.clone(),
+                start_cell: cell(pointer),
             });
         }
         return;
@@ -353,43 +280,21 @@ pub fn solarfarm(sim: &Simulation, uiworld: &UiWorld) {
     }
 }
 
-/// Build the `MapBuildSpecialBuilding` for a dragged rectangle, validate it and
-/// produce the readout. Returns `(status, valid, command)`.
 fn build_feedback(
     sim: &Simulation,
     map: &Map,
     rect: &OBB,
     prototype: &GoodsCompanyPrototype,
-) -> (Cow<'static, str>, bool, Option<WorldCommand>) {
-    // The raw command validation only checks buildings; the tool also keeps the
-    // rectangle clear of roads and junctions, like the special-building snap.
-    if map
-        .spatial_map()
-        .query(*rect, ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING)
-        .next()
-        .is_some()
-    {
-        return (
-            Cow::Borrowed("Intersecting with a road, junction or building"),
-            false,
-            None,
-        );
-    }
+) -> (Cow<'static, str>, Option<WorldCommand>) {
     let zone = Zone::new(Polygon::from(rect.corners.as_slice()), Vec2::X);
     let area = zone.area;
-    let Some(road) = nearest_driving_road(map, rect) else {
-        return (
-            Cow::Borrowed("No road nearby — a solar farm needs road access"),
-            false,
-            None,
-        );
-    };
+    let connected_road = map.solar_access_road(&zone);
     let command = WorldCommand::MapBuildSpecialBuilding {
         pos: *rect,
         kind: BuildingKind::GoodsCompany(solar_company()),
         gen: prototype.bgen,
         zone: Some(zone),
-        connected_road: Some(road),
+        connected_road,
     };
     let output = expected_power(prototype.power_production, area);
     match command.preview(sim) {
@@ -398,56 +303,60 @@ fn build_feedback(
                 "Solar farm · {area:.0} m² · {output} expected output · costs {}",
                 preview.cost
             )),
-            true,
             Some(command),
         ),
-        Err(reason) => (
-            command_message("MapBuildSpecialBuilding", reason),
-            false,
-            Some(command),
-        ),
+        Err(reason) => (solar_rejection("MapBuildSpecialBuilding", reason), None),
     }
 }
 
-/// Resize feedback: local zone limits first, then the authoritative preview.
 fn resize_feedback(
     sim: &Simulation,
-    poly: &Polygon,
-    command: &WorldCommand,
-) -> (Option<Cow<'static, str>>, bool) {
-    let area = poly.area();
-    let perimeter = poly.perimeter();
+    building: BuildingID,
+    zone: Zone,
+    prototype: &GoodsCompanyPrototype,
+) -> (Cow<'static, str>, Option<WorldCommand>) {
+    let area = zone.area;
+    let perimeter = zone.poly.perimeter();
     if area > MAX_ZONE_AREA {
         return (
-            Some(Cow::Owned(format!(
-                "Area too big ({area:.0} > {MAX_ZONE_AREA} m²)"
-            ))),
-            false,
+            format!("Area too big ({area:.0} > {MAX_ZONE_AREA} m²)").into(),
+            None,
         );
     }
     if perimeter > MAX_ZONE_PERIMETER {
         return (
-            Some(Cow::Owned(format!(
-                "Perimeter too big ({perimeter:.0} > {MAX_ZONE_PERIMETER} m)"
-            ))),
-            false,
+            format!("Perimeter too big ({perimeter:.0} > {MAX_ZONE_PERIMETER} m)").into(),
+            None,
         );
     }
+    let command = WorldCommand::UpdateZone { building, zone };
     match command.preview(sim) {
-        Ok(preview) => (
-            Some(Cow::Owned(format!(
-                "Resize zone · {area:.0} m² · costs {}",
-                preview.cost
-            ))),
-            true,
-        ),
-        Err(reason) => match command {
-            WorldCommand::UpdateZone { .. } => (
-                Some(command_message("UpdateZone", reason)),
-                false,
-            ),
-            _ => (Some(command_message("MapBuildSpecialBuilding", reason)), false),
-        },
+        Ok(preview) => {
+            let output = expected_power(prototype.power_production, area);
+            let (action, amount) = if preview.cost < prototypes::Money::ZERO {
+                ("refunds", -preview.cost)
+            } else {
+                ("costs", preview.cost)
+            };
+            (
+                format!("Resize solar farm · {area:.0} m² · {output} expected output · {action} {amount}").into(),
+                Some(command),
+            )
+        }
+        Err(reason) => (solar_rejection("UpdateZone", reason), None),
+    }
+}
+
+fn solar_rejection(command: &str, reason: Rejection) -> Cow<'static, str> {
+    match reason {
+        Rejection::InvalidConnection => {
+            "A solar farm needs a nearby road with a driving lane".into()
+        }
+        Rejection::RoadOverlap => "The solar farm overlaps a road or junction".into(),
+        Rejection::InvalidZone if command == "UpdateZone" => {
+            "The zone must stay within the map and cover the farm's centre".into()
+        }
+        _ => command_message(command, reason),
     }
 }
 
@@ -560,7 +469,7 @@ mod tests {
         let mut uiw = UiWorld::with_defaults();
         *uiw.write::<Tool>() = Tool::SolarFarm;
 
-        // Drag the 8 × 8 cell block inside the middle road block.
+        // Drag inside the middle road block.
         frame(&mut uiw, &fixture.sim, Some(true), Vec2::splat(740.0));
         frame(&mut uiw, &fixture.sim, Some(false), Vec2::splat(820.0));
         frame(&mut uiw, &fixture.sim, None, Vec2::splat(820.0));
@@ -575,20 +484,19 @@ mod tests {
         }
         let zone = zone.as_ref().expect("the farm carries its zone");
         assert_eq!(zone.area, 88.0 * 88.0);
-        // 736..824 in both axes: eight cells per side.
+        // 736..824 in both axes: eleven cells per side.
         assert_eq!(obb_size(pos), Vec2::splat(88.0));
 
         fixture.sim.apply_commands(commands.iter());
-        let built = fixture
-            .sim
-            .map()
-            .buildings()
-            .values()
-            .find(|b| b.kind == BuildingKind::GoodsCompany(solar_company()))
-            .expect("the farm was placed")
-            .zone
-            .clone()
-            .expect("the placed farm keeps its zone");
+        let (id, built) = {
+            let map = fixture.sim.map();
+            let farm = map
+                .buildings()
+                .values()
+                .find(|b| b.kind.is_solar_farm())
+                .unwrap();
+            (farm.id, farm.zone.clone().unwrap())
+        };
         assert_eq!(built.area, zone.area);
 
         // Drag the far corner of the placed zone outwards: UpdateZone follows.
@@ -598,28 +506,79 @@ mod tests {
             .iter()
             .copied()
             .fold(Vec2::ZERO, |acc, p| acc.max(p));
-        frame(&mut uiw, &fixture.sim, Some(true), corner + Vec2::splat(2.0));
-        frame(&mut uiw, &fixture.sim, Some(false), corner + Vec2::splat(80.0));
+        let start = corner + Vec2::splat(2.0);
+        frame(&mut uiw, &fixture.sim, Some(true), start);
         frame(&mut uiw, &fixture.sim, None, corner + Vec2::splat(80.0));
+        assert!(
+            uiw.commands().is_empty(),
+            "the nearby road blocks expansion"
+        );
+
+        let end = corner + Vec2::splat(24.0);
+        frame(&mut uiw, &fixture.sim, Some(true), start);
+        frame(&mut uiw, &fixture.sim, Some(false), end);
+        frame(&mut uiw, &fixture.sim, None, Vec2::splat(-8.0));
+        assert!(uiw.commands().is_empty(), "release outside the map cancels");
+
+        let amended = OBB::new(vec2(780.0, 780.0), Vec2::X, 80.0, 80.0);
+        let amend = WorldCommand::UpdateZone {
+            building: id,
+            zone: Zone::new(Polygon::from(amended.corners.as_slice()), Vec2::X),
+        };
+        frame(&mut uiw, &fixture.sim, Some(true), start);
+        fixture.sim.apply_commands([&amend]);
+        frame(&mut uiw, &fixture.sim, None, end);
+        assert!(uiw.commands().is_empty(), "an intervening edit cancels");
+        let restore = WorldCommand::UpdateZone {
+            building: id,
+            zone: built.clone(),
+        };
+        fixture.sim.apply_commands([&restore]);
+
+        frame(&mut uiw, &fixture.sim, Some(true), start);
+        frame(&mut uiw, &fixture.sim, Some(false), end);
+        frame(&mut uiw, &fixture.sim, None, end);
         let commands: Vec<WorldCommand> = uiw.commands().iter().cloned().collect();
+        assert_eq!(commands.len(), 1);
         let WorldCommand::UpdateZone { zone, .. } = commands.first().expect("a resize command")
         else {
             panic!("expected UpdateZone, got {commands:?}");
         };
-        let grown = zone.poly.iter().copied().fold(Vec2::ZERO, |acc, p| acc.max(p));
-        assert_eq!(grown, corner + Vec2::splat(80.0));
+        let grown = zone
+            .poly
+            .iter()
+            .copied()
+            .fold(Vec2::ZERO, |acc, p| acc.max(p));
+        assert_eq!(grown, end);
         // The facility stays an axis-aligned rectangle on the 8 m grid: the
         // opposite corner is fixed and the dragged corner defines the bounds.
         assert_eq!(zone.poly.len(), 4);
         for p in zone.poly.iter() {
-            assert!(p.x == 736.0 || p.x == 904.0, "{p:?} off the resized rectangle");
-            assert!(p.y == 736.0 || p.y == 904.0, "{p:?} off the resized rectangle");
+            assert!(
+                p.x == 736.0 || p.x == 848.0,
+                "{p:?} off the resized rectangle"
+            );
+            assert!(
+                p.y == 736.0 || p.y == 848.0,
+                "{p:?} off the resized rectangle"
+            );
         }
-        assert_eq!(zone.area, 168.0 * 168.0);
+        assert_eq!(zone.area, 112.0 * 112.0);
         assert!(zone.area > built.area);
-        assert!(uiw
-            .read::<SolarFarmState>()
-            .gesture_is_clear());
+        fixture.sim.apply_commands(commands.iter());
+        assert_eq!(
+            fixture
+                .sim
+                .map()
+                .get(id)
+                .unwrap()
+                .zone
+                .as_ref()
+                .unwrap()
+                .area,
+            zone.area
+        );
+        assert!(uiw.read::<SolarFarmState>().gesture_is_clear());
     }
 
     #[test]
@@ -638,7 +597,20 @@ mod tests {
             uiw.commands().iter().collect::<Vec<_>>()
         );
         let tooltip = uiw.read::<crate::gui::ErrorTooltip>().msg.clone();
-        assert!(tooltip.is_some(), "the rejection explains itself");
+        assert_eq!(
+            tooltip.as_deref(),
+            Some("The solar farm overlaps a road or junction")
+        );
+        let draw = uiw.read::<ImmediateDraw>();
+        let danger: [f32; 4] =
+            geom::LinearColor::from(simulation::colors().gui_danger.a(0.3)).into();
+        assert!(draw.orders.iter().any(|order| {
+            matches!(
+                order.kind,
+                crate::rendering::immediate::OrderKind::OBB { .. }
+            ) && <[f32; 4]>::from(order.color) == danger
+        }));
+        drop(draw);
 
         // Far from any road the farm has no access.
         *uiw.write::<crate::gui::ErrorTooltip>() = Default::default();
@@ -648,7 +620,7 @@ mod tests {
         assert!(uiw.commands().is_empty(), "no road nearby must not commit");
         assert_eq!(
             uiw.read::<crate::gui::ErrorTooltip>().msg.as_deref(),
-            Some("No road nearby — a solar farm needs road access")
+            Some("A solar farm needs a nearby road with a driving lane")
         );
     }
 }

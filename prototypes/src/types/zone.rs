@@ -1,7 +1,7 @@
 use crate::{get_lua, get_lua_opt, LuaVec2, Money};
 use mlua::{FromLua, Lua, Table, Value};
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone)]
 pub struct Zone {
     pub floor: String,
     pub filler: String,
@@ -12,6 +12,22 @@ pub struct Zone {
     /// Lattice step of the filler instances as (principal axis, secondary axis)
     /// metres; `None` keeps the default 4 m lattice.
     pub filler_step: Option<[f32; 2]>,
+}
+
+// Unset steps retain the original registry encoding.
+impl serde::Serialize for Zone {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeTuple;
+        let mut tuple = serializer.serialize_tuple(4 + usize::from(self.filler_step.is_some()))?;
+        tuple.serialize_element(&self.floor)?;
+        tuple.serialize_element(&self.filler)?;
+        tuple.serialize_element(&self.price_per_area)?;
+        tuple.serialize_element(&self.randomize_filler)?;
+        if let Some(step) = self.filler_step {
+            tuple.serialize_element(&step)?;
+        }
+        tuple.end()
+    }
 }
 
 impl<'lua> FromLua<'lua> for Zone {
