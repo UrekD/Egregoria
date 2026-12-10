@@ -16,6 +16,24 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 const MAX_PROFILE_POINTS: usize = 65_536;
 const MAX_LANES: usize = 32;
 
+thread_local! {
+    static REJECTION_SITE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Names the check that refuses a road edit and passes the rejection on. Diagnostic only: the
+/// site never reaches simulation state, a replay or a hash. Read it back with
+/// [`take_rejection_site`].
+fn site(site: &'static str, reason: Rejection) -> Rejection {
+    REJECTION_SITE.with(|slot| slot.set(Some(site)));
+    reason
+}
+
+/// The check that produced the most recent refusal on this thread, `None` when none was named
+/// since the last call.
+pub fn take_rejection_site() -> Option<&'static str> {
+    REJECTION_SITE.with(|slot| slot.take())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoadEditStamp(u64);
 
@@ -386,6 +404,10 @@ pub struct RoadUpgradePreview {
     pub attached_buildings: usize,
     pub attached_lots: usize,
     pub changed_lane_costs: usize,
+    /// Curb bays a tram conversion removes with the parking lanes of the road.
+    pub displaced_bays: usize,
+    /// What the displaced parking lanes pay back; already taken off `cost`.
+    pub refund: Money,
     /// Present for geometry-changing requests while live handoffs are gated.
     pub projected_topology: Option<RoadTopologyPreview>,
 }
@@ -413,6 +435,8 @@ pub struct EditReceipt {
     pub debit: Money,
     pub retained_lanes: Vec<LaneID>,
     pub changed_lane_costs: usize,
+    pub displaced_bays: usize,
+    pub refund: Money,
 }
 
 /// A material stamp is reproducible after loading the same road or replaying its creation.
@@ -621,6 +645,8 @@ impl PreparedRoadEdit {
             debit: preview.cost,
             retained_lanes: preview.retained_lanes,
             changed_lane_costs: preview.changed_lane_costs,
+            displaced_bays: preview.displaced_bays,
+            refund: preview.refund,
         })
     }
 }
@@ -641,7 +667,8 @@ pub(crate) fn prepare_upgrade(
         RoadUpgrade::ReverseOneWay => None,
         RoadUpgrade::TramEdit(pattern) => {
             if pattern.has_tram() {
-                super::validate_tram_options(pattern).map_err(|_| Rejection::InvalidRoadPattern)?;
+                super::validate_tram_options(pattern)
+                    .map_err(|_| site("prepare_upgrade:validate_tram_options(requested)", Rejection::InvalidRoadPattern))?;
             } else {
                 validate_pattern(pattern)?;
             }
@@ -668,9 +695,9 @@ pub(crate) fn prepare_upgrade(
             || existing.local_one_way
             || existing.lanes().any(|(kind, _, _)| kind.is_rail())
         {
-            return Err(Rejection::InvalidRoadPattern);
+            return Err(site("prepare_upgrade:tram_edit_precondition", Rejection::InvalidRoadPattern));
         }
-        check_tram_conversion(sim, &map, road, budget)?;
+        check_tram_conversion(sim, &map, road, replacement.expect("a tram edit names its layout"), budget)?;
         if existing.has_tram() {
             super::validate_tram_options(&existing).map_err(|_| Rejection::InvalidRoadPattern)?;
         } else {
@@ -708,8 +735,8 @@ pub(crate) fn prepare_upgrade(
     let same_geometry = pattern_matches(forward, &pattern.lanes_forward)
         && pattern_matches(backward, &pattern.lanes_backward);
     if !same_geometry && map.active_service_road(id) {
-        return Err(Rejection::BusyConflict);
-        }
+        return Err(site("prepare_upgrade:active_service_road", Rejection::BusyConflict));
+    }
     if !same_geometry
         && [road.src, road.dst].into_iter().any(|id| {
             map.get(id).is_some_and(|joint| {
@@ -720,7 +747,7 @@ pub(crate) fn prepare_upgrade(
             })
         })
     {
-        return Err(Rejection::FootpathAttached);
+        return Err(site("prepare_upgrade:footpath_attached", Rejection::FootpathAttached));
     }
     let mut direction_edits = None;
     let mut curb_edit = None;
@@ -820,6 +847,8 @@ pub(crate) fn prepare_upgrade(
             )?;
         }
     }
+    let mut displaced_bays = 0;
+    let mut refund = Money::ZERO;
     let cost = if same_geometry && lane_edits.is_empty() {
         Money::ZERO
     } else {
@@ -837,7 +866,26 @@ pub(crate) fn prepare_upgrade(
                     },
                 ))
                 .ok_or(Rejection::CostOverflow)?;
+                if tram_edit {
+                    // The track takes the curb bays: each parking lane pays back what laying
+                    // it costs, setup excluded, and the bays are reported.
+                    let parking: Vec<_> = edit
+                        .remove
+                        .iter()
+                        .copied()
+                        .filter(|&id| map.lanes()[id].kind == LaneKind::Parking)
+                        .collect();
+                    displaced_bays = parking.iter().map(|&id| map.apron_spots(id).count()).sum();
+                    if !parking.is_empty() {
+                        let lanes = Government::lane_edit_cost(length, parking.len())
+                            .zip(Government::lane_edit_cost(length, 0))
+                            .and_then(|(with, setup)| with.inner().checked_sub(setup.inner()))
+                            .ok_or(Rejection::CostOverflow)?;
+                        refund = Money::new_inner(lanes);
+                    }
+                }
                 Government::lane_edit_cost(length, added)
+                    .map(|gross| Government::net_curb_edit_cost(gross, refund))
             }
             None => Government::connection_cost_at_length(length, pattern),
         }
@@ -869,6 +917,8 @@ pub(crate) fn prepare_upgrade(
             attached_buildings,
             attached_lots,
             changed_lane_costs: lane_edits.len(),
+            displaced_bays,
+            refund,
             projected_topology,
         },
         map_identity: map.identity(),
@@ -899,40 +949,66 @@ fn check_tram_conversion(
     sim: &Simulation,
     map: &Map,
     road: &Road,
+    pattern: &LanePattern,
     budget: &mut PrepareBudget,
 ) -> Result<(), Rejection> {
     let tram = sim.read::<crate::map_dynamic::transit::TramTransit>();
     let transit = sim.read::<crate::map_dynamic::Transit>();
-    let mut affected_roads = BTreeSet::from([road.id]);
     for joint in [road.src, road.dst] {
         let junction = &map.intersections()[joint];
         if junction.is_roundabout() || junction.has_rail_arm(map.roads()) {
-            return Err(Rejection::TramJunctionPolicy);
+            return Err(site("check_tram_conversion:roundabout_or_rail_arm", Rejection::TramJunctionPolicy));
         }
         if junction.roads.iter().any(|&id| map.roads()[id].is_walking_path()) {
-            return Err(Rejection::StaleRoadEdit);
+            return Err(site("check_tram_conversion:walking_path_arm", Rejection::StaleRoadEdit));
         }
-        affected_roads.extend(junction.roads.iter().copied());
     }
     for joint in tram.grants.occupied_junctions() {
         budget.spend_road_work(1)?;
         if [road.src, road.dst].contains(&joint) {
-            return Err(Rejection::TramOccupied);
+            return Err(site("check_tram_conversion:occupied_junction", Rejection::TramOccupied));
         }
     }
-    if map.active_service_road(road.id) || !road.connected_buildings.is_empty() {
-        return Err(Rejection::BusyConflict);
+    // A fire apron reaches the carriageway across the strip the track takes: it cannot be kept.
+    if map.active_service_road(road.id) {
+        return Err(site("check_tram_conversion:active_service_apron", Rejection::BusyConflict));
     }
+    // Buildings keep their sidewalk (the layout makes it mandatory) and reach their door by the
+    // driving lanes, which the curb edit keeps. A layout without any driving lane cuts them off.
+    if !road.connected_buildings.is_empty() && !pattern.lanes().any(|(kind, _, _)| kind == LaneKind::Driving) {
+        return Err(site(
+            "check_tram_conversion:building_without_driving_lane",
+            Rejection::InvalidRoadPattern,
+        ));
+    }
+    // A stop loses its service when its berth is on this road, or so close to an end junction
+    // that the wider junction takes it. Stops further along the arms keep their place.
     budget.spend_road_work(transit.stops.len())?;
-    if transit.stops.keys().any(|id| {
-        transit.stored_stop_lane(id)
+    for (id, stop) in transit.stops.iter() {
+        let on_road = transit
+            .stored_stop_lane(id)
             .and_then(|(lane, _)| map.get(lane))
-            .is_some_and(|lane| affected_roads.contains(&lane.parent))
-    }) {
-        return Err(Rejection::BusyConflict);
+            .is_some_and(|lane| lane.parent == road.id);
+        let in_junction = [road.src, road.dst].into_iter().any(|joint| {
+            let junction = &map.intersections()[joint];
+            let interface = junction
+                .roads
+                .iter()
+                .map(|&arm| map.roads()[arm].interface_from(joint))
+                .fold(junction.radius, f32::max);
+            junction.pos.xy().is_close(stop.berth.xy(), interface + TRAM_JUNCTION_REACH)
+        });
+        if on_road || in_junction {
+            return Err(site("check_tram_conversion:stop_loses_service", Rejection::BusyConflict));
+        }
     }
     Ok(())
 }
+
+/// Metres past a junction's current reach (the longest arm interface) within which a stop can lose its berth to the wider
+/// junction: the margin a berth keeps from the end of its lane (15 m, `ServiceMode::berth_limits`)
+/// and the most a tram layout can widen a carriageway by, a track on each side.
+const TRAM_JUNCTION_REACH: f32 = 15.0 + 2.0 * 3.6;
 
 fn prepare_curb_edit(
     sim: &Simulation,
@@ -1047,7 +1123,7 @@ fn prepare_curb_edit(
             match object {
                 ProjectKind::Building(id) => {
                     if map.buildings()[id].obb.intersects(&deck) {
-                        return Err(Rejection::BuildingOverlap);
+                        return Err(site("prepare_curb_edit:building_overlap", Rejection::BuildingOverlap));
                     }
                 }
                 ProjectKind::Road(other) if other != road.id => neighbours.push(other),
@@ -1064,20 +1140,26 @@ fn prepare_curb_edit(
                 .iter()
                 .any(|turn| remove.contains(&turn.src) || remove.contains(&turn.dst))
             {
-                return Err(Rejection::BusyConflict);
+                return Err(site("prepare_curb_edit:junction_rule_names_removed_lane", Rejection::BusyConflict));
             }
         }
     }
     let projection =
         super::prepare_road_replacement(map, road.id, pattern, budget.road_work_remaining())
-            .map_err(|error| match error {
-                ConnectionError::WorkLimit => Rejection::RoadWorkLimit,
-                ConnectionError::LandDenied(reason) => Rejection::LandDenied(reason),
-                error => Rejection::water_connection_error(error),
+            .map_err(|error| {
+                site(
+                    "prepare_curb_edit:prepare_road_replacement",
+                    match error {
+                        ConnectionError::WorkLimit => Rejection::RoadWorkLimit,
+                        ConnectionError::LandDenied(reason) => Rejection::LandDenied(reason),
+                        error => Rejection::water_connection_error(error),
+                    },
+                )
             })?;
     crate::map_dynamic::transit::guard_prepared_tram_edit(
         sim, &projection.tram_effects, tram_edit, budget,
-    )?;
+    )
+    .map_err(|reason| site("prepare_curb_edit:guard_prepared_tram_edit", reason))?;
     verify_curb_handoff(
         sim,
         map,
@@ -1086,6 +1168,7 @@ fn prepare_curb_edit(
         &lanes,
         width,
         &projection.reclipped_roads,
+        tram_edit,
         budget,
     )?;
     // Roads that meet this one at a junction overlap it there, in the junction; anywhere else,
@@ -1101,7 +1184,7 @@ fn prepare_curb_edit(
             other.width * 0.5,
             [meets(other.src), meets(other.dst)],
         ) {
-            return Err(Rejection::RoadOverlap);
+            return Err(site("prepare_curb_edit:road_overlap", Rejection::RoadOverlap));
         }
     }
     let traffic = sim.read::<crate::transportation::DrivewayTraffic>();
@@ -1110,7 +1193,7 @@ fn prepare_curb_edit(
         .iter()
         .any(|&road| traffic.properties.protects_surface_road(road))
     {
-        return Err(Rejection::ParkingLotAccess);
+        return Err(site("prepare_curb_edit:parking_lot_access", Rejection::ParkingLotAccess));
     }
     let pattern_key = common::hash_iter(
         pattern
@@ -1214,6 +1297,7 @@ fn verify_curb_handoff(
     placements: &[(LaneDirection, CurbLane)],
     width: f32,
     reclipped: &[RoadID],
+    tram_edit: bool,
     budget: &mut PrepareBudget,
 ) -> Result<(), Rejection> {
     let neighbours: Vec<LaneID> = reclipped
@@ -1240,6 +1324,11 @@ fn verify_curb_handoff(
         }
     }
     verify_direction_handoff(sim, road, removed, &moved, &[], budget)?;
+    // A walker on a lane the track moves is put back on the nearest sidewalk and routed again
+    // when the edit commits (`RoadEditTraffic::reconcile`), as it is after any rebuilt junction.
+    if tram_edit {
+        return Ok(());
+    }
     let world = sim.world();
     budget.spend_road_work(world.humans.len())?;
     let walking = |kind| match kind {
@@ -1255,7 +1344,7 @@ fn verify_curb_handoff(
             .get_travers()
             .is_some_and(|path| walking(path.kind))
         {
-            return Err(Rejection::BusyConflict);
+            return Err(site("verify_curb_handoff:pedestrian_on_moved_lane", Rejection::BusyConflict));
         }
     }
     Ok(())
@@ -1967,14 +2056,14 @@ fn verify_depots_connected(
     for (nodes, stranded) in groups.into_values() {
         // A stranded depot and any other depot of the component are cut.
         if stranded > 0 && stranded + nodes.len() > 1 {
-            return Err(Rejection::BusyConflict);
+            return Err(site("verify_depots_connected:depot_pair_disconnected", Rejection::BusyConflict));
         }
         let Some(&seed) = nodes.first().filter(|_| nodes.len() > 1) else {
             continue;
         };
         for forward in [true, false] {
             if !nodes.is_subset(&graph.flood([seed], forward, &nodes, budget)?) {
-                return Err(Rejection::BusyConflict);
+                return Err(site("verify_depots_connected:depot_pair_disconnected", Rejection::BusyConflict));
             }
         }
     }
@@ -2019,7 +2108,7 @@ fn verify_tram_service_routes(
             let from = transit.stored_stop_lane(from).ok_or(Rejection::BusyConflict)?;
             let to = transit.stored_stop_lane(to).ok_or(Rejection::BusyConflict)?;
             if removed.contains(&from.0) || removed.contains(&to.0) {
-                return Err(Rejection::BusyConflict);
+                return Err(site("verify_tram_service_routes:stop_lane_removed", Rejection::BusyConflict));
             }
             if from.0 == to.0 && from.1 <= to.1 {
                 continue;
@@ -2027,7 +2116,7 @@ fn verify_tram_service_routes(
             if !check(&after, from.0, to.0, budget.road_work_remaining())?
                 && check(before, from.0, to.0, budget.road_work_remaining())?
             {
-                return Err(Rejection::BusyConflict);
+                return Err(site("verify_tram_service_routes:tram_leg_disconnected", Rejection::BusyConflict));
             }
         }
     }
@@ -2121,7 +2210,7 @@ fn verify_service_routes(
     {
         for &(from, to) in &inside {
             if !graph.reaches(from, to, budget)? {
-                return Err(Rejection::BusyConflict);
+                return Err(site("verify_service_routes:transit_leg_disconnected", Rejection::BusyConflict));
             }
         }
         verify_depots_connected(map, &graph, &core, &candidates, budget)?;
@@ -2140,7 +2229,7 @@ fn verify_service_routes(
             }
         }
         if touches && !graph.reaches(from, to, budget)? && unchanged.reaches(from, to, budget)? {
-            return Err(Rejection::BusyConflict);
+            return Err(site("verify_service_routes:transit_leg_crossing_disconnected", Rejection::BusyConflict));
         }
     }
     Ok(())
@@ -2164,7 +2253,7 @@ fn verify_direction_handoff(
             .project(stop.berth)
             .is_close(stop.berth, road.width * 0.5 + 0.25)
         {
-            return Err(Rejection::BusyConflict);
+            return Err(site("verify_direction_handoff:stop_berth_near_road", Rejection::BusyConflict));
         }
     }
     let map = sim.map();
@@ -2182,11 +2271,14 @@ fn verify_direction_handoff(
         }
         if let Some(path) = vehicle.it.get_travers() {
             if affected(path.kind) {
-                return Err(if matches!(vehicle.vehicle.kind, crate::transportation::VehicleKind::Tram) {
-                    Rejection::TramOccupied
-                } else {
-                    Rejection::BusyConflict
-                });
+                return Err(site(
+                    "verify_direction_handoff:vehicle_on_changed_lane_or_turn",
+                    if matches!(vehicle.vehicle.kind, crate::transportation::VehicleKind::Tram) {
+                        Rejection::TramOccupied
+                    } else {
+                        Rejection::BusyConflict
+                    },
+                ));
             }
             // The nose can already be on an unchanged lane while the rear is
             // still sweeping the junction that will be rebuilt.
@@ -2200,7 +2292,7 @@ fn verify_direction_handoff(
                     if (entrance == road.src || entrance == road.dst)
                         && start.is_close(vehicle.trans.pos, rear + 0.8)
                     {
-                        return Err(Rejection::BusyConflict);
+                        return Err(site("verify_direction_handoff:vehicle_nose_at_end_junction", Rejection::BusyConflict));
                     }
                 }
             }
@@ -2216,7 +2308,7 @@ fn verify_direction_handoff(
             }
             budget.spend_road_work(lane.points.len())?;
             if lane.points.project_dist2(pos) < (extent + lane.kind.width() * 0.5).powi(2) {
-                return Err(Rejection::BusyConflict);
+                return Err(site("verify_direction_handoff:vehicle_between_traversals_on_lane", Rejection::BusyConflict));
             }
         }
         for joint in [road.src, road.dst] {
@@ -2231,7 +2323,7 @@ fn verify_direction_handoff(
             {
                 budget.spend_road_work(turn.points.len())?;
                 if turn.points.project_dist2(pos) < (extent + 1.0).powi(2) {
-                    return Err(Rejection::BusyConflict);
+                    return Err(site("verify_direction_handoff:vehicle_between_traversals_in_junction", Rejection::BusyConflict));
                 }
             }
         }
@@ -2934,5 +3026,34 @@ mod tram_claim_edit_tests {
             Err(Rejection::TramOccupied)
         ));
         assert_eq!(sim.hashes(), before);
+    }
+
+    /// TRAM-STREET-f: a conversion pattern can displace pricier curb than the track it adds —
+    /// e.g. six parking bays refunded against one added tram lane, which charges four cost units
+    /// (government.rs). On a long street the per-bay charge outweighs the 50 $ setup fee, so the
+    /// refund outgrows the gross. The net cost then clamps to zero: there is nothing to charge,
+    /// and that must not fail as a cost overflow.
+    #[test]
+    fn a_curb_refund_over_the_gross_clamps_the_net_cost_to_zero() {
+        // A 1 km street: each lane unit costs 30 $ (0.03 $/m), the setup fee 50 $.
+        let length = 1_000.0;
+        let gross = Government::lane_edit_cost(length, 4).unwrap(); // one tram lane = 4 units
+        let refund = Government::lane_edit_cost(length, 6)
+            .unwrap()
+            .inner()
+            - Government::lane_edit_cost(length, 0).unwrap().inner(); // six parking bays
+        assert_eq!(gross, Money::new_inner(170 * 10_000));
+        assert_eq!(Money::new_inner(refund), Money::new_inner(180 * 10_000));
+        assert_eq!(
+            Government::net_curb_edit_cost(gross, Money::new_inner(refund)),
+            Money::ZERO,
+            "a refund larger than the gross must charge nothing, not overflow"
+        );
+        // The normal direction still nets out.
+        let gross = Government::lane_edit_cost(length, 8).unwrap();
+        assert_eq!(
+            Government::net_curb_edit_cost(gross, Money::new_inner(refund)),
+            Money::new_inner(110 * 10_000)
+        );
     }
 }

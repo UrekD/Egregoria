@@ -10,7 +10,7 @@ use geom::{Vec2, Vec3};
 use prototypes::{GameTime, Tick, TICKS_PER_HOUR, TICKS_PER_REALTIME_SECOND};
 use serde::Serialize;
 use simulation::map::road_edit::{
-    preview_road_upgrade, road_edit_stamp, RoadUpgrade, RoadUpgradePreview,
+    preview_road_upgrade, road_edit_stamp, take_rejection_site, RoadUpgrade, RoadUpgradePreview,
 };
 use simulation::map::{
     IntersectionID, LaneKind, LanePattern, LanePatternBuilder, RoadID, MAX_WATER_BATCH_WORK,
@@ -265,6 +265,8 @@ pub struct CandidateSearch {
     pub served_roads: usize,
     pub convertible_roads: usize,
     pub preview_rejections: BTreeMap<String, usize>,
+    /// "check:condition (Rejection)" -> roads refused there, first refusal per road.
+    pub rejection_sites: BTreeMap<String, Vec<String>>,
     pub cycles_found: usize,
     pub work_cap_hit: bool,
     /// Reason -> roads that cannot host a tram edit (structural report when no cycle exists).
@@ -350,6 +352,7 @@ pub fn find_candidates(sim: &Simulation) -> (Vec<Candidate>, CandidateSearch) {
             search.served_roads += 1;
             continue;
         }
+        take_rejection_site();
         match preview_tram_edit(sim, id) {
             Ok(_) => {
                 search.convertible_roads += 1;
@@ -358,6 +361,15 @@ pub fn find_candidates(sim: &Simulation) -> (Vec<Candidate>, CandidateSearch) {
             }
             Err(reason) => {
                 let reason = format!("{reason:?}");
+                let site = take_rejection_site().unwrap_or(match reason.as_str() {
+                    "InvalidRoadPattern" => "preview_tram_edit:tram_pattern(no outer Walking or <2 lanes a side)",
+                    _ => "untagged",
+                });
+                search
+                    .rejection_sites
+                    .entry(format!("{site} ({reason})"))
+                    .or_default()
+                    .push(format!("{id:?}"));
                 search
                     .rejected_roads
                     .entry(reason.clone())

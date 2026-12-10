@@ -108,6 +108,10 @@ impl Default for TransportState {
     }
 }
 
+
+/// Metres of room a driveway leaves a tram beyond its body, braking and travel.
+const TRAM_CROSSING_MARGIN: f32 = 6.0;
+
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TransportGrid {
@@ -292,6 +296,22 @@ impl TransportGrid {
             }
         }
         self.trams = self.tram_bodies.len();
+    }
+
+    /// Whether a tram is on `area` or can reach it before a car that starts across it now has
+    /// cleared it, `crossing_secs` later. A tram is held to be able to cover its braking distance
+    /// as well as what it travels meanwhile, so the car is across before the tram has to brake
+    /// for it. Driveways yield to trams by this rule, one tick at a time: it reads only grid state.
+    pub(crate) fn tram_threat(&self, area: geom::AABB, crossing_secs: f32) -> bool {
+        let deceleration = VehicleKind::Tram.deceleration();
+        self.tram_bodies.iter().any(|(&handle, body)| {
+            let Some((pos, state)) = self.grid.get(handle) else {
+                return false;
+            };
+            let speed = state.speed.abs();
+            let reach = speed * crossing_secs + speed * speed / (2.0 * deceleration);
+            area.expand(body.bound() + reach + TRAM_CROSSING_MARGIN).contains(pos)
+        })
     }
 
     pub(super) fn set_tram_body(&mut self, handle: GridHandle, body: Footprint) {

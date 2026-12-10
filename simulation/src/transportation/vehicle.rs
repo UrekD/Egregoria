@@ -1403,6 +1403,11 @@ mod pathpark_driveway {
             AABB { ll, ur }
         }
 
+        /// A tram is on the sweep or near enough to arrive before a car could cross it.
+        pub(crate) fn tram_threat(&self, grid: &TransportGrid) -> bool {
+            grid.tram_threat(self.bounds(), MOTION_TICKS as f32 * prototypes::DELTA)
+        }
+
         pub(crate) fn occupied(&self, grid: &TransportGrid, actor: Option<Transporter>) -> bool {
             let Some(samples) = self.sample_grid(grid, actor, || true) else {
                 return true;
@@ -2456,6 +2461,7 @@ mod pathpark_driveway {
                 Motion::Held => {
                     if !blocked(geometry.into.pose(0).pos)
                         && !geometry.into.occupied(grid, actor.collider)
+                        && !geometry.into.tram_threat(grid)
                     {
                         actor.trans = geometry.into.pose(0);
                         actor.it = Itinerary::at_driveway(DrivewayPhase::Entering);
@@ -2530,6 +2536,12 @@ mod pathpark_driveway {
                             crate::transportation::tram_footprint::Footprint::Disc(car_extent()),
                         )
                     }) {
+                        *blocker = Some(DrivewayBlocker::ReceivingSpace);
+                        return false;
+                    }
+                    // The car crosses the track: it waits for a tram that is on the road or
+                    // close enough to arrive before it is across.
+                    if geometry.out.tram_threat(grid) {
                         *blocker = Some(DrivewayBlocker::ReceivingSpace);
                         return false;
                     }

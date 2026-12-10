@@ -346,3 +346,33 @@ fn p8_tram_tre0b_record() {
     assert_eq!(manifest["gate_b0"]["bus_lane_authorable"], false);
     assert_eq!(manifest["control_run"]["observer_hash_neutral"], true);
 }
+
+/// TRAM-STREET step 1: the candidate search alone (no tapes, no scored arm) on one pinned
+/// slot, with the per-site rejection table. `P8_TRAM_SLOT_ROOT` holds `lesce_town`;
+/// `P8_TRAM_SEARCH_OUT` receives the JSON.
+#[test]
+#[ignore = "needs a lesce_town slot: set P8_TRAM_SLOT_ROOT and P8_TRAM_SEARCH_OUT"]
+fn p8_tram_street_candidate_search() {
+    let root = std::path::PathBuf::from(std::env::var_os("P8_TRAM_SLOT_ROOT").expect("set P8_TRAM_SLOT_ROOT"));
+    let sim = load_slot(&root, "lesce_town").unwrap();
+    let (candidates, search) = find_candidates(&sim);
+    let report = serde_json::json!({
+        "search": search,
+        "candidates": candidates.iter().map(|c| c.summary()).collect::<Vec<_>>(),
+    });
+    let text = serde_json::to_string_pretty(&report).unwrap();
+    if let Some(out) = std::env::var_os("P8_TRAM_SEARCH_OUT") {
+        std::fs::write(out, format!("{text}\n")).unwrap();
+    }
+    for (site, roads) in &search.rejection_sites {
+        println!("SITE {:>4}  {site}", roads.len());
+    }
+    println!(
+        "roads={} served={} convertible={} cycles={} candidates={}",
+        search.roads,
+        search.served_roads,
+        search.convertible_roads,
+        search.cycles_found,
+        candidates.len()
+    );
+}

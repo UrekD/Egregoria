@@ -159,6 +159,13 @@ impl Government {
         })
     }
 
+    /// Net charge of a curb edit: the gross of the added lanes less the refund for the displaced
+    /// curb bays. A refund larger than the gross (a pattern displacing pricier curb than the
+    /// track adds) charges nothing — there is nothing to bill, and that is not a cost overflow.
+    pub(crate) fn net_curb_edit_cost(gross: Money, refund: Money) -> Money {
+        Money::new_inner(gross.inner().saturating_sub(refund.inner()).max(0))
+    }
+
     /// Laying `lanes` lanes along `dist` metres: a new road pays for every lane, an existing road
     /// that gains curb lanes pays for the added ones.
     pub(crate) fn lane_edit_cost(dist: f32, lanes: usize) -> Option<Money> {
