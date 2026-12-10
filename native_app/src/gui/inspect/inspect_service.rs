@@ -1259,7 +1259,7 @@ mod tests {
             sim.map().get(station).unwrap(),
             proto.prototype().n_workers,
         );
-        assert_eq!(staff.slots, 8);
+        assert_eq!(staff.slots, 14);
         assert_eq!(
             staff.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
             workers
@@ -1287,7 +1287,7 @@ mod tests {
             .all(|(id, row)| { row.name == sim.get(id).unwrap().personal_info.name.to_string() }));
         assert_eq!(
             staff.summary(PopulationScale::REALISTIC, None),
-            "Understaffed · 4 open positions"
+            "Understaffed · 10 open positions"
         );
 
         assert!(sim
