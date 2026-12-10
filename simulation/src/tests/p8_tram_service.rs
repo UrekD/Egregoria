@@ -926,3 +926,80 @@ fn p8_tram_service_stop_only_snapshot_and_line_limit_use_live_bounds() {
     insert_line(&mut sim.write::<Transit>(), stops, 0);
     assert!(tram::validate_tram_service_snapshot(&sim).is_err());
 }
+
+#[test]
+fn p8_tram_fix_rider_index_stays_consistent_across_save_load() {
+    use crate::map_dynamic::BuildingInfos;
+    use crate::souls::human::{spawn_human, HumanDecisionKind};
+    use crate::souls::residence::Residences;
+    use crate::transportation::tram_grant::with_tram_snapshot_fixture;
+    use crate::{SnapshotRevision, SoulID, MAX_SNAPSHOT_BYTES};
+
+    // INT-T1: tram riders boarding and alighting keep the world.rs rider index
+    // consistent, and the index survives a save/load round-trip.
+    let (mut sim, lanes) = service_loop();
+    WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(100.0, 100.0, 10.0)),
+        to: MapProject::ground(vec3(450.0, 100.0, 10.0)),
+        inter: None,
+        pat: LanePatternBuilder::new().build(),
+    }.apply(&mut sim);
+    let lot = sim.map().lots().keys().next().unwrap();
+    WorldCommand::MapBuildHouse(lot).apply(&mut sim);
+    let home = *sim.read::<Residences>().by_building.keys().next().unwrap();
+    let line = service_line(&mut sim, lanes[0], lanes[1]);
+    service_dispatch(&mut sim);
+    let (vehicle, alight) = {
+        let transit = sim.read::<Transit>();
+        let id = *transit.runs.keys().next().unwrap();
+        let last = *transit.lines[line].stops.last().unwrap();
+        (id, last)
+    };
+    let walk = sim.read::<Transit>().stops[alight].walk_pos;
+
+    let rider = spawn_human(&mut sim, home).unwrap();
+    let alighter = spawn_human(&mut sim, home).unwrap();
+    sim.write::<BuildingInfos>().get_out(home, SoulID::Human(rider));
+    sim.write::<BuildingInfos>().get_out(home, SoulID::Human(alighter));
+    let board = |sim: &mut Simulation, id| {
+        sim.world.edit_human(id, |human| {
+            human.location = Location::Transit(vehicle);
+            let dest = Destination::Outside(walk);
+            human.router.set_test_route(dest, vec![RoutingStep::RideTransit { line, alight }]);
+            human.decision.kind = HumanDecisionKind::GoTo(dest);
+        });
+    };
+
+    // The index tracks every edit made while it is clean.
+    sim.world.reconcile_derived("test fixture");
+    board(&mut sim, rider);
+    board(&mut sim, alighter);
+    let mut riders: Vec<_> = sim.world.humans.transit_riders(vehicle).collect();
+    riders.sort_unstable();
+    let mut aboard = vec![rider, alighter];
+    aboard.sort_unstable();
+    assert_eq!(riders, aboard, "boarding must index both riders");
+
+    // Alighting removes the rider again.
+    sim.world.edit_human(alighter, |human| human.location = Location::Outside);
+    assert_eq!(
+        sim.world.humans.transit_riders(vehicle).collect::<Vec<_>>(),
+        vec![rider],
+        "alighting must unindex the rider",
+    );
+
+    // The round-trip keeps location and index consistent.
+    let snapshot = sim.encode_slot(SnapshotRevision::new(1)).unwrap().into_snapshot_bytes();
+    let mut loaded = with_tram_snapshot_fixture(|| {
+        Simulation::load_compressed_snapshot(&snapshot, MAX_SNAPSHOT_BYTES)
+    }).unwrap();
+    assert_eq!(loaded.hashes(), sim.hashes());
+    loaded.world.reconcile_derived("test fixture");
+    assert_eq!(loaded.world.humans[rider].location, Location::Transit(vehicle));
+    assert_eq!(
+        loaded.world.humans.transit_riders(vehicle).collect::<Vec<_>>(),
+        vec![rider],
+        "the reloaded rider index must match the saved riders",
+    );
+    assert!(!loaded.world.humans.transit_riders(vehicle).any(|id| id == alighter));
+}
