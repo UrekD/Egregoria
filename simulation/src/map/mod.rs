@@ -59,13 +59,11 @@ pub mod procgen {
 
 mod authored;
 pub mod blocks;
-pub mod building_parking;
 mod change_detection;
 pub mod districts;
 mod electricity_cache;
 mod height_override;
 pub mod import;
-mod indexed_astar;
 pub mod infill;
 pub mod junction_deck;
 pub mod parcel;
@@ -76,18 +74,20 @@ mod lane_scoring;
 mod light_policy;
 #[allow(clippy::module_inception)]
 mod map;
+mod indexed_astar;
 mod pathfinding;
 mod reachability;
 mod removed_props;
 pub mod road_edit;
 mod serializing;
 mod spatial_map;
+pub mod building_parking;
 pub mod special_placement;
 pub mod terrain;
 mod traffic_control;
-pub(crate) mod tram_routes;
 mod traversable;
 mod turn_policy;
+pub(crate) mod tram_routes;
 pub use tram_routes::{TramPreviewGraph, TramPreviewSearch};
 
 mod water;
@@ -105,12 +105,12 @@ pub(crate) use lane_scoring::lane_scoring_update;
 pub use lane_scoring::{LaneScoringError, LaneScoringPilot};
 pub use light_policy::*;
 pub use map::*;
-pub(crate) use pathpark::PreparedWalkingPath;
-pub use pathpark::{CurbAnchor, PathCrossings, PathEndpoint, RoadSide};
 pub use removed_props::{
     RemovedProps, RemovedSet, MAX_BUILDINGS_WITH_REMOVED_PROPS, MAX_PROP_NAME_LEN,
     MAX_REMOVED_PER_BUILDING,
 };
+pub(crate) use pathpark::PreparedWalkingPath;
+pub use pathpark::{CurbAnchor, PathCrossings, PathEndpoint, RoadSide};
 pub use spatial_map::*;
 pub use terrain::*;
 pub use traffic_control::*;
@@ -303,12 +303,7 @@ mod pathpark {
             ))
         }
 
-        pub fn pick_curb(
-            &self,
-            road: RoadID,
-            side: RoadSide,
-            station_cm: u32,
-        ) -> Option<CurbAnchor> {
+        pub fn pick_curb(&self, road: RoadID, side: RoadSide, station_cm: u32) -> Option<CurbAnchor> {
             let r = self.get(road)?;
             r.sidewalk_on(side)?;
             self.path_station(r, station_cm)?;
@@ -657,11 +652,7 @@ mod pathpark {
                     // only the last one ends at one.
                     let attached = [
                         if index == 0 { sides[0] } else { None },
-                        if index + 2 == endpoints.len() {
-                            sides[1]
-                        } else {
-                            None
-                        },
+                        if index + 2 == endpoints.len() { sides[1] } else { None },
                     ];
                     if topology.walking.as_ref().map(|walking| walking.sides) != Some(attached) {
                         return Err(ConnectionError::InvalidEndpoint);
@@ -680,12 +671,7 @@ mod pathpark {
                 self.prepare_resolved_connection_inner(from, to, elbow, &pattern, false, work)?;
             work.spend_profile_samples(samples);
             let topology = topology.expect("WATER stages a walking path");
-            if self.walking_path_overlaps_road(
-                &topology.preview.deck,
-                from,
-                to,
-                &mut work.remaining,
-            )? {
+            if self.walking_path_overlaps_road(&topology.preview.deck, from, to, &mut work.remaining)? {
                 return Err(ConnectionError::PathOverlapsRoad);
             }
             if topology.walking.as_ref().map(|edit| edit.sides) != Some(sides) {
@@ -716,12 +702,7 @@ mod pathpark {
             let from = self.resolve_path_endpoint(from)?;
             let to = self.resolve_path_endpoint(to)?;
             let elbow = control.map(point_at);
-            if !Self::can_connect(
-                from,
-                to,
-                elbow,
-                &SmallRoadPreset::WalkingPath.lane_pattern(),
-            ) {
+            if !Self::can_connect(from, to, elbow, &SmallRoadPreset::WalkingPath.lane_pattern()) {
                 return Err(ConnectionError::InvalidEndpoint);
             }
             Ok(self
@@ -794,7 +775,10 @@ mod pathpark {
                 {
                     return Err(ConnectionError::PathOverlapsRoad);
                 }
-                super::spend_water_work(work, profile.len().saturating_mul(road.points().len()))?;
+                super::spend_water_work(
+                    work,
+                    profile.len().saturating_mul(road.points().len()),
+                )?;
                 let mut found: Vec<(usize, Vec2)> = Vec::new();
                 for (index, pair) in profile.as_slice().windows(2).enumerate() {
                     let walk = Segment::new(pair[0].xy(), pair[1].xy());
@@ -816,8 +800,9 @@ mod pathpark {
                 meets.push((*index, *meet, id));
             }
             meets.sort_by(|a, b| {
-                let along =
-                    |&(index, meet, _): &(usize, Vec2, RoadID)| profile[index].xy().distance2(meet);
+                let along = |&(index, meet, _): &(usize, Vec2, RoadID)| {
+                    profile[index].xy().distance2(meet)
+                };
                 a.0.cmp(&b.0).then(along(a).total_cmp(&along(b)))
             });
 
@@ -1052,13 +1037,8 @@ mod pathpark {
                         }
                     }
                 };
-                let connected = self.commit_prepared_connection(
-                    from,
-                    leg.to,
-                    leg.elbow,
-                    &pattern,
-                    Some(leg.topology),
-                );
+                let connected =
+                    self.commit_prepared_connection(from, leg.to, leg.elbow, &pattern, Some(leg.topology));
                 // Only the first stretch is checked against the map the preparation saw. The
                 // others were staged with it in one graph and are rebased onto what it leaves, so
                 // their commits cannot fail; a failure there would leave an uncharged partial edit.
@@ -1141,11 +1121,8 @@ mod pathpark {
             for split in splits {
                 let [left, right] = split.roads.map(|id| &self.roads()[id]);
                 let children = left.lanes_iter().zip(right.lanes_iter());
-                let previous = original_lanes
-                    .remove(&split.original)
-                    .expect("prepared split lanes");
-                for ((lane, points), ((left, _), (right, _))) in previous.into_iter().zip(children)
-                {
+                let previous = original_lanes.remove(&split.original).expect("prepared split lanes");
+                for ((lane, points), ((left, _), (right, _))) in previous.into_iter().zip(children) {
                     split_lanes.insert(lane, (points, [left, right]));
                 }
             }
