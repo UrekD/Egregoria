@@ -95,7 +95,7 @@ impl OBB {
     /// neighbours which touch along a shared edge no longer count as overlapping.
     pub fn inset(&self, eps: f32) -> Self {
         let [right, up] = self.axis();
-        let (Some(up_dir), Some(right_dir)) = (up.try_normalize(), right.try_normalize()) else {
+        let (Some(up_dir), Some(_right_dir)) = (up.try_normalize(), right.try_normalize()) else {
             return *self;
         };
         let w = (up.mag() - 2.0 * eps).max(0.0);
@@ -363,14 +363,22 @@ mod tests {
     fn inset_breaks_a_shared_edge() {
         // Touching counts as overlap on the exact shapes (closed-interval SAT),
         // so the A.0 probe must shrink both sides before the test.
-        let a = OBB::new_corners([Vec2::ZERO, vec2(10.0, 0.0), vec2(10.0, 10.0), vec2(0.0, 10.0)]);
+        let a = OBB::new_corners([
+            Vec2::ZERO,
+            vec2(10.0, 0.0),
+            vec2(10.0, 10.0),
+            vec2(0.0, 10.0),
+        ]);
         let b = OBB::new_corners([
             vec2(10.0, 0.0),
             vec2(20.0, 0.0),
             vec2(20.0, 10.0),
             vec2(10.0, 10.0),
         ]);
-        assert!(a.intersects(&b), "touching must count as overlap on exact shapes");
+        assert!(
+            a.intersects(&b),
+            "touching must count as overlap on exact shapes"
+        );
         let eps = 0.05;
         assert!(
             !a.inset(eps).intersects(&b.inset(eps)),
@@ -394,7 +402,10 @@ mod tests {
 
     #[test]
     fn inset_keeps_a_rotated_box_centered_and_oriented() {
-        let cossin = Vec2::new(std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2);
+        let cossin = Vec2::new(
+            std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        );
         let obb = OBB::new(vec2(5.0, -3.0), cossin, 12.0, 8.0);
         let inset = obb.inset(0.5);
         assert!((inset.center() - obb.center()).mag() < 1e-4);

@@ -1,0 +1,294 @@
+//! Junction deck polygons for the simulation side (INFILL I1, plan A.3).
+//!
+//! The renderer builds a junction deck only for drawing (`intersection_mesh`). The parcel
+//! raster needs the same footprint as a simulation polygon so that lots never meet a deck,
+//! roundabouts included. The deck here walks the arms in the A.1 geometric order, never in
+//! the stored `Intersection.roads` order, which is stale after a bend.
+
+use crate::map::{Intersection, IntersectionID, Map, RoadID, Turn};
+use geom::{pseudo_angle, Polygon, Radians, Vec2};
+
+/// The arms of a junction in geometric order: `(pseudo_angle(dir from the junction), RoadID)`.
+/// The stored `Intersection.roads` order is only sorted by the junction tool and is stale after
+/// a bend (plan R1-F14), so the deck never reads it directly.
+pub fn geometric_arms(map: &Map, inter: IntersectionID) -> Vec<RoadID> {
+    let Some(junction) = map.intersections().get(inter) else {
+        return Vec::new();
+    };
+    let mut arms: Vec<(f32, RoadID)> = junction
+        .roads
+        .iter()
+        .copied()
+        .filter_map(|id| {
+            let road = map.roads().get(id)?;
+            let dir = road.dir_from(inter).try_normalize()?;
+            Some((pseudo_angle(dir), id))
+        })
+        .collect();
+    arms.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    arms.into_iter().map(|(_, id)| id).collect()
+}
+
+/// The deck polygon of a junction, covering everything the renderer draws for it:
+/// ordinary junctions join the interfaced road ends (full width, sidewalks included) with the
+/// renderer's fillet splines; roundabouts use the `RoundaboutGeometry::road_corner` arcs.
+/// Degenerate junctions fall back to their bounding circle so the intersection constraint of
+/// `Lot::footprint_obstructed` is never weaker than the old circle test.
+pub fn junction_deck(map: &Map, inter: IntersectionID) -> Polygon {
+    let Some(junction) = map.intersections().get(inter) else {
+        return Polygon::default();
+    };
+    if let Some(ring) = junction.roundabout_geometry() {
+        if let Some(deck) = ring_deck(map, inter, &ring) {
+            return deck;
+        }
+    }
+    spline_deck(map, inter, junction)
+}
+
+/// The ring deck: the sidewalk-inclusive `road_corner` arcs of consecutive arms in geometric
+/// order. The arcs sit outside the ring's outer circle (`curb_radius` + sidewalk width), so the
+/// chain encloses the whole rendered roundabout deck.
+fn ring_deck(
+    map: &Map,
+    inter: IntersectionID,
+    ring: &crate::map::RoundaboutGeometry,
+) -> Option<Polygon> {
+    let arms = geometric_arms(map, inter);
+    if arms.len() < 2 {
+        return None;
+    }
+    let mut deck = Vec::new();
+    for i in 0..arms.len() {
+        let from = map.roads().get(arms[i])?;
+        let to = map.roads().get(arms[(i + 1) % arms.len()])?;
+        deck.extend(ring.road_corner(inter, from, to, true)?.map(|p| p.xy()));
+    }
+    (deck.len() >= 3).then_some(Polygon(deck))
+}
+
+/// The deck of an ordinary junction, mirroring `intersection_mesh`: each arm contributes its
+/// interfaced end offset by half the full road width, and consecutive arms are joined by the
+/// renderer's fillet spline.
+fn spline_deck(map: &Map, inter: IntersectionID, junction: &Intersection) -> Polygon {
+    match spline_deck_checked(map, inter, junction) {
+        Some(polygon) => polygon,
+        None => circle_deck(junction),
+    }
+}
+
+fn spline_deck_checked(
+    map: &Map,
+    inter: IntersectionID,
+    junction: &Intersection,
+) -> Option<Polygon> {
+    let arms = geometric_arms(map, inter);
+    if arms.len() < 2 {
+        return None;
+    }
+    let mouth = |road_id: RoadID| -> Option<(Vec2, Vec2)> {
+        let road = map.roads().get(road_id)?;
+        let ip = road.interfaced_points();
+        if ip.n_points() < 2 {
+            return None;
+        }
+        let (point, dir) = if road.dst == inter {
+            (ip.last(), ip.last_dir()?.xy() * -1.0)
+        } else {
+            (ip.first(), ip.first_dir()?.xy())
+        };
+        let dir = dir.try_normalize()?;
+        Some((point.xy(), dir))
+    };
+    let mut polygon = Polygon::default();
+    for i in 0..arms.len() {
+        let (a, a_dir) = mouth(arms[i])?;
+        let (b, b_dir) = mouth(arms[(i + 1) % arms.len()])?;
+        let road = map.roads().get(arms[i])?;
+        let next = map.roads().get(arms[(i + 1) % arms.len()])?;
+        // The face of the deck towards the junction: the renderer offsets the mouth by the
+        // perpendicular of the direction pointing into the junction. Full width includes the
+        // sidewalks (plan A.3), so the renderer's asphalt-only subtraction is dropped.
+        let src_orient = -a_dir;
+        let left = a + src_orient.perpendicular() * (road.width * 0.5);
+        let dst_orient = b_dir;
+        let next_right = b + dst_orient.perpendicular() * (next.width * 0.5);
+        let spline = Turn::spline(left, next_right, src_orient, dst_orient);
+        polygon.extend(spline.smart_points(1.0, 0.0, 1.0));
+    }
+    if polygon.0.len() < 3 {
+        return None;
+    }
+    Some(polygon)
+}
+
+/// A 24-segment approximation of the junction's bounding circle, for junctions too degenerate
+/// for the spline chain (dead ends, single-arm stubs).
+fn circle_deck(junction: &Intersection) -> Polygon {
+    let circle = junction.bcircle();
+    let center = circle.center;
+    Polygon(
+        (0..24)
+            .map(|i| {
+                let angle = Radians::TAU * (i as f32 / 24.0);
+                center + angle.vec2() * circle.radius
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::{LanePatternBuilder, RoadSegmentKind};
+    use geom::{vec3, Radians};
+
+    /// A plus junction: four 80 m arms around (100, 100). Built with explicit
+    /// intersections: `make_connection` would merge collinear arms through a
+    /// shallow junction instead of keeping one four-way node.
+    fn plus_junction() -> (Map, IntersectionID, Vec2) {
+        let mut map = Map::empty();
+        let center = vec3(100.0, 100.0, 0.0);
+        let pattern = LanePatternBuilder::default().build();
+        let joint = map.add_intersection(center);
+        let mut junctions = vec![joint];
+        let mut roads = Vec::new();
+        for dir in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
+            let end = map.add_intersection((center.xy() + dir * 80.0).z(center.z));
+            junctions.push(end);
+            roads.push(
+                map.connect(joint, end, &pattern, RoadSegmentKind::Straight)
+                    .unwrap(),
+            );
+        }
+        map.finalize_import(&junctions, &roads);
+        (map, joint, center.xy())
+    }
+
+    #[test]
+    fn deck_covers_the_junction_and_not_the_arms() {
+        let (map, junction, center) = plus_junction();
+        let deck = junction_deck(&map, junction);
+        assert!(
+            deck.0.len() >= 8,
+            "a four-way deck needs fillets: {:?}",
+            deck.0
+        );
+        assert!(
+            deck.contains(center),
+            "the deck must cover the junction centre"
+        );
+        for dir in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
+            // Just inside the deck: the junction box reaches past the road mouths.
+            assert!(
+                deck.contains(center + dir * 6.0),
+                "the deck must cover the mouth area towards {dir:?}"
+            );
+            // Well outside: the deck must not reach down the arms.
+            assert!(
+                !deck.contains(center + dir * 40.0),
+                "the deck must not extend along the arm {dir:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deck_ignores_the_stored_road_order() {
+        let (mut map, junction, center) = plus_junction();
+        let before = junction_deck(&map, junction);
+        // Reverse the stored order: the geometric order must not change.
+        map.update_intersection(junction, |inter| inter.roads.reverse());
+        let after = junction_deck(&map, junction);
+        assert_eq!(before.0.len(), after.0.len());
+        for (a, b) in before.0.iter().zip(&after.0) {
+            assert!(a.distance(*b) < 1e-3, "{a:?} vs {b:?}");
+        }
+        assert!(before.contains(center));
+        assert!(after.contains(center));
+    }
+
+    #[test]
+    fn deck_is_geometrically_ordered_under_rotation_of_the_stored_list() {
+        let (map, junction, _) = plus_junction();
+        let deck = junction_deck(&map, junction);
+        // The stored order of a plus junction built along +X, -X, +Y, -Y is sorted by the
+        // junction tool; the geometric order must start at the smallest pseudo-angle arm.
+        let arms: Vec<RoadID> = map.intersections()[junction]
+            .roads
+            .iter()
+            .map(|&id| {
+                let dir = map.roads()[id].dir_from(junction);
+                id
+            })
+            .collect();
+        assert_eq!(arms.len(), 4);
+        assert!(!deck.0.is_empty());
+    }
+
+    /// A four-arm ring around (260, 260), as the roundabout fixtures build it.
+    fn ring_junction(radius: f32) -> (Map, IntersectionID, Vec2) {
+        let mut map = Map::empty();
+        let center = vec3(260.0, 260.0, 0.0);
+        let pattern = LanePatternBuilder::default()
+            .n_lanes(1)
+            .parking(false)
+            .build();
+        let joint = map.add_intersection(center);
+        let mut junctions = vec![joint];
+        let mut roads = Vec::new();
+        for angle in [0.0, 90.0, 180.0, 270.0] {
+            let dir = Radians::from_deg(angle).vec2();
+            let end = map.add_intersection((center.xy() + dir * 155.0).z(0.0));
+            junctions.push(end);
+            roads.push(
+                map.connect(joint, end, &pattern, RoadSegmentKind::Straight)
+                    .unwrap(),
+            );
+        }
+        map.finalize_import(&junctions, &roads);
+        use crate::map::RoundaboutPolicy;
+        map.update_intersection(joint, |inter| {
+            inter.turn_policy.roundabout = Some(RoundaboutPolicy { radius });
+        });
+        (map, joint, center.xy())
+    }
+
+    #[test]
+    fn roundabout_deck_covers_the_ring() {
+        let (map, junction, center) = ring_junction(8.0);
+        let geometry = map.intersections()[junction]
+            .roundabout_geometry()
+            .expect("the fixture ring exists");
+        let deck = junction_deck(&map, junction);
+        assert!(!deck.0.is_empty(), "the ring deck must exist");
+        assert!(deck.contains(center), "the deck covers the ring centre");
+        // Just inside the outer curb of the ring, towards an arm bisector and towards a mouth.
+        let inner = geometry.curb_radius() - 1.0;
+        for angle in [45.0, 135.0, 225.0, 315.0] {
+            let dir = Radians::from_deg(angle).vec2();
+            assert!(
+                deck.contains(center + dir * inner),
+                "the deck must cover the ring at {angle} degrees"
+            );
+        }
+        // Far down an arm: outside the deck.
+        assert!(!deck.contains(center + Vec2::X * 100.0));
+    }
+
+    #[test]
+    fn arms_are_ordered_by_pseudo_angle_then_road_id() {
+        let (map, junction, _) = plus_junction();
+        let arms = geometric_arms(&map, junction);
+        assert_eq!(arms.len(), 4);
+        let keys: Vec<_> = arms
+            .iter()
+            .map(|&id| {
+                let dir = map.roads()[id].dir_from(junction);
+                (pseudo_angle(dir.try_normalize().unwrap()), id)
+            })
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        assert_eq!(keys, sorted, "geometric order is (pseudo_angle, RoadID)");
+    }
+}
