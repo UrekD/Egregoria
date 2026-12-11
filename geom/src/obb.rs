@@ -90,6 +90,19 @@ impl OBB {
         }
     }
 
+    /// Shrinks both extents by `2 * eps` around the centre, clamped at zero.
+    /// The A.0 overlap rule tests lot and building footprints through this probe so that
+    /// neighbours which touch along a shared edge no longer count as overlapping.
+    pub fn inset(&self, eps: f32) -> Self {
+        let [right, up] = self.axis();
+        let (Some(up_dir), Some(right_dir)) = (up.try_normalize(), right.try_normalize()) else {
+            return *self;
+        };
+        let w = (up.mag() - 2.0 * eps).max(0.0);
+        let h = (right.mag() - 2.0 * eps).max(0.0);
+        Self::new(self.center(), up_dir, w, h)
+    }
+
     pub fn map(&self, f: impl Fn(Vec2) -> Vec2) -> Self {
         Self {
             corners: [
@@ -333,6 +346,63 @@ mod tests {
         }
         assert!(!obb.intersects(&Segment::new(vec2(-0.71, 0.0), vec2(0.0, -0.71))));
         assert!(obb.intersects(&Segment::new(vec2(-0.70, 0.0), vec2(0.0, -0.70))));
+    }
+
+    #[test]
+    fn inset_shrinks_both_extents_around_the_center() {
+        // 10 x 20 axis-aligned box centred at the origin.
+        let obb = OBB::new(Vec2::ZERO, Vec2::X, 10.0, 20.0);
+        let inset = obb.inset(1.0);
+        let (min, max) = crate::minmax(inset.corners.iter().copied()).unwrap();
+        assert!(min.distance(Vec2::new(-4.0, -9.0)) < 1e-4, "{min:?}");
+        assert!(max.distance(Vec2::new(4.0, 9.0)) < 1e-4, "{max:?}");
+        assert_eq!(inset.center(), obb.center());
+    }
+
+    #[test]
+    fn inset_breaks_a_shared_edge() {
+        // Touching counts as overlap on the exact shapes (closed-interval SAT),
+        // so the A.0 probe must shrink both sides before the test.
+        let a = OBB::new_corners([Vec2::ZERO, vec2(10.0, 0.0), vec2(10.0, 10.0), vec2(0.0, 10.0)]);
+        let b = OBB::new_corners([
+            vec2(10.0, 0.0),
+            vec2(20.0, 0.0),
+            vec2(20.0, 10.0),
+            vec2(10.0, 10.0),
+        ]);
+        assert!(a.intersects(&b), "touching must count as overlap on exact shapes");
+        let eps = 0.05;
+        assert!(
+            !a.inset(eps).intersects(&b.inset(eps)),
+            "touching neighbours must not overlap once probed"
+        );
+    }
+
+    #[test]
+    fn inset_clamps_at_zero() {
+        let obb = OBB::new(Vec2::ZERO, Vec2::X, 1.0, 4.0);
+        let inset = obb.inset(10.0);
+        for c in inset.corners {
+            assert!(c.is_finite());
+        }
+        let a = OBB::new(Vec2::ZERO, Vec2::X, 1.0, 4.0);
+        let small = a.inset(0.4);
+        let (min, max) = crate::minmax(small.corners.iter().copied()).unwrap();
+        assert!((max.x - min.x) >= 0.0);
+        assert!(((max.x - min.x) - 0.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn inset_keeps_a_rotated_box_centered_and_oriented() {
+        let cossin = Vec2::new(std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2);
+        let obb = OBB::new(vec2(5.0, -3.0), cossin, 12.0, 8.0);
+        let inset = obb.inset(0.5);
+        assert!((inset.center() - obb.center()).mag() < 1e-4);
+        let axis = inset.axis();
+        let (w, h) = (axis[1].mag(), axis[0].mag());
+        assert!((w - 11.0).abs() < 1e-3, "{w}");
+        assert!((h - 7.0).abs() < 1e-3, "{h}");
+        assert!(axis[0].try_normalize().is_some());
     }
 
     #[test]
