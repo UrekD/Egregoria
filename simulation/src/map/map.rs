@@ -376,6 +376,12 @@ pub struct Map {
     // Roads the importer generated no lots for, e.g. bridges and synthetic links.
     // Saved as its own `road_frontage` entry so the map's encoding is unchanged.
     pub(crate) no_frontage: BTreeSet<RoadID>,
+    // Derived block index (INFILL I0/I1). Never saved: rebuilt after load or world
+    // replacement and refreshed by the mutating entry points (A.6, IS wiring).
+    pub(crate) blocks: super::blocks::BlockIndex,
+    // Owner policy: re-parcel empty lots automatically (INFILL A.7). Not saved yet;
+    // persistence and the `SetAutoReparcel` command belong to the joint version bump.
+    pub(crate) auto_reparcel: bool,
 
     pub electricity: ElectricityCache,
     // Road removals since the job matcher last refreshed its donor index.
@@ -631,6 +637,8 @@ impl Map {
             import_lane_reserve: false,
             lot_layout: LotLayout::default(),
             no_frontage: BTreeSet::new(),
+            blocks: super::blocks::BlockIndex::default(),
+            auto_reparcel: true,
             electricity: Default::default(),
             orphaned_buildings: BTreeSet::new(),
             pending_construction_cuts: BTreeSet::new(),

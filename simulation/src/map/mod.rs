@@ -68,6 +68,7 @@ pub mod import;
 mod indexed_astar;
 pub mod infill;
 pub mod junction_deck;
+pub mod parcel;
 pub(crate) mod land_frontage;
 mod land_ownership;
 mod land_site;
