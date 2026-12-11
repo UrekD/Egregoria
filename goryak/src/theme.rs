@@ -164,7 +164,7 @@ where
     }
 }
 
-#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
     Light,
     LightMediumContrast,
@@ -172,6 +172,51 @@ pub enum Theme {
     Dark,
     DarkMediumContrast,
     DarkHighContrast,
+}
+
+impl Theme {
+    /// Every theme a player can pick in Settings, light variants first.
+    pub const ALL: [Theme; 6] = [
+        Theme::Light,
+        Theme::LightMediumContrast,
+        Theme::LightHighContrast,
+        Theme::Dark,
+        Theme::DarkMediumContrast,
+        Theme::DarkHighContrast,
+    ];
+
+    /// Name shown in the Settings theme selector.
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Light => "Light",
+            Theme::LightMediumContrast => "Light (medium contrast)",
+            Theme::LightHighContrast => "Light (high contrast)",
+            Theme::Dark => "Dark",
+            Theme::DarkMediumContrast => "Dark (medium contrast)",
+            Theme::DarkHighContrast => "Dark (high contrast)",
+        }
+    }
+
+    /// Whether the scheme belongs to the dark half of the palette.
+    pub fn is_dark(self) -> bool {
+        matches!(
+            self,
+            Theme::Dark | Theme::DarkMediumContrast | Theme::DarkHighContrast
+        )
+    }
+}
+
+/// The theme currently applied to every widget.
+pub fn current_theme() -> Theme {
+    THEMER.read().unwrap().cur_theme
+}
+
+/// Applies `theme` only when it differs from the current one, so per-frame callers
+/// (e.g. the settings bridge) do not rebuild all colors needlessly.
+pub fn sync_theme(theme: Theme) {
+    if current_theme() != theme {
+        set_theme(theme);
+    }
 }
 
 pub fn set_theme(theme: Theme) {
@@ -446,6 +491,63 @@ struct Root {
 
 fn parse_hex(v: &str) -> Color {
     Color::hex(u32::from_str_radix(v.trim_start_matches('#'), 16).unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn brightness(c: Color) -> u32 {
+        u32::from(c.r) + u32::from(c.g) + u32::from(c.b)
+    }
+
+    #[test]
+    fn ui_refresh_every_theme_is_selectable_and_labelled() {
+        assert_eq!(Theme::ALL.len(), 6);
+        let mut labels: Vec<&str> = Vec::new();
+        for theme in Theme::ALL {
+            let label = theme.label();
+            assert!(!label.is_empty(), "{theme:?}");
+            assert!(!labels.contains(&label), "duplicate label {label:?}");
+            labels.push(label);
+            set_theme(theme);
+            assert_eq!(current_theme(), theme);
+            assert_eq!(theme.is_dark(), theme.label().starts_with("Dark"));
+        }
+        set_theme(Theme::Dark);
+        assert_eq!(current_theme(), Theme::Dark);
+    }
+
+    #[test]
+    fn ui_refresh_set_theme_switches_between_the_light_and_dark_palettes() {
+        set_theme(Theme::Dark);
+        let dark_bg = background();
+        let dark_text = on_background();
+        set_theme(Theme::Light);
+        let light_bg = background();
+        let light_text = on_background();
+        assert_ne!(dark_bg, light_bg, "light and dark backgrounds differ");
+        assert_ne!(dark_text, light_text, "light and dark text differ");
+        // The light scheme puts dark text on a light background, the dark one the reverse.
+        assert!(brightness(light_bg) > brightness(light_text));
+        assert!(brightness(dark_bg) < brightness(dark_text));
+        set_theme(Theme::Dark);
+        assert_eq!(background(), dark_bg);
+        assert_eq!(on_background(), dark_text);
+    }
+
+    #[test]
+    fn ui_refresh_sync_theme_applies_only_when_it_differs() {
+        set_theme(Theme::Dark);
+        sync_theme(Theme::Dark);
+        assert_eq!(current_theme(), Theme::Dark);
+        sync_theme(Theme::Light);
+        assert_eq!(current_theme(), Theme::Light);
+        assert!(brightness(background()) > brightness(on_background()));
+        sync_theme(Theme::Light);
+        assert_eq!(current_theme(), Theme::Light);
+        set_theme(Theme::Dark);
+    }
 }
 
 impl From<SemanticColors> for ParsedSemanticColors {
