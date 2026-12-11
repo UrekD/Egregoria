@@ -517,6 +517,12 @@ impl TransportGrid {
         }
     }
 
+    /// True while the stored collider positions are the ones a spatial query
+    /// would return, with no owner or position refresh queued.
+    pub(crate) fn has_current_collider_index(&self) -> bool {
+        !self.needs_admission_refresh()
+    }
+
     pub(crate) fn refresh_admission_collider_changes(&mut self, world: &mut World) {
         if self.needs_admission_refresh() {
             self.synchronize_owners(world);

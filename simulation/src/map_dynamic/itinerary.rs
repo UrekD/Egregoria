@@ -2179,15 +2179,174 @@ impl Itinerary {
 pub(crate) struct RoadEditTraffic {
     vehicles: BTreeMap<crate::VehicleID, Option<LaneID>>,
     walkers: BTreeSet<crate::HumanID>,
+    parking_departures: Option<BTreeSet<crate::map::BuildingID>>,
     curb_claims: BTreeSet<crate::map::ParkingSpotID>,
     roads: BTreeSet<RoadID>,
 }
 
 impl RoadEditTraffic {
+    pub(crate) fn check_split_occupants(
+        sim: &crate::Simulation,
+        map: &Map,
+        roads: &BTreeSet<RoadID>,
+        remaining: &mut usize,
+    ) -> Result<(), crate::world_command::Rejection> {
+        use crate::transportation::{ColliderOwnerLookup, TransportationGroup, TraversalOwner};
+        use crate::world_command::Rejection;
+        use geom::{Shape, AABB};
+
+        let world = sim.world();
+        let grid = sim.read::<TransportGrid>();
+        let replaced = |lane| {
+            map.get(lane)
+                .is_some_and(|lane: &Lane| roads.contains(&lane.parent))
+        };
+        let loses_current = |itinerary: &Itinerary| {
+            itinerary.get_travers().is_some_and(|step| match step.kind {
+                // A lane traversal survives the split: RoadEditTraffic::reconcile
+                // re-routes it onto the retained lanes (the base contract pinned by
+                // 6a59a81a). Only a turn traversal across a rebuilt junction is lost.
+                TraverseKind::Lane(_) => false,
+                TraverseKind::Turn(turn) => replaced(turn.src) || replaced(turn.dst),
+            })
+        };
+        let spend = |remaining: &mut usize, units| {
+            crate::map::spend_water_work(remaining, units).map_err(|_| Rejection::WaterWorkLimit)
+        };
+        let mut junctions = BTreeSet::new();
+        let mut bounds = Vec::new();
+        for &id in roads {
+            let road = &map.roads()[id];
+            spend(remaining, road.points().len())?;
+            junctions.extend([road.src, road.dst]);
+            bounds.extend(
+                road.points()
+                    .segments()
+                    .map(|span| span.flatten().bbox().expand(road.width * 0.5 + 6.0)),
+            );
+        }
+        for id in junctions {
+            let joint = &map.intersections()[id];
+            spend(remaining, joint.turns().len())?;
+            for turn in joint.turns() {
+                if replaced(turn.id.src) || replaced(turn.id.dst) {
+                    spend(remaining, turn.points.len())?;
+                    bounds.extend(
+                        turn.points
+                            .segments()
+                            .map(|span| span.flatten().bbox().expand(6.0)),
+                    );
+                }
+            }
+        }
+
+        let cells = grid.storage();
+        for area in &bounds {
+            let (left, bottom) = cells.cell_id(area.ll);
+            let (right, top) = cells.cell_id(area.ur);
+            let width = right.abs_diff(left) as usize + 1;
+            let height = top.abs_diff(bottom) as usize + 1;
+            spend(remaining, width.saturating_mul(height))?;
+        }
+
+        // Charge the same owned colliders in the same footprint, even if the
+        // spatial and owner caches have yet to be synchronized after loading.
+        let mut occupied = false;
+        let mut check = |owner| -> Result<(), Rejection> {
+            spend(remaining, 1)?;
+            occupied |= match owner {
+                TraversalOwner::Vehicle(id) => {
+                    let actor = &world.vehicles[id];
+                    !actor.vehicle.state.is_parked() && loses_current(&actor.it)
+                }
+                TraversalOwner::Human(id) => {
+                    let actor = &world.humans[id];
+                    actor.location == crate::transportation::Location::Outside
+                        && loses_current(&actor.it)
+                }
+                TraversalOwner::Train(_) => false,
+            };
+            Ok(())
+        };
+        if grid.has_current_collider_index() {
+            let mut seen = BTreeSet::new();
+            for area in bounds {
+                for (handle, _) in grid.query_aabb(area.ll, area.ur) {
+                    if seen.insert(handle) {
+                        if let ColliderOwnerLookup::Owned(owner) =
+                            grid.collider_owner(world, handle)
+                        {
+                            check(owner)?;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Use the same stored collider positions as the spatial query.
+            // Actor movement can advance past this snapshot before the next sync.
+            let mut footprint = flat_spatial::AABBGrid::new(cells.cell_size);
+            for area in bounds {
+                footprint.insert(area, ());
+            }
+            let contains = |pos: geom::Vec2| {
+                footprint
+                    .query_broad(AABB::new_ll_ur(pos, pos))
+                    .any(|handle| footprint.get(handle).unwrap().aabb.contains(pos))
+            };
+            for (id, actor) in world.vehicles.iter() {
+                if actor.collider.is_some_and(|handle| {
+                    grid.get(handle.0).is_some_and(|(pos, state)| {
+                        state.group == TransportationGroup::Vehicles && contains(pos)
+                    })
+                }) {
+                    check(TraversalOwner::Vehicle(id))?;
+                }
+            }
+            for (id, actor) in world.humans.iter() {
+                if actor.collider.is_some_and(|handle| {
+                    grid.get(handle.0).is_some_and(|(pos, state)| {
+                        state.group == TransportationGroup::Pedestrians && contains(pos)
+                    })
+                }) {
+                    check(TraversalOwner::Human(id))?;
+                }
+            }
+        }
+        if occupied {
+            return Err(Rejection::BusyConflict);
+        }
+        // Trains have no collider. Only a road carrying rail could replace one of their lanes.
+        if roads
+            .iter()
+            .any(|id| map.roads()[*id].lanes_iter().any(|(_, kind)| kind.is_rail()))
+            && world.trains.values().any(|train| loses_current(&train.it))
+        {
+            return Err(Rejection::BusyConflict);
+        }
+        Ok(())
+    }
+
     pub(crate) fn capture(
         sim: &crate::Simulation,
         map: &Map,
         projects: impl IntoIterator<Item = crate::map::ProjectKind>,
+    ) -> Self {
+        Self::capture_projects(sim, map, projects, false)
+    }
+
+    pub(crate) fn capture_walking(
+        sim: &crate::Simulation,
+        map: &Map,
+        projects: impl IntoIterator<Item = crate::map::ProjectKind>,
+    ) -> Self {
+        Self::capture_projects(sim, map, projects, true)
+    }
+
+    fn capture_projects(
+        sim: &crate::Simulation,
+        map: &Map,
+        projects: impl IntoIterator<Item = crate::map::ProjectKind>,
+        scope_departures: bool,
     ) -> Self {
         use crate::map::{LaneKind, ProjectKind};
         use crate::transportation::{ColliderOwnerLookup, TraversalOwner};
@@ -2217,8 +2376,21 @@ impl RoadEditTraffic {
         }
         let joints: Vec<_> = junctions.iter().filter_map(|&id| map.get(id)).collect();
         roads.extend(joints.iter().flat_map(|joint| joint.roads.iter().copied()));
+        let parking_departures = scope_departures.then(|| {
+            sim.read::<crate::transportation::DrivewayTraffic>()
+                .properties
+                .departures_on_lanes(
+                    roads
+                        .iter()
+                        .flat_map(|&id| map.roads()[id].lanes_iter().map(|(lane, _)| lane)),
+                )
+        });
+
         if roads.is_empty() {
-            return Self::default();
+            return Self {
+                parking_departures,
+                ..Self::default()
+            };
         }
 
         let parking = sim.read::<ParkingManagement>();
@@ -2231,6 +2403,7 @@ impl RoadEditTraffic {
             .filter(|&spot| !parking.is_unreserved(spot))
             .collect();
         let mut captured = Self {
+            parking_departures,
             curb_claims,
             ..Self::default()
         };
@@ -2327,9 +2500,15 @@ impl RoadEditTraffic {
 
         let interrupted = {
             let (world, resources) = sim.world_res();
-            resources.write::<DrivewayTraffic>().properties.unwind_invalid_departures(
-                &resources.read::<Map>(), world, &mut resources.write::<TransportGrid>(),
-            )
+            resources
+                .write::<DrivewayTraffic>()
+                .properties
+                .unwind_invalid_departures(
+                    &resources.read::<Map>(),
+                    world,
+                    &mut resources.write::<TransportGrid>(),
+                    self.parking_departures.as_ref(),
+                )
         };
         for (driver, gate) in interrupted {
             crate::souls::lifecycle::settle_transport_edit(sim, driver, gate);
@@ -4878,16 +5057,17 @@ mod pathpark_route {
             self.to
         }
 
+        pub(crate) fn lanes(&self) -> impl Iterator<Item = LaneID> + '_ {
+            std::iter::once(self.from.lane).chain(self.reversed_route.iter().filter_map(|step| {
+                match step.kind {
+                    TraverseKind::Lane(lane) => Some(lane),
+                    TraverseKind::Turn(_) => None,
+                }
+            }))
+        }
+
         pub(crate) fn roads<'a>(&'a self, map: &'a Map) -> impl Iterator<Item = RoadID> + 'a {
-            std::iter::once(self.from.lane)
-                .chain(
-                    self.reversed_route
-                        .iter()
-                        .filter_map(|step| match step.kind {
-                            TraverseKind::Lane(lane) => Some(lane),
-                            TraverseKind::Turn(_) => None,
-                        }),
-                )
+            self.lanes()
                 .filter_map(|lane| map.get(lane).map(|lane| lane.parent))
         }
 

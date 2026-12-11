@@ -6,9 +6,9 @@ use crate::rendering::immediate::ImmediateDraw;
 use crate::uiworld::UiWorld;
 use geom::{Color, Vec2, Vec3};
 use goryak::{minrow, on_secondary_container, padxy, selectable_label_primary, textc};
-use simulation::map::building_parking::curb_edge;
 use simulation::map::{
     Map, MapProject, PathEndpoint, ProjectFilter, ProjectKind, RoadID, RoadSide,
+    WalkingPathAttachment, WalkingPathSummary,
 };
 use simulation::world_command::WorldCommand;
 use simulation::Simulation;
@@ -21,7 +21,7 @@ pub(crate) struct FootpathTool {
     start: Option<EndpointPick>,
     end: Option<EndpointPick>,
     quoted_cost: Option<simulation::economy::RoadConstructionCost>,
-    crossing: bool,
+    summary: Option<WalkingPathSummary>,
     preview: ConstructionPreviewCache<(PathEndpoint, PathEndpoint, Option<[i32; 2]>)>,
     pending: bool,
     limited: bool,
@@ -57,13 +57,17 @@ impl FootpathTool {
     pub(crate) fn cancel(&mut self) -> bool {
         let had_start = self.start.take().is_some();
         self.end = None;
+        self.clear_quote();
+        had_start
+    }
+
+    fn clear_quote(&mut self) {
         self.quoted_cost = None;
-        self.crossing = false;
+        self.summary = None;
         self.preview.clear();
         self.pending = false;
         self.limited = false;
         self.encroaches = false;
-        had_start
     }
 }
 
@@ -96,11 +100,24 @@ pub(crate) fn properties(uiw: &UiWorld) {
             if state.encroaches {
                 textc(color, "Encroaches on occupied parcels or site zones");
             }
-            if state.crossing {
-                textc(
-                    color,
-                    "Crossing: each road is split and walkers cross at a crosswalk",
-                );
+            if let Some(summary) = &state.summary {
+                match summary.crossings.len() {
+                    0 => (),
+                    1 => textc(color, "Crosses 1 carriageway at a crosswalk"),
+                    n => textc(color, format!("Crosses {n} carriageways at crosswalks")),
+                }
+                let curbs = summary
+                    .endpoints
+                    .iter()
+                    .filter(|(attachment, _)| {
+                        matches!(attachment, WalkingPathAttachment::Curb { .. })
+                    })
+                    .count();
+                match curbs {
+                    0 => (),
+                    1 => textc(color, "Joins a sidewalk at the curb"),
+                    _ => textc(color, "Joins sidewalks at both ends"),
+                }
             }
             if let Some(cost) = state.quoted_cost {
                 textc(
@@ -184,15 +201,6 @@ fn centimeters(point: Vec2) -> [i32; 2] {
     ]
 }
 
-fn marker_position(map: &Map, endpoint: PathEndpoint, position: Vec3) -> Vec3 {
-    if let PathEndpoint::Sidewalk(anchor) = endpoint {
-        if let Some((edge, outward)) = curb_edge(map, anchor) {
-            return edge - outward.z0() * 1.5;
-        }
-    }
-    position
-}
-
 fn draw_endpoint(
     draw: &mut ImmediateDraw,
     map: &Map,
@@ -200,7 +208,7 @@ fn draw_endpoint(
     pos: Vec3,
     color: Color,
 ) {
-    let marker = marker_position(map, endpoint, pos).up(0.8);
+    let marker = map.walking_path_marker(endpoint, pos).up(0.8);
     if matches!(endpoint, PathEndpoint::Ground { .. }) {
         draw.stroke_circle(marker, 1.4, 0.45).color(color);
     } else {
@@ -353,9 +361,9 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
         .get(sim, (from, to, control), &command, selecting);
     let quoted = preview.as_ref().ok();
     let road = quoted.and_then(|quote| quote.road.as_ref());
-    let crossing = road.is_some_and(|road| {
-        !road.topology.crosswalks.is_empty() && !road.topology.splits.is_empty()
-    });
+    let summary = quoted
+        .filter(|_| !pending)
+        .and_then(|quote| quote.walking_path.clone());
     let limited = road.is_some_and(|road| road.topology.limited);
     let encroaches = road.is_some_and(|road| {
         !road.topology.building_frontages.is_empty() || !road.topology.building_zones.is_empty()
@@ -379,7 +387,7 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
         draw.line(a.up(0.25), b.up(0.25), 3.0).color(color.a(0.55));
     }
     let refusal = preview.as_ref().err().copied();
-    state.crossing = crossing;
+    state.summary = summary;
     state.limited = limited;
     state.encroaches = encroaches;
     state.quoted_cost = quoted_cost;

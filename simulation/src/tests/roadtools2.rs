@@ -738,7 +738,7 @@ mod crossings {
         );
     }
 
-    fn second_road(sim: &mut Simulation, y: f32) {
+    pub(super) fn second_road(sim: &mut Simulation, y: f32) {
         sim.apply_commands([&WorldCommand::MapMakeConnection {
             from: crate::map::MapProject::ground(geom::vec3(100.0, y, 0.0)),
             to: crate::map::MapProject::ground(geom::vec3(500.0, y, 0.0)),
@@ -794,18 +794,28 @@ mod crossings {
     }
 
     #[test]
-    fn a_footpath_over_more_roads_than_it_may_cross_is_refused() {
+    fn a_footpath_crosses_at_most_three_carriageways() {
         let (mut sim, _) = fixture();
         for y in [250.0, 300.0, 350.0] {
             second_road(&mut sim, y);
         }
         let command = path(&sim, (30_000, 17_000), (30_000, 38_000));
+        let before = sim.hashes();
+        let refusal = Rejection::WaterConnection(crate::map::ConnectionError::PathOverlapsRoad);
         assert!(matches!(
             command.preview(&sim),
-            Err(Rejection::WaterConnection(
-                crate::map::ConnectionError::PathOverlapsRoad
-            ))
+            Err(reason) if reason == refusal
         ));
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().walking_path(0), Some(Err(refusal)));
+        assert_eq!(sim.hashes(), before);
+
+        let command = path(&sim, (30_000, 17_000), (30_000, 32_500));
+        let preview = command.preview(&sim).unwrap().road.unwrap();
+        assert_eq!(preview.topology.splits.len(), 3);
+        sim.apply_commands([&command]);
+        assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+        assert_eq!(crossing_paths(&sim).len(), 4);
     }
 
     #[test]
@@ -1259,7 +1269,7 @@ mod junction_attachment {
     use geom::{vec2, vec3};
     use prototypes::Tick;
 
-    fn t_junction() -> (crate::Simulation, crate::map::IntersectionID) {
+    pub(super) fn t_junction() -> (crate::Simulation, crate::map::IntersectionID) {
         let (mut sim, _) = fixture();
         let onto = sim.map().project(
             vec3(300.0, 200.0, 0.0),
@@ -3145,3 +3155,6 @@ fn int015h_rail_deck_crossings_and_junctions_pass_both_placement_paths() {
         }
     }
 }
+
+#[path = "p11_walking.rs"]
+mod p11_walking;

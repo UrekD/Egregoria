@@ -1308,6 +1308,7 @@ impl Simulation {
         // contributes only after its check at the command's original position.
         water.shared_topology = unguarded.clone().any(WorldCommand::shares_topology_work);
         water.authored_connections = authored_connections;
+        water.legacy_walking_clearance = self.read::<Replay>().legacy_walking_clearance;
         let topology_generation = self.map().walking_topology_generation;
         let driving_generation = self.map().driving_policy_generation;
         let recording_start = self.read::<Replay>().command_count();
@@ -1353,6 +1354,11 @@ impl Simulation {
                 if record {
                     let tick = self.read::<GameTime>().tick;
                     let mut replay = self.write::<Replay>();
+                    if !water.legacy_walking_clearance
+                        && matches!(command, WorldCommand::MapMakeWalkingPath { .. })
+                    {
+                        replay.record_walking_clearance(recording_start);
+                    }
                     if prefix_uses_topology
                         && shares_topology
                         && !water.shared_topology

@@ -9,8 +9,8 @@ pub(super) use surface::{gate_corridor, prepare_surface_layout_with_clearance, s
 use surface::{prepare_surface_layout, SurfaceAccess, RESTORE_TOLERANCE};
 
 use crate::map::{
-    spend_water_work, BuildingID, CurbAnchor, Map, ParkingSpotID, PathEndpoint, ProjectFilter,
-    ProjectKind, RoadID, RoadSide, WaterEditError,
+    spend_water_work, BuildingID, CurbAnchor, LaneID, Map, ParkingSpotID, PathEndpoint,
+    ProjectFilter, ProjectKind, RoadID, RoadSide, WaterEditError,
 };
 use crate::map_dynamic::{DirectedEndpoint, DirectedPlan, Itinerary, ParkingManagement};
 use crate::transportation::{
@@ -760,6 +760,8 @@ pub(crate) struct BuildingParking {
     arrivals: BTreeMap<VehicleID, Arrival>,
     #[serde(deserialize_with = "bounded_parking_map::<_, _, _, MAX_SITES>")]
     motions: BTreeMap<BuildingID, Motion>,
+    #[serde(skip)]
+    departing_lanes: BTreeMap<LaneID, BTreeSet<BuildingID>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -842,6 +844,37 @@ struct Motion {
     car: VehicleID,
     tick: u16,
     departure: Option<DirectedPlan>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static DEPARTURE_RECONCILE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn index_departure(
+    index: &mut BTreeMap<LaneID, BTreeSet<BuildingID>>,
+    site: BuildingID,
+    route: &DirectedPlan,
+) {
+    for lane in route.lanes() {
+        index.entry(lane).or_default().insert(site);
+    }
+}
+
+fn unindex_departure(
+    index: &mut BTreeMap<LaneID, BTreeSet<BuildingID>>,
+    site: BuildingID,
+    route: &DirectedPlan,
+) {
+    for lane in route.lanes() {
+        if let std::collections::btree_map::Entry::Occupied(mut entry) = index.entry(lane) {
+            let sites = entry.get_mut();
+            sites.remove(&site);
+            if sites.is_empty() {
+                entry.remove();
+            }
+        }
+    }
 }
 
 fn garage_cell(door: Vec3) -> (i32, i32) {
@@ -1460,6 +1493,19 @@ impl BuildingParking {
         committed_ingress || self.parked.contains_key(&car)
     }
 
+    fn remove_motion(&mut self, id: BuildingID) -> Option<Motion> {
+        let motion = self.motions.remove(&id)?;
+        if let Some(route) = &motion.departure {
+            unindex_departure(&mut self.departing_lanes, id, route);
+        }
+        Some(motion)
+    }
+
+    pub(crate) fn departure_uses(&self, road: &crate::map::Road) -> bool {
+        road.lanes_iter()
+            .any(|(lane, _)| self.departing_lanes.contains_key(&lane))
+    }
+
     pub(crate) fn vehicle_removed(&mut self, car: VehicleID) {
         self.closing_cars.remove(&car);
         self.release_arrival(car);
@@ -1474,7 +1520,7 @@ impl BuildingParking {
                 .get(&occupant.site)
                 .is_some_and(|motion| motion.car == car)
             {
-                self.motions.remove(&occupant.site);
+                self.remove_motion(occupant.site);
             }
         }
     }
@@ -1487,7 +1533,7 @@ impl BuildingParking {
                 .get(&arrival.site)
                 .is_some_and(|motion| motion.car == car)
             {
-                self.motions.remove(&arrival.site);
+                self.remove_motion(arrival.site);
             }
         }
     }
@@ -1568,6 +1614,7 @@ impl BuildingParking {
         )));
         actor.vehicle.state = VehicleState::Driving;
         actor.it = Itinerary::at_driveway(DrivewayPhase::Exiting);
+        index_departure(&mut self.departing_lanes, id, &route);
         self.motions.insert(
             id,
             Motion {
@@ -1604,6 +1651,9 @@ impl BuildingParking {
         self.motions.retain(|id, motion| {
             let site = self.sites.get_mut(id).unwrap();
             let Some(actor) = world.vehicles.get_mut(motion.car) else {
+                if let Some(route) = &motion.departure {
+                    unindex_departure(&mut self.departing_lanes, *id, route);
+                }
                 return false;
             };
             motion.tick += 1;
@@ -1618,6 +1668,7 @@ impl BuildingParking {
                 return true;
             }
             if let Some(route) = motion.departure.take() {
+                unindex_departure(&mut self.departing_lanes, *id, &route);
                 let occupant = self.parked.remove(&motion.car).unwrap();
                 site.occupied.remove(&motion.car);
                 self.closing_cars.remove(&motion.car);
@@ -1811,6 +1862,22 @@ impl BuildingParking {
         Ok(())
     }
 
+    pub(crate) fn departures_on_lanes(
+        &self,
+        lanes: impl Iterator<Item = LaneID>,
+    ) -> BTreeSet<BuildingID> {
+        lanes
+            .filter_map(|lane| self.departing_lanes.get(&lane))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_departure_reconcile_visits() -> usize {
+        DEPARTURE_RECONCILE_VISITS.take()
+    }
+
     /// Cancel an egress whose saved route can no longer be loaded. The car
     /// still owns its original stall until the maneuver finishes.
     pub(crate) fn unwind_invalid_departures(
@@ -1818,20 +1885,27 @@ impl BuildingParking {
         map: &Map,
         world: &mut World,
         grid: &mut TransportGrid,
+        affected: Option<&BTreeSet<BuildingID>>,
     ) -> Vec<(HumanID, Vec3)> {
-        let invalid: Vec<_> = self
-            .motions
-            .iter()
-            .filter_map(|(&id, motion)| {
-                let route = motion.departure.as_ref()?;
-                let site = &self.sites[&id];
-                let slot = site.occupied[&motion.car];
-                (!route.valid(map) || route.origin() != site.layout.access(slot).1).then_some(id)
-            })
-            .collect();
+        let invalid_departure = |(&id, motion): (&BuildingID, &Motion)| {
+            #[cfg(test)]
+            DEPARTURE_RECONCILE_VISITS.set(DEPARTURE_RECONCILE_VISITS.get() + 1);
+            let route = motion.departure.as_ref()?;
+            let site = &self.sites[&id];
+            let slot = site.occupied[&motion.car];
+            (!route.valid(map) || route.origin() != site.layout.access(slot).1).then_some(id)
+        };
+        let invalid: Vec<_> = match affected {
+            Some(sites) => sites
+                .iter()
+                .filter_map(|id| self.motions.get(id).map(|motion| (id, motion)))
+                .filter_map(invalid_departure)
+                .collect(),
+            None => self.motions.iter().filter_map(invalid_departure).collect(),
+        };
         let mut interrupted = Vec::with_capacity(invalid.len());
         for id in invalid {
-            let motion = self.motions.remove(&id).unwrap();
+            let motion = self.remove_motion(id).unwrap();
             let site = &self.sites[&id];
             let slot = site.occupied[&motion.car];
             let actor = &mut world.vehicles[motion.car];
@@ -2388,6 +2462,26 @@ impl BuildingParking {
         }
     }
 
+    pub(crate) fn footpath_overlaps(
+        &self,
+        bounds: &AABB,
+        remaining: &mut usize,
+    ) -> Result<bool, crate::map::WaterEditError> {
+        for cell in parking_bounds_cells(bounds) {
+            crate::map::spend_water_work(remaining, 1)?;
+            if let Some(sites) = self.swept_bounds.get(&cell) {
+                crate::map::spend_water_work(remaining, sites.len())?;
+                if sites
+                    .iter()
+                    .any(|id| self.sites[id].layout.bounds().intersects(bounds))
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn overlapping_road(&self, bounds: &AABB) -> Option<RoadID> {
         self.overlapping_road_filtered(bounds, true)
     }
@@ -2686,6 +2780,7 @@ impl BuildingParking {
                 }
             }
         }
+        self.departing_lanes.clear();
         for (&id, motion) in &self.motions {
             let Some(site) = self.sites.get(&id) else {
                 return Err("unknown parking motion site".into());
@@ -2702,6 +2797,7 @@ impl BuildingParking {
                     if !route.valid(map) || route.origin() != site.layout.access(slot).1 {
                         return Err("invalid property parking route".into());
                     }
+                    index_departure(&mut self.departing_lanes, id, route);
                     (
                         site.layout.path(slot).out.pose(motion.tick),
                         DrivewayPhase::Exiting,
