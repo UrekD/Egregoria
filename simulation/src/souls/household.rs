@@ -628,7 +628,7 @@ mod tests {
             market.produce(seller, retail, 5);
             market.sell_all(seller, pos, retail, 0);
             market
-                .reserve_basket(id, pos, 600.0, request, due, |_| Some(h.home.house))
+                .reserve_basket(id, pos, 600.0, request, due, 300.0, |_| Some(h.home.house))
                 .unwrap()
         };
         let basket_id = basket.id;
@@ -710,6 +710,7 @@ mod tests {
                     ..Default::default()
                 },
                 1,
+                300.0,
                 |_| Some(store),
             )
             .unwrap();
@@ -999,7 +1000,7 @@ mod tests {
         let pos = vec2(230.0, 145.0);
         let (first_basket, _) = resources
             .write::<Market>()
-            .reserve_basket(id, pos, 600.0, request, 0, |candidate| {
+            .reserve_basket(id, pos, 600.0, request, 0, 300.0, |candidate| {
                 (candidate == seller).then_some(first)
             })
             .unwrap();
@@ -1007,7 +1008,7 @@ mod tests {
         assert!(stock.reserve(first_basket, resources));
         let (second_basket, _) = resources
             .write::<Market>()
-            .reserve_basket(id, pos, 600.0, request, 1, |candidate| {
+            .reserve_basket(id, pos, 600.0, request, 1, 300.0, |candidate| {
                 (candidate == other).then_some(second)
             })
             .unwrap();

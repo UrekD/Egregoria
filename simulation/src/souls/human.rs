@@ -4,6 +4,7 @@ use crate::economy::Budget;
 use crate::economy::{BasketFailure, Bought, DailyEconomyMetrics, Market, TripPurpose};
 use crate::map::BuildingID;
 use crate::map_dynamic::transit::elapsed_ticks;
+use crate::map_dynamic::mode_choice::{self, DestKind, ModeCosts};
 use crate::map_dynamic::{
     BuildingInfos, Destination, ElectricityFlow, Itinerary, ParkingManagement, Router,
     WalkingReach, NEAR_PARKING_RADIUS,
@@ -879,12 +880,18 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
         if can_walk && leisure > home_score {
             h.household.next_leisure =
                 now + 3 * TICKS_PER_HOUR + common::hash_u64(id) % (30 * TICKS_PER_MINUTE);
+            // MS part B1: the park race is keyed by (resident, trip start) and the park
+            // decay length from the measured city extent.
+            let seed = mode_choice::mixed_hash((id, now));
+            let tau_park = mode_choice::tau(&resources.read::<ModeCosts>().extent, DestKind::Park);
             let park = parks.claim(
                 &resources.read::<HouseholdClaims>(),
                 &mut walking,
                 origin,
                 h.pedestrian.walking_speed,
                 &h.location,
+                seed,
+                tau_park,
             );
             if let Some(park) = park {
                 h.household.leisure_visit = Some(park);
@@ -975,6 +982,9 @@ fn start_basket(
                 && parks.infos.residence_of(SoulID::Human(shopper)) == Some(home.id)
         })
         .and_then(|home| parks.infos.owner(home.id));
+    // MS part B1: the shop race decay length, from the measured city extent (the Market
+    // cannot read the saved city state itself).
+    let tau_m = mode_choice::tau(&resources.read::<ModeCosts>().extent, DestKind::Shop);
     let mut market = resources.write::<Market>();
     let reachable = |seller| {
         let store = map.get(parks.infos.building_owned_by(seller)?)?;
@@ -1004,12 +1014,13 @@ fn start_basket(
             radius,
             request,
             now,
+            tau_m,
             preferred,
             h.location == Location::Building(h.home.house),
             reachable,
         )
     } else {
-        market.reserve_basket(shopper, origin.xy(), radius, request, now, reachable)
+        market.reserve_basket(shopper, origin.xy(), radius, request, now, tau_m, reachable)
     };
     drop(market);
     let (basket, missing) = match basket {

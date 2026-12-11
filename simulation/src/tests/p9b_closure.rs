@@ -850,6 +850,8 @@ mod leisure {
             human.trans.pos,
             human.pedestrian.walking_speed,
             &Location::Outside,
+            0,
+            300.0,
         )
     }
 

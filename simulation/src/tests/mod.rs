@@ -15,6 +15,7 @@ mod citymap_bootstrap;
 mod construction_history;
 mod lifecycle;
 mod ms_kernel;
+mod ms_spread;
 mod p1_fix2;
 mod p2_services;
 mod p2abc_fix;

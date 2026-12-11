@@ -2,18 +2,19 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use geom::Vec3;
-use ordered_float::OrderedFloat;
 use prototypes::{
     try_prototype, GameTime, ServiceID, ServiceKind, TICKS_PER_MINUTE, TICKS_PER_REALTIME_SECOND,
 };
 
 use crate::map::{Building, BuildingID, Map, ProjectFilter, ProjectKind};
-use crate::map_dynamic::{walking_route_distance, BuildingInfos, ElectricityFlow, WalkingReach};
+use crate::map_dynamic::{
+    mode_choice, walking_route_distance, BuildingInfos, ElectricityFlow, WalkingReach,
+};
 use crate::souls::household::{HouseholdClaims, HouseholdStock};
 use crate::transportation::Location;
 use crate::world::CompanyEnt;
 use crate::{CompanyID, HumanID, SoulID};
-use slotmapd::HopSlotMap;
+use slotmapd::{HopSlotMap, Key};
 
 pub(crate) const PARK_DWELL: u64 = 35 * TICKS_PER_MINUTE;
 /// A walking budget (real time, one game hour at the old 10× clock).
@@ -111,6 +112,9 @@ impl ParkChoices<'_> {
         })
     }
 
+    /// The park this household claims now: an exponential race (MS part B1) over the parks
+    /// inside the catchment, keyed by `seed` and the park's `tau_park` decay length (both from
+    /// the caller, which reads the saved `ModeCosts`); the park ID stays the tie-break.
     pub(crate) fn claim(
         &self,
         claims: &HouseholdClaims,
@@ -118,6 +122,8 @@ impl ParkChoices<'_> {
         origin: Vec3,
         speed: f32,
         loc: &Location,
+        seed: u64,
+        tau_park: f32,
     ) -> Option<BuildingID> {
         // The spatial query limits candidates to a viable one-hour walk. Use
         // current staffing and power for each park, as on arrival and at dwell.
@@ -144,7 +150,10 @@ impl ParkChoices<'_> {
                 {
                     return None;
                 }
-                Some((OrderedFloat(distance), id))
+                Some((
+                    mode_choice::race_key(seed, id.data().as_ffi(), distance.sqrt(), tau_park),
+                    id,
+                ))
             })
             .collect();
         if candidates.is_empty() {

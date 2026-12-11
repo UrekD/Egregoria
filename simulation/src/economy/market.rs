@@ -6,6 +6,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
+use slotmapd::Key;
 
 use geom::{Circle, Intersect, Vec2, Vec3, AABB};
 use itertools::Itertools;
@@ -27,7 +28,7 @@ use crate::map::{
     MAX_ZONE_AREA,
 };
 use crate::map_dynamic::{
-    active_business, BuildingInfos, Destination, ElectricityFlow, UtilityTotals,
+    active_business, BuildingInfos, Destination, ElectricityFlow, mode_choice, UtilityTotals,
 };
 use crate::souls::demography::{Demography, EduLevel};
 use crate::souls::desire::WorkKind;
@@ -37,6 +38,16 @@ use crate::souls::residence::Residences;
 use crate::utils::resources::Resources;
 use crate::world::{CompanyEnt, CompanyID};
 use crate::{HumanID, SoulID, World};
+
+/// The race item of a seller for `mode_choice::race_key`: its SoulID bits. The seller stays
+/// the final sort component, so colliding (saturated) keys still order by item ID (r3.2 A1).
+fn race_item(seller: SoulID) -> u64 {
+    match seller {
+        SoulID::Human(id) => id.data().as_ffi(),
+        SoulID::GoodsCompany(id) => id.data().as_ffi(),
+        SoulID::FreightStation(id) => id.data().as_ffi(),
+    }
+}
 
 /// Freight by rail and station truck on an import, in percent of the item's value.
 pub const IMPORT_FREIGHT_PERCENT: i64 = 25;
@@ -3495,7 +3506,9 @@ impl Market {
     }
 
     /// Reserves a basket from one shelf. Rank useful food and total quantity
-    /// before distance, and perform the route preflight in that order.
+    /// before the distance race (MS part B1), and perform the route preflight in that
+    /// order. `tau_m` is the shop decay length from the caller's `ModeCosts.extent`:
+    /// the Market cannot read the saved city state itself, so the caller passes it in.
     pub(crate) fn reserve_basket(
         &mut self,
         shopper: HumanID,
@@ -3503,9 +3516,20 @@ impl Market {
         radius: f32,
         request: BasketRequest,
         now: u64,
+        tau_m: f32,
         reachable: impl FnMut(SoulID) -> Option<BuildingID>,
     ) -> Result<(BasketReservation, [u32; 2]), BasketFailure> {
-        self.reserve_basket_preferred(shopper, origin, radius, request, now, None, false, reachable)
+        self.reserve_basket_preferred(
+            shopper,
+            origin,
+            radius,
+            request,
+            now,
+            tau_m,
+            None,
+            false,
+            reachable,
+        )
     }
 
     pub(crate) fn reserve_basket_preferred(
@@ -3515,6 +3539,7 @@ impl Market {
         radius: f32,
         request: BasketRequest,
         now: u64,
+        tau_m: f32,
         preferred: Option<SoulID>,
         at_home: bool,
         mut reachable: impl FnMut(SoulID) -> Option<BuildingID>,
@@ -3620,6 +3645,7 @@ impl Market {
                 BasketFailure::NoStockInRange
             });
         }
+        let seed = mode_choice::mixed_hash((shopper, now));
         candidates.sort_unstable_by_key(|candidate| {
             (
                 candidate.throttled,
@@ -3627,7 +3653,14 @@ impl Market {
                 Reverse(candidate.food),
                 Reverse(candidate.food + candidate.goods),
                 preferred != Some(candidate.seller),
-                candidate.distance,
+                // MS part B1: the distance component is an exponential race keyed by
+                // (shopper, now); the seller ID stays the final tie-break.
+                mode_choice::race_key(
+                    seed,
+                    race_item(candidate.seller),
+                    candidate.distance.0.sqrt(),
+                    tau_m,
+                ),
                 candidate.seller,
             )
         });
@@ -4088,6 +4121,7 @@ mod tests {
                     ..Default::default()
                 },
                 1,
+                300.0,
                 |_| Some(building),
             )
             .unwrap();
