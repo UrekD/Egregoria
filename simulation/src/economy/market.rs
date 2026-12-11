@@ -2257,6 +2257,31 @@ impl Market {
         );
     }
 
+    /// Debit unreserved units from a seller for a booked crime loss.
+    /// `take = min(units, order.qty, capital.max(0))`; capital and order.qty
+    /// fall together and the order is removed when `qty == 0 && stock == 0`.
+    /// Never touches `reserved_stock`, `order.stock`, `seller_losses` or any
+    /// escrow. Returns the number of units debited; zero means NoLoot.
+    pub fn debit_unreserved(&mut self, seller: SoulID, item: ItemID, units: u32) -> u32 {
+        let market = self.m(item);
+        let Some(order) = market.sell_orders.get(&seller) else {
+            return 0;
+        };
+        let capital = market.capital.get(&seller).copied().unwrap_or(0);
+        let available = order.qty.min(capital.max(0).try_into().unwrap_or(0));
+        let take = units.min(available);
+        if take == 0 {
+            return 0;
+        }
+        let order = market.sell_orders.get_mut(&seller).expect("sell order");
+        order.qty -= take;
+        *market.capital.get_mut(&seller).expect("seller capital") -= take as i32;
+        if order.qty == 0 && order.stock == 0 {
+            market.sell_orders.remove(&seller);
+        }
+        take
+    }
+
     pub(crate) fn relocate_orders(&mut self, soul: SoulID, door: Vec2) {
         for (&kind, market) in &mut self.markets {
             if let Some(order) = market.buy_orders.get_mut(&soul) {
@@ -4161,6 +4186,64 @@ mod tests {
         assert_eq!(t0.seller.0, seller);
         assert_eq!(t0.buyer.0, buyer);
         assert_eq!(t0.qty, 2);
+    }
+
+    #[test]
+    fn p9b_3a_debit_unreserved_caps_at_available_and_leaves_reservations() {
+        if !in_prototype_fixture_process(
+            module_path!(),
+            "p9b_3a_debit_unreserved_caps_at_available_and_leaves_reservations",
+        ) {
+            return;
+        }
+        test_prototypes(
+            r#"
+        data:extend {
+          {
+            type = "item",
+            name = "cereal",
+            label = "Cereal"
+          }
+        }
+        "#,
+        );
+        let mut m = Market::default();
+        let cereal = ItemID::new("cereal");
+        let seller = SoulID::GoodsCompany(mk_ent((1 << 32) | 1));
+        m.produce(seller, cereal, 10);
+        m.sell(seller, Vec2::X, cereal, 4, 6);
+        // A basket reservation of two units: capital and qty fell together and
+        // reserved_stock rose, exactly the state debit_unreserved must respect.
+        *m.m(cereal).capital.get_mut(&seller).unwrap() -= 2;
+        m.m(cereal).sell_orders.get_mut(&seller).unwrap().qty -= 2;
+        *m.reserved_stock.entry((seller, cereal)).or_default() += 2;
+        let losses_before = m.seller_losses.clone();
+        // available = min(qty 2, capital 8) = 2; the request of 5 is capped.
+        assert_eq!(m.debit_unreserved(seller, cereal, 5), 2);
+        assert_eq!(m.capital(seller, cereal), 6);
+        let order = m.inner()[&cereal].sell_order(seller).unwrap();
+        assert_eq!((order.qty, order.stock), (0, 6));
+        assert_eq!(m.reserved_stock[&(seller, cereal)], 2);
+        assert_eq!(m.seller_losses, losses_before);
+        // A seller whose whole holding is reserved exposes nothing (NoLoot).
+        let reserved_only = SoulID::GoodsCompany(mk_ent((1 << 32) | 2));
+        m.produce(reserved_only, cereal, 2);
+        m.sell(reserved_only, Vec2::X, cereal, 2, 0);
+        *m.m(cereal).capital.get_mut(&reserved_only).unwrap() -= 2;
+        m.m(cereal)
+            .sell_orders
+            .get_mut(&reserved_only)
+            .unwrap()
+            .qty = 0;
+        *m.reserved_stock.entry((reserved_only, cereal)).or_default() += 2;
+        assert_eq!(m.debit_unreserved(reserved_only, cereal, 3), 0);
+        assert_eq!(m.reserved_stock[&(reserved_only, cereal)], 2);
+        // The order goes only when qty and stock are both zero.
+        let last = SoulID::GoodsCompany(mk_ent((1 << 32) | 3));
+        m.produce(last, cereal, 1);
+        m.sell(last, Vec2::X, cereal, 1, 0);
+        assert_eq!(m.debit_unreserved(last, cereal, 1), 1);
+        assert!(m.inner()[&cereal].sell_order(last).is_none());
     }
 
     #[test]
