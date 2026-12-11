@@ -1087,13 +1087,24 @@ impl BuildingCenters {
     }
 }
 
+/// Deck reach margin beyond the road half-width for the conservative intersection box
+/// (R-review #5): the interface distance is capped at 50 m, plus a spline/sidewalk margin.
+const DECK_REACH_MARGIN_M: f32 = 60.0;
+
 impl SpatialMapObject for Intersection {
     fn kind(&self) -> ProjectKind {
         ProjectKind::Intersection(self.id)
     }
 
+    /// A conservative box around the junction's deck (R-review #5): the deck reaches
+    /// along each arm at most the interface cap (50 m, `interface_calc_formula`'s
+    /// `.min(50.0)`) plus the road half-width margin, so the indexed shape never hides a
+    /// real deck hit the way the bounding circle (`bcircle`, one road width) could. The
+    /// box is only a candidate filter: consumers still test the exact deck polygon.
     fn shape(&self) -> ShapeEnum {
-        self.bcircle().into()
+        let reach = self.radius + DECK_REACH_MARGIN_M;
+        AABB::new_ll_ur(self.pos.xy() - Vec2::splat(reach), self.pos.xy() + Vec2::splat(reach))
+            .into()
     }
 
     fn cut_influence(&self) -> Option<AABB> {

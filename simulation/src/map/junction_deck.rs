@@ -309,4 +309,77 @@ mod tests {
         sorted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         assert_eq!(keys, sorted, "geometric order is (pseudo_angle, RoadID)");
     }
+
+    /// A one-arm stub: the spline chain cannot close, so the deck falls back to the
+    /// bounding circle (R-review #5: the fallback must still cover the junction).
+    #[test]
+    fn single_arm_junction_falls_back_to_the_bounding_circle() {
+        let mut map = Map::empty();
+        let center = vec3(100.0, 100.0, 0.0);
+        let pattern = LanePatternBuilder::default().build();
+        let joint = map.add_intersection(center);
+        let end = map.add_intersection(vec3(180.0, 100.0, 0.0));
+        let road = map
+            .connect(joint, end, &pattern, RoadSegmentKind::Straight)
+            .unwrap();
+        map.finalize_import(&[joint, end], &[road]);
+        let deck = junction_deck(&map, joint);
+        assert!(!deck.0.is_empty(), "the single-arm fallback deck exists");
+        assert!(
+            deck.contains(center.xy()),
+            "the fallback deck covers the junction centre"
+        );
+    }
+
+    /// Two opposing arms (a through road): the spline chain must close around the centre
+    /// (R-review #5: collinear junctions are a deck case, not a fallback case).
+    #[test]
+    fn collinear_arms_join_into_one_deck() {
+        let mut map = Map::empty();
+        let center = vec3(100.0, 100.0, 0.0);
+        let pattern = LanePatternBuilder::default().build();
+        let joint = map.add_intersection(center);
+        let west = map.add_intersection(vec3(20.0, 100.0, 0.0));
+        let east = map.add_intersection(vec3(180.0, 100.0, 0.0));
+        let r1 = map
+            .connect(west, joint, &pattern, RoadSegmentKind::Straight)
+            .unwrap();
+        let r2 = map
+            .connect(joint, east, &pattern, RoadSegmentKind::Straight)
+            .unwrap();
+        map.finalize_import(&[west, joint, east], &[r1, r2]);
+        let deck = junction_deck(&map, joint);
+        assert!(!deck.0.is_empty(), "the collinear deck exists");
+        assert!(
+            deck.contains(center.xy()),
+            "the collinear deck covers the junction centre"
+        );
+    }
+
+    /// Two arms meeting at a shallow angle: the interface goes numerical and the deck
+    /// must still cover the junction (R-review #5: acute arms were a circle-test case).
+    #[test]
+    fn acute_arms_still_cover_the_junction() {
+        let mut map = Map::empty();
+        let center = vec3(100.0, 100.0, 0.0);
+        let pattern = LanePatternBuilder::default().build();
+        let joint = map.add_intersection(center);
+        let east = map.add_intersection(vec3(180.0, 100.0, 0.0));
+        let shallow = map.add_intersection(
+            (center.xy() + Radians::from_deg(10.0).vec2() * 80.0).z(center.z),
+        );
+        let r1 = map
+            .connect(joint, east, &pattern, RoadSegmentKind::Straight)
+            .unwrap();
+        let r2 = map
+            .connect(joint, shallow, &pattern, RoadSegmentKind::Straight)
+            .unwrap();
+        map.finalize_import(&[joint, east, shallow], &[r1, r2]);
+        let deck = junction_deck(&map, joint);
+        assert!(!deck.0.is_empty(), "the acute deck exists");
+        assert!(
+            deck.contains(center.xy()),
+            "the acute deck covers the junction centre"
+        );
+    }
 }

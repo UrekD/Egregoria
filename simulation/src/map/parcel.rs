@@ -16,11 +16,11 @@ use crate::map::blocks::{
 };
 use crate::map::junction_deck::junction_deck;
 use crate::map::{
-    Building, Lot, LotID, LotKind, LotLayout, Map, MAX_LOT_SIZE, MIN_LOT_SIZE,
-    ProjectFilter, ProjectKind, RoadID, UNIFORM_LOT_SIZE, UpdateType,
+    Building, IntersectionID, Lot, LotID, LotKind, LotLayout, Map, MAX_LOT_SIZE,
+    MIN_LOT_SIZE, ProjectFilter, ProjectKind, RoadID, UNIFORM_LOT_SIZE, UpdateType,
 };
 use common::rand::rand4;
-use geom::{BoldLine, Intersect, Polygon, Shape, Vec2, OBB};
+use geom::{AABB, BoldLine, Intersect, Polygon, Shape, Vec2, OBB};
 use slotmapd::Key;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -74,8 +74,9 @@ pub enum CornerEnd {
 pub struct Affected {
     /// Parcellable faces to regenerate, in `BlockKey` order.
     pub faces: BTreeSet<BlockKey>,
-    /// Open sides to re-parcel per run: `(RoadID, forward)`. Not parcellled yet: the open
-    /// frontage is the next stage (see the I1 notes).
+    /// Open sides to re-parcel per run: `(RoadID, forward)` (I1 scope ruling, R-review
+    /// #8): the open frontage parcels through the same run/pair/tile machinery on a
+    /// synthetic corridor block (`parcel_open_side`).
     pub open_sides: BTreeSet<(RoadID, bool)>,
     /// Corner stretches: `(RoadID, forward, end)`.
     pub corner_stretches: BTreeSet<(RoadID, bool, CornerEnd)>,
@@ -90,23 +91,48 @@ struct EditFootprints {
     /// intersection is the exact one used by `objects/lot.rs` (`intersecting_road_lots`).
     boldlines: Vec<BoldLine>,
     decks: Vec<Polygon>,
+    /// Conservative deletion-scan bound: the edited roads' strips and decks, expanded by
+    /// the deepest lot that could meet them (R-review #3). A lot outside this bound cannot
+    /// meet the deletion rules, so the step-2 scan queries it instead of the whole city.
+    bounds: Option<AABB>,
+}
+
+/// The scan margin around the edited footprints: an open-side lot can sit up to
+/// `MAX_LOT_DEPTH` deep off its frontage while still meeting the strip (R-review #3).
+const FOOTPRINT_SCAN_MARGIN: f32 = MAX_LOT_DEPTH + 8.0;
+
+fn union_expanded(bounds: Option<AABB>, inner: AABB) -> Option<AABB> {
+    let margin = Vec2::splat(FOOTPRINT_SCAN_MARGIN);
+    let expanded = AABB::new_ll_ur(inner.ll - margin, inner.ur + margin);
+    Some(match bounds {
+        Some(b) => b.union(expanded),
+        None => expanded,
+    })
 }
 
 fn edit_footprints(map: &Map, touched: &BTreeSet<RoadID>) -> EditFootprints {
     let mut boldlines = Vec::new();
     let mut decks = Vec::new();
     let mut junctions = BTreeSet::new();
+    let mut bounds: Option<AABB> = None;
     for &id in touched {
         if let Some(road) = map.roads().get(id) {
             boldlines.push(road.boldline());
+            bounds = union_expanded(bounds, road.boldline().bbox());
             junctions.insert(road.src);
             junctions.insert(road.dst);
         }
     }
     for junction in junctions {
-        decks.push(junction_deck(map, junction));
+        let deck = junction_deck(map, junction);
+        bounds = union_expanded(bounds, deck.bbox());
+        decks.push(deck);
     }
-    EditFootprints { boldlines, decks }
+    EditFootprints {
+        boldlines,
+        decks,
+        bounds,
+    }
 }
 
 impl EditFootprints {
@@ -377,22 +403,35 @@ fn offset_points(map: &Map, edge: HalfEdge) -> Vec<Vec2> {
 }
 
 /// Splits the block's curb edge chain into straight runs, merging consecutive half-edges
-/// while the turn stays under 12 degrees (A.2 step 1).
+/// while the turn stays under 12 degrees (A.2 step 1). The face's outer walk and every
+/// hole walk both contribute: a block's holes are road components inside the face, and
+/// their half-edges are extra frontage runs of the same face (I1 scope ruling, R-review
+/// #8).
 pub fn runs(map: &Map, block: &Block) -> Vec<Run> {
+    let mut runs = run_chains(map, &block.edges);
+    runs.extend(run_chains(map, &block.hole_runs));
+    runs
+}
+
+/// Chains one walk's half-edges into straight runs (A.2 step 1).
+fn run_chains(map: &Map, edges: &[HalfEdge]) -> Vec<Run> {
     let mut chains: Vec<Vec<HalfEdge>> = Vec::new();
-    for &edge in &block.edges {
+    for &edge in edges {
         // The first edge always starts a new chain (an empty `chains` must not fall
         // through to `last_mut`, which panicked on the first run). The turn test uses the
         // ABSOLUTE angle between consecutive start tangents, so a clockwise turn breaks the
-        // chain just like a counter-clockwise one (R-review #1, #7).
+        // chain just like a counter-clockwise one (R-review #1, #7). The junction test
+        // breaks the chain where the walk jumps to a different junction, so a hole run
+        // never chains into the host face's walk.
         let turn_breaks = match chains.last() {
             None => true,
             Some(chain) => {
                 let last = *chain.last().expect("a chain has half-edges");
-                edge_dir(map, last)
-                    .angle(edge_dir(map, edge))
-                    .abs()
-                    >= RUN_TURN_TOL
+                walk_end(map, last) != walk_start(map, edge)
+                    || edge_dir(map, last)
+                        .angle(edge_dir(map, edge))
+                        .abs()
+                        >= RUN_TURN_TOL
             }
         };
         if turn_breaks {
@@ -449,6 +488,20 @@ pub fn runs(map: &Map, block: &Block) -> Vec<Run> {
             })
         })
         .collect()
+}
+
+/// The junction a half-edge's road walk starts at (the src end when forward).
+fn walk_start(map: &Map, edge: HalfEdge) -> Option<IntersectionID> {
+    map.roads()
+        .get(edge.road)
+        .map(|road| if edge.forward { road.src } else { road.dst })
+}
+
+/// The junction a half-edge's road walk ends at.
+fn walk_end(map: &Map, edge: HalfEdge) -> Option<IntersectionID> {
+    map.roads()
+        .get(edge.road)
+        .map(|road| if edge.forward { road.dst } else { road.src })
 }
 
 fn edge_dir(map: &Map, edge: HalfEdge) -> Vec2 {
@@ -980,6 +1033,86 @@ fn parcel_run(
     (placed, spent)
 }
 
+/// Parcels one open side (I1 scope ruling, R-review #8): a road half-edge with no host
+/// block. The parcellable corridor is the frontage strip offset `OPEN_DEPTH` into the open
+/// space, tiled with the same run/pair/tile machinery on a synthetic block whose only edge
+/// is the open half-edge — so the road's own boldline is not marked occupied in the
+/// corridor raster, and the road is the corridor's only frontage. Returns the work units
+/// spent (the caller debits the shared reservation).
+fn parcel_open_side(
+    map: &mut Map,
+    road_id: RoadID,
+    forward: bool,
+    carry: &[OBB],
+    reserved: Option<&usize>,
+) -> usize {
+    let edge = HalfEdge {
+        road: road_id,
+        forward,
+    };
+    // The corridor's front line: the road's curb-offset polyline (A.2 step 1's offsets).
+    let near = offset_points(map, edge);
+    if near.len() < 2 {
+        return 0;
+    }
+    // The far line: the front line offset OPEN_DEPTH further left (into the open). The
+    // chord direction stands in for the per-point tangent: open sides are short
+    // frontages, and the straight corridor is what the run machinery tiles anyway.
+    let dir = (near.last().unwrap() - near.first().unwrap())
+        .try_normalize()
+        .unwrap_or(Vec2::X);
+    let far: Vec<Vec2> = near.iter().map(|p| *p + left(dir) * OPEN_DEPTH).collect();
+    let mut points = near;
+    points.extend(far.into_iter().rev());
+    points.dedup();
+    if points.len() < 3 {
+        return 0;
+    }
+    let curb = Polygon(points);
+    let Some((ll, ur)) = geom::minmax(curb.0.iter().copied()) else {
+        return 0;
+    };
+    let block = Block {
+        curb,
+        area: 0.0,
+        holes: Vec::new(),
+        hole_runs: Vec::new(),
+        aabb: AABB::new_ll_ur(ll, ur),
+        edges: vec![edge],
+    };
+    // Debit the raster build BEFORE building it (R-review #3): an exhausted reservation
+    // leaves the side void.
+    if let Some(remaining) = reserved {
+        if *remaining < RASTER_BUILD_WORK {
+            return 0;
+        }
+    }
+    let mut raster = Raster::build(map, &block);
+    let budget = reserved.copied();
+    let (_placed, spent) = parcel_face(map, &block, &mut raster, &carry, budget);
+    spent + RASTER_BUILD_WORK
+}
+
+/// Work units charged per raster build: the build is O(cells), metered as a flat charge
+/// like `W_FACE` (R-review #3).
+const RASTER_BUILD_WORK: usize = 64;
+
+/// Debits `cost` from the shared reservation, if any (R-review #3): false when the
+/// reservation cannot pay, leaving the work unrun.
+fn debit_reservation(reserved: &mut Option<&mut usize>, cost: usize) -> bool {
+    match reserved {
+        None => true,
+        Some(remaining) => {
+            if **remaining < cost {
+                false
+            } else {
+                **remaining -= cost;
+                true
+            }
+        }
+    }
+}
+
 /// W_FACE work units per metre of placed width (the metering model of A.6 prepared work).
 fn lot_work(width: f32) -> usize {
     (width as usize).saturating_mul(W_FACE)
@@ -1163,10 +1296,44 @@ impl Map {
         }
         let footprints = edit_footprints(self, &affected.touched);
         // 2. Delete the empty lots, in sorted LotID order (slot reuse is ID-order
-        // deterministic). Built lots are never touched.
-        let candidates: Vec<LotID> = self.lots.keys().collect();
+        // deterministic). Built lots are never touched. Bounded spatial candidates
+        // (R-review #3): a lot meets the deletion rules only near the affected faces or
+        // the edit's footprints, so query those bounds instead of scanning every lot in
+        // the city, and meter the scan itself.
+        let mut scan_bounds: Option<AABB> = None;
+        for key in &affected.faces {
+            if let Some(block) = self.blocks.get(*key) {
+                scan_bounds = Some(match scan_bounds {
+                    Some(b) => b.union(block.aabb),
+                    None => block.aabb,
+                });
+            }
+        }
+        if let Some(bounds) = footprints.bounds {
+            scan_bounds = Some(match scan_bounds {
+                Some(b) => b.union(bounds),
+                None => bounds,
+            });
+        }
+        let mut candidates: Vec<LotID> = match scan_bounds {
+            Some(bounds) => self
+                .spatial_map
+                .query(OBB::from(&bounds), ProjectFilter::LOT)
+                .filter_map(ProjectKind::to_lot)
+                .collect(),
+            None => Vec::new(),
+        };
+        candidates.sort_unstable();
         let mut to_delete = Vec::new();
         for id in candidates {
+            // Meter the scan (R-review #3): each candidate costs one unit; an exhausted
+            // reservation stops the scan and the rest of the lots stay.
+            if let Some(remaining) = reserved.as_deref_mut() {
+                if *remaining == 0 {
+                    break;
+                }
+                *remaining -= 1;
+            }
             let shape = self.lots[id].shape;
             let built = self
                 .spatial_map
@@ -1212,17 +1379,26 @@ impl Map {
             }
             self.remove_empty_lot(id);
         }
-        // 3. Regenerate the affected faces in BlockKey order (A.6). Open-frontage
-        // parceling is the next stage; the block core is the owner complaint this stage
-        // fixes.
+        // 3. Regenerate the affected faces in BlockKey order (A.6), then the open sides
+        // (I1 scope ruling, R-review #8). The raster build is debited before it runs and
+        // an exhausted reservation skips the work, leaving the face void (R-review #3).
         if self.auto_reparcel {
             for key in &affected.faces {
                 let Some(block) = self.blocks.get(*key).cloned() else {
                     continue;
                 };
+                if !debit_reservation(&mut reserved, RASTER_BUILD_WORK) {
+                    continue;
+                }
                 let mut raster = Raster::build(self, &block);
                 let budget = reserved.as_ref().map(|remaining| **remaining);
                 let (_placed, spent) = parcel_face(self, &block, &mut raster, &carry, budget);
+                if let Some(remaining) = reserved.as_deref_mut() {
+                    *remaining = remaining.saturating_sub(spent);
+                }
+            }
+            for &(road, forward) in &affected.open_sides {
+                let spent = parcel_open_side(self, road, forward, &carry, reserved.as_deref());
                 if let Some(remaining) = reserved.as_deref_mut() {
                     *remaining = remaining.saturating_sub(spent);
                 }
@@ -1243,7 +1419,12 @@ fn face_holds(block: &Block, lot: LotID, map: &Map) -> bool {
     let Some(lot_record) = map.lots.get(lot) else {
         return false;
     };
-    if !block.edges.iter().any(|edge| edge.road == lot_record.parent) {
+    if !block
+        .edges
+        .iter()
+        .chain(block.hole_runs.iter())
+        .any(|edge| edge.road == lot_record.parent)
+    {
         return false;
     }
     block.curb.contains(lot_record.shape.center())
@@ -1327,6 +1508,15 @@ mod tests {
         }
         map.spatial_map.remove_lots(generated);
         (map, a.to_vec(), b.to_vec())
+    }
+
+    /// A lone straight road with two dead-end junctions: an open frontage (no host block).
+    fn lone_road(map: &mut Map, x0: f32, x1: f32, y: f32) -> RoadID {
+        let pattern = LanePatternBuilder::default().build();
+        let a = map.add_intersection(vec3(x0, y, 0.0));
+        let b = map.add_intersection(vec3(x1, y, 0.0));
+        map.connect(a, b, &pattern, RoadSegmentKind::Straight)
+            .unwrap()
     }
 
     fn all_faces(map: &Map) -> Vec<BlockKey> {
@@ -1422,28 +1612,153 @@ mod tests {
     }
 
     #[test]
-    fn diag_band_overlap() {
-        let (mut map, roads) = square_block(121.0);
+    fn open_frontage_parcels_a_corridor_beyond_the_road() {
+        // I1 scope ruling / R-review #8: an open frontage (a road half-edge with no host
+        // block) parcels into lots in the corridor beyond its frontage lines, parented to
+        // the open road, and the result is deterministic.
+        let mut map = Map::empty();
+        assert!(map.install_environment(Environment::new(1, 1)));
+        let road = lone_road(&mut map, 100.0, 300.0, 100.0);
         map.rebuild_blocks();
-        let faces = all_faces(&map);
-        map.reparcel(affected(faces, roads), None);
+        let open = Affected {
+            touched: [road].into_iter().collect(),
+            open_sides: [(road, true), (road, false)].into_iter().collect(),
+            ..Default::default()
+        };
+        map.reparcel(open.clone(), None);
         let lots: Vec<_> = map.lots().values().collect();
-        for (i, a) in lots.iter().enumerate() {
-            for (j, b) in lots.iter().enumerate() {
-                if j <= i {
-                    continue;
-                }
-                let (pa, pb) = (Lot::probe(a.shape), Lot::probe(b.shape));
-                if pa.intersects(&pb) {
-                    eprintln!(
-                        "OVERLAP {i}/{j}: A parent={:?} centre={:?} axis={:?}\n         B parent={:?} centre={:?} axis={:?}",
-                        a.parent, a.shape.center(), a.shape.axis(),
-                        b.parent, b.shape.center(), b.shape.axis(),
-                    );
+        assert!(
+            !lots.is_empty(),
+            "the open frontage must parcel into lots"
+        );
+        for lot in lots {
+            assert_eq!(lot.parent, road, "open-side lots parent to the open road");
+            // Both corridors lie beyond the road's frontage lines: the centre sits at
+            // least the front setback off the road centreline (the depth only adds).
+            let off = (lot.shape.center().y - 100.0).abs();
+            assert!(
+                off >= FRONT_SETBACK_M,
+                "lot centre {off:.1} m off the road line: inside the frontage"
+            );
+        }
+        // Determinism: the same open sides parcel to the same lot corners.
+        let corners = |map: &Map| -> Vec<[f32; 8]> {
+            let mut v: Vec<[f32; 8]> = map
+                .lots()
+                .values()
+                .map(|lot| {
+                    let mut flat = [0.0f32; 8];
+                    for (i, c) in lot.shape.corners.iter().enumerate() {
+                        flat[i * 2] = c.x;
+                        flat[i * 2 + 1] = c.y;
+                    }
+                    flat
+                })
+                .collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v
+        };
+        let first = corners(&map);
+        map.reparcel(open, None);
+        assert_eq!(first, corners(&map), "open-side parcelling drifted between runs");
+    }
+
+    #[test]
+    fn hole_runs_parcel_host_side_bands() {
+        // R-review #8: a block's holes are road components inside the face; their
+        // half-edges are frontage runs of the face, so the host face parcels bands along
+        // the hole ring as well as along its own curb.
+        let host_pitch = 300.0;
+        let island_pitch = 80.0;
+        let mut map = Map::empty();
+        assert!(map.install_environment(Environment::new(1, 1)));
+        let pattern = LanePatternBuilder::default().build();
+        let square = |map: &mut Map, pitch: f32| -> [RoadID; 4] {
+            let c = |dx, dy| vec3(250.0 + dx * pitch, 250.0 + dy * pitch, 0.0);
+            let corners = [
+                map.add_intersection(c(-0.5, -0.5)),
+                map.add_intersection(c(0.5, -0.5)),
+                map.add_intersection(c(0.5, 0.5)),
+                map.add_intersection(c(-0.5, 0.5)),
+            ];
+            [
+                map.connect(corners[0], corners[1], &pattern, RoadSegmentKind::Straight).unwrap(),
+                map.connect(corners[1], corners[2], &pattern, RoadSegmentKind::Straight).unwrap(),
+                map.connect(corners[2], corners[3], &pattern, RoadSegmentKind::Straight).unwrap(),
+                map.connect(corners[3], corners[0], &pattern, RoadSegmentKind::Straight).unwrap(),
+            ]
+        };
+        let host = square(&mut map, host_pitch);
+        let island = square(&mut map, island_pitch);
+        let mut junctions = Vec::new();
+        let mut roads = Vec::new();
+        for &road in host.iter().chain(island.iter()) {
+            let r = &map.roads[road];
+            roads.push(road);
+            for &j in &[r.src, r.dst] {
+                if !junctions.contains(&j) {
+                    junctions.push(j);
                 }
             }
         }
-        eprintln!("total lots: {}", lots.len());
+        map.finalize_import(&junctions, &roads);
+        let generated: Vec<_> = map.lots.keys().collect();
+        for &id in &generated {
+            map.remove_lot_record(id);
+        }
+        map.spatial_map.remove_lots(generated);
+        map.rebuild_blocks();
+
+        // The host face is the one holding the point between the island ring and the host
+        // curb; its holes are the island ring's outer boundary.
+        let (host_curb, host_holes, run_count) = {
+            let host_block = map
+                .blocks()
+                .blocks()
+                .filter_map(|(_, block)| {
+                    block
+                        .curb
+                        .contains(Vec2::new(250.0, 350.0))
+                        .then(|| block)
+                })
+                .next()
+                .expect("a host face covers the point between island and curb");
+            let runs = runs(&map, host_block);
+            (
+                host_block.curb.clone(),
+                host_block.holes.clone(),
+                runs.len(),
+            )
+        };
+        assert!(
+            run_count >= 8,
+            "the face's runs include the hole ring on top of its own curb ({} runs)",
+            run_count
+        );
+
+        let faces: BTreeSet<_> = map.blocks().blocks().map(|(key, _)| key).collect();
+        map.reparcel(
+            Affected {
+                faces,
+                touched: roads.iter().copied().collect(),
+                ..Default::default()
+            },
+            None,
+        );
+        let in_hole = |p: Vec2| host_holes.iter().any(|hole| hole.contains(p));
+        let host_side_hole_lots = map
+            .lots()
+            .values()
+            .filter(|lot| {
+                island.contains(&lot.parent)
+                    && host_curb.contains(lot.shape.center())
+                    && !in_hole(lot.shape.center())
+            })
+            .count();
+        assert!(
+            host_side_hole_lots > 0,
+            "the host face parcels bands along the hole ring"
+        );
     }
 
     #[test]
@@ -1514,6 +1829,24 @@ mod tests {
         map0.reparcel(affected(faces0, roads0), Some(&mut zero));
         assert!(map0.lots().is_empty(), "a zero reservation must place no lots");
         assert_eq!(zero, 0, "a zero reservation stays at zero");
+
+        // A reservation just below the raster build charge cannot pay for the build, so
+        // the face stays void and the reservation is untouched (R-review #3: the raster
+        // build is debited before it runs).
+        let (mut map1, roads1) = square_block(121.0);
+        map1.rebuild_blocks();
+        let faces1 = all_faces(&map1);
+        let mut tiny = RASTER_BUILD_WORK - 1;
+        map1.reparcel(affected(faces1, roads1), Some(&mut tiny));
+        assert!(
+            map1.lots().is_empty(),
+            "a reservation below the raster charge must place no lots"
+        );
+        assert_eq!(
+            tiny,
+            RASTER_BUILD_WORK - 1,
+            "the refused raster charge leaves the reservation untouched"
+        );
     }
 
     #[test]
