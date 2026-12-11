@@ -1,6 +1,6 @@
 use crate::economy::population::PopulationScale;
 use crate::utils::scheduler::SeqSchedule;
-use crate::world_command::{CommandGuard, ReplayWorldCommand, WorldCommand, INACTIVE_DISTRICT_COMMAND};
+use crate::world_command::{CommandGuard, ReplayWorldCommand, WorldCommand};
 use crate::{SaveLoadError, Simulation, SimulationOptions, INITIAL_TICK, START_COMMANDS};
 use common::saveload::{Encoder, JSONPretty, SnapshotRevision, COMMAND_PROTOCOL_REVISION, JSON};
 use prototypes::Tick;
@@ -15,6 +15,9 @@ use std::time::Duration;
 // one partial block. Playback flattens once to keep its borrowed batch API.
 const REPLAY_BLOCK_LEN: usize = 256;
 const PRE_ROOF_REPLAY_VERSION: &str = "0.15.0+commands.8";
+/// v0.16.0 slots recorded before district commands were un-staged (commands.10).
+/// Their recordings are discarded and the city migrates, like the pre-roof identity.
+const LEGACY_COMMANDS_10_REPLAY_VERSION: &str = "0.16.0+commands.10";
 
 #[derive(Debug, Clone)]
 struct ReplayLog<T> {
@@ -105,18 +108,6 @@ impl ReplayCommands {
         }
     }
 
-    fn validate_export(&self) -> io::Result<()> {
-        let is_staged = |(_, command): &ReplayEntry| command.is_staged_district_command();
-        let contains_staged = match self {
-            Self::Recording(log) => log.iter().any(is_staged),
-            Self::Playback(commands) => commands.iter().any(is_staged),
-        };
-        if contains_staged {
-            return Err(invalid_replay(INACTIVE_DISTRICT_COMMAND));
-        }
-        Ok(())
-    }
-
     fn push(&mut self, entry: ReplayEntry) {
         match self {
             Self::Recording(log) => log.push(entry),
@@ -145,7 +136,6 @@ impl ReplayCommands {
 
 impl Serialize for ReplayCommands {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.validate_export().map_err(serde::ser::Error::custom)?;
         match self {
             Self::Recording(log) => log.serialize(serializer),
             Self::Playback(commands) => commands.serialize(serializer),
@@ -525,7 +515,9 @@ impl ReplayHeader {
     }
 
     fn check_version(self) -> Result<Self, SaveLoadError> {
-        if self.version != replay_version() {
+        if self.version != replay_version()
+            && self.version != LEGACY_COMMANDS_10_REPLAY_VERSION
+        {
             let version = self.version;
             return Err(if crate::compatible_save_version(replay_release(&version)) {
                 SaveLoadError::IncompatibleReplay { version }
@@ -540,18 +532,19 @@ impl ReplayHeader {
 impl ReplayJson {
     pub(crate) const RESOURCE_NAME: &'static str = "replay";
 
-    // Streaming writers must validate before starting the JSON envelope.
     pub(crate) fn encode_writer(replay: &Replay, output: impl Write) -> io::Result<()> {
-        replay.commands.validate_export()?;
         JSON::encode_writer(replay, output)
     }
 
     /// Reads the replay resource in a Current snapshot. The pre-roof identity
-    /// `0.15.0+commands.8` is the only legacy exception. Its recording is discarded.
-    /// Standalone replays require the current identity.
+    /// `0.15.0+commands.8` and the pre-un-staging identity `0.16.0+commands.10`
+    /// are legacy exceptions; their recordings are discarded. Standalone replays
+    /// require the current identity.
     pub(crate) fn decode_snapshot(bytes: &[u8]) -> io::Result<Replay> {
         let header: ReplayHeader = JSON::decode(bytes)?;
-        if header.version == PRE_ROOF_REPLAY_VERSION {
+        if header.version == PRE_ROOF_REPLAY_VERSION
+            || header.version == LEGACY_COMMANDS_10_REPLAY_VERSION
+        {
             let legacy: LegacySnapshotReplay = JSON::decode(bytes)?;
             let discarded = legacy.enabled || legacy.commands || legacy.timeline.is_some();
             if discarded || header.registry.is_some() {
@@ -611,7 +604,6 @@ impl ReplayJson {
         revision: SnapshotRevision,
         output: impl Write,
     ) -> io::Result<()> {
-        replay.commands.validate_export()?;
         #[derive(Serialize)]
         struct Sidecar<'a> {
             revision: u128,
@@ -638,6 +630,15 @@ impl ReplayJson {
             return Err(replay_corrupt(invalid_replay(
                 "Replay revision does not match the snapshot",
             )));
+        }
+        if header.version == LEGACY_COMMANDS_10_REPLAY_VERSION {
+            let legacy: LegacySnapshotReplay = JSON::decode(bytes).map_err(replay_corrupt)?;
+            let discarded = legacy.enabled || legacy.commands || legacy.timeline.is_some();
+            return Ok(Replay {
+                obsolete_recording_discarded: discarded,
+                migrated_city: discarded,
+                ..Replay::default()
+            });
         }
         let replay: Replay = JSON::decode(bytes).map_err(replay_corrupt)?;
         replay.recorded_population_scale().map_err(replay_corrupt)?;
