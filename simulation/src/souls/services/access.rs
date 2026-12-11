@@ -5,6 +5,7 @@ use geom::{Intersect, PolyLine3, Segment3, Shape, Spline3, Transform, Vec3, OBB}
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 
+use super::claims::{ClaimOwner, GeoClaim};
 use crate::map::{
     BuildingID, Lane, LaneID, LaneKind, Map, ParkingSpotID, PreparedEffects, ProjectFilter, RoadID,
     Traversable, TraverseDirection, TraverseKind, TurnID, TurnKind, ROAD_Z_OFFSET,
@@ -60,6 +61,25 @@ impl FireApronPreview {
             walking_corridor(self.bay, self.pocket, self.door),
         ]
     }
+
+    /// Frontage claims for one bay. The vehicle envelope stays exclusive to
+    /// the bay while the walking corridor is the shared pedestrian approach
+    /// of the common frontage door.
+    pub(crate) fn frontage_claims(&self, owner: ClaimOwner) -> [GeoClaim; 2] {
+        let [envelope, corridor] = self.protected_footprints();
+        [
+            GeoClaim::Frontage {
+                owner,
+                shape: envelope,
+                shared: false,
+            },
+            GeoClaim::Frontage {
+                owner,
+                shape: corridor,
+                shared: true,
+            },
+        ]
+    }
 }
 
 /// Covers the two pocket offsets and the paths converging on the door.
@@ -88,13 +108,14 @@ pub(crate) fn check_truck_envelope(
     map.spatial_map()
         .reserve_apron_query(envelope.bbox(), &mut work.0)
         .map_err(|_| AccessError::WorkLimit)?;
-    if map
+    let objects: Vec<_> = map
         .spatial_map()
         .query(
             envelope,
             ProjectFilter::ROAD | ProjectFilter::INTER | ProjectFilter::BUILDING,
         )
-        .any(|object| object != road.into())
+        .collect();
+    if objects.iter().any(|object| *object != road.into())
         || map
             .authorize_land_effects(PreparedEffects::Footprint(&envelope.corners))
             .is_err()
@@ -120,7 +141,7 @@ pub(crate) fn check_apron(
     proposed_building: Option<OBB>,
     work: &mut AccessBudget,
 ) -> Result<FireApronPreview, AccessError> {
-    check_apron_with_return(sim, road, door, proposed_building, work, true, None)
+    check_apron_with_return(sim, road, door, proposed_building, work, true, None, false)
 }
 
 pub(crate) fn check_scene_apron(
@@ -129,7 +150,7 @@ pub(crate) fn check_scene_apron(
     door: Vec3,
     work: &mut AccessBudget,
 ) -> Result<FireApronPreview, AccessError> {
-    check_apron_with_return(sim, road, door, None, work, false, None)
+    check_apron_with_return(sim, road, door, None, work, false, None, false)
 }
 
 pub(super) fn check_garbage_apron(
@@ -139,7 +160,16 @@ pub(super) fn check_garbage_apron(
     reserved: &[OBB],
     work: &mut AccessBudget,
 ) -> Result<FireApronPreview, AccessError> {
-    check_service_bay(sim, road, door, None, reserved, ServiceBayDoor::Boarding, work)
+    check_service_bay(
+        sim,
+        road,
+        door,
+        None,
+        ReservedBays::from(reserved),
+        ServiceBayDoor::Boarding,
+        false,
+        work,
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,13 +178,34 @@ pub(super) enum ServiceBayDoor {
     Boarding,
 }
 
+/// Footprints already reserved by bays planned on the same frontage. The
+/// vehicle envelope and the curb claim stay exclusive, while the walking
+/// corridors are the shared pedestrian approach of the common door: every
+/// bay of a clinic converges on that door, so a later bay may cross an
+/// earlier bay's corridor but never its envelope.
+#[derive(Clone, Copy)]
+pub(super) struct ReservedBays<'a> {
+    pub(super) exclusive: &'a [OBB],
+    pub(super) shared: &'a [OBB],
+}
+
+impl<'a> From<&'a [OBB]> for ReservedBays<'a> {
+    fn from(reserved: &'a [OBB]) -> Self {
+        ReservedBays {
+            exclusive: reserved,
+            shared: &[],
+        }
+    }
+}
+
 pub(super) fn check_service_bay(
     sim: &Simulation,
     road: Option<RoadID>,
     door: Vec3,
     proposed_building: Option<OBB>,
-    reserved: &[OBB],
+    reserved: ReservedBays,
     bay_door: ServiceBayDoor,
+    anchor_away: bool,
     work: &mut AccessBudget,
 ) -> Result<FireApronPreview, AccessError> {
     check_apron_with_return(
@@ -165,6 +216,7 @@ pub(super) fn check_service_bay(
         work,
         false,
         Some((reserved, bay_door)),
+        anchor_away,
     )
 }
 
@@ -175,7 +227,8 @@ fn check_apron_with_return(
     proposed_building: Option<OBB>,
     work: &mut AccessBudget,
     prove_return: bool,
-    service_bays: Option<(&[OBB], ServiceBayDoor)>,
+    service_bays: Option<(ReservedBays, ServiceBayDoor)>,
+    anchor_away: bool,
 ) -> Result<FireApronPreview, AccessError> {
     let map = sim.map();
     let road = road
@@ -227,16 +280,46 @@ fn check_apron_with_return(
         {
             Some(site)
         }
-        _ => None,
+        // The door sits on the building's wall, so the zero-tolerance point
+        // projection can miss the building by a rounding error. Find the
+        // building whose door this is instead; its own walking corridors
+        // must not be blocked by its wall.
+        _ => map
+            .spatial_map()
+            .query_around(door.xy(), 0.5, ProjectFilter::BUILDING)
+            .filter_map(|object| match object {
+                crate::map::ProjectKind::Building(id) => Some(id),
+                _ => None,
+            })
+            .find(|&site| map.get(site).is_some_and(|site| site.door_pos == door)),
     };
     let mut failure = AccessError::NoTruckFit;
     let (reserved, bay_door) = service_bays.unzip();
-    let more = reserved.map_or(0, |shapes| shapes.len() / 2);
+    let more = reserved.map_or(0, |reserved| {
+        (reserved.exclusive.len() + reserved.shared.len()) / 2
+    });
     let additional = (0..more).flat_map(|index| {
         let offset = 60.0 * (index + 1) as f32;
         [-offset, offset]
     });
-    for shift in [0.0, -16.0, 16.0, -32.0, 32.0, -43.0, 43.0].into_iter().chain(additional) {
+    let shifts: Vec<f32> = if anchor_away {
+        // A multi-bay frontage anchors its first bay at the far end of the
+        // walking-reach window. A berth centered on the shared door blocks
+        // the corridors and envelopes of every other berth, so the first
+        // bay tries the surrounding offsets from the outside in and only
+        // then the door itself.
+        [-43.0, 43.0, -32.0, 32.0, -16.0, 16.0]
+            .into_iter()
+            .chain([0.0])
+            .chain(additional)
+            .collect()
+    } else {
+        [0.0, -16.0, 16.0, -32.0, 32.0, -43.0, 43.0]
+            .into_iter()
+            .chain(additional)
+            .collect()
+    };
+    for shift in shifts {
         let mut frontage = frontage;
         if bay_door == Some(ServiceBayDoor::Boarding) && shift != 0.0 {
             // Garbage crews board at the depot. Each bay can use its own
@@ -246,7 +329,13 @@ fn check_apron_with_return(
         match frontage.preview(&map, &parking, &traffic, offset + shift, work, prove_return) {
             Ok(apron) => {
                 if proposed_building.is_some_and(|shape| shape.intersects(&apron.envelope))
-                    || reserved.is_some_and(|reserved| reserved.iter().any(|shape| shape.intersects(&apron.envelope)))
+                    || reserved.is_some_and(|reserved| {
+                        reserved
+                            .exclusive
+                            .iter()
+                            .chain(reserved.shared)
+                            .any(|shape| shape.intersects(&apron.envelope))
+                    })
                     || map
                         .service_apron_overlaps_metered(&apron.envelope, &mut work.0)
                         .map_err(|_| AccessError::WorkLimit)?
@@ -259,7 +348,12 @@ fn check_apron_with_return(
                     .reserve_apron_query(corridor.bbox(), &mut work.0)
                     .map_err(|_| AccessError::WorkLimit)?;
                 if corridor_clear(&map, accessed_site, corridor)
-                    && reserved.is_none_or(|reserved| !reserved.iter().any(|shape| shape.intersects(&corridor)))
+                    && reserved.is_none_or(|reserved| {
+                        !reserved
+                            .exclusive
+                            .iter()
+                            .any(|shape| shape.intersects(&corridor))
+                    })
                     && !map
                         .service_apron_overlaps_metered(&corridor, &mut work.0)
                         .map_err(|_| AccessError::WorkLimit)?

@@ -63,6 +63,10 @@ pub enum GeoClaim {
     Frontage {
         owner: ClaimOwner,
         shape: OBB,
+        /// The walking corridor of a service frontage is the shared
+        /// pedestrian approach of the common door: bays of the same clinic
+        /// may overlap it, but never their vehicle envelopes or curbs.
+        shared: bool,
     },
 }
 
@@ -119,7 +123,9 @@ impl ClaimTicket {
 
 struct FrontageClaim {
     bounds: AABB,
-    shapes: Vec<OBB>,
+    /// Reserved footprints with whether the footprint is the shared
+    /// pedestrian approach of the common frontage door.
+    shapes: Vec<(OBB, bool)>,
 }
 
 struct OwnedSweep {
@@ -261,11 +267,15 @@ impl ServiceClaims {
             }
         }
 
-        let mut frontages = BTreeMap::<_, Vec<OBB>>::new();
+        let mut frontages = BTreeMap::<_, Vec<(OBB, bool)>>::new();
         for entry in geo {
             match entry {
-                GeoClaim::Frontage { owner, shape } => {
-                    frontages.entry(*owner).or_default().push(*shape);
+                GeoClaim::Frontage {
+                    owner,
+                    shape,
+                    shared,
+                } => {
+                    frontages.entry(*owner).or_default().push((*shape, *shared));
                 }
                 GeoClaim::Sweep { vehicle, claim } => {
                     let owner = staged
@@ -301,18 +311,18 @@ impl ServiceClaims {
         }
         for (owner, shapes) in frontages {
             if (self.frontages.contains_key(&owner) && !released.contains(&owner))
-                || shapes.iter().any(|shape| {
+                || shapes.iter().any(|(shape, shared)| {
                     !valid_claim_bounds(shape.bbox())
                         || shape.corners.iter().any(|corner| !corner.is_finite())
-                        || self.frontage_conflicts(shape, work, released)
-                        || staged.frontage_conflicts(shape, work, &BTreeSet::new())
+                        || self.frontage_conflicts(owner, shape, *shared, work, released)
+                        || staged.frontage_conflicts(owner, shape, *shared, work, &BTreeSet::new())
                 })
             {
                 return Err(ClaimConflict::Frontage);
             }
             let bounds = shapes
                 .iter()
-                .map(Shape::bbox)
+                .map(|(shape, _)| Shape::bbox(shape))
                 .reduce(|a, b| a.union(b))
                 .unwrap();
             if work.exhausted {
@@ -364,18 +374,29 @@ impl ServiceClaims {
 
     fn frontage_conflicts(
         &self,
+        owner: ClaimOwner,
         shape: &OBB,
+        shared: bool,
         work: &mut QueryWork,
         released: &BTreeSet<ClaimOwner>,
     ) -> bool {
         self.frontage_index.any(
             shape.bbox(),
-            |owner| &self.frontages[&owner],
+            |other| &self.frontages[&other],
             |frontage| frontage.bounds,
             work,
-            |owner, existing| {
-                !released.contains(&owner)
-                    && existing.shapes.iter().any(|existing| existing.intersects(shape))
+            |other, existing| {
+                !released.contains(&other)
+                    && existing.shapes.iter().any(|(footprint, footprint_shared)| {
+                        footprint.intersects(shape)
+                            // Bays of one clinic share the pedestrian
+                            // approach of their common door; every other
+                            // frontage overlap stays a conflict.
+                            && !(shared
+                                && *footprint_shared
+                                && other.fleet == owner.fleet
+                                && other.site == owner.site)
+                    })
             },
         )
     }
@@ -568,8 +589,18 @@ impl ClaimSet {
             return Err(ClaimConflict::Frontage);
         }
         self.frontage_sites.insert(key);
-        self.geo
-            .extend(shapes.map(|shape| GeoClaim::Frontage { owner, shape }));
+        // The second footprint is the walking corridor: the shared
+        // pedestrian approach of the common frontage door.
+        self.geo.extend(
+            shapes
+                .into_iter()
+                .enumerate()
+                .map(|(index, shape)| GeoClaim::Frontage {
+                    owner,
+                    shape,
+                    shared: index == 1,
+                }),
+        );
         self.frontages.push((key, shapes));
         if active {
             self.active_frontages.insert(key);

@@ -1864,9 +1864,7 @@ fn curb_claims(apron: &FireApronPreview, owner: ClaimOwner) -> Vec<(ClaimKey, Cl
 }
 
 fn apron_claims(apron: &FireApronPreview, owner: ClaimOwner) -> [GeoClaim; 2] {
-    apron
-        .protected_footprints()
-        .map(|shape| GeoClaim::Frontage { owner, shape })
+    apron.frontage_claims(owner)
 }
 
 fn check_station_claims(
@@ -6210,6 +6208,7 @@ mod tests {
                     GeoClaim::Frontage {
                         owner,
                         shape: scene.envelope,
+                        shared: false,
                     },
                 ],
             )

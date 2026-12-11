@@ -132,16 +132,22 @@ pub(super) fn place_scored_company_avoiding(
             .iter()
             .all(|(_, parcel)| frontage.iter().all(|part| !parcel.intersects(part)))
     };
+    // A clinic or depot must commission, so a failed service preview must
+    // not win the siting: its preview is required to succeed and to stay
+    // outside the reserves. Companies without a service frontage keep the
+    // previous free pass.
     let additional_frontage = |footprint, road| {
-        if protected.is_empty() {
-            None
-        } else if clinic {
+        if clinic {
             simulation::health::preview_new_clinic_frontages(sim, footprint, kind, gen, road)
         } else if garbage_depot {
             simulation::garbage::preview_new_depot_frontages(sim, footprint, kind, gen, road)
         } else {
             None
         }
+    };
+    let service_sited = |frontage: Option<Vec<OBB>>| {
+        (!clinic && !garbage_depot)
+            || frontage.is_some_and(|frontage| outside_reserves(&frontage))
     };
     let (obb, road) = {
         let map = sim.map();
@@ -187,8 +193,7 @@ pub(super) fn place_scored_company_avoiding(
                                         outside_reserves(&apron.protected_footprints())
                                     })
                                 }))
-                        && additional_frontage(footprint, id)
-                            .is_none_or(|frontage| outside_reserves(&frontage))
+                        && service_sited(additional_frontage(footprint, id))
                     {
                         best = Some((score, footprint, id));
                     }
@@ -201,6 +206,25 @@ pub(super) fn place_scored_company_avoiding(
         (footprint, road)
     };
     let building = place_special(sim, name, kind, obb, gen, road)?;
+    // The preview established the service access; verify the fleet after
+    // placement so a silently uncommissioned clinic or depot cannot sit.
+    if clinic {
+        use simulation::health::HealthFleet;
+        if !sim.read::<HealthFleet>().is_commissioned(building) {
+            return Err(format!("{name}: placed clinic commissioned no ambulance bays"));
+        }
+    } else if garbage_depot {
+        use simulation::garbage::GarbageFleet;
+        if !sim
+            .read::<GarbageFleet>()
+            .depot(building)
+            .is_some_and(simulation::garbage::GarbageDepot::has_access)
+        {
+            return Err(format!(
+                "{name}: placed depot commissioned no collection bays"
+            ));
+        }
+    }
     Ok(Some((building, road)))
 }
 
