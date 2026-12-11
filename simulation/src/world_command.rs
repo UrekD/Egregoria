@@ -1107,8 +1107,9 @@ pub(crate) enum PreparedAction<'a> {
     RetrofitGarbageAccess(BuildingID, crate::garbage::GarbageAccess, Money),
     /// The prepared module record, its bay apron and the (stage-1 free) price.
     AttachModule(BuildingID, Box<crate::map::AttachedModule>, Box<FireApronPreview>, Money),
-    /// The record the detach removes; the bay unit goes with it when one sits beyond the spec.
-    DetachModule(BuildingID, u8, Box<crate::map::AttachedModule>, Money),
+    /// The validated snap index the detach removes; commit re-checks the record exists and
+    /// the station is idle, so the prepared record itself is not carried (it was discarded).
+    DetachModule(BuildingID, u8, Money),
     ParkingFacility {
         building: crate::map::PreparedSpecialBuilding,
         layout: ParkingLayout,
@@ -1314,10 +1315,21 @@ impl PreparedAction<'_> {
                 if !crate::map::modules::install(sim, core, *module) {
                     return Err(Rejection::InvalidModule);
                 }
-                crate::services::fire::commission_module_bay(sim, core, *apron);
+                // Commissioning is fallible (the apron/curb claim can still be refused). A
+                // failed claim must leave no module behind: drop the record we just installed.
+                if let Err(rejection) =
+                    crate::services::fire::commission_module_bay(sim, core, *apron)
+                {
+                    let index = sim
+                        .read::<crate::map::BuildingModules>()
+                        .list_of(core)
+                        .map_or(0, |list| list.len() - 1);
+                    crate::map::modules::detach(sim, core, index);
+                    return Err(rejection);
+                }
                 WorldCommand::charge_construction(sim, cost, construction);
             }
-            Self::DetachModule(core, index, _module, cost) => {
+            Self::DetachModule(core, index, cost) => {
                 crate::services::fire::release_module_bay(sim, core);
                 crate::map::modules::detach(sim, core, index as usize);
                 WorldCommand::charge_construction(sim, cost, construction);
@@ -3727,7 +3739,7 @@ impl WorldCommand {
                 | PreparedAction::Move { cost, .. }
                 | PreparedAction::Command(_, cost)
                 | PreparedAction::AttachModule(_, _, _, cost)
-                | PreparedAction::DetachModule(_, _, _, cost)
+                | PreparedAction::DetachModule(_, _, cost)
                 | PreparedAction::Transit(_, _, cost) => Ok(ActionPreview::priced(cost)),
             },
         }
@@ -5227,13 +5239,10 @@ impl WorldCommand {
             ));
         }
         if let MapDetachModule { core, index } = *self {
-            let module = crate::services::fire::check_module_detach(sim, core, index as usize)?;
-            return Ok(PreparedAction::DetachModule(
-                core,
-                index,
-                Box::new(module),
-                Money::ZERO,
-            ));
+            // Validate (busy station, record exists) at prepare time; commit re-checks. The
+            // validated index alone is carried, not the discarded record.
+            crate::services::fire::check_module_detach(sim, core, index as usize)?;
+            return Ok(PreparedAction::DetachModule(core, index, Money::ZERO));
         }
         match self {
             MapRemoveRoad(_) | MapRemoveIntersection(_) if map.has_tram_tracks() => {

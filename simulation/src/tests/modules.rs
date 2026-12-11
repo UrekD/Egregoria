@@ -326,3 +326,48 @@ fn attach_is_refused_at_the_bay_cap() {
     assert_eq!(refused, [("MapAttachModule", Rejection::InvalidModule)], "{refused:?}");
     assert!(modules(&test, core).is_empty());
 }
+
+#[test]
+fn rejected_attach_leaves_the_station_unchanged() {
+    // A refused attach must not touch the record, the fleet or the guards (finding 8).
+    let (mut test, core) = fire_station_on_parking_loop();
+    assert!(outcomes(&mut test, &[attach(core, 0)]).is_empty());
+    let before = modules(&test, core);
+    let claim = before[0].obb;
+    let trucks = fire_trucks(&test);
+    let keys_before: Vec<_> = test.g.map().service_frontage_keys().collect();
+
+    // The same snap is now taken: the second attach is refused.
+    let refused = outcomes(&mut test, &[attach(core, 0)]);
+    assert_eq!(refused, [("MapAttachModule", Rejection::InvalidModule)], "{refused:?}");
+    assert_eq!(modules(&test, core), before, "a refused attach must not change the record");
+    assert_eq!(fire_trucks(&test), trucks, "a refused attach must not add a truck");
+    assert!(test.g.map().service_apron_overlaps(&claim), "the claim stays guarded");
+    let keys_after: Vec<_> = test.g.map().service_frontage_keys().collect();
+    assert_eq!(keys_after, keys_before, "a refused attach must not change the guards");
+}
+
+#[test]
+fn busy_detach_keeps_its_module() {
+    // A station with a truck out refuses a detach before it touches the record, so an attached
+    // module and its claim survive a refused busy detach (finding 8: busy detach WITH a module).
+    let (mut test, station, _target, _crew) = super::p9_fire::staffed_fire_at_boarding();
+    assert!(crate::services::fire::station_trips_out(&test.g, station));
+    // Record a module the way a pre-dispatch attach would have left it on the station.
+    let building = test.g.map().get(station).unwrap().clone();
+    let obb = module_obb(&building, ModuleKind::FireBay, 0).unwrap();
+    let module = AttachedModule {
+        kind: ModuleKind::FireBay,
+        snap: 0,
+        obb,
+        road: building.connected_road,
+    };
+    assert!(crate::map::modules::install(&mut test.g, station, module.clone()));
+    assert_eq!(modules(&test, station), vec![module.clone()]);
+
+    let refused = outcomes(&mut test, &[detach(station, 0)]);
+    assert_eq!(refused, [("MapDetachModule", Rejection::BusyConflict)], "{refused:?}");
+    // The refused detach left the record and its guard untouched.
+    assert_eq!(modules(&test, station), vec![module]);
+    assert!(test.g.map().service_apron_overlaps(&obb));
+}

@@ -2176,8 +2176,18 @@ pub(crate) fn prepare_module_attach(
     map.authorize_land_effects(crate::map::PreparedEffects::Footprint(&obb.corners))
         .map_err(Rejection::LandDenied)?;
     // Nothing else may stand on the claim. The shrink lets the module share its snap edge
-    // with the core without overlapping it; roads, junctions and other buildings refuse.
+    // with the core without overlapping it; roads, junctions and other buildings refuse. The
+    // core is checked too: a door-derived axis that points the fixed snap back into the core
+    // must be rejected, not silently admitted (finding 7 — the shrunk claim still allows a
+    // flush snap edge, so a flush module is never refused).
     let claim = obb.expand(-0.05);
+    // Meter the footprint scan against the work budget so repeated failed attaches cannot each
+    // draw a fresh allowance (finding 6).
+    let footprint_allowance = (*remaining).min(APRON_WORK);
+    let mut footprint = AccessBudget(footprint_allowance);
+    map.spatial_map()
+        .reserve_apron_query(claim.bbox(), &mut footprint.0)
+        .map_err(|_| Rejection::FireAccess(AccessError::WorkLimit))?;
     let blocked = map
         .spatial_map()
         .query(
@@ -2185,24 +2195,44 @@ pub(crate) fn prepare_module_attach(
             crate::map::ProjectFilter::ROAD | crate::map::ProjectFilter::INTER | crate::map::ProjectFilter::BUILDING,
         )
         .any(|object| match object {
-            crate::map::ProjectKind::Building(id) => id != core,
-            crate::map::ProjectKind::Road(_) | crate::map::ProjectKind::Intersection(_) => true,
+            crate::map::ProjectKind::Building(_) | crate::map::ProjectKind::Road(_) | crate::map::ProjectKind::Intersection(_) => true,
             _ => false,
         });
+    *remaining -= footprint_allowance - footprint.0;
     if blocked || map.service_apron_overlaps(&claim) {
         return Err(Rejection::BuildingOverlap);
     }
-    // All-or-nothing: the next bay along the frontage must fit beside the existing ones.
-    let reserved: Vec<_> = aprons
+    // All-or-nothing: the next bay along the frontage must fit beside the existing ones, and
+    // clear of the shed this very module lays (finding 3: reserve the proposed footprint, or a
+    // candidate bay can intersect the new shed because the search only sees existing guards).
+    let mut reserved: Vec<_> = aprons
         .iter()
         .flat_map(|apron| apron.protected_footprints())
         .collect();
+    reserved.push(obb);
     let first = &aprons[0];
     let allowance = (*remaining).min(APRON_WORK);
     let mut work = AccessBudget(allowance);
-    let bay = check_garbage_apron(sim, Some(first.road), first.door, &reserved, &mut work)
-        .map_err(Rejection::FireAccess)?;
+    let found = check_garbage_apron(sim, Some(first.road), first.door, &reserved, &mut work);
+    // Debit the work budget on success AND failure, as prepare_apron does (finding 6).
     *remaining -= allowance - work.0;
+    let bay = found.map_err(Rejection::FireAccess)?;
+    // Preflight the exact bay + curb claims the commit will make, so a commit never fails on a
+    // claim this prepare already saw free (finding 3). The bay index matches the one
+    // commission_module_bay will use (one apron per parked unit).
+    let bay_index = u8::try_from(aprons.len()).unwrap_or(u8::MAX);
+    let owner = bay_owner(core, bay_index);
+    sim.read::<ClaimRegistry>()
+        .read()
+        .unwrap()
+        .check(&curb_claims(&bay, owner), &apron_claims(&bay, owner))
+        .map_err(|_| Rejection::FireAccess(AccessError::OccupiedCurb))?;
+    if !sim
+        .read::<ParkingManagement>()
+        .can_reserve_service_curb(&bay.parking_displacements)
+    {
+        return Err(Rejection::FireAccess(AccessError::OccupiedCurb));
+    }
     let module = AttachedModule {
         kind,
         snap,
@@ -2213,12 +2243,14 @@ pub(crate) fn prepare_module_attach(
 }
 
 /// Claims the prepared bay for an attached module and parks its truck. The caller has
-/// prepared the apron and verified the station is idle.
+/// prepared the apron and verified the station is idle. The claim is the one fallible step and
+/// runs before any mutation, so a refused claim leaves no truck and no partial claim behind
+/// (finding 3: commit must not `expect` a fallible claim).
 pub(crate) fn commission_module_bay(
     sim: &mut Simulation,
     site: BuildingID,
     apron: FireApronPreview,
-) {
+) -> Result<(), Rejection> {
     let bay = {
         let mut fleet = sim.write::<FireFleet>();
         fleet.track_construction_apron(site);
@@ -2229,11 +2261,12 @@ pub(crate) fn commission_module_bay(
             .expect("prepared station is still commissioned")
             as u8
     };
-    claim_apron(sim, site, bay, &apron).expect("prepared module frontage is still available");
+    claim_apron(sim, site, bay, &apron)?;
     let unit = commission_unit(sim, bay_owner(site, bay), apron);
     let mut fleet = sim.write::<FireFleet>();
     fleet.stations.get_mut(&site).expect("commissioned station").units.push(unit);
     fleet.invalidate_routes();
+    Ok(())
 }
 
 /// Validates a module detach: a busy station refuses the edit outright, and otherwise the
