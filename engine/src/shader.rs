@@ -185,4 +185,218 @@ mod tests {
         validate("pixel.frag", &["SSAO", "FOG", "OFFSCREEN_RENDER"]);
         validate("heightmap/heightmap.frag", &[]);
     }
+
+    /// One vertex/fragment pairing the engine builds a pipeline from: the preprocessed
+    /// vertex source, and the fragment source with its entry point - `None` for the
+    /// fragment-less depth/shadow passes. wgpu 0.21 only validates the vertex/fragment
+    /// interface when a fragment stage exists (wgpu-core 0.21.1 validation.rs), so the
+    /// `None` entries need no match; they are listed to keep the inventory complete.
+    fn pipeline_pairings() -> Vec<(String, String, Option<(String, &'static str)>)> {
+        use crate::drawables::water::water_frag_source;
+
+        let mut out = vec![];
+        let pixel_defines: [&[&str]; 4] = [
+            &[],
+            &["SSAO", "FOG"],
+            &["OFFSCREEN_RENDER"],
+            &["SSAO", "FOG", "OFFSCREEN_RENDER"],
+        ];
+
+        // MeshPipeline::build: lit/instanced verts x pixel.frag (all define combos) and
+        // x alpha_discard.frag (the alpha-cutout depth/shadow pipeline), plus the
+        // fragment-less depth prepass / shadow map for opaque materials.
+        for vert in ["lit_mesh.vert", "instanced_mesh.vert"] {
+            for defines in pixel_defines {
+                out.push((
+                    format!("{vert} x pixel.frag {defines:?}"),
+                    preprocess(vert, &[]),
+                    Some((preprocess("pixel.frag", defines), "frag")),
+                ));
+            }
+            out.push((
+                format!("{vert} x alpha_discard.frag"),
+                preprocess(vert, &[]),
+                Some((preprocess("alpha_discard.frag", &[]), "frag")),
+            ));
+            out.push((format!("{vert} depth pass"), preprocess(vert, &[]), None));
+        }
+
+        // SpritebatchPipeline: spritebatch.vert x pixel.frag.
+        out.push((
+            "spritebatch.vert x pixel.frag".to_string(),
+            preprocess("spritebatch.vert", &[]),
+            Some((preprocess("pixel.frag", &[]), "frag")),
+        ));
+
+        // WaterPipeline / WaterOverviewPipeline: lit_mesh.vert x the inline water frag,
+        // plus the fragment-less WaterDepthPipeline.
+        for overview in [false, true] {
+            out.push((
+                format!("lit_mesh.vert x water.frag (overview={overview})"),
+                preprocess("lit_mesh.vert", &[]),
+                Some((water_frag_source(overview), "frag")),
+            ));
+        }
+        out.push((
+            "lit_mesh.vert water depth pass".to_string(),
+            preprocess("lit_mesh.vert", &[]),
+            None,
+        ));
+
+        // HeightmapPipeline: heightmap.vert x heightmap.frag, plus its depth pass.
+        let heightmap_defines: [&[&str]; 2] = [&[], &["GROUND_OVERLAY"]];
+        for defines in heightmap_defines {
+            out.push((
+                format!("heightmap.vert x heightmap.frag {defines:?}"),
+                preprocess("heightmap/heightmap.vert", &[]),
+                Some((preprocess("heightmap/heightmap.frag", defines), "frag")),
+            ));
+        }
+        out.push((
+            "heightmap.vert depth pass".to_string(),
+            preprocess("heightmap/heightmap.vert", &[]),
+            None,
+        ));
+
+        // The cubemap passes: to_cubemap.vert x the three atmosphere/pbr frags.
+        for frag in [
+            "atmosphere_cubemap.frag",
+            "pbr/convolute_diffuse_irradiance.frag",
+            "pbr/specular_prefilter.frag",
+        ] {
+            out.push((
+                format!("to_cubemap.vert x {frag}"),
+                preprocess("to_cubemap.vert", &[]),
+                Some((preprocess(frag, &[]), "frag")),
+            ));
+        }
+
+        // Single-module fullscreen passes: vert + frag entry points in one source.
+        for (module, frag_entry) in [
+            ("background", "frag"),
+            ("ssao", "frag"),
+            ("fog", "frag"),
+            ("mipmap", "frag"),
+            ("heightmap/calc_normals", "calc_normals"),
+            ("heightmap/resample", "downsample"),
+            ("heightmap/resample", "upsample"),
+            ("ui_blur", "downscale"),
+            ("ui_blur", "upscale"),
+            ("ui_blur", "upscale_deband"),
+        ] {
+            let src = preprocess(module, &[]);
+            out.push((
+                format!("{module} x {frag_entry}"),
+                src.clone(),
+                Some((src, frag_entry)),
+            ));
+        }
+
+        out
+    }
+
+    /// A stable signature of an inter-stage type: only scalars and vectors/matrices of
+    /// them occur between the vertex and fragment stages.
+    fn type_sig(module: &naga::Module, ty: naga::Handle<naga::Type>) -> String {
+        use naga::TypeInner;
+        match &module.types[ty].inner {
+            TypeInner::Scalar(scalar) => format!("{:?}", scalar.kind),
+            // VectorSize/`Matrix` dims are `repr(u8)` enums of their component count.
+            TypeInner::Vector { size, scalar } => format!("vec{}{:?}", *size as u8, scalar.kind),
+            TypeInner::Matrix { columns, rows, .. } => {
+                format!("mat{}x{}", *columns as u8, *rows as u8)
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    /// Collects the inter-stage locations of one entry point: `Location`-bound
+    /// arguments/results, expanding struct types into their members (the way wgpu-core
+    /// 0.21 does when it builds the stage interface).
+    fn stage_locations(
+        module: &naga::Module,
+        entry: &str,
+        stage: naga::ShaderStage,
+        result: bool,
+    ) -> Vec<(u32, naga::Handle<naga::Type>)> {
+        let ep = module
+            .entry_points
+            .iter()
+            .find(|e| e.name == entry && e.stage == stage)
+            .unwrap_or_else(|| panic!("entry point {entry:?} ({stage:?}) not found"));
+        let mut out = vec![];
+        fn collect(
+            module: &naga::Module,
+            out: &mut Vec<(u32, naga::Handle<naga::Type>)>,
+            binding: Option<&naga::Binding>,
+            ty: naga::Handle<naga::Type>,
+        ) {
+            if let Some(naga::Binding::Location { location, .. }) = binding {
+                out.push((*location, ty));
+            }
+            if let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+                for member in members {
+                    collect(module, out, member.binding.as_ref(), member.ty);
+                }
+            }
+        }
+        if result {
+            if let Some(ref res) = ep.function.result {
+                collect(module, &mut out, res.binding.as_ref(), res.ty);
+            }
+        } else {
+            for arg in &ep.function.arguments {
+                collect(module, &mut out, arg.binding.as_ref(), arg.ty);
+            }
+        }
+        out
+    }
+
+    /// Every vertex/fragment pairing the engine builds must have a compatible
+    /// interface: each vertex output at a location is consumed by a same-type fragment
+    /// input there, and vice versa. wgpu 0.21 rejects pipelines whose fragment stage
+    /// leaves a vertex output unconsumed (no `SHADER_UNUSED_VERTEX_OUTPUT`), which the
+    /// per-module validation above cannot see.
+    #[test]
+    fn every_vertex_fragment_pairing_has_a_compatible_interface() {
+        let pairings = pipeline_pairings();
+        assert!(
+            pairings.len() > 20,
+            "only {} pairings inventoried",
+            pairings.len()
+        );
+        for (label, vert_src, frag) in pairings {
+            let Some((frag_src, frag_entry)) = frag else {
+                continue; // fragment-less depth pass: no interface to check
+            };
+            let vert = naga::front::wgsl::parse_str(&vert_src)
+                .unwrap_or_else(|e| panic!("{label}: vertex parse error: {e:?}"));
+            let fragm = naga::front::wgsl::parse_str(&frag_src)
+                .unwrap_or_else(|e| panic!("{label}: fragment parse error: {e:?}"));
+            let vouts = stage_locations(&vert, "vert", naga::ShaderStage::Vertex, true);
+            let fins = stage_locations(&fragm, frag_entry, naga::ShaderStage::Fragment, false);
+            for (loc, vty) in &vouts {
+                let (_, fty) = fins.iter().find(|(l, _)| l == loc).unwrap_or_else(|| {
+                    panic!(
+                        "{label}: vertex output @location({loc}) is not consumed by the fragment stage"
+                    )
+                });
+                assert_eq!(
+                    type_sig(&vert, *vty),
+                    type_sig(&fragm, *fty),
+                    "{label}: @location({loc}) type mismatch"
+                );
+            }
+            for (loc, fty) in &fins {
+                let (_, vty) = vouts.iter().find(|(l, _)| l == loc).unwrap_or_else(|| {
+                    panic!("{label}: fragment input @location({loc}) has no vertex output")
+                });
+                assert_eq!(
+                    type_sig(&fragm, *fty),
+                    type_sig(&vert, *vty),
+                    "{label}: @location({loc}) type mismatch"
+                );
+            }
+        }
+    }
 }

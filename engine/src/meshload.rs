@@ -484,16 +484,70 @@ fn lod_sibling_path(path: &Path, level: usize) -> PathBuf {
 /// `_NAME` into `Semantic::Extras("NAME")`.
 const NIGHT_ATTRS: [&str; 3] = ["WINDOW", "FLOOR", "LIGHT"];
 
+/// Reads one NIGHT-1 custom attribute as per-vertex f32 values. Everything the pinned
+/// gltf 1.4.1 `accessor::Iter` debug-asserts on is validated first: float32 SCALAR,
+/// tight (or absent) byte stride, and a count matching the primitive's position count.
+/// Anything else is logged and reads as `None`, so the attribute falls back to zero
+/// instead of panicking in debug builds or being misread in release builds (the review,
+/// finding 3). Public so the asset GUI's LOD generator can validate and carry custom
+/// attributes through regeneration.
+pub fn custom_attr_values(
+    accessor: gltf::accessor::Accessor,
+    data: &[gltf::buffer::Data],
+    name: &str,
+    n_vertices: usize,
+) -> Option<Vec<f32>> {
+    use gltf::accessor::{DataType, Dimensions};
+    if accessor.data_type() != DataType::F32 {
+        log::warn!(
+            "custom attribute {name} is {:?}, expected float32 - ignored",
+            accessor.data_type()
+        );
+        return None;
+    }
+    if !matches!(accessor.dimensions(), Dimensions::Scalar) {
+        log::warn!(
+            "custom attribute {name} is {:?}, expected SCALAR - ignored",
+            accessor.dimensions()
+        );
+        return None;
+    }
+    if let Some(stride) = accessor.view().and_then(|view| view.stride()) {
+        if stride != std::mem::size_of::<f32>() {
+            log::warn!(
+                "custom attribute {name} has byte stride {stride}, expected {} - ignored",
+                std::mem::size_of::<f32>()
+            );
+            return None;
+        }
+    }
+    if accessor.count() != n_vertices {
+        log::warn!(
+            "custom attribute {name} has {} values, expected {n_vertices} - ignored",
+            accessor.count()
+        );
+        return None;
+    }
+    let get_buffer = |b: gltf::buffer::Buffer| data.get(b.index()).map(|d| &d.0[..b.length()]);
+    match gltf::accessor::Iter::<f32>::new(accessor, &get_buffer) {
+        Some(iter) => Some(iter.collect()),
+        None => {
+            log::warn!("custom attribute {name} could not be read - ignored");
+            None
+        }
+    }
+}
+
 /// Reads the NIGHT-1 custom attributes of a primitive into `(window, floor, light)` per
-/// vertex. An attribute the mesh does not carry reads as zero for every vertex, so models
-/// without them degrade to today's look. An attribute whose count disagrees with the
-/// position count is treated as absent (logged), never half-applied.
+/// vertex. An attribute the mesh does not carry - or carries in an unsupported format -
+/// reads as `None` (zero for every vertex), so models without them degrade to today's
+/// look; the channels stay optional so no temporary zero vectors are allocated (the
+/// review, finding 6).
 fn custom_attrs(
     primitive: &gltf::Primitive,
     data: &[gltf::buffer::Data],
     n_vertices: usize,
-) -> [Vec<f32>; 3] {
-    let get_buffer = |b: gltf::buffer::Buffer| data.get(b.index()).map(|d| &d.0[..b.length()]);
+) -> [Option<Vec<f32>>; 3] {
     let mut found: [Option<Vec<f32>>; 3] = [None, None, None];
     for (semantic, accessor) in primitive.attributes() {
         let Some(slot) = NIGHT_ATTRS
@@ -502,23 +556,9 @@ fn custom_attrs(
         else {
             continue;
         };
-        let values = gltf::accessor::Iter::<f32>::new(accessor, &get_buffer)
-            .map(|iter| iter.collect::<Vec<f32>>());
-        match values {
-            Some(values) if values.len() == n_vertices => found[slot] = Some(values),
-            _ => log::warn!(
-                "custom attribute {} has {} values, expected {}",
-                NIGHT_ATTRS[slot],
-                values.as_ref().map_or(0, Vec::len),
-                n_vertices
-            ),
-        }
+        found[slot] = custom_attr_values(accessor, data, NIGHT_ATTRS[slot], n_vertices);
     }
-    [
-        found[0].take().unwrap_or_else(|| vec![0.0; n_vertices]),
-        found[1].take().unwrap_or_else(|| vec![0.0; n_vertices]),
-        found[2].take().unwrap_or_else(|| vec![0.0; n_vertices]),
-    ]
+    found
 }
 
 /// Adds the default scene of `doc` to `meshb`. `lod` puts all of it in that LOD, instead of
@@ -568,16 +608,19 @@ fn add_scene(
             });
 
             meshb.extend_with(Some(mats[matid]), |vertices, add_idx| {
-                for ((pos, normal, uv), (window, floor, light)) in
-                    raw.zip((0..n_vertices).map(|i| (window[i], floor[i], light[i])))
-                {
+                for (i, (pos, normal, uv)) in raw.into_iter().enumerate() {
                     vertices.push(MeshVertex {
                         position: pos.into(),
                         normal,
                         uv: uv.into(),
                         color: [1.0, 1.0, 1.0, 1.0],
                         tangent: [0.0; 4],
-                        attrs: [window, floor, light, 0.0],
+                        attrs: [
+                            window.as_ref().map_or(0.0, |v| v[i]),
+                            floor.as_ref().map_or(0.0, |v| v[i]),
+                            light.as_ref().map_or(0.0, |v| v[i]),
+                            0.0,
+                        ],
                     })
                 }
                 for idx in read_indices {
@@ -886,8 +929,29 @@ mod tests {
         "AACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAA/",
         "AACAPwAAgD8AAAAAAAAAPwAAAEAAAABAAABAQAAAAAAAAEBAAACAPwAAAQACAAAA",
     );
+    /// 36 zero bytes appended to the buffer for the f32 VEC3 wrong-format fixture.
+    const NIGHT_ATTRS_B64_PAD: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     fn night_attrs_fixture(with_attrs: bool) -> String {
+        night_attrs_fixture_variant(
+            with_attrs,
+            r#"{"bufferView": 3, "componentType": 5126, "count": 3, "type": "SCALAR"}"#,
+            "",
+            144,
+            "",
+        )
+    }
+
+    /// The same fixture with the `_WINDOW` accessor (index 3) replaced by
+    /// `window_accessor` and, when non-empty, one more bufferView appended to a longer
+    /// buffer (`extra_view` carries its own leading comma).
+    fn night_attrs_fixture_variant(
+        with_attrs: bool,
+        window_accessor: &str,
+        extra_view: &str,
+        buffer_len: usize,
+        extra_b64: &str,
+    ) -> String {
         let attr_json = if with_attrs {
             r#""POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "_WINDOW": 3, "_FLOOR": 4, "_LIGHT": 5"#
         } else {
@@ -907,7 +971,7 @@ mod tests {
                   "min": [-1.0, 0.0, 0.0], "max": [1.0, 2.0, 0.0]}},
                 {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"}},
                 {{"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"}},
-                {{"bufferView": 3, "componentType": 5126, "count": 3, "type": "SCALAR"}},
+                {window_accessor},
                 {{"bufferView": 4, "componentType": 5126, "count": 3, "type": "SCALAR"}},
                 {{"bufferView": 5, "componentType": 5126, "count": 3, "type": "SCALAR"}},
                 {{"bufferView": 6, "componentType": 5123, "count": 3, "type": "SCALAR"}}
@@ -919,10 +983,10 @@ mod tests {
                 {{"buffer": 0, "byteOffset": 100, "byteLength": 12}},
                 {{"buffer": 0, "byteOffset": 112, "byteLength": 12}},
                 {{"buffer": 0, "byteOffset": 124, "byteLength": 12}},
-                {{"buffer": 0, "byteOffset": 136, "byteLength": 6}}
+                {{"buffer": 0, "byteOffset": 136, "byteLength": 6}}{extra_view}
             ],
-            "buffers": [{{"uri": "data:application/octet-stream;base64,{NIGHT_ATTRS_B64}",
-                          "byteLength": 144}}]
+            "buffers": [{{"uri": "data:application/octet-stream;base64,{NIGHT_ATTRS_B64}{extra_b64}",
+                          "byteLength": {buffer_len}}}]
         }}"#
         )
     }
@@ -964,17 +1028,62 @@ mod tests {
         assert_eq!(loaded_attrs(&night_attrs_fixture(false)), vec![[0.0; 4]; 3]);
     }
 
-    /// Every GLB under `assets/models` carries `_WINDOW`/`_FLOOR`/`_LIGHT` on every one of
-    /// its primitives (all LODs included) or on none: the loader falls back to zero attrs,
-    /// so a half-marked model would silently lose some of its lights at distance.
+    #[test]
+    fn a_wrong_format_window_accessor_falls_back_to_zero() {
+        // `_WINDOW` as a u16 SCALAR: the loader must validate the format before
+        // decoding - gltf's `Iter::<f32>` debug-asserts on it - and fall back to zero,
+        // while the well-formed `_FLOOR`/`_LIGHT` still load.
+        assert_eq!(
+            loaded_attrs(&night_attrs_fixture_variant(
+                true,
+                r#"{"bufferView": 6, "componentType": 5123, "count": 3, "type": "SCALAR"}"#,
+                "",
+                144,
+                "",
+            )),
+            vec![
+                [0.0, 2.0, 0.0, 0.0],
+                [0.0, 2.0, 3.0, 0.0],
+                [0.0, 3.0, 1.0, 0.0],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_vector_window_accessor_falls_back_to_zero() {
+        // `_WINDOW` as a float32 VEC3 with a matching count: a naive byte-size check
+        // passes it; the dimensions validation must catch it before decoding.
+        assert_eq!(
+            loaded_attrs(&night_attrs_fixture_variant(
+                true,
+                r#"{"bufferView": 7, "componentType": 5126, "count": 3, "type": "VEC3"}"#,
+                r#",{"buffer": 0, "byteOffset": 144, "byteLength": 36}"#,
+                180,
+                NIGHT_ATTRS_B64_PAD,
+            )),
+            vec![
+                [0.0, 2.0, 0.0, 0.0],
+                [0.0, 2.0, 3.0, 0.0],
+                [0.0, 3.0, 1.0, 0.0],
+            ]
+        );
+    }
+
+    /// Every GLB under `assets/models` carries the exact `_WINDOW`/`_FLOOR`/`_LIGHT` set
+    /// on every one of its primitives or on none, every marked accessor is a float32
+    /// SCALAR whose count matches the primitive's position count, and all files of a
+    /// model - the base plus the `_LOD<n>.glb` siblings the loader loads next to it -
+    /// agree. The loader falls back to zero attrs, so a half-marked model or a LOD
+    /// sibling without the attrs would silently lose lights at distance (the review,
+    /// finding 4).
     #[test]
     fn every_model_carries_all_night_attrs_or_none() {
         use gltf::accessor::{DataType, Dimensions};
+        use std::collections::BTreeMap;
 
         let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/models"));
         let mut stack = vec![dir.to_path_buf()];
-        let mut models = 0;
-        let mut lit = 0;
+        let mut files = vec![];
         while let Some(d) = stack.pop() {
             for entry in std::fs::read_dir(&d).unwrap() {
                 let path = entry.unwrap().path();
@@ -985,36 +1094,82 @@ mod tests {
                 if path.extension().is_none_or(|e| e != "glb") {
                     continue;
                 }
-                models += 1;
-                let gltf = gltf::Gltf::open(&path).unwrap();
-                let mut prim_lits = Vec::new();
-                for mesh in gltf.document.meshes() {
-                    for primitive in mesh.primitives() {
-                        let mut has = false;
-                        for (semantic, accessor) in primitive.attributes() {
-                            if let gltf::Semantic::Extras(name) = &semantic {
-                                if matches!(name.as_str(), "WINDOW" | "FLOOR" | "LIGHT") {
-                                    has = true;
-                                    assert_eq!(
-                                        accessor.data_type(),
-                                        DataType::F32,
-                                        "{path:?}: {name} must be float32"
-                                    );
-                                    assert!(
-                                        matches!(accessor.dimensions(), Dimensions::Scalar),
-                                        "{path:?}: {name} must be SCALAR"
-                                    );
-                                }
+                files.push(path);
+            }
+        }
+
+        // The loader groups `<name>.glb` with its `<name>_LOD<n>.glb` siblings
+        // (`lod_sibling_path` in meshload.rs); the files it loads together must agree.
+        let mut groups: BTreeMap<PathBuf, bool> = BTreeMap::new();
+        let mut models = 0;
+        let mut lit = 0;
+        for path in &files {
+            models += 1;
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            let base_stem = match stem.rfind("_LOD") {
+                Some(i)
+                    if i + 4 < stem.len() && stem[i + 4..].bytes().all(|c| c.is_ascii_digit()) =>
+                {
+                    stem[..i].to_string()
+                }
+                _ => stem.into_owned(),
+            };
+            let group = path.parent().unwrap().join(base_stem);
+
+            let gltf = gltf::Gltf::open(path).unwrap();
+            let mut file_lits = Vec::new();
+            for mesh in gltf.document.meshes() {
+                for primitive in mesh.primitives() {
+                    let mut present: BTreeMap<String, gltf::accessor::Accessor> = BTreeMap::new();
+                    for (semantic, accessor) in primitive.attributes() {
+                        if let gltf::Semantic::Extras(name) = &semantic {
+                            if NIGHT_ATTRS.contains(&name.as_str()) {
+                                present.insert(name.clone(), accessor);
                             }
                         }
-                        prim_lits.push(has);
                     }
+                    let names: Vec<&str> = present.keys().map(String::as_str).collect();
+                    assert!(
+                        present.is_empty() || present.len() == NIGHT_ATTRS.len(),
+                        "{path:?}: primitive carries a partial night-attr set: {names:?}"
+                    );
+                    let n_positions = primitive
+                        .get(&gltf::Semantic::Positions)
+                        .map(|accessor| accessor.count())
+                        .unwrap_or(0);
+                    for (name, accessor) in &present {
+                        assert_eq!(
+                            accessor.data_type(),
+                            DataType::F32,
+                            "{path:?}: {name} must be float32"
+                        );
+                        assert!(
+                            matches!(accessor.dimensions(), Dimensions::Scalar),
+                            "{path:?}: {name} must be SCALAR"
+                        );
+                        assert_eq!(
+                            accessor.count(),
+                            n_positions,
+                            "{path:?}: {name} count must match the position count"
+                        );
+                    }
+                    file_lits.push(!present.is_empty());
                 }
-                assert!(
-                    prim_lits.iter().all(|&has| has == prim_lits[0]),
-                    "{path:?}: primitives disagree about the night attrs"
-                );
-                lit += prim_lits.first().copied().unwrap_or(false) as usize;
+            }
+            let file_lit = *file_lits.first().unwrap_or(&false);
+            assert!(
+                file_lits.iter().all(|&has| has == file_lit),
+                "{path:?}: primitives disagree about the night attrs"
+            );
+            match groups.get(&group) {
+                Some(&prev) => assert_eq!(
+                    prev, file_lit,
+                    "{path:?} disagrees with {group:?} about the night attrs"
+                ),
+                None => {
+                    groups.insert(group, file_lit);
+                    lit += file_lit as usize;
+                }
             }
         }
         assert!(models > 100, "only {models} models scanned");

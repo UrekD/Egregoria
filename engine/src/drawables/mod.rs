@@ -6,7 +6,7 @@ mod instanced_mesh;
 mod lit_mesh;
 mod multispritebatch;
 mod spritebatch;
-mod water;
+pub(crate) mod water;
 
 pub use instanced_mesh::*;
 pub use lit_mesh::*;

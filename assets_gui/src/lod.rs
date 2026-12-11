@@ -57,6 +57,26 @@ pub fn lod_generate(m: &mut CPUMesh, params: LodGenerateParams) -> Result<(), Lo
                     .map(Vec2::from);
                 let indices: Vec<u32> = unwrap_cont!(reader.read_indices()).into_u32().collect();
 
+                // Carry the primitive's custom (extras) attributes through LOD generation
+                // (the review, finding 5): meshopt reorders and drops vertices but never
+                // invents attribute values, so gathering them by index keeps every value
+                // on the geometry it belongs to. Unsupported formats are skipped by the
+                // same validation the engine loader uses.
+                let n_vertices = primitive
+                    .get(&Semantic::Positions)
+                    .map(|accessor| accessor.count())
+                    .unwrap_or(0);
+                let mut custom: Vec<(String, Vec<f32>)> = vec![];
+                for (semantic, accessor) in primitive.attributes() {
+                    if let Semantic::Extras(name) = &semantic {
+                        if let Some(values) =
+                            engine::meshload::custom_attr_values(accessor, data, name, n_vertices)
+                        {
+                            custom.push((name.clone(), values));
+                        }
+                    }
+                }
+
                 let mut vertices = Vec::new();
 
                 for ((p, normal), uv) in positions.zip(normals).zip(uv) {
@@ -90,9 +110,37 @@ pub fn lod_generate(m: &mut CPUMesh, params: LodGenerateParams) -> Result<(), Lo
                     )
                 };
 
+                // Gather the custom attributes before `optimize_vertex_fetch` rewrites
+                // the indices: straight after simplify they still reference the original
+                // vertices. `optimize_vertex_fetch` compacts the vertex buffer in the
+                // first-appearance order of those indices, so reproduce that ordering -
+                // one value per unique vertex, deduplicated - to keep every attribute
+                // aligned with the generated vertex it belongs to.
+                let mut compacted: Vec<Vec<f32>> = (0..custom.len()).map(|_| vec![]).collect();
+                let mut seen = vec![false; vertices.len()];
+                for &index in &optimized_indices {
+                    let i = index as usize;
+                    if !seen[i] {
+                        seen[i] = true;
+                        for (slot, (_, values)) in compacted.iter_mut().zip(custom.iter()) {
+                            slot.push(values[i]);
+                        }
+                    }
+                }
+                let custom: Vec<(String, Vec<f32>)> = custom
+                    .into_iter()
+                    .zip(compacted)
+                    .map(|((name, _), values)| (name, values))
+                    .collect();
+
                 let optimized_vertices = optimize_vertex_fetch(&mut optimized_indices, &vertices);
 
-                primitive_lods.push((primitive.index(), optimized_vertices, optimized_indices));
+                primitive_lods.push((
+                    primitive.index(),
+                    optimized_vertices,
+                    optimized_indices,
+                    custom,
+                ));
             }
             generated_lods.push((i, node.index(), mesh.index(), primitive_lods));
         }
@@ -146,7 +194,7 @@ pub fn lod_generate(m: &mut CPUMesh, params: LodGenerateParams) -> Result<(), Lo
 
         let mut triangles = 0;
         let mut json_primitives = vec![];
-        for (primitive_id, vertices, indices) in primitives {
+        for (primitive_id, vertices, indices, custom) in primitives {
             triangles += indices.len() / 3;
             let json_primitive = orig_mesh.primitives.get(primitive_id).unwrap();
 
@@ -206,6 +254,23 @@ pub fn lod_generate(m: &mut CPUMesh, params: LodGenerateParams) -> Result<(), Lo
                     None,
                 ),
             );
+
+            // The custom attributes gathered above, remapped onto the generated LOD
+            // vertices (the review, finding 5): without this, regenerating a marked
+            // model would drop its night channels on every LOD.
+            for (name, values) in &custom {
+                json_attributes.insert(
+                    Checked::Valid(Semantic::Extras(name.clone())),
+                    create_view(
+                        values.len(),
+                        to_padded_byte_vector(values.clone()),
+                        accessor::ComponentType::F32,
+                        accessor::Type::Scalar,
+                        None,
+                        None,
+                    ),
+                );
+            }
 
             let indice_view = create_view(
                 indices.len(),
@@ -354,4 +419,172 @@ fn to_padded_byte_vector<T>(vec: Vec<T>) -> Vec<u8> {
 
 fn align_to_multiple_of_four(n: &mut usize) {
     *n = (*n + 3) & !3;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::gltf::accessor::{DataType, Dimensions};
+    use engine::gltf::{Gltf, Semantic};
+
+    /// A 2x2 quad grid (9 vertices, 8 triangles) carrying a `_WINDOW` extras attribute
+    /// with one distinct value per vertex (0.0 .. 8.0), as a minimal in-memory glTF.
+    /// The buffer is URI-less (like a GLB's BIN chunk) so `glb_buffer_id` finds it.
+    fn marked_quad_fixture() -> CPUMesh {
+        let mut bin: Vec<u8> = vec![];
+        let mut f32s = |xs: &[f32]| {
+            for x in xs {
+                bin.extend_from_slice(&x.to_le_bytes());
+            }
+        };
+        // positions: 3x3 grid over [0, 2]
+        let mut positions = vec![];
+        for y in 0..3 {
+            for x in 0..3 {
+                positions.extend_from_slice(&[x as f32, y as f32, 0.0]);
+            }
+        }
+        f32s(&positions);
+        let mut normals = vec![];
+        for _ in 0..9 {
+            normals.extend_from_slice(&[0.0, 0.0, 1.0]);
+        }
+        f32s(&normals);
+        // uvs
+        let mut uvs = vec![];
+        for y in 0..3 {
+            for x in 0..3 {
+                uvs.extend_from_slice(&[x as f32 / 2.0, y as f32 / 2.0]);
+            }
+        }
+        f32s(&uvs);
+        f32s(&(0..9).map(|i| i as f32).collect::<Vec<_>>());
+        // 8 triangles of the 2x2 grid
+        let mut indices: Vec<u16> = vec![];
+        for gy in 0..2 {
+            for gx in 0..2 {
+                let a = gy * 3 + gx;
+                indices.extend_from_slice(&[a, a + 1, a + 4, a, a + 4, a + 3]);
+            }
+        }
+        for i in indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        assert_eq!(bin.len(), 372);
+
+        let json = r#"{
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "quad", "mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {
+                "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "_WINDOW": 3},
+                "indices": 4, "material": 0}]}],
+            "materials": [{"pbrMetallicRoughness": {}}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 9, "type": "VEC3",
+                  "min": [0.0, 0.0, 0.0], "max": [2.0, 2.0, 0.0]},
+                {"bufferView": 1, "componentType": 5126, "count": 9, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5126, "count": 9, "type": "VEC2"},
+                {"bufferView": 3, "componentType": 5126, "count": 9, "type": "SCALAR"},
+                {"bufferView": 4, "componentType": 5123, "count": 24, "type": "SCALAR"}
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 108},
+                {"buffer": 0, "byteOffset": 108, "byteLength": 108},
+                {"buffer": 0, "byteOffset": 216, "byteLength": 72},
+                {"buffer": 0, "byteOffset": 288, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 324, "byteLength": 48}
+            ],
+            "buffers": [{"byteLength": 372}]
+        }"#;
+        let gltf = Gltf::from_slice(json.as_bytes()).unwrap();
+        let data = engine::gltf::import_buffers(&gltf.document, None, Some(bin)).unwrap();
+        CPUMesh {
+            n_textures: 0,
+            n_triangles: 8,
+            gltf_doc: gltf.document,
+            gltf_data: data,
+            asset_path: PathBuf::from("marked_quad.glb"),
+        }
+    }
+
+    /// The generator must remap the custom attributes onto the generated LOD vertices
+    /// instead of dropping them (the review, finding 5): every generated primitive
+    /// keeps `_WINDOW` as a float32 SCALAR whose count matches its positions, and every
+    /// value is the one of the original vertex at the same position - meshopt never
+    /// moves vertices, only reorders and drops them.
+    #[test]
+    fn lod_generation_carries_custom_attributes() {
+        let mut mesh = marked_quad_fixture();
+        lod_generate(
+            &mut mesh,
+            LodGenerateParams {
+                n_lods: 2,
+                quality: 0.5,
+                sloppy: false,
+            },
+        )
+        .unwrap();
+
+        let doc = &mesh.gltf_doc;
+        // The generated LODs are appended after the original mesh.
+        let lod_meshes: Vec<_> = doc.meshes().skip(1).collect();
+        assert_eq!(
+            lod_meshes.len(),
+            2,
+            "n_lods=2 should generate two LOD meshes"
+        );
+
+        let get_buffer = |b: engine::gltf::buffer::Buffer| {
+            mesh.gltf_data.get(b.index()).map(|d| &d.0[..b.length()])
+        };
+        let orig = doc.meshes().next().unwrap();
+        let orig_prim = orig.primitives().next().unwrap();
+        let orig_positions: Vec<[f32; 3]> = engine::gltf::accessor::Iter::<[f32; 3]>::new(
+            orig_prim.get(&Semantic::Positions).unwrap(),
+            &get_buffer,
+        )
+        .unwrap()
+        .collect();
+        let orig_window: Vec<f32> = engine::gltf::accessor::Iter::<f32>::new(
+            orig_prim
+                .get(&Semantic::Extras("WINDOW".to_string()))
+                .unwrap(),
+            &get_buffer,
+        )
+        .unwrap()
+        .collect();
+
+        for lod_mesh in &lod_meshes {
+            let prim = lod_mesh.primitives().next().unwrap();
+            let window = prim
+                .get(&Semantic::Extras("WINDOW".to_string()))
+                .expect("the generated LOD must carry _WINDOW");
+            assert_eq!(window.data_type(), DataType::F32);
+            assert!(matches!(window.dimensions(), Dimensions::Scalar));
+            let positions: Vec<[f32; 3]> = engine::gltf::accessor::Iter::<[f32; 3]>::new(
+                prim.get(&Semantic::Positions).unwrap(),
+                &get_buffer,
+            )
+            .unwrap()
+            .collect();
+            let window_values: Vec<f32> =
+                engine::gltf::accessor::Iter::<f32>::new(window, &get_buffer)
+                    .unwrap()
+                    .collect();
+            assert_eq!(positions.len(), window_values.len());
+            assert!(!positions.is_empty());
+            for (i, p) in positions.iter().enumerate() {
+                let src = orig_positions
+                    .iter()
+                    .position(|q| q == p)
+                    .expect("simplify keeps original vertex positions");
+                assert_eq!(
+                    window_values[i], orig_window[src],
+                    "generated vertex {i} lost its _WINDOW value"
+                );
+            }
+        }
+    }
 }
