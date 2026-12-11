@@ -405,16 +405,43 @@ pub fn export_doc_opt(mesh: &CPUMesh) {
     glb.to_writer(writer).expect("glTF binary output error");
 }
 
-fn to_padded_byte_vector<T>(vec: Vec<T>) -> Vec<u8> {
-    let byte_length = vec.len() * std::mem::size_of::<T>();
-    let byte_capacity = vec.capacity() * std::mem::size_of::<T>();
-    let alloc = vec.into_boxed_slice();
-    let ptr = Box::<[T]>::into_raw(alloc) as *mut u8;
-    let mut new_vec = unsafe { Vec::from_raw_parts(ptr, byte_length, byte_capacity) };
-    while new_vec.len() % 4 != 0 {
-        new_vec.push(0); // pad to multiple of four bytes
+/// Writes one element as little-endian bytes into `out`, so a typed attribute array
+/// is serialized into byte-owned storage instead of being reinterpreted through a
+/// raw pointer (the review, finding: `Vec<u8>` built from a `Vec<f32>` allocation
+/// has a different deallocation alignment - `from_raw_parts` UB).
+trait ToLeBytes {
+    fn write_le(&self, out: &mut Vec<u8>);
+}
+
+impl ToLeBytes for f32 {
+    fn write_le(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
     }
-    new_vec
+}
+
+impl ToLeBytes for u32 {
+    fn write_le(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+}
+
+impl<T: ToLeBytes, const N: usize> ToLeBytes for [T; N] {
+    fn write_le(&self, out: &mut Vec<u8>) {
+        for x in self {
+            x.write_le(out);
+        }
+    }
+}
+
+fn to_padded_byte_vector<T: ToLeBytes>(vec: Vec<T>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vec.len() * std::mem::size_of::<T>() + 4);
+    for x in &vec {
+        x.write_le(&mut out);
+    }
+    while out.len() % 4 != 0 {
+        out.push(0); // pad to multiple of four bytes
+    }
+    out
 }
 
 fn align_to_multiple_of_four(n: &mut usize) {
@@ -507,6 +534,20 @@ mod tests {
             gltf_data: data,
             asset_path: PathBuf::from("marked_quad.glb"),
         }
+    }
+
+    /// The serialization must produce little-endian bytes padded to a multiple of
+    /// four - the byte-owned replacement for the unsound raw-pointer cast (the review,
+    /// finding: `Vec<u8>` from a `Vec<f32>` allocation is `from_raw_parts` UB).
+    #[test]
+    fn to_padded_byte_vector_serializes_le_and_pads() {
+        assert_eq!(to_padded_byte_vector(vec![1.0f32, 2.0]), [0u8, 0, 128, 63, 0, 0, 0, 64]);
+        assert_eq!(
+            to_padded_byte_vector(vec![[1.0f32, 2.0, 3.0]]),
+            [0u8, 0, 128, 63, 0, 0, 0, 64, 0, 0, 64, 64]
+        );
+        assert_eq!(to_padded_byte_vector(vec![7u32]), [7u8, 0, 0, 0]);
+        assert_eq!(to_padded_byte_vector(Vec::<f32>::new()), Vec::<u8>::new());
     }
 
     /// The generator must remap the custom attributes onto the generated LOD vertices

@@ -244,11 +244,22 @@ mod tests {
         ));
 
         // HeightmapPipeline: heightmap.vert x heightmap.frag, plus its depth pass.
-        let heightmap_defines: [&[&str]; 2] = [&[], &["GROUND_OVERLAY"]];
+        // The runtime define flags (gfx.rs: FOG, SSAO, TERRAIN_GRID, DEBUG,
+        // FOG_DEBUG) reach this fragment stage, so its variants are inventoried too
+        // (the review, finding: the inventory omits runtime variants).
+        let heightmap_defines: [&[&str]; 7] = [
+            &[],
+            &["GROUND_OVERLAY"],
+            &["DEBUG"],
+            &["DEBUG", "SSAO"],
+            &["TERRAIN_GRID"],
+            &["FOG"],
+            &["FOG", "FOG_DEBUG"],
+        ];
         for defines in heightmap_defines {
             out.push((
                 format!("heightmap.vert x heightmap.frag {defines:?}"),
-                preprocess("heightmap/heightmap.vert", &[]),
+                preprocess("heightmap/heightmap.vert", defines),
                 Some((preprocess("heightmap/heightmap.frag", defines), "frag")),
             ));
         }
@@ -272,11 +283,14 @@ mod tests {
         }
 
         // Single-module fullscreen passes: vert + frag entry points in one source.
+        // `pbr/brdf_convolution` (make_split_sum_brdf_lut in passes/pbr.rs) is one of
+        // them - the review, finding: the inventory omits the BRDF convolution.
         for (module, frag_entry) in [
             ("background", "frag"),
             ("ssao", "frag"),
             ("fog", "frag"),
             ("mipmap", "frag"),
+            ("pbr/brdf_convolution", "frag"),
             ("heightmap/calc_normals", "calc_normals"),
             ("heightmap/resample", "downsample"),
             ("heightmap/resample", "upsample"),
@@ -312,13 +326,15 @@ mod tests {
 
     /// Collects the inter-stage locations of one entry point: `Location`-bound
     /// arguments/results, expanding struct types into their members (the way wgpu-core
-    /// 0.21 does when it builds the stage interface).
+    /// 0.21 does when it builds the stage interface), with their interpolation and
+    /// sampling qualifiers (the review, finding: reflection ignores them; wgpu-core
+    /// 0.21 rejects an interpolation/sampling mismatch between the stages).
     fn stage_locations(
         module: &naga::Module,
         entry: &str,
         stage: naga::ShaderStage,
         result: bool,
-    ) -> Vec<(u32, naga::Handle<naga::Type>)> {
+    ) -> Vec<(u32, naga::Handle<naga::Type>, Option<naga::Interpolation>, Option<naga::Sampling>)> {
         let ep = module
             .entry_points
             .iter()
@@ -327,12 +343,23 @@ mod tests {
         let mut out = vec![];
         fn collect(
             module: &naga::Module,
-            out: &mut Vec<(u32, naga::Handle<naga::Type>)>,
+            out: &mut Vec<(
+                u32,
+                naga::Handle<naga::Type>,
+                Option<naga::Interpolation>,
+                Option<naga::Sampling>,
+            )>,
             binding: Option<&naga::Binding>,
             ty: naga::Handle<naga::Type>,
         ) {
-            if let Some(naga::Binding::Location { location, .. }) = binding {
-                out.push((*location, ty));
+            if let Some(naga::Binding::Location {
+                location,
+                interpolation,
+                sampling,
+                ..
+            }) = binding
+            {
+                out.push((*location, ty, *interpolation, *sampling));
             }
             if let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner {
                 for member in members {
@@ -375,27 +402,43 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{label}: fragment parse error: {e:?}"));
             let vouts = stage_locations(&vert, "vert", naga::ShaderStage::Vertex, true);
             let fins = stage_locations(&fragm, frag_entry, naga::ShaderStage::Fragment, false);
-            for (loc, vty) in &vouts {
-                let (_, fty) = fins.iter().find(|(l, _)| l == loc).unwrap_or_else(|| {
-                    panic!(
-                        "{label}: vertex output @location({loc}) is not consumed by the fragment stage"
-                    )
-                });
+            for (loc, vty, vinterp, vsamp) in &vouts {
+                let (_, fty, fintrop, fsamp) = fins
+                    .iter()
+                    .find(|(l, _, _, _)| l == loc)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{label}: vertex output @location({loc}) is not consumed by the fragment stage"
+                        )
+                    });
                 assert_eq!(
                     type_sig(&vert, *vty),
                     type_sig(&fragm, *fty),
                     "{label}: @location({loc}) type mismatch"
                 );
+                assert_eq!(
+                    vinterp, fintrop,
+                    "{label}: @location({loc}) interpolation mismatch"
+                );
+                assert_eq!(vsamp, fsamp, "{label}: @location({loc}) sampling mismatch");
             }
-            for (loc, fty) in &fins {
-                let (_, vty) = vouts.iter().find(|(l, _)| l == loc).unwrap_or_else(|| {
-                    panic!("{label}: fragment input @location({loc}) has no vertex output")
-                });
+            for (loc, fty, fintrop, fsamp) in &fins {
+                let (_, vty, vinterp, vsamp) = vouts
+                    .iter()
+                    .find(|(l, _, _, _)| l == loc)
+                    .unwrap_or_else(|| {
+                        panic!("{label}: fragment input @location({loc}) has no vertex output")
+                    });
                 assert_eq!(
                     type_sig(&fragm, *fty),
                     type_sig(&vert, *vty),
                     "{label}: @location({loc}) type mismatch"
                 );
+                assert_eq!(
+                    fintrop, vinterp,
+                    "{label}: @location({loc}) interpolation mismatch"
+                );
+                assert_eq!(fsamp, vsamp, "{label}: @location({loc}) sampling mismatch");
             }
         }
     }

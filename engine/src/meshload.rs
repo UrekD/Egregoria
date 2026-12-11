@@ -486,11 +486,12 @@ const NIGHT_ATTRS: [&str; 3] = ["WINDOW", "FLOOR", "LIGHT"];
 
 /// Reads one NIGHT-1 custom attribute as per-vertex f32 values. Everything the pinned
 /// gltf 1.4.1 `accessor::Iter` debug-asserts on is validated first: float32 SCALAR,
-/// tight (or absent) byte stride, and a count matching the primitive's position count.
-/// Anything else is logged and reads as `None`, so the attribute falls back to zero
-/// instead of panicking in debug builds or being misread in release builds (the review,
-/// finding 3). Public so the asset GUI's LOD generator can validate and carry custom
-/// attributes through regeneration.
+/// a legal byte stride (tight, absent, or any multiple of 4 - interleaved attributes
+/// load too, the review, finding 3), and a count matching the primitive's position
+/// count. Anything else is logged and reads as `None`, so the attribute falls back to
+/// zero instead of panicking in debug builds or being misread in release builds.
+/// Public so the asset GUI's LOD generator can validate and carry custom attributes
+/// through regeneration.
 pub fn custom_attr_values(
     accessor: gltf::accessor::Accessor,
     data: &[gltf::buffer::Data],
@@ -513,9 +514,9 @@ pub fn custom_attr_values(
         return None;
     }
     if let Some(stride) = accessor.view().and_then(|view| view.stride()) {
-        if stride != std::mem::size_of::<f32>() {
+        if stride < std::mem::size_of::<f32>() || stride % std::mem::size_of::<f32>() != 0 {
             log::warn!(
-                "custom attribute {name} has byte stride {stride}, expected {} - ignored",
+                "custom attribute {name} has byte stride {stride}, not a multiple of {} - ignored",
                 std::mem::size_of::<f32>()
             );
             return None;
@@ -1065,6 +1066,77 @@ mod tests {
                 [0.0, 2.0, 0.0, 0.0],
                 [0.0, 2.0, 3.0, 0.0],
                 [0.0, 3.0, 1.0, 0.0],
+            ]
+        );
+    }
+
+    /// A triangle whose `_WINDOW` and `_LIGHT` share one buffer view at a legal
+    /// stride-8 layout (SCALAR floats at offsets 0 and 4, byteStride 8): the loader
+    /// must accept it (the review, finding 3 - a tight-stride-only check returned
+    /// `None` and silently dropped the channel while the old decoder read it).
+    #[test]
+    fn an_interleaved_window_accessor_is_accepted() {
+        let mut bin: Vec<u8> = vec![];
+        let mut f32s = |xs: &[f32]| {
+            for x in xs {
+                bin.extend_from_slice(&x.to_le_bytes());
+            }
+        };
+        f32s(&[-1.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 1.0]); // positions
+        f32s(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]); // normals
+        f32s(&[0.0, 0.0, 1.0, 0.0, 0.5, 0.5]); // uvs
+        f32s(&[1.0, 10.0, 2.0, 20.0, 3.0, 30.0]); // window/light interleaved, stride 8
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes()); // indices
+        }
+
+        let json = r#"{
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "house", "mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {
+                "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "_WINDOW": 3, "_LIGHT": 4},
+                "indices": 5, "material": 0}]}],
+            "materials": [{"pbrMetallicRoughness": {}}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                  "min": [-1.0, 0.0, 0.0], "max": [1.0, 2.0, 0.0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+                {"bufferView": 3, "componentType": 5126, "count": 3, "type": "SCALAR"},
+                {"bufferView": 3, "componentType": 5126, "count": 3, "type": "SCALAR", "byteOffset": 4},
+                {"bufferView": 4, "componentType": 5123, "count": 3, "type": "SCALAR"}
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 72, "byteLength": 24},
+                {"buffer": 0, "byteOffset": 96, "byteLength": 24, "byteStride": 8},
+                {"buffer": 0, "byteOffset": 120, "byteLength": 6}
+            ],
+            "buffers": [{"byteLength": 126}]
+        }"#;
+
+        let gltf = gltf::Gltf::from_slice(json.as_bytes()).unwrap();
+        let data = gltf::import_buffers(&gltf.document, None, Some(bin)).unwrap();
+        let mut meshb = MeshBuilder::<false>::new_without_mat();
+        add_scene(
+            &mut meshb,
+            &gltf.document,
+            &data,
+            &[MaterialID::default()],
+            1.0,
+            None,
+        )
+        .unwrap();
+        // (window, floor, light, spare): the interleaved stride-8 view loads.
+        assert_eq!(
+            meshb.test_vertices().iter().map(|v| v.attrs).collect::<Vec<_>>(),
+            vec![
+                [1.0, 0.0, 10.0, 0.0],
+                [2.0, 0.0, 20.0, 0.0],
+                [3.0, 0.0, 30.0, 0.0],
             ]
         );
     }
