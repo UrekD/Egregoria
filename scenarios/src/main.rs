@@ -433,6 +433,39 @@ fn run() -> Result<(), String> {
             scale_error = Some(error);
         }
 
+        // TEMPORARY MS-B1 addendum measurement (not committed): trip share by shop
+        // shop-delivery throughput, gated on EGR_TRIPSHARE.
+        if std::env::var_os("EGR_TRIPSHARE").is_some() && result.is_ok() {
+            use simulation::map_dynamic::BuildingInfos;
+            let sim = &ctx.sim;
+            let map = sim.map();
+            let infos = sim.read::<BuildingInfos>();
+            let shelf = prototypes::ItemID::new("shop-delivery");
+            let mut counts: BTreeMap<i32, usize> = BTreeMap::new();
+            for human in sim.world().humans.values() {
+                let Some(seller) = human.household.basket_seller() else {
+                    continue;
+                };
+                let units = infos
+                    .building_owned_by(seller)
+                    .and_then(|building| map.get(building))
+                    .and_then(|building| building.kind.as_goods_company())
+                    .and_then(|company| prototypes::try_prototype(company))
+                    .and_then(|proto| proto.recipe.as_ref())
+                    .and_then(|recipe| {
+                        recipe
+                            .production
+                            .iter()
+                            .find(|item| item.id == shelf)
+                            .map(|item| item.amount)
+                    })
+                    .unwrap_or(0);
+                *counts.entry(units).or_default() += 1;
+            }
+            let total: usize = counts.values().sum();
+            println!("{scenario}: TRIPSHARE total={total} by_delivery_units={counts:?}");
+        }
+
         if scale_error.is_none() && (twice || scenario.name == "determinism") {
             println!(
                 "{}: both runs matched at every checkpoint and the final tick",

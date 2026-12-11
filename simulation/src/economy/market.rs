@@ -49,6 +49,21 @@ fn race_item(seller: SoulID) -> u64 {
     }
 }
 
+/// The Q8 attractiveness of a shop for the Huff race (MS-B1 addendum): the recipe's
+/// `shop-delivery` throughput per cycle, normalised to the smallest retail shop (12 per
+/// cycle = reference store, `A = 1`). Shops without a shop-delivery recipe (and callers that
+/// cannot resolve one) report the reference.
+pub(crate) fn shop_attract_q8(delivery_units: i32) -> u32 {
+    const REFERENCE_UNITS: i32 = 12;
+    if delivery_units <= REFERENCE_UNITS {
+        256
+    } else {
+        (u32::try_from(delivery_units).unwrap_or(u32::MAX) * 256)
+            .checked_div(REFERENCE_UNITS as u32)
+            .unwrap_or(256)
+    }
+}
+
 /// Freight by rail and station truck on an import, in percent of the item's value.
 pub const IMPORT_FREIGHT_PERCENT: i64 = 25;
 
@@ -3509,6 +3524,8 @@ impl Market {
     /// before the distance race (MS part B1), and perform the route preflight in that
     /// order. `tau_m` is the shop decay length from the caller's `ModeCosts.extent`:
     /// the Market cannot read the saved city state itself, so the caller passes it in.
+    /// `attract(seller)` is the seller's Huff attractiveness in Q8 (MS-B1 addendum),
+    /// likewise resolved by the caller, which can read the seller's building prototype.
     pub(crate) fn reserve_basket(
         &mut self,
         shopper: HumanID,
@@ -3517,6 +3534,7 @@ impl Market {
         request: BasketRequest,
         now: u64,
         tau_m: f32,
+        attract: impl Fn(SoulID) -> u32,
         reachable: impl FnMut(SoulID) -> Option<BuildingID>,
     ) -> Result<(BasketReservation, [u32; 2]), BasketFailure> {
         self.reserve_basket_preferred(
@@ -3526,6 +3544,7 @@ impl Market {
             request,
             now,
             tau_m,
+            attract,
             None,
             false,
             reachable,
@@ -3540,6 +3559,7 @@ impl Market {
         request: BasketRequest,
         now: u64,
         tau_m: f32,
+        attract: impl Fn(SoulID) -> u32,
         preferred: Option<SoulID>,
         at_home: bool,
         mut reachable: impl FnMut(SoulID) -> Option<BuildingID>,
@@ -3653,13 +3673,15 @@ impl Market {
                 Reverse(candidate.food),
                 Reverse(candidate.food + candidate.goods),
                 preferred != Some(candidate.seller),
-                // MS part B1: the distance component is an exponential race keyed by
-                // (shopper, now); the seller ID stays the final tie-break.
-                mode_choice::race_key(
+                // MS part B1 + addendum: the distance component is a Huff-weighted
+                // exponential race keyed by (shopper, now), weight A·e^(−d/τ); the
+                // seller ID stays the final tie-break.
+                mode_choice::race_key_weighted(
                     seed,
                     race_item(candidate.seller),
                     candidate.distance.0.sqrt(),
                     tau_m,
+                    attract(candidate.seller),
                 ),
                 candidate.seller,
             )
@@ -4122,6 +4144,7 @@ mod tests {
                 },
                 1,
                 300.0,
+                |_| 256,
                 |_| Some(building),
             )
             .unwrap();

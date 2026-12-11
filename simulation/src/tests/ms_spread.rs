@@ -66,12 +66,14 @@ fn shop_market(distances: &[f32]) -> (TestCtx, Vec<SoulID>) {
 }
 
 /// `n` shoppers pick a basket each, at distinct ticks so the per-tick throttle never bites.
+/// `attract(seller)` is the seller's Huff attractiveness in Q8 (MS-B1 addendum).
 fn picks(
     test: &mut TestCtx,
     sellers: &[SoulID],
     n: usize,
     radius: f32,
     tau: f32,
+    attract: impl Fn(SoulID) -> u32,
 ) -> Vec<SoulID> {
     let mut market = test.g.write::<Market>();
     (0..n as u64)
@@ -84,6 +86,7 @@ fn picks(
                     request(4),
                     i,
                     tau,
+                    &attract,
                     |_| Some(fake_building(i)),
                 )
                 .unwrap_or_else(|e| panic!("shop {i} reservation failed: {e:?}"))
@@ -105,7 +108,7 @@ fn picks(
 fn b1_shop_choice_spreads_beyond_nearest() {
     let distances = [100.0, 300.0, 600.0];
     let (mut test, sellers) = shop_market(&distances);
-    let picks = picks(&mut test, &sellers, 200, 700.0, TAU);
+    let picks = picks(&mut test, &sellers, 200, 700.0, TAU, |_| 256);
     let nearest = picks.iter().filter(|&&s| s == sellers[0]).count();
     let middle = picks.iter().filter(|&&s| s == sellers[1]).count();
     let far = picks.iter().filter(|&&s| s == sellers[2]).count();
@@ -134,7 +137,7 @@ fn b1_dense_core_spreads() {
         .collect();
     by_distance.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
     let core: Vec<SoulID> = by_distance.iter().take(16).map(|&(_, s)| s).collect();
-    let picks = picks(&mut test, &sellers, 200, 400.0, TAU);
+    let picks = picks(&mut test, &sellers, 200, 400.0, TAU, |_| 256);
     let outside = picks
         .iter()
         .filter(|&&s| !core.contains(&s))
@@ -157,7 +160,7 @@ fn b1_short_stock_prefers_fuller_shelf() {
     market.produce(far, groceries, 4);
     market.sell(far, vec2(300.0, 0.0), groceries, 4, 4);
     let (basket, _) = market
-        .reserve_basket(shopper(7), Vec2::ZERO, 600.0, request(4), 0, TAU, |_| {
+        .reserve_basket(shopper(7), Vec2::ZERO, 600.0, request(4), 0, TAU, |_| 256, |_| {
             Some(fake_building(7))
         })
         .unwrap();
@@ -181,6 +184,7 @@ fn b1_preferred_mixed_use_store_still_first() {
             request(4),
             0,
             TAU,
+            |_| 256,
             Some(preferred),
             true,
             |_| Some(fake_building(9)),
@@ -201,7 +205,7 @@ fn b1_unreachable_candidate_skipped() {
     let (near, far) = (sellers[0], sellers[1]);
     let mut market = test.g.write::<Market>();
     let (basket, _) = market
-        .reserve_basket(shopper(11), Vec2::ZERO, 600.0, request(4), 0, TAU, |seller| {
+        .reserve_basket(shopper(11), Vec2::ZERO, 600.0, request(4), 0, TAU, |_| 256, |seller| {
             (seller == far).then_some(fake_building(11))
         })
         .unwrap();
@@ -217,7 +221,7 @@ fn b1_seventeenth_reachable_store_still_found() {
     let seventeenth = sellers[16];
     let mut market = test.g.write::<Market>();
     let (basket, _) = market
-        .reserve_basket(shopper(13), Vec2::ZERO, 1200.0, request(4), 0, TAU, |seller| {
+        .reserve_basket(shopper(13), Vec2::ZERO, 1200.0, request(4), 0, TAU, |_| 256, |seller| {
             (seller == seventeenth).then_some(fake_building(13))
         })
         .unwrap();
@@ -355,7 +359,7 @@ fn b1_tau_floor_keeps_small_town_local() {
     assert_eq!(mode_choice::tau(&empty, DestKind::Shop), 120.0);
     // Shops at 100/300/600 m with the 120 m floor: shares ≈ 83/16/1 %, still mostly local.
     let (mut test, sellers) = shop_market(&[100.0, 300.0, 600.0]);
-    let picks = picks(&mut test, &sellers, 200, 700.0, 120.0);
+    let picks = picks(&mut test, &sellers, 200, 700.0, 120.0, |_| 256);
     let nearest = picks.iter().filter(|&&s| s == sellers[0]).count();
     assert!(
         nearest > 120,
@@ -372,7 +376,7 @@ fn b1_same_seed_same_choice() {
     let first = {
         let mut market = test.g.write::<Market>();
         market
-            .reserve_basket(buyer, Vec2::ZERO, 600.0, request(4), 10, TAU, |_| {
+            .reserve_basket(buyer, Vec2::ZERO, 600.0, request(4), 10, TAU, |_| 256, |_| {
                 Some(fake_building(21))
             })
             .unwrap()
@@ -383,7 +387,7 @@ fn b1_same_seed_same_choice() {
     {
         let mut market = test.g.write::<Market>();
         market
-            .reserve_basket(buyer, Vec2::ZERO, 600.0, request(4), 11, TAU, |_| {
+            .reserve_basket(buyer, Vec2::ZERO, 600.0, request(4), 11, TAU, |_| 256, |_| {
                 Some(fake_building(21))
             })
             .unwrap();
@@ -391,7 +395,7 @@ fn b1_same_seed_same_choice() {
     let again = {
         let mut market = test.g.write::<Market>();
         market
-            .reserve_basket(buyer, Vec2::ZERO, 600.0, request(4), 10, TAU, |_| {
+            .reserve_basket(buyer, Vec2::ZERO, 600.0, request(4), 10, TAU, |_| 256, |_| {
                 Some(fake_building(21))
             })
             .unwrap()
@@ -436,7 +440,7 @@ fn b1_equal_race_keys_order_by_item_id() {
     let key_b = mode_choice::race_key(seed, seller_item_bits(b), d, tau);
     assert_eq!(key_a, key_b, "the fixture must force colliding keys");
     let (basket, _) = market
-        .reserve_basket(buyer, Vec2::ZERO, 6000.0, request(4), 7, tau, |_| {
+        .reserve_basket(buyer, Vec2::ZERO, 6000.0, request(4), 7, tau, |_| 256, |_| {
             Some(fake_building(31))
         })
         .unwrap();
@@ -451,4 +455,74 @@ fn seller_item_bits(seller: SoulID) -> u64 {
         SoulID::GoodsCompany(id) => id.data().as_ffi(),
         SoulID::FreightStation(id) => id.data().as_ffi(),
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MS-B1 addendum: Huff attractiveness weighting (weight A·e^(−d/τ)).
+// ---------------------------------------------------------------------------------------------
+
+/// 11. Two shops at the same distance, A=1 vs A=3: the bigger one takes the 3/4 share
+///     ([0.65, 0.85] over 400 seeded shoppers). Before the addendum the race was unweighted
+///     and the share was 1/2.
+#[test]
+fn b1_equal_distance_bigger_shop_wins_share() {
+    let (mut test, sellers) = shop_market(&[200.0, 200.0]);
+    let big = sellers[1];
+    let picks = picks(&mut test, &sellers, 400, 400.0, TAU, |seller| {
+        if seller == big {
+            768
+        } else {
+            256
+        }
+    });
+    let big_picks = picks.iter().filter(|&&s| s == big).count();
+    assert!(
+        (260..=340).contains(&big_picks),
+        "the A=3 shop took {big_picks}/400, expected the 3/4 share [260, 340]"
+    );
+}
+
+/// 12. A big shop (A=3) two τ further away still gets a non-trivial share: weights
+///     1 : 3e⁻² ≈ 1 : 0.41 give it ≈ 29 %, well above the unweighted 11 %.
+#[test]
+fn b1_big_shop_two_tau_further_still_shares() {
+    let (mut test, sellers) = shop_market(&[0.0, 2.0 * TAU]);
+    let (_, big) = (sellers[0], sellers[1]);
+    let picks = picks(&mut test, &sellers, 400, 3.0 * TAU, TAU, |seller| {
+        if seller == big {
+            768
+        } else {
+            256
+        }
+    });
+    let big_picks = picks.iter().filter(|&&s| s == big).count();
+    assert!(
+        (60..=180).contains(&big_picks),
+        "the A=3 shop at 2τ took {big_picks}/400, expected ≈29 % [60, 180]"
+    );
+}
+
+/// 13. Kernel invariants: the reference attractiveness (Q8 256, A=1) reproduces the plain
+///     `race_key` exactly, and a tiny attractiveness saturates the key (saturated keys
+///     collide and order by the item-ID tie-break).
+#[test]
+fn b1_reference_attractiveness_is_unweighted_race() {
+    for &(seed, item, d, tau) in &[
+        (7u64, 3u64, 150.0, 300.0),
+        (0, 0, 0.0, 120.0),
+        (99, 12345, 600.0, 120.0),
+        (1, 2, 4800.0, 300.0), // d/τ = 16: the exp_q16 clamp
+    ] {
+        assert_eq!(
+            mode_choice::race_key_weighted(seed, item, d, tau, 256),
+            mode_choice::race_key(seed, item, d, tau),
+            "A=1 must be exactly the unweighted race"
+        );
+    }
+    let saturated = (0..1000u64)
+        .any(|seed| mode_choice::race_key_weighted(seed, 3, 4800.0, 300.0, 1) == u64::MAX);
+    assert!(
+        saturated,
+        "no seed of 1000 saturated the weighted key — the u64 saturation path is dead"
+    );
 }

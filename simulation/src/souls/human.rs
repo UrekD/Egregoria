@@ -985,6 +985,26 @@ fn start_basket(
     // MS part B1: the shop race decay length, from the measured city extent (the Market
     // cannot read the saved city state itself).
     let tau_m = mode_choice::tau(&resources.read::<ModeCosts>().extent, DestKind::Shop);
+    // MS-B1 addendum: the seller's Huff attractiveness (Q8) from its shop prototype's
+    // recipe throughput; the Market cannot read the map, so the caller resolves it.
+    let attract = |seller: SoulID| -> u32 {
+        let delivery = parks
+            .infos
+            .building_owned_by(seller)
+            .and_then(|store| map.get(store))
+            .and_then(|store| store.kind.as_goods_company())
+            .and_then(prototypes::try_prototype)
+            .and_then(|proto| proto.recipe.as_ref())
+            .and_then(|recipe| {
+                recipe
+                    .production
+                    .iter()
+                    .find(|item| item.id == crate::economy::balance::shelf_delivery_item())
+                    .map(|item| item.amount)
+            })
+            .unwrap_or(0);
+        crate::economy::shop_attract_q8(delivery)
+    };
     let mut market = resources.write::<Market>();
     let reachable = |seller| {
         let store = map.get(parks.infos.building_owned_by(seller)?)?;
@@ -1015,12 +1035,22 @@ fn start_basket(
             request,
             now,
             tau_m,
+            attract,
             preferred,
             h.location == Location::Building(h.home.house),
             reachable,
         )
     } else {
-        market.reserve_basket(shopper, origin.xy(), radius, request, now, tau_m, reachable)
+        market.reserve_basket(
+            shopper,
+            origin.xy(),
+            radius,
+            request,
+            now,
+            tau_m,
+            attract,
+            reachable,
+        )
     };
     drop(market);
     let (basket, missing) = match basket {

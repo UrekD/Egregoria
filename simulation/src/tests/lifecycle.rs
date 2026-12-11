@@ -1764,7 +1764,7 @@ fn l1_roster_basket_and_route_trace(
         };
         let (basket, _) = sim
             .write::<Market>()
-            .reserve_basket(id, shop_pos, 600.0, request, reserved_at, 300.0, |_| Some(shop))
+            .reserve_basket(id, shop_pos, 600.0, request, reserved_at, 300.0, |_| 256, |_| Some(shop))
             .unwrap();
         let basket_id = basket.id;
         expected_pickups.push(basket_id);

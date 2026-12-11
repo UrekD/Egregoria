@@ -5879,7 +5879,7 @@ mod tests {
                             market.produce(seller, retail, 20);
                             market.sell_all(seller, pos, retail, 0);
                             market
-                                .reserve_basket(patient, pos, 100., request, 0, 300.0, |_| Some(site))
+                                .reserve_basket(patient, pos, 100., request, 0, 300.0, |_| 256, |_| Some(site))
                                 .unwrap()
                                 .0
                         };

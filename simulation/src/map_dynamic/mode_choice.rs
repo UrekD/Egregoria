@@ -307,6 +307,25 @@ pub(crate) fn race_key(seed: u64, item: u64, d_m: f32, tau_m: f32) -> u64 {
     neglog * exp_q16(d_m / tau_m)
 }
 
+/// Huff-weighted exponential-race key (MS-B1 addendum): ascending key order is weighted
+/// sampling without replacement with weight `A · e^(−d/τ)`. `a_q8` is the attractiveness `A`
+/// in Q8 (`256` = the reference store, `A = 1`), so the key is `neglog(u) · e^(d/τ) · 256 / A`.
+/// Integer-only past the existing `d/τ` ratio; the division saturates at `u64::MAX`, where
+/// colliding keys still order by the caller's item-ID tie-break.
+pub(crate) fn race_key_weighted(
+    seed: u64,
+    item: u64,
+    d_m: f32,
+    tau_m: f32,
+    a_q8: u32,
+) -> u64 {
+    let r = mixed_hash((seed, item)) >> 32;
+    let neglog = u64::from(neglog_q16(r + 1)).max(1);
+    let key = neglog.saturating_mul(exp_q16(d_m / tau_m));
+    let scaled = (u128::from(key) << 8) / u128::from(a_q8.max(1));
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DestKind {
     Shop,
