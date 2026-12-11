@@ -71,17 +71,13 @@ fn ring_deck(
 /// interfaced end offset by half the full road width, and consecutive arms are joined by the
 /// renderer's fillet spline.
 fn spline_deck(map: &Map, inter: IntersectionID, junction: &Intersection) -> Polygon {
-    match spline_deck_checked(map, inter, junction) {
+    match spline_deck_checked(map, inter) {
         Some(polygon) => polygon,
         None => circle_deck(junction),
     }
 }
 
-fn spline_deck_checked(
-    map: &Map,
-    inter: IntersectionID,
-    junction: &Intersection,
-) -> Option<Polygon> {
+fn spline_deck_checked(map: &Map, inter: IntersectionID) -> Option<Polygon> {
     let arms = geometric_arms(map, inter);
     if arms.len() < 2 {
         return None;
@@ -208,21 +204,17 @@ mod tests {
     }
 
     #[test]
-    fn deck_is_geometrically_ordered_under_rotation_of_the_stored_list() {
-        let (map, junction, _) = plus_junction();
-        let deck = junction_deck(&map, junction);
-        // The stored order of a plus junction built along +X, -X, +Y, -Y is sorted by the
-        // junction tool; the geometric order must start at the smallest pseudo-angle arm.
-        let arms: Vec<RoadID> = map.intersections()[junction]
-            .roads
-            .iter()
-            .map(|&id| {
-                let dir = map.roads()[id].dir_from(junction);
-                id
-            })
-            .collect();
-        assert_eq!(arms.len(), 4);
-        assert!(!deck.0.is_empty());
+    fn geometric_arms_ignore_the_stored_order() {
+        let (mut map, junction, _) = plus_junction();
+        let before = geometric_arms(&map, junction);
+        assert_eq!(before.len(), 4);
+        // Reversing and rotating the stored list must not change the geometric order.
+        map.update_intersection(junction, |inter| inter.roads.reverse());
+        let reversed = geometric_arms(&map, junction);
+        map.update_intersection(junction, |inter| inter.roads.rotate_left(1));
+        let rotated = geometric_arms(&map, junction);
+        assert_eq!(before, reversed);
+        assert_eq!(before, rotated);
     }
 
     /// A four-arm ring around (260, 260), as the roundabout fixtures build it.
