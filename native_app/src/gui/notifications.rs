@@ -1865,6 +1865,15 @@ mod tests {
     }
 
     #[test]
+    fn districts_have_command_labels() {
+        assert_eq!(command_label("DistrictCreate"), "Create district");
+        assert_eq!(command_label("DistrictPaint"), "Paint district");
+        assert_eq!(command_label("DistrictSetPolicy"), "Set district policy");
+        assert_eq!(command_label("DistrictEdit"), "Edit district");
+        assert_eq!(command_label("DistrictRemove"), "Delete district");
+    }
+
+    #[test]
     fn af1_sustained_water_alert_refreshes_its_count_without_a_second_toast() {
         let (mut test, _) = city();
         let mut sampler = NotificationSampler::default();

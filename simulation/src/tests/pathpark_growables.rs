@@ -1472,7 +1472,7 @@ fn pathpark_wave3_accepts_parent_snapshot_and_uses_new_protocol() {
     let restored = saved.into_sim().unwrap();
     assert_eq!(restored.get_tick(), original.get_tick());
     assert!(restored.read::<crate::Replay>().migrated_city());
-    assert_eq!(COMMAND_PROTOCOL_REVISION, "commands.10");
+    assert_eq!(COMMAND_PROTOCOL_REVISION, "commands.11");
 }
 
 #[test]
