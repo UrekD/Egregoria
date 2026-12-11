@@ -900,6 +900,16 @@ fn command_variant_discriminants_pinned() {
             color: 3,
         },
         DistrictRemove { id },
+        // MODULES stage 1: the new variants keep the pinned tags of every earlier command.
+        MapAttachModule {
+            core: building,
+            module: crate::map::ModuleKind::FireBay,
+            snap: 0,
+        },
+        MapDetachModule {
+            core: building,
+            index: 0,
+        },
     ];
     for (tag, command) in cases.into_iter().enumerate() {
         let bytes = Bincode::encode(&command).unwrap();

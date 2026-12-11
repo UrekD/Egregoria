@@ -578,6 +578,19 @@ macro_rules! define_world_command {
             DistrictRemove {
                 id: DistrictID,
             },
+            /// Bolt a manifest module onto a core building's snap point (MODULES stage 1: the
+            /// fire bay extension). The module kind is manifest-only; the sim effect (+1 bay)
+            /// is owned by the game and keyed by the kind.
+            MapAttachModule {
+                core: BuildingID,
+                module: crate::map::ModuleKind,
+                snap: u8,
+            },
+            /// Remove the module at `index` from a core building's module list.
+            MapDetachModule {
+                core: BuildingID,
+                index: u8,
+            },
         }
     };
 }
@@ -689,6 +702,7 @@ pub enum Rejection {
     CurbEditUnsupported,
     TransitWorkLimit,
     ServiceAccess(AccessError),
+    InvalidModule,
     UnknownDistrict,
     DistrictRemoving,
     BadDistrictName,
@@ -1091,6 +1105,10 @@ pub(crate) enum PreparedAction<'a> {
     SpecialBuilding(crate::map::PreparedSpecialBuilding, Option<Box<FireApronPreview>>, Money),
     RetrofitFireApron(BuildingID, Box<FireApronPreview>, Money),
     RetrofitGarbageAccess(BuildingID, crate::garbage::GarbageAccess, Money),
+    /// The prepared module record, its bay apron and the (stage-1 free) price.
+    AttachModule(BuildingID, Box<crate::map::AttachedModule>, Box<FireApronPreview>, Money),
+    /// The record the detach removes; the bay unit goes with it when one sits beyond the spec.
+    DetachModule(BuildingID, u8, Box<crate::map::AttachedModule>, Money),
     ParkingFacility {
         building: crate::map::PreparedSpecialBuilding,
         layout: ParkingLayout,
@@ -1290,6 +1308,18 @@ impl PreparedAction<'_> {
             }
             Self::RetrofitGarbageAccess(site, aprons, cost) => {
                 crate::services::garbage::commission(sim, site, aprons);
+                WorldCommand::charge_construction(sim, cost, construction);
+            }
+            Self::AttachModule(core, module, apron, cost) => {
+                if !crate::map::modules::install(sim, core, *module) {
+                    return Err(Rejection::InvalidModule);
+                }
+                crate::services::fire::commission_module_bay(sim, core, *apron);
+                WorldCommand::charge_construction(sim, cost, construction);
+            }
+            Self::DetachModule(core, index, _module, cost) => {
+                crate::services::fire::release_module_bay(sim, core);
+                crate::map::modules::detach(sim, core, index as usize);
                 WorldCommand::charge_construction(sim, cost, construction);
             }
             Self::ParkingFacility {
@@ -2442,6 +2472,8 @@ impl WorldCommand {
                 | MoveBuilding { .. }
                 | RemoveProp { .. }
                 | RestoreProps { .. }
+                | MapAttachModule { .. }
+                | MapDetachModule { .. }
         )
     }
 
@@ -2504,6 +2536,8 @@ impl WorldCommand {
                 | MoveBuilding { .. }
                 | RemoveProp { .. }
                 | RestoreProps { .. }
+                | MapAttachModule { .. }
+                | MapDetachModule { .. }
         )
     }
 
@@ -2945,6 +2979,7 @@ impl WorldCommand {
                     && crate::map::RemovedProps::valid_name(name)
             }
             RestoreProps { .. } => true,
+            MapAttachModule { .. } | MapDetachModule { .. } => true,
             MoveBuilding {
                 destination: BuildingMove::Site { center, facing, .. },
                 ..
@@ -3126,6 +3161,8 @@ impl WorldCommand {
             DistrictSetPolicy { .. } => "DistrictSetPolicy",
             DistrictEdit { .. } => "DistrictEdit",
             DistrictRemove { .. } => "DistrictRemove",
+            MapAttachModule { .. } => "MapAttachModule",
+            MapDetachModule { .. } => "MapDetachModule",
             TransitRemoveStop { .. } => "TransitRemoveStop",
             TransitCreateLine { .. } => "TransitCreateLine",
             TransitEditLine { .. } => "TransitEditLine",
@@ -3498,6 +3535,7 @@ impl WorldCommand {
             | DistrictSetPolicy { .. }
             | DistrictEdit { .. }
             | DistrictRemove { .. } => true,
+            MapAttachModule { core, .. } | MapDetachModule { core, .. } => map.get(*core).is_some(),
         };
         if exists {
             Ok(())
@@ -3688,6 +3726,8 @@ impl WorldCommand {
                 PreparedAction::RetrofitGarbageAccess(_, _, cost)
                 | PreparedAction::Move { cost, .. }
                 | PreparedAction::Command(_, cost)
+                | PreparedAction::AttachModule(_, _, _, cost)
+                | PreparedAction::DetachModule(_, _, _, cost)
                 | PreparedAction::Transit(_, _, cost) => Ok(ActionPreview::priced(cost)),
             },
         }
@@ -3752,6 +3792,11 @@ impl WorldCommand {
                 !id.is_growable() && try_prototype(prototypes::ServiceID::from(id)).is_some()
             })
         {
+            return Err(Rejection::BuildingCannotMove);
+        }
+        // A core with bolted modules stays put until they are detached: stage 1 does not
+        // carry module claims across a move.
+        if sim.read::<crate::map::BuildingModules>().list_of(building).is_some() {
             return Err(Rejection::BuildingCannotMove);
         }
         crate::souls::lifecycle::check_site_move(sim, building)?;
@@ -5166,6 +5211,30 @@ impl WorldCommand {
             let cost = Self::affordable_cost(sim, Some(quote.price))?;
             return Ok(PreparedAction::RetrofitFireApron(site, Box::new(apron), cost));
         }
+        if let MapAttachModule { core, module, snap } = *self {
+            let (prepared, apron) = crate::services::fire::prepare_module_attach(
+                sim,
+                core,
+                module,
+                snap,
+                &mut budget.remaining,
+            )?;
+            return Ok(PreparedAction::AttachModule(
+                core,
+                Box::new(prepared),
+                Box::new(apron),
+                Money::ZERO,
+            ));
+        }
+        if let MapDetachModule { core, index } = *self {
+            let module = crate::services::fire::check_module_detach(sim, core, index as usize)?;
+            return Ok(PreparedAction::DetachModule(
+                core,
+                index,
+                Box::new(module),
+                Money::ZERO,
+            ));
+        }
         match self {
             MapRemoveRoad(_) | MapRemoveIntersection(_) if map.has_tram_tracks() => {
                 let mut work = WaterTopologyWork::new();
@@ -5894,6 +5963,9 @@ impl WorldCommand {
             | DistrictSetPolicy { .. }
             | DistrictEdit { .. }
             | DistrictRemove { .. } => unreachable!("district edits commit from prepared actions"),
+            MapAttachModule { .. } | MapDetachModule { .. } => {
+                unreachable!("module edits commit from prepared actions")
+            }
             UpdateZone { building, ref zone } => {
                 sim.map_mut()
                     .update_zone(building, zone.clone())

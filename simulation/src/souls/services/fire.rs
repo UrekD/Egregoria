@@ -15,7 +15,10 @@ use super::access::{
     APRON_WORK, MAX_FIRE_ROUTE,
 };
 use crate::economy::{Market, WalkingComponents};
-use crate::map::{BuildingID, BuildingKind, Map, RecordPatch, RoadID, Traversable, TraverseKind};
+use crate::map::{
+    Building, BuildingID, BuildingKind, Map, RecordPatch, RoadID, Traversable, TraverseKind,
+};
+use crate::map::{AttachedModule, BuildingModules, ModuleKind};
 use crate::map_dynamic::{
     active_business, BuildingInfos, ElectricityFlow, Itinerary, ParkingManagement,
 };
@@ -2001,19 +2004,32 @@ pub(crate) fn reconcile_idle_aprons(sim: &mut Simulation) {
     }
 }
 
+/// The bays a station runs with: the prototype spec plus the attached fire bay modules,
+/// capped at `MAX_FIRE_BAYS`. Module kinds are manifest-only, so this reads the saved module
+/// records, never the registry.
+pub(crate) fn effective_bays(sim: &Simulation, site: BuildingID, spec: &FireServiceSpec) -> u8 {
+    let extra = sim
+        .read::<BuildingModules>()
+        .count_of(site, ModuleKind::FireBay);
+    spec.bays
+        .saturating_add(u8::try_from(extra).unwrap_or(u8::MAX))
+        .min(prototypes::MAX_FIRE_BAYS)
+}
+
 /// An edit may have made room for the bays the station lost to an earlier
 /// one, or never had room for.
 fn regrow_bays(sim: &mut Simulation, site: BuildingID) {
     let Some(spec) = fire_spec(&sim.map(), site) else {
         return;
     };
+    let bays = effective_bays(sim, site, &spec);
     loop {
         let units = {
             let fleet = sim.read::<FireFleet>();
             let Some(station) = fleet.stations.get(&site).filter(|station| !station.busy()) else {
                 return;
             };
-            if station.units.len() >= usize::from(spec.bays) {
+            if station.units.len() >= usize::from(bays) {
                 return;
             }
             station.aprons()
@@ -2097,7 +2113,8 @@ pub(crate) fn commission(
     // Further trucks take their own bays along the same frontage. A frontage
     // too short for them leaves the station with the trucks that fit.
     let spec = fire_spec(&sim.map(), site).expect("commissioned fire prototype");
-    for bay in 1..spec.bays {
+    let bays = effective_bays(sim, site, &spec);
+    for bay in 1..bays {
         let aprons: Vec<_> = units.iter().map(|unit| unit.apron.clone()).collect();
         let Some(unit) = add_bay(sim, site, bay, &aprons) else {
             break;
@@ -2106,6 +2123,160 @@ pub(crate) fn commission(
     }
     install_station(sim, site, units);
     Ok(())
+}
+
+/// Whether any truck of the station is out on a trip right now.
+pub(crate) fn station_trips_out(sim: &Simulation, site: BuildingID) -> bool {
+    sim.read::<FireFleet>()
+        .stations
+        .get(&site)
+        .is_some_and(|station| station.busy())
+}
+
+/// Prepares bolting `kind` onto snap `snap` of the fire station `core`. Every check is
+/// read-only; the returned apron is the bay the module's truck will park on. Attach is
+/// all-or-nothing: a frontage without room for the new bay rejects the command instead of
+/// commissioning fewer trucks than the module stands for.
+pub(crate) fn prepare_module_attach(
+    sim: &Simulation,
+    core: BuildingID,
+    kind: ModuleKind,
+    snap: u8,
+    remaining: &mut usize,
+) -> Result<(AttachedModule, FireApronPreview), Rejection> {
+    let map = sim.map();
+    let building = map
+        .get(core)
+        .filter(|building| is_fire_station(building.kind))
+        .ok_or(Rejection::InvalidBuilding)?;
+    // The module bolts onto a working station: commissioned and not mid-trip.
+    let aprons = sim
+        .read::<FireFleet>()
+        .construction_apron(core)
+        .ok_or(Rejection::FireAccess(AccessError::MissingStation))?;
+    if station_trips_out(sim, core) {
+        return Err(Rejection::BusyConflict);
+    }
+    if sim
+        .read::<BuildingModules>()
+        .list_of(core)
+        .is_some_and(|list| list.iter().any(|module| module.snap == snap))
+    {
+        return Err(Rejection::InvalidModule);
+    }
+    let spec = fire_spec(&map, core).ok_or(Rejection::InvalidBuilding)?;
+    if effective_bays(sim, core, &spec) >= prototypes::MAX_FIRE_BAYS {
+        return Err(Rejection::InvalidModule);
+    }
+    let obb = crate::map::module_obb(building, kind, snap).ok_or(Rejection::InvalidModule)?;
+    // The shed needs dry, authorised ground beyond the core lot.
+    if !Building::dry_footprint(map.environment(), &obb, None) {
+        return Err(Rejection::WetFootprint);
+    }
+    map.authorize_land_effects(crate::map::PreparedEffects::Footprint(&obb.corners))
+        .map_err(Rejection::LandDenied)?;
+    // Nothing else may stand on the claim. The shrink lets the module share its snap edge
+    // with the core without overlapping it; roads, junctions and other buildings refuse.
+    let claim = obb.expand(-0.05);
+    let blocked = map
+        .spatial_map()
+        .query(
+            claim,
+            crate::map::ProjectFilter::ROAD | crate::map::ProjectFilter::INTER | crate::map::ProjectFilter::BUILDING,
+        )
+        .any(|object| match object {
+            crate::map::ProjectKind::Building(id) => id != core,
+            crate::map::ProjectKind::Road(_) | crate::map::ProjectKind::Intersection(_) => true,
+            _ => false,
+        });
+    if blocked || map.service_apron_overlaps(&claim) {
+        return Err(Rejection::BuildingOverlap);
+    }
+    // All-or-nothing: the next bay along the frontage must fit beside the existing ones.
+    let reserved: Vec<_> = aprons
+        .iter()
+        .flat_map(|apron| apron.protected_footprints())
+        .collect();
+    let first = &aprons[0];
+    let allowance = (*remaining).min(APRON_WORK);
+    let mut work = AccessBudget(allowance);
+    let bay = check_garbage_apron(sim, Some(first.road), first.door, &reserved, &mut work)
+        .map_err(Rejection::FireAccess)?;
+    *remaining -= allowance - work.0;
+    let module = AttachedModule {
+        kind,
+        snap,
+        obb,
+        road: building.connected_road,
+    };
+    Ok((module, bay))
+}
+
+/// Claims the prepared bay for an attached module and parks its truck. The caller has
+/// prepared the apron and verified the station is idle.
+pub(crate) fn commission_module_bay(
+    sim: &mut Simulation,
+    site: BuildingID,
+    apron: FireApronPreview,
+) {
+    let bay = {
+        let mut fleet = sim.write::<FireFleet>();
+        fleet.track_construction_apron(site);
+        fleet
+            .stations
+            .get(&site)
+            .map(|station| station.units.len())
+            .expect("prepared station is still commissioned")
+            as u8
+    };
+    claim_apron(sim, site, bay, &apron).expect("prepared module frontage is still available");
+    let unit = commission_unit(sim, bay_owner(site, bay), apron);
+    let mut fleet = sim.write::<FireFleet>();
+    fleet.stations.get_mut(&site).expect("commissioned station").units.push(unit);
+    fleet.invalidate_routes();
+}
+
+/// Validates a module detach: a busy station refuses the edit outright, and otherwise the
+/// record must exist. Returns the record the detach removes.
+pub(crate) fn check_module_detach(
+    sim: &Simulation,
+    core: BuildingID,
+    index: usize,
+) -> Result<AttachedModule, Rejection> {
+    if station_trips_out(sim, core) {
+        return Err(Rejection::BusyConflict);
+    }
+    let module = sim
+        .read::<BuildingModules>()
+        .list_of(core)
+        .and_then(|list| list.get(index).cloned())
+        .ok_or(Rejection::MissingReference)?;
+    Ok(module)
+}
+
+/// Releases the last idle bay when a detach leaves units beyond the prototype spec; a station
+/// that already lost its module bays to an edit only drops the record.
+pub(crate) fn release_module_bay(sim: &mut Simulation, site: BuildingID) {
+    let Some(spec) = fire_spec(&sim.map(), site) else {
+        return;
+    };
+    let (bay, unit) = {
+        let mut fleet = sim.write::<FireFleet>();
+        let release = fleet.stations.get(&site).is_some_and(|station| {
+            !station.busy() && station.units.len() > usize::from(spec.bays)
+        });
+        if !release {
+            return;
+        }
+        fleet.track_construction_apron(site);
+        let station = fleet.stations.get_mut(&site).expect("checked above");
+        let bay = station.units.len() - 1;
+        let unit = station.units.pop();
+        fleet.invalidate_routes();
+        (bay, unit)
+    };
+    let Some(unit) = unit else { return };
+    release_unit(sim, site, bay as u8, unit);
 }
 
 fn install_station(sim: &Simulation, site: BuildingID, units: Vec<Unit>) {

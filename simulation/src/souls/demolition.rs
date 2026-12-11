@@ -482,6 +482,8 @@ pub(crate) fn demolition_update(sim: &mut Simulation) {
                         .clear_prepared_building(site)
                         .expect("scheduled site still occupies the map");
                     forget_site(sim, site);
+                    // The modules bolted to the core go with it.
+                    crate::map::modules::forget(sim, site);
                     continue;
                 }
                 Err(reason) => {

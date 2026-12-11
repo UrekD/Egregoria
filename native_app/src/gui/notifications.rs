@@ -1127,6 +1127,7 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         ("MapPlaceParkingLot", InvalidBuilding) => {
             "This lot layout is not valid. Check its footprint and entrances."
         }
+        (_, InvalidModule) => "This module does not fit the chosen snap point of the station",
         (_, ServiceAccess(_)) => "The service needs a usable truck apron and road access",
         (_, ParkingLotSite(fault)) => lot_fault_message(fault),
         ("MapPlaceParkingLot", BusyConflict) => {

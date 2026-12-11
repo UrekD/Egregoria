@@ -543,7 +543,7 @@ pub(crate) fn staff_fire_for_alarm(
     (test, station, target, crew)
 }
 
-fn staffed_fire_at_boarding() -> (TestCtx, crate::map::BuildingID, crate::map::BuildingID, Vec<crate::HumanID>) {
+pub(crate) fn staffed_fire_at_boarding() -> (TestCtx, crate::map::BuildingID, crate::map::BuildingID, Vec<crate::HumanID>) {
     use crate::souls::service_dispatch::{service_station, ServiceTripPhase};
 
     let (mut test, station, target, crew) = staffed_fire_at_alarm();

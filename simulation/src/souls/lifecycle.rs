@@ -309,6 +309,8 @@ fn finish_site_removal(
     super::service_dispatch::release_station(sim, id);
     super::events::remove_incident(sim, id);
     super::demolition::forget_site(sim, id);
+    // The modules bolted to the core go with it: their ground claims and records die here.
+    crate::map::modules::forget(sim, id);
     sim.write::<crate::transportation::DrivewayTraffic>()
         .properties
         .remove_empty(id, &mut sim.write::<ParkingManagement>());

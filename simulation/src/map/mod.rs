@@ -73,6 +73,9 @@ mod light_policy;
 #[allow(clippy::module_inception)]
 mod map;
 mod indexed_astar;
+pub mod modules;
+pub use modules::{module_obb, CoreSnap, ModuleKind, AttachedModule, BuildingModules};
+pub use modules::{core_snaps, FIRE_CORE_SNAPS, MAX_BUILDINGS_WITH_MODULES, MAX_MODULES_PER_BUILDING, MODULE_GUARD_SLOT_BASE};
 mod pathfinding;
 mod reachability;
 mod removed_props;

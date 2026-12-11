@@ -372,6 +372,7 @@ fn p8_tram_map_stock_tape_hashes() {
     let expected = [
         ("binfos", 14827190432344535844),
         ("budget", 17938059891410835717),
+        ("building_modules", 956286968014291186),
         ("bus_recovery", 1912573936028582372),
         ("cargo_book", 7048191116194372706),
         ("cargo_progress", 956286968014291186),

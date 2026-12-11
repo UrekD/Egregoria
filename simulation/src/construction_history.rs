@@ -3,7 +3,7 @@ use crate::map::building_parking::ParkingLayout;
 use crate::map::{
     same_record, BuildingID, BuildingKind, IntersectionID, LaneID, Map, MapPatch, ProjectFilter,
     ProjectKind, RecordPatch, RemovedProps, RemovedSet, RoadID, SubscriberChunkID, TraverseKind,
-    ZoneCell, ZoneCellCoord, ZoneGrid,
+    ZoneCell, ZoneCellCoord, ZoneGrid, AttachedModule, BuildingModules,
 };
 use crate::map_dynamic::{BuildingInfos, Itinerary, ItineraryTarget, ParkingManagement, Transit};
 use crate::services::fire::{check_construction_aprons, restore_station_aprons};
@@ -126,6 +126,8 @@ pub(crate) struct Frame {
     geometry: Option<SiteFrame>,
     /// The removed props before a prop edit or a building removal.
     props: Option<(BuildingID, Option<RemovedSet>)>,
+    /// The module list before a module attach or detach.
+    modules: Option<(BuildingID, Option<Vec<AttachedModule>>)>,
     zones: Vec<(ZoneCellCoord, Option<ZoneCell>)>,
     money: Money,
 }
@@ -155,8 +157,17 @@ impl Frame {
             _ => removed,
         };
         let props = prop_site.map(|id| (id, sim.read::<RemovedProps>().set_of(id).cloned()));
+        let module_site = match *command {
+            WorldCommand::MapAttachModule { core, .. } | WorldCommand::MapDetachModule { core, .. } => {
+                Some(core)
+            }
+            _ => None,
+        };
+        let modules =
+            module_site.map(|id| (id, sim.read::<BuildingModules>().set_of(id).cloned()));
         Self {
             props,
+            modules,
             geometry: (!matches!(
                 command,
                 WorldCommand::ZonePaint { .. }
@@ -241,6 +252,12 @@ impl Frame {
             let after = props.set_of(building);
             if !same_record(before.as_ref(), after) {
                 next.props.0.insert(building, [before, after.cloned()]);
+            }
+        }
+        if let Some((core, before)) = self.modules {
+            let after = sim.read::<BuildingModules>().set_of(core).cloned();
+            if !same_record(before.as_ref(), after.as_ref()) {
+                next.modules.0.insert(core, [before, after]);
             }
         }
         if next.is_empty() {
@@ -402,6 +419,7 @@ pub(crate) struct Entry {
     remnants: RecordPatch<BuildingID, SiteRemnant>,
     residences: RecordPatch<BuildingID, Residence>,
     props: RecordPatch<BuildingID, RemovedSet>,
+    modules: RecordPatch<BuildingID, Vec<AttachedModule>>,
     moved_sites: BTreeSet<BuildingID>,
     spent: i128,
     zone_debit: i128,
@@ -440,6 +458,7 @@ impl Entry {
             && self.remnants.0.is_empty()
             && self.residences.0.is_empty()
             && self.props.0.is_empty()
+            && self.modules.0.is_empty()
     }
 
     pub(crate) fn measure_retained_bytes(&mut self) {
@@ -450,6 +469,7 @@ impl Entry {
             + self.remnants.bytes()
             + self.residences.bytes()
             + self.props.bytes()
+            + self.modules.bytes()
             + self
                 .zone_sites
                 .values()
@@ -482,6 +502,7 @@ impl Entry {
         self.remnants.merge(next.remnants)?;
         self.residences.merge(next.residences)?;
         self.props.merge(next.props)?;
+        self.modules.merge(next.modules)?;
         self.moved_sites.extend(next.moved_sites);
         self.spent += next.spent;
         self.zone_debit += next.zone_debit;
@@ -505,6 +526,12 @@ impl Entry {
                     map.get(id).is_some() != expected_live
                 })
             {
+                return Err(Rejection::ConstructionChanged);
+            }
+        }
+        {
+            let modules = sim.read::<BuildingModules>();
+            if !self.modules.matches(from, |id| modules.set_of(id)) {
                 return Err(Rejection::ConstructionChanged);
             }
         }
@@ -695,6 +722,9 @@ impl Entry {
             for (&id, sides) in &self.props.0 {
                 removed.replace(id, sides[to].clone());
             }
+        }
+        for (&core, sides) in &self.modules.0 {
+            crate::map::modules::restore(sim, core, sides[from].as_ref(), sides[to].as_ref());
         }
         WorldCommand::charge_construction(sim, cost, BudgetCategory::Construction);
         Ok(())
