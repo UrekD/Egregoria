@@ -1,6 +1,6 @@
 use super::TestCtx;
 use crate::map::{
-    LanePatternBuilder, LotLayout, Map, MapProject, ProjectFilter, RoadID, ZoneGrid, ZoneKind,
+    LanePatternBuilder, Lot, LotLayout, Map, MapProject, ProjectFilter, RoadID, ZoneGrid, ZoneKind,
     UNIFORM_LOT_SIZE,
 };
 use crate::utils::replay::ReplayJson;
@@ -161,9 +161,11 @@ fn zone2_switching_layout_regenerates_only_empty_lots_and_keeps_zoning() {
         assert_eq!(map.buildings().len(), buildings);
         assert_eq!(map.get(house).unwrap().obb.corners, house_obb.corners);
         assert_eq!(map.lot_origins[&house].shape.corners, origin_shape.corners);
+        // A.0: regenerated lots may touch a built footprint; only an overlap of its
+        // interior is a conflict, so the query runs through the footprint probe.
         assert!(map
             .spatial_map()
-            .query(house_obb, ProjectFilter::LOT)
+            .query(Lot::probe(house_obb), ProjectFilter::LOT)
             .next()
             .is_none());
 

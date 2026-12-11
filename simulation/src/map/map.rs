@@ -69,7 +69,7 @@ pub struct MapProject {
 pub struct LotOrigin {
     pub parent_road: RoadID,
     pub shape: OBB,
-    growable: bool,
+    pub(crate) growable: bool,
 }
 
 new_key_type! {

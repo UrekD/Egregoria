@@ -1,4 +1,5 @@
 use crate::map::terrain::CELL_SIZE;
+use crate::map::junction_deck::junction_deck;
 use crate::map::{
     spend_water_work, Building, Environment, FrontageStations, LotOrigin, Map, ProjectFilter,
     LaneKind, ProjectKind, Road, RoadID, UpdateType,
@@ -37,6 +38,10 @@ pub(crate) const MAX_LOT_SIZE: f32 = 40.0;
 pub(crate) const FRONTAGE_HEIGHT_TOLERANCE_M: f32 = 1.0;
 const FRONTAGE_DISTANCE_EPSILON_M: f32 = 0.01;
 pub(crate) const MIN_LOT_SIZE: f32 = 20.0;
+/// The A.0 overlap rule: every lot and lot-building footprint test runs through
+/// `Lot::probe`, this far inside the stored shape, so neighbours that touch along a
+/// shared edge no longer count as overlapping (plan A.0, R1-F1).
+pub const FOOTPRINT_EPS: f32 = 0.05;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Lot {
@@ -62,6 +67,12 @@ pub enum GrowableLotError {
 }
 
 impl Lot {
+    /// The A.0 footprint probe: the stored shape shrunk by `FOOTPRINT_EPS` on every side.
+    /// Stored shapes stay exact, so tiling is exact; only the overlap tests use the probe.
+    pub fn probe(shape: OBB) -> OBB {
+        shape.inset(FOOTPRINT_EPS)
+    }
+
     pub(crate) fn check_growable_footprint(
         &self,
         map: &Map,
@@ -88,19 +99,25 @@ impl Lot {
     }
 
     pub(crate) fn footprint_obstructed(map: &Map, shape: OBB, include_lots: bool) -> bool {
+        // A.0: every footprint test runs through the probe, and the junction term tests the
+        // deck polygon instead of the bounding circle (R2-F2).
+        let probe = Self::probe(shape);
         let mut filter = ProjectFilter::INTER;
         if map.surface_lot_count == 0 {
             filter = filter | ProjectFilter::BUILDING;
-        } else if map.building_overlaps(shape) {
+        } else if map.building_overlaps(probe) {
             return true;
         }
         if include_lots {
             filter = filter | ProjectFilter::LOT;
         }
-        map.service_apron_overlaps(&shape) || map.spatial_map.query(shape, filter).next().is_some()
+        map.service_apron_overlaps(&probe) || map.spatial_map.query(probe, filter).any(|object| match object {
+                ProjectKind::Intersection(id) => probe.intersects(&junction_deck(map, id)),
+                _ => true,
+            })
             || map
                 .spatial_map
-                .query(Polygon::from(shape.corners.as_slice()), ProjectFilter::ROAD)
+                .query(Polygon::from(probe.corners.as_slice()), ProjectFilter::ROAD)
                 .next()
                 .is_some()
     }
@@ -136,14 +153,9 @@ impl Lot {
             })
             .min_by_key(|&(id, _, distance)| (distance, id))?;
 
-        let depth = shape.corners[3] - shape.corners[0];
-        let id = Self::try_make(
-            map,
-            road,
-            front.z(projected.z),
-            depth.normalize(),
-            depth.mag(),
-        )?;
+        // R1-F5/R2-F3: restore re-inserts the origin's shape verbatim through
+        // `make_if_clear`; the old `try_make` rebuilt a square and lost deep lots.
+        let id = Self::make_if_clear(map, road, front.z(projected.z), origin.shape)?;
         map.subscribers.dispatch(UpdateType::Road, &map.lots[id]);
         Some(id)
     }
@@ -459,7 +471,10 @@ impl Lot {
     }
 
     fn frontage_obstructed(map: &Map, shape: OBB, work: &mut usize) -> Result<bool, WaterEditError> {
-        let polygon = Polygon::from(shape.corners.as_slice());
+        // A.0: the probe for the Building and Lot terms, the deck polygon for the junction
+        // term instead of the bounding circle (R2-F2).
+        let probe = Lot::probe(shape);
+        let polygon = Polygon::from(probe.corners.as_slice());
         for object in map
             .spatial_map
             .construction_candidates(shape.bbox(), ProjectFilter::ALL)
@@ -471,17 +486,21 @@ impl Lot {
                     spend_water_work(work, road.points().len().saturating_mul(6))?;
                     polygon.intersects(&road.boldline())
                 }
-                ProjectKind::Intersection(id) => shape.intersects(&map.intersections[id].bcircle()),
+                ProjectKind::Intersection(id) => {
+                    let deck = junction_deck(map, id);
+                    spend_water_work(work, deck.0.len())?;
+                    probe.intersects(&deck)
+                }
                 ProjectKind::Building(id) => {
                     let building = &map.buildings[id];
                     if let Some(zone) = &building.zone {
                         spend_water_work(work, zone.poly.len().saturating_mul(5))?;
-                        shape.intersects(&zone.poly) || shape.intersects(&building.obb)
+                        probe.intersects(&zone.poly) || probe.intersects(&building.obb)
                     } else {
-                        shape.intersects(&building.obb)
+                        probe.intersects(&building.obb)
                     }
                 }
-                ProjectKind::Lot(id) => shape.intersects(&map.lots[id].shape),
+                ProjectKind::Lot(id) => probe.intersects(&map.lots[id].shape),
                 ProjectKind::Ground => false,
             };
             if blocked {
@@ -943,5 +962,211 @@ mod water_tests {
             &road,
             &lot(119.0)
         ));
+    }
+}
+
+/// A.0 overlap rule tests (plan §6.4, red-first): touching neighbours must not
+/// obstruct each other through the probe, the junction term must test the deck
+/// polygon instead of the bounding circle, and `try_restore` must keep the
+/// origin's shape verbatim.
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use crate::map::{LanePatternBuilder, LotOrigin, RoadSegmentKind};
+    use geom::{vec3, Intersect};
+
+    fn fixture() -> Map {
+        let mut map = Map::empty();
+        assert!(map.install_environment(Environment::new(1, 1)));
+        map
+    }
+
+    /// A straight east-west road from (x0, y) to (x1, y) with sidewalks and lanes.
+    /// The connection generates lots along the road; the probe tests place their own,
+    /// so the fixture clears the generated ones.
+    fn straight_road(map: &mut Map, x0: f32, x1: f32, y: f32) -> RoadID {
+        let pattern = LanePatternBuilder::default().build();
+        let a = map.add_intersection(vec3(x0, y, 0.0));
+        let b = map.add_intersection(vec3(x1, y, 0.0));
+        let road = map
+            .connect(a, b, &pattern, RoadSegmentKind::Straight)
+            .unwrap();
+        map.finalize_import(&[a, b], &[road]);
+        let generated: Vec<_> = map.lots.keys().collect();
+        for &id in &generated {
+            map.remove_lot_record(id);
+        }
+        map.spatial_map.remove_lots(generated);
+        road
+    }
+
+    /// A lot `along` metres from the road's first point, `side` metres to the left of
+    /// the road direction, `width` wide along the road and `depth` deep away from it.
+    /// The front edge sits one metre off the road edge, as `gen_side` places it.
+    fn lot_along_road(map: &Map, road: RoadID, along: f32, side: f32, width: f32, depth: f32) -> OBB {
+        let r = &map.roads[road];
+        let p0 = r.points.first().xy();
+        let p1 = r.points.last().xy();
+        let dir = (p1 - p0).normalize();
+        let axis = dir.perpendicular() * side;
+        let mid = (p0 + p1) * 0.5;
+        let front = mid + dir * along + axis * (r.width * 0.5 + 1.0);
+        OBB::new(front + axis * (depth * 0.5), axis, depth, width)
+    }
+
+    #[test]
+    fn probe_lets_touching_neighbours_grow() {
+        // §6.4 (i): B grows next to built A.
+        let mut map = fixture();
+        let road = straight_road(&mut map, 50.0, 250.0, 100.0);
+        let a_shape = lot_along_road(&map, road, 90.0, 1.0, 20.0, 30.0);
+        let b_shape = lot_along_road(&map, road, 110.0, 1.0, 20.0, 30.0);
+        assert!(
+            a_shape.intersects(&b_shape),
+            "sanity: touching counts as overlap on the exact shapes"
+        );
+        Lot::insert(&mut map, road, a_shape, 0.0);
+        assert!(
+            !Lot::footprint_obstructed(&map, b_shape, true),
+            "a touching neighbour must not obstruct the probe"
+        );
+        Lot::insert(&mut map, road, b_shape, 0.0);
+        // A third lot touching B on its far side grows too: A and B stay present.
+        let c_shape = lot_along_road(&map, road, 130.0, 1.0, 20.0, 30.0);
+        assert!(b_shape.intersects(&c_shape));
+        assert!(!Lot::footprint_obstructed(&map, c_shape, true));
+        assert_eq!(map.lots.len(), 2);
+    }
+
+    #[test]
+    fn probe_keeps_side_and_rear_neighbours_present() {
+        // §6.4 (ii) at lot level: growth on B must leave A, C and the rear lot present.
+        let mut map = fixture();
+        let road = straight_road(&mut map, 50.0, 350.0, 100.0);
+        let b_shape = lot_along_road(&map, road, 90.0, 1.0, 20.0, 30.0);
+        let left = lot_along_road(&map, road, 70.0, 1.0, 20.0, 30.0);
+        let right = lot_along_road(&map, road, 110.0, 1.0, 20.0, 30.0);
+        // The rear lot sits behind B's rear edge, touching it.
+        let r = &map.roads[road];
+        let dir = (r.points.last().xy() - r.points.first().xy()).normalize();
+        let mid = (r.points.first().xy() + r.points.last().xy()) * 0.5;
+        let axis = dir.perpendicular();
+        let front = mid + dir * 90.0 + axis * (r.width * 0.5 + 1.0 + 30.0 + 15.0 - 0.01);
+        let rear = OBB::new(front, axis, 30.0, 20.0);
+        for (name, shape) in [("left", left), ("right", right), ("rear", rear)] {
+            // 0.01 m of overlap stands in for exact touching: float associativity alone
+            // can open a 1e-6 gap, and 0.01 is well inside the 0.05 m probe inset.
+            assert!(b_shape.intersects(&shape), "sanity: {name} touches B");
+            Lot::insert(&mut map, road, shape, 0.0);
+        }
+        assert!(!Lot::footprint_obstructed(&map, b_shape, true));
+        Lot::insert(&mut map, road, b_shape, 0.0);
+        assert_eq!(map.lots.len(), 4);
+    }
+
+    #[test]
+    fn corner_lot_inside_the_old_circle_grows() {
+        // §6.4 (iii): a corner lot inside the old junction circle grows when the
+        // deck polygon does not cover it (R2-F2).
+        let mut map = fixture();
+        let center = vec3(100.0, 100.0, 0.0);
+        let pattern = LanePatternBuilder::default().build();
+        let joint = map.add_intersection(center);
+        let mut junctions = vec![joint];
+        let mut roads = Vec::new();
+        for dir in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
+            let end = map.add_intersection((center.xy() + dir * 80.0).z(0.0));
+            junctions.push(end);
+            roads.push(map.connect(joint, end, &pattern, RoadSegmentKind::Straight).unwrap());
+        }
+        map.finalize_import(&junctions, &roads);
+        let circle = map.intersections[joint].bcircle();
+        let deck = junction_deck(&map, joint);
+        let diag = (Vec2::X + Vec2::Y).normalize();
+        // The fillet cuts the corner: along the 45-degree diagonal the bounding
+        // circle pokes past the deck. Find a small lot there that the old circle
+        // test would have blocked and no road boldline reaches.
+        let mut found = None;
+        let mut t = 2.0;
+        while t <= circle.radius {
+            let obb = OBB::new(center.xy() + diag * t, Vec2::X, 1.0, 1.0);
+            let polygon = Polygon::from(obb.corners.as_slice());
+            let clear_of_roads = roads
+                .iter()
+                .all(|&id| !polygon.intersects(&map.roads[id].boldline()));
+            if obb.intersects(&circle) && !obb.intersects(&deck) && clear_of_roads {
+                found = Some(obb);
+                break;
+            }
+            t += 0.25;
+        }
+        let obb = found.expect("the circle must poke past the deck fillet at 45 degrees");
+        assert!(
+            obb.intersects(&circle),
+            "precondition: the old bounding-circle test blocked this lot"
+        );
+        assert!(
+            !Lot::footprint_obstructed(&map, obb, false),
+            "a lot outside the deck must grow even inside the old circle"
+        );
+    }
+
+    #[test]
+    fn frontage_obstructed_uses_the_probe_and_the_deck() {
+        let mut map = fixture();
+        let road = straight_road(&mut map, 50.0, 250.0, 100.0);
+        let a_shape = lot_along_road(&map, road, 90.0, 1.0, 20.0, 30.0);
+        let b_shape = lot_along_road(&map, road, 110.0, 1.0, 20.0, 30.0);
+        assert!(a_shape.intersects(&b_shape));
+        Lot::insert(&mut map, road, a_shape, 0.0);
+        let mut work = 100_000;
+        assert!(
+            !Lot::frontage_obstructed(&map, b_shape, &mut work).unwrap(),
+            "the metered frontage test must also run through the probe"
+        );
+    }
+
+    #[test]
+    fn try_restore_keeps_a_deep_lot_shape() {
+        // §6.3 / R1-F5: restore re-inserts the origin's shape, not a square.
+        let mut map = fixture();
+        let road = straight_road(&mut map, 50.0, 250.0, 100.0);
+        let shape = lot_along_road(&map, road, 90.0, 1.0, 20.0, 49.5);
+        let origin = LotOrigin {
+            parent_road: road,
+            shape,
+            growable: true,
+        };
+        let id = Lot::try_restore(&mut map, origin).expect("restore keeps the deep shape");
+        assert_eq!(map.lots[id].shape.corners, shape.corners);
+    }
+
+    #[test]
+    fn try_restore_with_touching_neighbours() {
+        // §6.4 (iv): bulldoze-then-restore with neighbours present.
+        let mut map = fixture();
+        let road = straight_road(&mut map, 50.0, 350.0, 100.0);
+        let shape = lot_along_road(&map, road, 90.0, 1.0, 20.0, 49.5);
+        let left = lot_along_road(&map, road, 70.0, 1.0, 20.0, 49.5);
+        let right = lot_along_road(&map, road, 110.0, 1.0, 20.0, 49.5);
+        let r = &map.roads[road];
+        let dir = (r.points.last().xy() - r.points.first().xy()).normalize();
+        let mid = (r.points.first().xy() + r.points.last().xy()) * 0.5;
+        let axis = dir.perpendicular();
+        let rear_center = mid + dir * 90.0 + axis * (r.width * 0.5 + 1.0 + 49.5 + 15.0 - 0.01);
+        let rear = OBB::new(rear_center, axis, 30.0, 20.0);
+        for neighbour in [left, right, rear] {
+            assert!(shape.intersects(&neighbour), "sanity: the neighbour touches");
+            Lot::insert(&mut map, road, neighbour, 0.0);
+        }
+        let origin = LotOrigin {
+            parent_road: road,
+            shape,
+            growable: true,
+        };
+        let id = Lot::try_restore(&mut map, origin)
+            .expect("restore survives touching neighbours");
+        assert_eq!(map.lots[id].shape.corners, shape.corners);
+        assert_eq!(map.lots.len(), 4);
     }
 }
