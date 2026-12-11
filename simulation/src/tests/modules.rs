@@ -371,3 +371,92 @@ fn busy_detach_keeps_its_module() {
     assert_eq!(modules(&test, station), vec![module]);
     assert!(test.g.map().service_apron_overlaps(&obb));
 }
+/// Review finding 2: the footprint guard is derived data, and nothing rebuilt it on load, so a
+/// reloaded station had lost the claim on its module's ground. The guard must come back with
+/// the records: the loaded module holds its claim exactly as the saved one did.
+#[test]
+fn loaded_module_keeps_its_ground_guard() {
+    let (mut test, core) = fire_station_on_parking_loop();
+    assert!(outcomes(&mut test, &[attach(core, 0)]).is_empty());
+    let obb = modules(&test, core)[0].obb;
+    let bytes = test
+        .g
+        .encode_slot(common::saveload::SnapshotRevision::new(1))
+        .unwrap()
+        .into_snapshot_bytes();
+    let loaded =
+        Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
+    assert!(
+        loaded.map().service_apron_overlaps(&obb),
+        "the loaded module must still hold its ground guard"
+    );
+    assert!(
+        loaded
+            .map()
+            .service_frontage_keys()
+            .any(|key| key.2 >= crate::map::MODULE_GUARD_SLOT_BASE),
+        "the loaded module must keep its frontage guard slot"
+    );
+}
+
+/// Reload a save with the module records replaced by hand-crafted ones.
+fn reload_with_modules(
+    test: &TestCtx,
+    core: crate::map::BuildingID,
+    bogus: Vec<AttachedModule>,
+) -> Result<Simulation, crate::SaveLoadError> {
+    use common::saveload::{Bincode, Encoder};
+    let raw = Bincode::encode(&test.g).unwrap();
+    let mut saved: crate::SimulationDeser = Bincode::decode(&raw).unwrap();
+    let entries: std::collections::BTreeMap<crate::map::BuildingID, Vec<AttachedModule>> =
+        bogus.into_iter().map(|m| (core, vec![m])).collect();
+    let modules = BuildingModules::try_from(entries).unwrap();
+    saved
+        .res
+        .insert("building_modules".to_string(), Bincode::encode(&modules).unwrap());
+    saved.into_sim()
+}
+
+/// Review finding 2: a record whose footprint was not derived from its snap must refuse the
+/// load instead of admitting an unbounded ground claim.
+#[test]
+fn a_module_footprint_not_derived_from_its_snap_refuses_the_load() {
+    let (mut test, core) = fire_station_on_parking_loop();
+    assert!(outcomes(&mut test, &[attach(core, 0)]).is_empty());
+    let obb = modules(&test, core)[0].obb;
+    let bogus = AttachedModule {
+        kind: ModuleKind::FireBay,
+        snap: 0,
+        // The same snap, but the footprint slid far away: not what module_obb derives.
+        obb: geom::OBB::new(
+            geom::Vec2::new(obb.center().x + 500.0, obb.center().y),
+            geom::Vec2::X,
+            10.0,
+            20.0,
+        ),
+        road: test.g.map().get(core).unwrap().connected_road,
+    };
+    assert!(
+        reload_with_modules(&test, core, vec![bogus]).is_err(),
+        "a footprint that is not derived from its snap must refuse the load"
+    );
+}
+
+/// Review finding 2: a record pointing at a core that is not a fire station (or not a core at
+/// all) must refuse the load.
+#[test]
+fn a_module_on_a_non_station_core_refuses_the_load() {
+    let (mut test, core) = fire_station_on_parking_loop();
+    use slotmapd::Key;
+    let orphan = crate::map::BuildingID::null();
+    let bogus = AttachedModule {
+        kind: ModuleKind::FireBay,
+        snap: 0,
+        obb: module_obb(test.g.map().get(core).unwrap(), ModuleKind::FireBay, 0).unwrap(),
+        road: test.g.map().get(core).unwrap().connected_road,
+    };
+    assert!(
+        reload_with_modules(&test, orphan, vec![bogus]).is_err(),
+        "a module on a core that does not exist must refuse the load"
+    );
+}
