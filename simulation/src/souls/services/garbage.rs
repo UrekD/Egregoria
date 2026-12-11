@@ -15,16 +15,16 @@ use std::sync::{Arc, Mutex, Weak};
 
 use common::saveload::{Bincode, DecodeLimits, Encoder};
 use common::FastSet;
-use geom::{Vec2, Vec3};
+use geom::{Vec2, Vec3, OBB};
 use ordered_float::OrderedFloat;
 use prototypes::{
-    try_prototype, GameTime, RecTimeInterval, ServiceID, ServiceKind, Tick, WasteServiceSpec,
-    TICKS_PER_HOUR, TICKS_PER_MINUTE,
+    try_prototype, BuildingGen, GameTime, RecTimeInterval, ServiceID, ServiceKind, Tick,
+    WasteServiceSpec, TICKS_PER_HOUR, TICKS_PER_MINUTE,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::map::{
-    Building, BuildingID, LaneID, LaneKind, Map, RoadID, Traversable, TraverseDirection,
+    Building, BuildingID, BuildingKind, LaneID, LaneKind, Map, RoadID, Traversable, TraverseDirection,
     TraverseKind, TurnKind,
 };
 use crate::map_dynamic::active_business;
@@ -969,7 +969,7 @@ pub(crate) fn prepare_access(
         });
     }
     if let Some(road) = road {
-        return prepare_frontage(sim, site, road, door, spec, work);
+        return prepare_frontage(sim, site, road, door, None, spec, work);
     }
     let roads = sim
         .map()
@@ -977,7 +977,7 @@ pub(crate) fn prepare_access(
         .map_err(|_| AccessError::WorkLimit)?;
     let mut nearest_error = None;
     for road in roads {
-        match prepare_frontage(sim, site, road, door, spec, work) {
+        match prepare_frontage(sim, site, road, door, None, spec, work) {
             Ok(access) => return Ok(access),
             Err(AccessError::WorkLimit) => return Err(AccessError::WorkLimit),
             Err(error) => {
@@ -993,6 +993,7 @@ fn prepare_frontage(
     site: BuildingID,
     road: RoadID,
     door: Vec3,
+    proposed_building: Option<OBB>,
     spec: WasteServiceSpec,
     work: &mut AccessBudget,
 ) -> Result<GarbageAccess, AccessError> {
@@ -1001,7 +1002,15 @@ fn prepare_frontage(
     let mut geometry = Vec::new();
     let mut keys = Vec::new();
     for bay in 0..spec.vehicles {
-        let apron = super::access::check_garbage_apron(sim, Some(road), door, &footprints, work)?;
+        let apron = super::access::check_service_bay(
+            sim,
+            Some(road),
+            door,
+            proposed_building,
+            &footprints,
+            super::access::ServiceBayDoor::Boarding,
+            work,
+        )?;
         let owner = owner(site, bay as u8, None);
         let shapes = apron.protected_footprints();
         geometry.extend(shapes.map(|shape| GeoClaim::Frontage { owner, shape }));
@@ -1018,6 +1027,42 @@ fn prepare_frontage(
         bays: aprons,
         replacement: false,
     })
+}
+
+/// Preview the frontage a newly placed depot can commission for collection.
+pub fn preview_new_depot_frontages(
+    sim: &Simulation,
+    footprint: OBB,
+    kind: BuildingKind,
+    gen: BuildingGen,
+    road: RoadID,
+) -> Option<Vec<OBB>> {
+    let spec = kind
+        .as_goods_company()
+        .and_then(|id| try_prototype(ServiceID::from(id)))
+        .and_then(|proto| proto.waste)?;
+    let prepared = sim
+        .map()
+        .prepare_special_building(footprint, kind, gen, None, Some(road))
+        .ok()?;
+    let (road, door, footprint) = prepared.fire_frontage();
+    let access = prepare_frontage(
+        sim,
+        BuildingID::default(),
+        road?,
+        door,
+        Some(footprint),
+        spec,
+        &mut AccessBudget(APRON_WORK),
+    )
+    .ok()?;
+    Some(
+        access
+            .bays
+            .into_iter()
+            .flat_map(|(_, apron)| apron.protected_footprints())
+            .collect(),
+    )
 }
 
 pub(crate) fn commission_new(sim: &mut Simulation, site: BuildingID) {

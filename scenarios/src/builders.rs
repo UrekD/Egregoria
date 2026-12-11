@@ -232,7 +232,7 @@ pub fn place_company(
     proto_name: &str,
     near: Vec2,
 ) -> Option<BuildingID> {
-    place_company_at_frontage(ctx, proto_name, near, None)
+    place_company_at_frontage(ctx, proto_name, near, None, false)
 }
 
 pub(crate) fn place_company_on_network(
@@ -241,7 +241,22 @@ pub(crate) fn place_company_on_network(
     near: Vec2,
     utility_site: BuildingID,
 ) -> Option<BuildingID> {
-    place_company_at_frontage(ctx, proto_name, near, Some(utility_site))
+    place_company_at_frontage(ctx, proto_name, near, Some(utility_site), false)
+}
+
+pub(crate) fn place_garbage_depot(ctx: &mut ScenarioCtx, near: Vec2) -> Result<BuildingID, String> {
+    let depot = place_company_at_frontage(ctx, "garbage-depot", near, None, true).ok_or_else(|| {
+        format!("could not fit a garbage depot with collection access near {near:?}")
+    })?;
+    if ctx
+        .sim
+        .read::<simulation::garbage::GarbageFleet>()
+        .depot(depot)
+        .is_none()
+    {
+        return Err(format!("garbage depot {depot:?} did not commission collection access"));
+    }
+    Ok(depot)
 }
 
 fn place_company_at_frontage(
@@ -249,6 +264,7 @@ fn place_company_at_frontage(
     proto_name: &str,
     near: Vec2,
     utility_site: Option<BuildingID>,
+    require_collection_access: bool,
 ) -> Option<BuildingID> {
     let proto = try_prototype(GoodsCompanyID::new(proto_name))?;
     if !near.is_finite() {
@@ -278,10 +294,21 @@ fn place_company_at_frontage(
             Some(site) => Some(map.electricity.net_id(site)?),
             None => None,
         };
-        roadside_site(&map, near, proto.size, fire_station, |road, obb| {
-            network.is_none_or(|net| map.electricity.net_id(road) == Some(net))
-                && (!fire_station || command(road, obb).preview(sim).is_ok())
-        })?
+        roadside_site(
+            &map,
+            near,
+            proto.size,
+            fire_station || require_collection_access,
+            |road, obb| {
+                network.is_none_or(|net| map.electricity.net_id(road) == Some(net))
+                    && (!fire_station || command(road, obb).preview(sim).is_ok())
+                    && (!require_collection_access
+                        || simulation::garbage::preview_new_depot_frontages(
+                            sim, obb, kind, proto.bgen, road,
+                        )
+                        .is_some())
+            },
+        )?
     };
     ctx.submit(&[command(road, obb)]);
     ctx.flush();
@@ -332,7 +359,7 @@ fn roadside_site(
     map: &Map,
     near: Vec2,
     size: Size2D,
-    fire_station: bool,
+    needs_apron: bool,
     mut suitable: impl FnMut(RoadID, OBB) -> bool,
 ) -> Option<(RoadID, OBB)> {
     let mut best: Option<(f32, RoadID, OBB)> = None;
@@ -355,9 +382,13 @@ fn roadside_site(
             continue;
         };
         let midpoint = points.point_dir_along(points.length() * 0.5);
-        let end = if fire_station { (points.length() as usize).saturating_sub(24) } else { 24 };
+        let end = if needs_apron {
+            (points.length() as usize).saturating_sub(24)
+        } else {
+            24
+        };
         let samples = (24..end).step_by(5).map(|offset| points.point_dir_along(offset as f32));
-        let setbacks: &[f32] = if fire_station { &[1.0, 12.5] } else { &[1.0] };
+        let setbacks: &[f32] = if needs_apron { &[1.0, 12.5] } else { &[1.0] };
         for (pos, dir) in [(closest, tangent), midpoint].into_iter().chain(samples) {
             let Some(dir) = dir.xy().try_normalize() else {
                 continue;

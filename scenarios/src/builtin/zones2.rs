@@ -1,5 +1,5 @@
 use crate::builders::{
-    grid_city, paint_zone_blocks, place_freight_station, place_grid_power_plant,
+    grid_city, paint_zone_blocks, place_freight_station, place_garbage_depot, place_grid_power_plant,
     place_service_sites, CommandSink, UTILITY_SITES,
 };
 use crate::{Scenario, ScenarioCtx};
@@ -629,12 +629,33 @@ fn remove_pure_site(
     Ok(true)
 }
 
+fn commission_attainment(ctx: &mut ScenarioCtx, with_health: bool) -> Result<(), String> {
+    paint_commissioning_core(ctx, true, None, with_health, &FOOD_SUPPLY)?;
+    advance_to(ctx, 2 * TICKS_PER_DAY)?;
+    // Both arms need collection and local amenities to isolate the clinic's effect.
+    for offset in [vec2(-55.0, 165.0), vec2(-55.0, 420.0), vec2(250.0, 654.0)] {
+        place_garbage_depot(ctx, ORIGIN + offset)?;
+    }
+    place_service_sites(
+        ctx,
+        ORIGIN,
+        [
+            ("park", vec2(158.0, 320.0)),
+            ("park", vec2(335.0, 379.0)),
+            ("park", vec2(468.0, 474.0)),
+        ],
+    )?;
+    advance_to(ctx, 3 * TICKS_PER_DAY)?;
+    place_service_sites(ctx, ORIGIN, [("police-station", vec2(-38.0, 220.0))])?;
+    advance_to(ctx, COMMISSION_END)
+}
+
 fn run_attainment(ctx: &mut ScenarioCtx) -> Result<(), String> {
     use simulation::map::GrowableSiteState;
     use simulation::souls::development::requirements;
 
     require_profiles()?;
-    grow_city(ctx, None)?;
+    commission_attainment(ctx, true)?;
     check_commissioning(ctx, true)?;
     for kind in [Residential, MixedUse] {
         let count = summaries(&ctx.sim)
@@ -652,7 +673,7 @@ fn run_attainment(ctx: &mut ScenarioCtx) -> Result<(), String> {
     }
 
     let mut control = ScenarioCtx::new(OPTIONS);
-    grow_city_with_health(&mut control, None, false, &FOOD_SUPPLY)?;
+    commission_attainment(&mut control, false)?;
     for kind in [Residential, MixedUse] {
         let ids: Vec<_> = control.sim.map().buildings().keys().collect();
         let mut health_blocked = 0;

@@ -5,9 +5,11 @@ use std::num::NonZeroU64;
 use std::ops::Bound::{Excluded, Unbounded};
 
 use common::saveload::{Bincode, DecodeLimits, Encoder};
+use geom::{Vec3, OBB};
 use itertools::{EitherOrBoth, Itertools};
 use prototypes::{
-    try_prototype, CareServiceSpec, ServiceID, ServiceKind, Tick, TICKS_PER_HOUR, TICKS_PER_MINUTE,
+    try_prototype, BuildingGen, CareServiceSpec, ServiceID, ServiceKind, Tick, TICKS_PER_HOUR,
+    TICKS_PER_MINUTE,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use slotmapd::Key;
@@ -1791,6 +1793,55 @@ fn apron_key(apron: &FireApronPreview, owner: ClaimOwner) -> (RoadID, BuildingID
     (apron.road, owner.site, owner.bay)
 }
 
+fn plan_ambulance_bays(
+    sim: &Simulation,
+    road: Option<RoadID>,
+    door: Vec3,
+    proposed_building: Option<OBB>,
+    count: u32,
+) -> Result<Vec<FireApronPreview>, AccessError> {
+    let mut work = AccessBudget(access::APRON_WORK);
+    let mut aprons = Vec::new();
+    let mut footprints = Vec::new();
+    for _ in 0..count {
+        let apron = access::check_service_bay(
+            sim,
+            road,
+            door,
+            proposed_building,
+            &footprints,
+            access::ServiceBayDoor::Building,
+            &mut work,
+        )?;
+        footprints.extend(apron.protected_footprints());
+        aprons.push(apron);
+    }
+    Ok(aprons)
+}
+
+/// Forecast the frontage a newly placed clinic can commission.
+pub fn preview_new_clinic_frontages(
+    sim: &Simulation,
+    footprint: OBB,
+    kind: BuildingKind,
+    gen: BuildingGen,
+    road: RoadID,
+) -> Option<Vec<OBB>> {
+    let spec = try_prototype(ServiceID::from(kind.as_goods_company()?))?.care?;
+    let prepared = sim
+        .map()
+        .prepare_special_building(footprint, kind, gen, None, Some(road))
+        .ok()?;
+    let (road, door, footprint) = prepared.fire_frontage();
+    let aprons = plan_ambulance_bays(sim, road, door, Some(footprint), spec.ambulance_bays).ok()?;
+    Some(
+        aprons
+            .iter()
+            .flat_map(FireApronPreview::protected_footprints)
+            .collect(),
+    )
+}
+
 /// Commission a new clinic or explicitly retrofit an existing clinic.
 pub fn commission_ambulances(sim: &mut Simulation, site: BuildingID) -> Result<(), AccessError> {
     if sim.read::<HealthFleet>().is_commissioned(site) {
@@ -1805,19 +1856,17 @@ pub fn commission_ambulances(sim: &mut Simulation, site: BuildingID) -> Result<(
         let (_, _, spec) = clinic_spec(building).ok_or(AccessError::MissingStation)?;
         (building.connected_road, building.door_pos, spec)
     };
-    let mut work = AccessBudget(access::APRON_WORK);
-    let mut aprons = Vec::new();
-    let mut footprints = Vec::new();
+    let aprons = plan_ambulance_bays(sim, road, door, None, spec.ambulance_bays)?;
     let mut geometry = Vec::new();
     let mut keys = Vec::new();
-    for index in 0..spec.ambulance_bays {
-        let apron = access::check_garbage_apron(sim, road, door, &footprints, &mut work)?;
+    for (index, apron) in aprons.iter().enumerate() {
         let owner = ambulance_owner((site, index as u8), None);
-        let shapes = apron.protected_footprints();
-        geometry.extend(shapes.map(|shape| GeoClaim::Frontage { owner, shape }));
-        footprints.extend(shapes);
-        keys.extend(curb_keys(&apron, owner));
-        aprons.push(apron);
+        geometry.extend(
+            apron
+                .protected_footprints()
+                .map(|shape| GeoClaim::Frontage { owner, shape }),
+        );
+        keys.extend(curb_keys(apron, owner));
     }
     let road = aprons.first().ok_or(AccessError::MissingStation)?.road;
     sim.read::<ClaimRegistry>()
@@ -3846,7 +3895,7 @@ mod tests {
         recover(person, case, &mut cases, elapsed_tick(sim), true);
     }
 
-    fn ambulance_depot(mut test: TestCtx) -> (TestCtx, BuildingID, CompanyID) {
+    fn ambulance_depot(mut test: TestCtx, x: f32) -> (TestCtx, BuildingID, CompanyID) {
         use crate::world_command::WorldCommand;
 
         test.g = Simulation::new_authored_flat(1, 0).unwrap();
@@ -3866,13 +3915,18 @@ mod tests {
             .unwrap()
             .id;
         let proto = GoodsCompanyID::new("clinic");
+        let kind = BuildingKind::GoodsCompany(proto);
+        let footprint = OBB::new(vec2(x, 147.), Vec2::Y, 20., 20.);
+        let gen = BuildingGen::NoWalkway {
+            door_pos: vec2(0., -9.),
+        };
+        let preview = preview_new_clinic_frontages(&test.g, footprint, kind, gen, road)
+            .expect("clinic frontage preview");
         test.g
             .apply_commands([&WorldCommand::MapBuildSpecialBuilding {
-                pos: OBB::new(vec2(220., 147.), Vec2::Y, 20., 20.),
-                kind: BuildingKind::GoodsCompany(proto),
-                gen: BuildingGen::NoWalkway {
-                    door_pos: vec2(0., -9.),
-                },
+                pos: footprint,
+                kind,
+                gen,
                 zone: None,
                 connected_road: Some(road),
             }]);
@@ -3890,16 +3944,36 @@ mod tests {
                 commission_ambulances(&mut test.g, clinic)
             );
         }
+        let actual: Vec<_> = test.g.read::<HealthFleet>().depots[&clinic]
+            .bays
+            .iter()
+            .flat_map(|bay| bay.apron.protected_footprints().map(|shape| shape.corners))
+            .collect();
+        assert_eq!(
+            preview
+                .into_iter()
+                .map(|shape| shape.corners)
+                .collect::<Vec<_>>(),
+            actual
+        );
         let Some(SoulID::GoodsCompany(company)) = company_soul(&mut test.g, clinic, proto) else {
             panic!("fixture clinic");
         };
         (test, clinic, company)
     }
 
+    #[test]
+    fn an_ambulance_bay_offset_from_the_clinic_door_reloads() {
+        let (test, clinic, _) = ambulance_depot(TestCtx::new_fast(), 102.0);
+        let resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert!(resumed.read::<HealthFleet>().is_commissioned(clinic));
+        assert_eq!(resumed.hashes(), test.g.hashes());
+    }
+
     fn ambulance_city() -> (TestCtx, BuildingID, BuildingID, HumanID, [HumanID; 2]) {
         use crate::world_command::WorldCommand;
 
-        let (mut test, clinic, company) = ambulance_depot(TestCtx::new_fast());
+        let (mut test, clinic, company) = ambulance_depot(TestCtx::new_fast(), 220.0);
         let home = test.build_house_near(vec2(328., 90.));
         let patient = spawn_human(&mut test.g, home).unwrap();
         let crew = [185., 255.].map(|x| {
@@ -4202,7 +4276,7 @@ mod tests {
             end
             "#,
         );
-        let (mut city, clinic, company) = ambulance_depot(test);
+        let (mut city, clinic, company) = ambulance_depot(test, 220.0);
         let seats: usize = 255 * 3;
         let home = worker_home(&city, seats as u32);
         let workers: Vec<_> = (0..seats)

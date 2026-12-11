@@ -13,6 +13,8 @@ use std::time::Instant;
 const HOURS_PER_DAY: u64 = prototypes::HOURS_PER_DAY as u64;
 const CHECK_HOURS: u64 = 3 * HOURS_PER_DAY;
 const SAMPLE_HOURS: u64 = 4;
+const OPENING_COMMISSION_HOURS: u64 = 12;
+const OPENING_SAMPLE_TICKS: u64 = 60;
 const MAX_UNEMPLOYMENT_PCT: f64 = 25.0;
 const MIN_POPULATION_GROWTH_PCT: usize = 1;
 const MIN_PEAK_POPULATION_RETENTION_PCT: usize = 97;
@@ -28,8 +30,9 @@ pub(super) fn warm_opening(
             "mapped homes produced {population} residents; expected {OPENING_POPULATION:?}"
         ));
     }
-    for _ in 0..80 {
-        ctx.run_ticks(60);
+    // The bounded matcher fills the imported city's opening jobs over many passes.
+    for _ in 0..OPENING_COMMISSION_HOURS * TICKS_PER_HOUR / OPENING_SAMPLE_TICKS {
+        ctx.run_ticks(OPENING_SAMPLE_TICKS);
         let sample = city_sample(&ctx.sim, 0, facilities);
         if sample.unserved_buildings == 0
             && staffing_ready(&ctx.sim, facilities, &sample)

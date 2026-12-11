@@ -1919,16 +1919,14 @@ mod tests {
         ctx.run_with_hashes("paris-smoke", &mut hashes, |ctx| run_perf_case(ctx, case))
             .unwrap();
         let checkpoint: serde_json::Value = serde_json::from_slice(&hashes).unwrap();
-        // Keep the M0 gameplay projection. The 0.11.0 world format also
-        // serializes each resident's education hours.
+        // Keep the M0 gameplay projection and pin the v0.16 serialized state.
         assert_eq!(checkpoint["tick"], 5);
         assert_eq!(checkpoint["projection"], 7_202_952_127_034_493_285_u64);
         assert_eq!(
             checkpoint["hashes"]["world"],
-            14_091_543_823_439_975_702_u64
+            11_565_526_013_175_337_537_u64
         );
-        // Procedural roofs serialize the completed face boundaries in canonical order.
-        assert_eq!(checkpoint["hashes"]["map"], 10_765_074_735_981_337_578_u64);
+        assert_eq!(checkpoint["hashes"]["map"], 3_669_403_163_363_644_132_u64);
     }
 
     #[test]

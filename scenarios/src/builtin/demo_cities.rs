@@ -1,4 +1,6 @@
-use crate::builders::{grid_city, paint_zone_blocks, place_grid_power_plant, place_service_sites};
+use crate::builders::{
+    grid_city, paint_zone_blocks, place_garbage_depot, place_grid_power_plant, place_service_sites,
+};
 use crate::ScenarioCtx;
 use geom::{vec2, Vec2};
 use prototypes::{
@@ -208,7 +210,7 @@ fn build_showcase(options: SimulationOptions) -> Result<(ScenarioCtx, usize), St
     let roads = build_grid(&mut ctx, SHOWCASE_ORIGIN, 9)?;
     let freight = connect_freight(&mut ctx, SHOWCASE_ORIGIN + Vec2::splat(800.0))?;
     let plant = place_grid_power_plant(&mut ctx, SHOWCASE_ORIGIN)?;
-    let sites = super::services_basic::place_prevention_fixture_services(
+    let mut sites = super::services_basic::place_prevention_fixture_services(
         &mut ctx,
         SHOWCASE_ORIGIN,
         [
@@ -223,11 +225,30 @@ fn build_showcase(options: SimulationOptions) -> Result<(ScenarioCtx, usize), St
             ("clinic", vec2(325.0, 225.0)),
             ("fire-station", vec2(125.0, 250.0)),
             ("police-station", vec2(525.0, 375.0)),
-            ("garbage-depot", vec2(725.0, 550.0)),
+        ],
+    )?;
+    // Collection routes need local capacity across the grid as housing fills in.
+    for offset in [
+        vec2(725.0, 550.0),
+        vec2(-45.0, 550.0),
+        vec2(350.0, -40.0),
+        vec2(250.0, 850.0),
+        vec2(850.0, 250.0),
+    ] {
+        sites.push(place_garbage_depot(&mut ctx, SHOWCASE_ORIGIN + offset)?);
+    }
+    sites.extend(place_service_sites(
+        &mut ctx,
+        SHOWCASE_ORIGIN,
+        [
+            ("school", vec2(175.0, 245.0)),
+            ("clinic", vec2(215.0, 440.0)),
+            ("park", vec2(150.0, 150.0)),
+            ("park", vec2(345.0, 340.0)),
             ("park", vec2(175.0, 350.0)),
             ("park", vec2(325.0, 650.0)),
         ],
-    )?;
+    )?);
 
     let blocks = (0..8).flat_map(|y| {
         (0..8).map(move |x| {

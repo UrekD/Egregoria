@@ -2339,6 +2339,14 @@ impl Router {
         resources
             .read::<ParCommandBuffer<VehicleEnt>>()
             .exec_ent(id, move |sim| {
+                // Parking owns this itinerary until the car leaves its driveway or garage.
+                if sim.world.vehicles.get(id).is_some_and(|vehicle| {
+                    sim.read::<DrivewayTraffic>()
+                        .properties
+                        .owns_stage(id, vehicle.it.driveway_phase())
+                }) {
+                    return;
+                }
                 if let Some(vehicle) = sim.world.vehicles.get_mut(id) {
                     vehicle.it = Itinerary::NONE;
                 }
@@ -4103,6 +4111,29 @@ mod tests {
         Router::exit_aborted_vehicle(h, car, &world.vehicles, &map, resources);
         drop(map);
         parkfix_assert_parked(&mut ctx, human, car);
+    }
+
+    #[test]
+    fn aborting_a_trip_after_parking_preserves_the_saved_property_occupancy() {
+        let (mut ctx, human, car, _) = mse_driveway_owner();
+        let home = ctx.g.world.humans[human].home.house;
+        let (world, resources) = ctx.g.world_res();
+        let _ = resources
+            .write::<DrivewayTraffic>()
+            .properties
+            .take_search(human);
+        let h = &mut world.humans[human];
+        h.location = Location::Vehicle(car);
+        assert!(world.vehicles[car].it.is_property_stored());
+        Router::exit_aborted_vehicle(h, car, &world.vehicles, &resources.read::<Map>(), resources);
+        crate::utils::scheduler::drain_commands(&mut ctx.g);
+
+        let resumed: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        assert_eq!(resumed.hashes(), ctx.g.hashes());
+        assert_eq!(resumed.world.humans[human].location, Location::Outside);
+        assert!(resumed.world.vehicles[car].it.is_property_stored());
+        assert_eq!(resumed.building_parking(home).unwrap().occupied, 1);
     }
 
     /// A car left driving with no route and nobody inside, as older saves may contain.

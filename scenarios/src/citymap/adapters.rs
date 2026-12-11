@@ -119,12 +119,30 @@ pub(super) fn place_scored_company_avoiding(
     let gen = BuildingGen::NoWalkway {
         door_pos: geom::vec2(0.0, -proto.size.h * 0.5),
     };
-    let fire_station = try_prototype(ServiceID::from(id))
-        .is_some_and(|service| service.service_kind == ServiceKind::Fire);
+    let service = try_prototype(ServiceID::from(id));
+    let fire_station = service.is_some_and(|service| service.service_kind == ServiceKind::Fire);
+    let clinic = service.is_some_and(|service| service.care.is_some());
+    let garbage_depot = service.is_some_and(|service| service.waste.is_some());
     // Sample recessed sites and shorter frontage intervals for the truck apron.
     let setbacks: &[f32] = if fire_station { &[2.0, 12.5] } else { &[2.0] };
     let spacing = if fire_station { 5 } else { 10 };
     let protected: Vec<_> = protected.iter().map(|parcel| (parcel.bbox(), parcel)).collect();
+    let outside_reserves = |frontage: &[OBB]| {
+        protected
+            .iter()
+            .all(|(_, parcel)| frontage.iter().all(|part| !parcel.intersects(part)))
+    };
+    let additional_frontage = |footprint, road| {
+        if protected.is_empty() {
+            None
+        } else if clinic {
+            simulation::health::preview_new_clinic_frontages(sim, footprint, kind, gen, road)
+        } else if garbage_depot {
+            simulation::garbage::preview_new_depot_frontages(sim, footprint, kind, gen, road)
+        } else {
+            None
+        }
+    };
     let (obb, road) = {
         let map = sim.map();
         let needs_preview = fire_station || map.land_ownership().extent().is_some();
@@ -166,12 +184,11 @@ pub(super) fn place_scored_company_avoiding(
                                 .preview(sim)
                                 .is_ok_and(|preview| {
                                     preview.fire_apron.is_none_or(|apron| {
-                                        let clearance = apron.protected_footprints();
-                                        protected.iter().all(|(_, parcel)| {
-                                            clearance.iter().all(|part| !parcel.intersects(part))
-                                        })
+                                        outside_reserves(&apron.protected_footprints())
                                     })
                                 }))
+                        && additional_frontage(footprint, id)
+                            .is_none_or(|frontage| outside_reserves(&frontage))
                     {
                         best = Some((score, footprint, id));
                     }
