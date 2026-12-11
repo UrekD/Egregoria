@@ -81,6 +81,12 @@ impl<const PERSISTENT: bool> MeshBuilder<PERSISTENT> {
         &self.lods
     }
 
+    /// The vertices built so far, for tests that inspect what the loader produced.
+    #[cfg(test)]
+    pub fn test_vertices(&self) -> &[MeshVertex] {
+        &self.vertices
+    }
+
     pub fn clear(&mut self) {
         self.vertices.clear();
         self.indices.clear();

@@ -140,3 +140,49 @@ fn apply_ifdefs_and_imports(
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Preprocesses a shader the way `compile_shader` does, without a GPU.
+    fn preprocess(name: &str, defines: &[&str]) -> String {
+        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders"))
+            .join(format!("{name}.wgsl"));
+        let source = std::fs::read_to_string(&path).unwrap();
+        let defines: FastMap<String, String> = defines
+            .iter()
+            .map(|d| (d.to_string(), String::new()))
+            .collect();
+        let mut deps = vec![];
+        apply_ifdefs_and_imports(&path, &defines, &source, &mut deps)
+    }
+
+    /// Parses and validates a preprocessed shader with naga, the same frontend wgpu uses.
+    fn validate(name: &str, defines: &[&str]) {
+        let source = preprocess(name, defines);
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{name} {defines:?}: parse error: {e:?}"));
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        );
+        if let Err(e) = validator.validate(&module) {
+            panic!("{name} {defines:?}: validation error: {e:?}");
+        }
+    }
+
+    #[test]
+    fn night_light_shaders_parse_and_validate() {
+        // The NIGHT-1 window emissive rides these entry points; any WGSL error in the
+        // attribute pass-through or the night lighting fails here, without a GPU.
+        validate("lit_mesh.vert", &[]);
+        validate("instanced_mesh.vert", &[]);
+        validate("spritebatch.vert", &[]);
+        validate("pixel.frag", &[]);
+        validate("pixel.frag", &["SSAO", "FOG"]);
+        validate("pixel.frag", &["OFFSCREEN_RENDER"]);
+        validate("pixel.frag", &["SSAO", "FOG", "OFFSCREEN_RENDER"]);
+        validate("heightmap/heightmap.frag", &[]);
+    }
+}

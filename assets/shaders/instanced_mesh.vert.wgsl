@@ -1,4 +1,5 @@
 #include "render_params.wgsl"
+#include "window_lights.wgsl"
 
 struct VertexOutput {
     @location(0) out_color: vec4<f32>,
@@ -6,6 +7,7 @@ struct VertexOutput {
     @location(2) out_tangent: vec4<f32>,
     @location(3) out_wpos: vec3<f32>,
     @location(4) out_uv: vec2<f32>,
+    @location(5) out_emissive: vec3<f32>,
     @builtin(position) member: vec4<f32>,
 }
 
@@ -19,7 +21,8 @@ fn vert(@location(0) in_pos: vec3<f32>,
         @location(4) in_tangent: vec4<f32>,
         @location(5) in_instance_pos: vec3<f32>,
         @location(6) in_instance_dir: vec3<f32>,
-        @location(7) in_instance_tint: vec4<f32>) -> VertexOutput {
+        @location(7) in_instance_tint: vec4<f32>,
+        @location(8) in_attrs: vec4<f32>) -> VertexOutput {
     let s: f32 = length(in_instance_dir);
     let x: vec3<f32> = in_instance_dir / s;
     let y: vec3<f32> = normalize(vec3(-x.y, x.x, 0.0)); // Z up
@@ -31,6 +34,7 @@ fn vert(@location(0) in_pos: vec3<f32>,
 
     let position: vec4<f32> = global.proj * vec4(off, 1.0);
     let out_color = in_instance_tint * in_color;
+    let emissive = window_emissive(in_attrs, off, global.sun, global.time);
 
-    return VertexOutput(out_color, normal, tangent, off, in_uv, position);
+    return VertexOutput(out_color, normal, tangent, off, in_uv, emissive, position);
 }

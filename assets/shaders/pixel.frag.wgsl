@@ -57,6 +57,7 @@ fn frag(@location(0) in_tint: vec4<f32>,
         @location(2) in_tangent: vec4<f32>,
         @location(3) in_wpos: vec3<f32>,
         @location(4) in_uv: vec2<f32>,
+        @location(5) in_emissive: vec3<f32>,
         @builtin(position) position: vec4<f32>,
         ) -> FragmentOutput {
 
@@ -153,7 +154,8 @@ fn frag(@location(0) in_tint: vec4<f32>,
                                       ssao,
                                       lightdata,
                                       in_wpos,
-                                      fog
+                                      fog,
+                                      in_emissive
                                       );
 
     return FragmentOutput(vec4<f32>(final_rgb, c.a));

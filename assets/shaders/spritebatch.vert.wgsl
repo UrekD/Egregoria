@@ -6,6 +6,8 @@ struct VertexOutput {
     @location(2) out_tangent: vec4<f32>,
     @location(3) out_wpos: vec3<f32>,
     @location(4) out_uv: vec2<f32>,
+    // Sprites carry no NIGHT-1 attrs: no window emissive, kept for the pixel.frag interface.
+    @location(5) out_emissive: vec3<f32>,
     @builtin(position) member: vec4<f32>,
 }
 
@@ -27,5 +29,5 @@ fn vert(@location(0) in_pos: vec3<f32>,
 
     let position = globals.proj * vec4(wpos, 1.0);
 
-    return VertexOutput(in_tint, z, vec4(0.0), wpos, in_uv, position);
+    return VertexOutput(in_tint, z, vec4(0.0), wpos, in_uv, vec3(0.0), position);
 }

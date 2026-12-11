@@ -102,6 +102,7 @@ fn append_building_face(
             uv: [0.0; 2],
             color: color.into(),
             tangent: [0.0; 4],
+            attrs: [0.0; 4],
         });
     }
 
@@ -1414,7 +1415,10 @@ fn growable_company(id: GoodsCompanyID) -> Option<&'static GrowableCompanyProtot
 }
 
 fn mesh_height(mesh: &Mesh) -> f32 {
-    mesh.lods.iter().map(|lod| lod.aabb3.ur.z).fold(0.0, f32::max)
+    mesh.lods
+        .iter()
+        .map(|lod| lod.aabb3.ur.z)
+        .fold(0.0, f32::max)
 }
 
 fn zone_exclusion_hull(building: &Building) -> Option<Polygon> {
@@ -2087,6 +2091,7 @@ impl MapBuilders {
                         normal: Vec3::Z,
                         color: [1.0; 4],
                         tangent: [0.0; 4],
+                        attrs: [0.0; 4],
                     };
 
                     vertices.push(mk_v(pos - perp, Vec2::ZERO));
@@ -2397,6 +2402,7 @@ impl MapBuilders {
                     uv: [0.0; 2],
                     color: color.into(),
                     tangent: [0.0; 4],
+                    attrs: [0.0; 4],
                 }));
                 for index in [0, 1, 2, 0, 2, 3] {
                     add_index(index);
@@ -2486,6 +2492,7 @@ impl MapBuilders {
                     uv: ((*p + avg) * 0.05).into(),
                     color: [1.0; 4],
                     tangent: [0.0; 4],
+                    attrs: [0.0; 4],
                 });
             }
 
@@ -2838,6 +2845,7 @@ fn add_polyon(
                     uv: [0.0; 2],
                     color,
                     tangent: [0.0; 4],
+                    attrs: [0.0; 4],
                 })
             };
 
@@ -2935,6 +2943,7 @@ pub(crate) fn intersection_mesh(
                 uv: [0.0; 2],
                 color: asphalt,
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             }));
             earcut(&polygon, &[island], |a, b, c| {
                 for index in [a, b, c, c, b, a] {
@@ -2948,6 +2957,7 @@ pub(crate) fn intersection_mesh(
                 uv: [0.0; 2],
                 color: curb,
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             }));
             for i in 1..deck.len() - island - 1 {
                 for index in [deck.len(), deck.len() + i, deck.len() + i + 1] {
@@ -3021,6 +3031,7 @@ pub(crate) fn intersection_mesh(
             uv: [0.0; 2],
             color: col,
             tangent: [0.0; 4],
+            attrs: [0.0; 4],
         }));
         earcut(&polygon.0, &[], |a, b, c| {
             add_idx(a as u32);
