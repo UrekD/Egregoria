@@ -39,11 +39,37 @@ pub fn junction_deck(map: &Map, inter: IntersectionID) -> Polygon {
         return Polygon::default();
     };
     if let Some(ring) = junction.roundabout_geometry() {
+        // The roundabout deck is the arc chain when it can be built, otherwise the
+        // 48-segment outer circle (plan A.3 / R-review #8): the ring's outer curb plus the
+        // sidewalk width, so the deck never under-covers the rendered roundabout.
         if let Some(deck) = ring_deck(map, inter, &ring) {
             return deck;
         }
+        return roundabout_circle(&ring);
     }
     spline_deck(map, inter, junction)
+}
+
+/// Segments in the roundabout's conservative outer circle (plan A.3).
+const ROUNDABOUT_CIRCLE_SEGMENTS: usize = 48;
+/// Sidewalk width added to the ring curb radius for the outer circle (Walking lane width).
+const ROUNDABOUT_SIDEWALK_M: f32 = 3.0;
+
+/// A 48-segment approximation of the roundabout's outer circle: the ring curb radius plus the
+/// sidewalk width, centred on the ring. Used as the conservative deck bound when the arc chain
+/// cannot be built (degenerate arm geometry), so the deck is never weaker than the rendered
+/// roundabout (R-review #8).
+fn roundabout_circle(ring: &crate::map::RoundaboutGeometry) -> Polygon {
+    let center = ring.center.xy();
+    let radius = ring.curb_radius() + ROUNDABOUT_SIDEWALK_M;
+    Polygon(
+        (0..ROUNDABOUT_CIRCLE_SEGMENTS)
+            .map(|i| {
+                let angle = Radians::TAU * (i as f32 / ROUNDABOUT_CIRCLE_SEGMENTS as f32);
+                center + angle.vec2() * radius
+            })
+            .collect(),
+    )
 }
 
 /// The ring deck: the sidewalk-inclusive `road_corner` arcs of consecutive arms in geometric

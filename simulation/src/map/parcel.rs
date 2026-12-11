@@ -20,7 +20,7 @@ use crate::map::{
     ProjectFilter, ProjectKind, RoadID, UNIFORM_LOT_SIZE, UpdateType,
 };
 use common::rand::rand4;
-use geom::{Intersect, Polygon, Shape, Vec2, OBB};
+use geom::{BoldLine, Intersect, Polygon, Shape, Vec2, OBB};
 use slotmapd::Key;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,8 +41,6 @@ const PAIR_ANGLE_TOL: f32 = 10.0f32.to_radians();
 const MIN_OVERLAP_FRACTION: f32 = 0.5;
 /// Pair lengths quantise to this for the ordering (R1-F6a, R2-F16).
 const LENGTH_QUANTUM: f32 = 4.0;
-/// Quantised lengths within this fraction count as equal.
-const EQUAL_LENGTH_FRACTION: f32 = 0.10;
 /// The tiling width cap (A.2 step 5): scaled nominals clamp to [20, 50].
 const LOT_WIDTH_CAP: f32 = 50.0;
 /// Work units per metre of face (A.6 prepared work). Calibration: one 20 m lot costs at
@@ -88,7 +86,9 @@ pub struct Affected {
 /// Everything `reparcel` needs from the edit's roads: their boldlines and the decks at
 /// their ends, for the step-2 deletion and the off-rule.
 struct EditFootprints {
-    boldlines: Vec<Polygon>,
+    /// The edited roads' boldlines, with their radius intact (R-review #2): the strip
+    /// intersection is the exact one used by `objects/lot.rs` (`intersecting_road_lots`).
+    boldlines: Vec<BoldLine>,
     decks: Vec<Polygon>,
 }
 
@@ -98,7 +98,7 @@ fn edit_footprints(map: &Map, touched: &BTreeSet<RoadID>) -> EditFootprints {
     let mut junctions = BTreeSet::new();
     for &id in touched {
         if let Some(road) = map.roads().get(id) {
-            boldlines.push(Polygon(road.boldline().line.iter().copied().collect()));
+            boldlines.push(road.boldline());
             junctions.insert(road.src);
             junctions.insert(road.dst);
         }
@@ -111,10 +111,12 @@ fn edit_footprints(map: &Map, touched: &BTreeSet<RoadID>) -> EditFootprints {
 
 impl EditFootprints {
     fn meets(&self, shape: &OBB) -> bool {
+        // Exact strip intersection: the boldline's full radius counts, so a lot that only
+        // touches the outer strip of a straight road is still removed (R-review #2).
         let polygon = Polygon::from(shape.corners.as_slice());
         self.boldlines
             .iter()
-            .any(|bold| polygon.intersects(bold))
+            .any(|bold| bold.intersects(&polygon))
             || self.decks.iter().any(|deck| polygon.intersects(deck))
     }
 }
@@ -379,14 +381,27 @@ fn offset_points(map: &Map, edge: HalfEdge) -> Vec<Vec2> {
 pub fn runs(map: &Map, block: &Block) -> Vec<Run> {
     let mut chains: Vec<Vec<HalfEdge>> = Vec::new();
     for &edge in &block.edges {
-        let turn_breaks = chains.last().is_some_and(|chain| {
-            let last = *chain.last().expect("a chain has half-edges");
-            edge_dir(map, last).angle(edge_dir(map, edge)) >= RUN_TURN_TOL
-        });
+        // The first edge always starts a new chain (an empty `chains` must not fall
+        // through to `last_mut`, which panicked on the first run). The turn test uses the
+        // ABSOLUTE angle between consecutive start tangents, so a clockwise turn breaks the
+        // chain just like a counter-clockwise one (R-review #1, #7).
+        let turn_breaks = match chains.last() {
+            None => true,
+            Some(chain) => {
+                let last = *chain.last().expect("a chain has half-edges");
+                edge_dir(map, last)
+                    .angle(edge_dir(map, edge))
+                    .abs()
+                    >= RUN_TURN_TOL
+            }
+        };
         if turn_breaks {
             chains.push(vec![edge]);
         } else {
-            chains.last_mut().expect("the first edge starts a chain").push(edge);
+            chains
+                .last_mut()
+                .expect("a chain exists when the turn is below the tolerance")
+                .push(edge);
         }
     }
     chains
@@ -523,8 +538,16 @@ pub fn pair_runs(runs: &[Run]) -> Vec<Pair> {
 }
 
 /// Orders pairs for placement (A.2 step 3): widest road first, then the quantised mean
-/// run length (4 m quantum, within 10% equal), then the direction closest to world X,
-/// then the lower `BlockKey`-relative half-edge.
+/// run length (4 m quantum), then the direction closest to world X, then the lower
+/// `BlockKey`-relative half-edge.
+///
+/// The ranking is a strict total order (R-review #6): every key is a pure function of the
+/// pair and the run geometry, compared with `total_cmp`, and the final `run_key` tiebreak is
+/// unique. The old comparator gated the axis tiebreak behind a fuzzy "within 10% equal"
+/// length test, which is not transitive (100 ≊ 108 ≊ 116 but 100 ≁ 116), so cyclic
+/// orderings could make the sort non-deterministic. Quantising the length to the 4 m bucket
+/// gives a transitive equality instead: lengths in the same bucket compare equal and fall
+/// through to the axis tiebreak, lengths in different buckets order by length.
 pub fn order_pairs(runs: &[Run], pairs: &[Pair]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..pairs.len()).collect();
     order.sort_by(|&i, &j| {
@@ -534,11 +557,9 @@ pub fn order_pairs(runs: &[Run], pairs: &[Pair]) -> Vec<usize> {
         if by_width != std::cmp::Ordering::Equal {
             return by_width;
         }
-        let len_x = mean_quantised(runs, x);
-        let len_y = mean_quantised(runs, y);
-        let equal = (len_x - len_y).abs() < EQUAL_LENGTH_FRACTION * len_x.max(len_y);
-        if !equal {
-            return len_y.total_cmp(&len_x);
+        let by_len = mean_quantised(runs, y).total_cmp(&mean_quantised(runs, x));
+        if by_len != std::cmp::Ordering::Equal {
+            return by_len;
         }
         let by_axis = runs[y.a].dir.x.abs().total_cmp(&runs[x.a].dir.x.abs());
         if by_axis != std::cmp::Ordering::Equal {
@@ -675,6 +696,25 @@ pub fn band_depth(clearance: f32, paired: bool) -> f32 {
     depth.clamp(MIN_LOT_DEPTH, MAX_LOT_DEPTH)
 }
 
+/// The road a lot at `front` (its front-edge midpoint on the curb line) actually fronts.
+///
+/// A run can cover several half-edges of different roads (R-review #4); the old code parented
+/// every lot in the run to the run's first road, so lots past that road's end got an invalid
+/// frontage. Here the parent is the run road whose centreline is nearest the lot's front.
+fn resolve_parent(map: &Map, run: &Run, front: Vec2) -> RoadID {
+    run.edges
+        .iter()
+        .filter_map(|edge| {
+            let road = map.roads().get(edge.road)?;
+            let projected = road.points.project_2d(front);
+            let dist = projected.xy().distance2(front);
+            Some((dist, edge.road))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+        .map(|(_, road)| road)
+        .unwrap_or_else(RoadID::null)
+}
+
 /// The lot rectangle at `span_start` along `run` with the given width and depth.
 fn lot_shape(run: &Run, span_start: f32, width: f32, depth: f32) -> OBB {
     let front = run.point_at(span_start + width * 0.5, 0.0);
@@ -685,6 +725,12 @@ fn lot_shape(run: &Run, span_start: f32, width: f32, depth: f32) -> OBB {
 /// The largest free depth for the rectangle at `span_start`, searching down from
 /// `preferred` in 0.5 m steps to `MIN_LOT_DEPTH` (at most 7 probes, R1-F16). `None` when
 /// even `MIN_LOT_DEPTH` hits the raster.
+///
+/// Only admissible depths are probed: the candidate set is `MIN_LOT_DEPTH + k·step` for
+/// `k` in `0..=steps` with `steps = floor((preferred - MIN_LOT_DEPTH) / step)`, so no probe
+/// ever samples above `preferred` (the old code rounded the step count up) and the endpoints
+/// are part of the same binary search rather than two extra probes on top of it, keeping the
+/// total at or below the 7-probe cap (R-review #7).
 pub fn search_depth(
     raster: &Raster,
     run: &Run,
@@ -692,27 +738,27 @@ pub fn search_depth(
     width: f32,
     preferred: f32,
 ) -> Option<f32> {
-    let free = |depth: f32| !raster.rect_hit(&lot_shape(run, span_start, width, depth));
-    if free(preferred) {
-        return Some(preferred);
-    }
-    if !free(MIN_LOT_DEPTH) {
+    let depth_at = |k: i32| MIN_LOT_DEPTH + k as f32 * DEPTH_SEARCH_STEP;
+    let free = |k: i32| !raster.rect_hit(&lot_shape(run, span_start, width, depth_at(k)));
+    // Floor, never round up: the top candidate stays at or below `preferred`.
+    let steps = (((preferred - MIN_LOT_DEPTH) / DEPTH_SEARCH_STEP).floor() as i32).max(0);
+    // Even the shallowest candidate hits the raster: no admissible depth.
+    if !free(0) {
         return None;
     }
-    // Binary search over the 0.5 m steps between MIN_LOT_DEPTH and preferred.
-    let steps = ((preferred - MIN_LOT_DEPTH) / DEPTH_SEARCH_STEP).round() as i32;
+    // Largest free step in [0, steps]; `free` is monotone (a deeper lot occupies more), so
+    // a binary search over the step index finds it in ceil(log2(steps+1)) <= 7 probes.
     let mut lo = 0;
     let mut hi = steps;
     while lo < hi {
         let mid = (lo + hi + 1) / 2;
-        let depth = MIN_LOT_DEPTH + mid as f32 * DEPTH_SEARCH_STEP;
-        if free(depth) {
+        if free(mid) {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    Some(MIN_LOT_DEPTH + lo as f32 * DEPTH_SEARCH_STEP)
+    Some(depth_at(lo))
 }
 
 /// One placed lot, for the carry-over and the tests.
@@ -741,6 +787,15 @@ pub fn parcel_face(
     let mut spent = 0usize;
     let mut run_done = vec![false; runs.len()];
 
+    // Debit the shared budget after every run, not just the first band of a pair
+    // (R-review #3): the second band and the singleton runs left the reservation
+    // undebited, so later runs saw a budget that was never drawn down.
+    let debit = |budget: &mut Option<usize>, cost: usize| {
+        if let Some(remaining) = budget {
+            *remaining = remaining.saturating_sub(cost);
+        }
+    };
+
     // Pairs first, as units: both bands are placed before the next pair (A.2 step 3).
     for &pair_index in &order {
         let pair = &pairs[pair_index];
@@ -749,16 +804,17 @@ pub fn parcel_face(
         let depth = band_depth(clearance(block, &runs[pair.a]), true)
             .min(band_depth(clearance(block, &runs[pair.b]), true));
         let (mut lot, cost) = parcel_run(
-            map, raster, &runs[pair.a], depth, layout, carry, budget,
+            map, raster, &block.curb, &runs[pair.a], depth, layout, carry, budget,
         );
         placed.append(&mut lot);
         spent += cost;
-        budget = budget.and_then(|remaining| remaining.checked_sub(cost));
+        debit(&mut budget, cost);
         let (mut lot, cost) = parcel_run(
-            map, raster, &runs[pair.b], depth, layout, carry, budget,
+            map, raster, &block.curb, &runs[pair.b], depth, layout, carry, budget,
         );
         placed.append(&mut lot);
         spent += cost;
+        debit(&mut budget, cost);
     }
     // Unpaired runs are singletons.
     for (index, run) in runs.iter().enumerate() {
@@ -767,9 +823,10 @@ pub fn parcel_face(
         }
         let depth = band_depth(clearance(block, run), false);
         let (mut lot, cost) =
-            parcel_run(map, raster, run, depth, layout, carry, budget);
+            parcel_run(map, raster, &block.curb, run, depth, layout, carry, budget);
         placed.append(&mut lot);
         spent += cost;
+        debit(&mut budget, cost);
     }
     (placed, spent)
 }
@@ -781,6 +838,7 @@ pub fn parcel_face(
 fn parcel_run(
     map: &mut Map,
     raster: &mut Raster,
+    curb: &Polygon,
     run: &Run,
     depth: f32,
     layout: LotLayout,
@@ -803,18 +861,16 @@ fn parcel_run(
             while distance < run.length && strip_free(raster, run, distance) {
                 distance += 1.0;
             }
-            spans.push((start, distance));
+            // Clamp the span end to the curb (R-review #6): the 1 m walk can step past a
+            // fractional run length, and a span that overshoots the curb would tile lots
+            // beyond the face.
+            spans.push((start, distance.min(run.length)));
         } else {
             while distance < run.length && !strip_free(raster, run, distance) {
                 distance += 1.0;
             }
         }
     }
-    let parent = run
-        .edges
-        .first()
-        .map(|edge| edge.road)
-        .unwrap_or_else(RoadID::null);
     let r1 = run.start.x + run.end.x;
     let r2 = run.start.y + run.end.y;
     let r3 = run.length;
@@ -831,6 +887,18 @@ fn parcel_run(
             if cursor + width > span_end + 1e-3 {
                 break;
             }
+            // Charge the candidate BEFORE the expensive depth search, dry-footprint and
+            // height checks (R-review #3): rejected candidates draw down the reservation
+            // too, so dense or repeatedly-rejected geometry cannot run unbounded work
+            // outside the meter. The reservation stops parcelling mid-run; the rest is void.
+            let cost = lot_work(width);
+            if let Some(remaining) = &mut remaining_budget {
+                if *remaining < cost {
+                    break 'spans;
+                }
+                *remaining -= cost;
+            }
+            spent += cost;
             let lot_depth = match search_depth(raster, run, cursor, width, depth) {
                 Some(lot_depth) => lot_depth,
                 // Even 18 m fails: the width becomes a void and the remaining span is
@@ -841,23 +909,60 @@ fn parcel_run(
                 }
             };
             let shape = lot_shape(run, cursor, width, lot_depth);
+            // The lot's front-edge midpoint, on the curb line (R-review #4): the parent road
+            // is resolved here at the lot's actual frontage, not inherited from the run's
+            // first half-edge, so a lot past a run road's end parents to the road it meets.
+            let front = run.point_at(cursor + width * 0.5, 0.0);
             cursor += width;
-            // Water and slope: the existing dry-footprint and height checks (A.2 step 6).
+            let parent = resolve_parent(map, run, front);
+            let Some(road) = map.roads().get(parent) else {
+                continue;
+            };
+            // Reuse the existing frontage validation (R-review #4): sidewalk eligibility
+            // (`allows_frontage`) and dry frontage + front grade (`has_dry_frontage`, whose
+            // `check_dry_frontage` enforces the FRONTAGE_HEIGHT_TOLERANCE_M grade), then the
+            // dry-footprint and lot-height checks (A.2 step 6).
+            if !Lot::allows_frontage(map, road)
+                || !Lot::has_dry_frontage(map.environment(), road, &shape)
+            {
+                continue;
+            }
             if !Building::dry_footprint(map.environment(), &shape, None) {
+                continue;
+            }
+            // Exact containment at commit (R-review #6): the 1 m raster samples cell centres
+            // and can miss a sub-cell overshoot, so verify the whole rectangle lies inside
+            // the curb before inserting. The lot's front edge sits exactly on the curb line,
+            // so a corner counts as contained when it is inside the curb or on its boundary
+            // (within `FRONT_SETBACK_M` of an edge); a corner well outside (a span that ran
+            // past the face into a corner) is rejected rather than clipping the boundary.
+            if !shape
+                .corners
+                .iter()
+                .all(|corner| curb.contains(*corner) || curb.distance(*corner) < 0.05)
+            {
                 continue;
             }
             let Some(height) = map.environment().height(shape.center()) else {
                 continue;
             };
-            // The reservation stops parcelling mid-run; the rest stays void (A.6).
-            let cost = lot_work(width);
-            if let Some(remaining) = &mut remaining_budget {
-                if *remaining < cost {
-                    break 'spans;
-                }
-                *remaining -= cost;
+            // Exact collision check at commit (R-review #6): the 1 m raster samples cell
+            // centres and can miss a thin corner overlap between the bands of two
+            // perpendicular runs. Test the exact shape against the lots already placed (this
+            // face and any pre-existing lot) with the A.0 probe so touching neighbours stay
+            // legal; a real overlap becomes a void rather than an interior intersection.
+            let probe = Lot::probe(shape);
+            let collides = map
+                .spatial_map
+                .query(probe, ProjectFilter::LOT)
+                .filter_map(|object| match object {
+                    ProjectKind::Lot(id) => Some(id),
+                    _ => None,
+                })
+                .any(|id| Lot::probe(map.lots[id].shape).intersects(&probe));
+            if collides {
+                continue;
             }
-            spent += cost;
             let id = Lot::insert(map, parent, shape, height);
             let kind = carry_over_kind(carry, &shape);
             if !matches!(kind, LotKind::Unassigned) {
@@ -1179,6 +1284,51 @@ mod tests {
         (map, roads.to_vec())
     }
 
+    /// Two disjoint square blocks `3·pitch` apart: two independent faces (R-review #9 — the
+    /// old OFF test asked for two faces from a single square, which only ever yields one).
+    /// Returns the map and the road ids of each square.
+    fn two_square_blocks(pitch: f32) -> (Map, Vec<RoadID>, Vec<RoadID>) {
+        let mut map = Map::empty();
+        assert!(map.install_environment(Environment::new(1, 1)));
+        let pattern = LanePatternBuilder::default().build();
+        let connect_square = |map: &mut Map, ox: f32| -> [RoadID; 4] {
+            let c = |dx, dy| vec3(ox + dx * pitch, 100.0 + dy * pitch, 0.0);
+            let corners = [
+                map.add_intersection(c(-0.5, -0.5)),
+                map.add_intersection(c(0.5, -0.5)),
+                map.add_intersection(c(0.5, 0.5)),
+                map.add_intersection(c(-0.5, 0.5)),
+            ];
+            [
+                map.connect(corners[0], corners[1], &pattern, RoadSegmentKind::Straight).unwrap(),
+                map.connect(corners[1], corners[2], &pattern, RoadSegmentKind::Straight).unwrap(),
+                map.connect(corners[2], corners[3], &pattern, RoadSegmentKind::Straight).unwrap(),
+                map.connect(corners[3], corners[0], &pattern, RoadSegmentKind::Straight).unwrap(),
+            ]
+        };
+        let a = connect_square(&mut map, 100.0);
+        let b = connect_square(&mut map, 100.0 + 3.0 * pitch);
+        let mut junctions = Vec::new();
+        let mut roads = Vec::new();
+        for &road in a.iter().chain(b.iter()) {
+            let r = &map.roads[road];
+            roads.push(road);
+            if !junctions.contains(&r.src) {
+                junctions.push(r.src);
+            }
+            if !junctions.contains(&r.dst) {
+                junctions.push(r.dst);
+            }
+        }
+        map.finalize_import(&junctions, &roads);
+        let generated: Vec<_> = map.lots.keys().collect();
+        for &id in &generated {
+            map.remove_lot_record(id);
+        }
+        map.spatial_map.remove_lots(generated);
+        (map, a.to_vec(), b.to_vec())
+    }
+
     fn all_faces(map: &Map) -> Vec<BlockKey> {
         map.blocks().blocks().map(|(key, _)| key).collect()
     }
@@ -1272,6 +1422,31 @@ mod tests {
     }
 
     #[test]
+    fn diag_band_overlap() {
+        let (mut map, roads) = square_block(121.0);
+        map.rebuild_blocks();
+        let faces = all_faces(&map);
+        map.reparcel(affected(faces, roads), None);
+        let lots: Vec<_> = map.lots().values().collect();
+        for (i, a) in lots.iter().enumerate() {
+            for (j, b) in lots.iter().enumerate() {
+                if j <= i {
+                    continue;
+                }
+                let (pa, pb) = (Lot::probe(a.shape), Lot::probe(b.shape));
+                if pa.intersects(&pb) {
+                    eprintln!(
+                        "OVERLAP {i}/{j}: A parent={:?} centre={:?} axis={:?}\n         B parent={:?} centre={:?} axis={:?}",
+                        a.parent, a.shape.center(), a.shape.axis(),
+                        b.parent, b.shape.center(), b.shape.axis(),
+                    );
+                }
+            }
+        }
+        eprintln!("total lots: {}", lots.len());
+    }
+
+    #[test]
     fn reparcel_is_idempotent() {
         // A.2: running the same face twice produces the same lot corners (no drift, no
         // accumulation).
@@ -1307,8 +1482,9 @@ mod tests {
 
     #[test]
     fn metered_work_stays_within_reservation() {
-        // A.6: the metered work bound is honoured — the face parcels within the
-        // reservation and never spends more than was reserved.
+        // A.6 / R-review #9: the metered work bound is honoured and the assertion is
+        // non-vacuous. The old test only checked `reserved <= bound`, which a saturating
+        // subtraction satisfies even when no work is metered at all.
         let (mut map, roads) = square_block(121.0);
         map.rebuild_blocks();
         let blocks = map.blocks().clone();
@@ -1317,37 +1493,87 @@ mod tests {
         let bound = reparcel_work_bound(&map, &blocks, 0.0, &touched);
         assert!(bound > 0, "work bound must be positive");
 
+        // A full reservation parcels the face AND is genuinely drawn down: the saturating
+        // subtraction only stays at the bound when no work is metered, so `reserved < bound`
+        // proves the reservation bounds real work (the second band and singleton runs debit
+        // it too, R-review #3).
         let mut reserved = bound;
-        map.reparcel(affected(faces, roads), Some(&mut reserved));
-        // The reservation is drawn down but never goes negative (saturating).
-        assert!(reserved <= bound, "reserved {reserved} grew past bound {bound}");
+        map.reparcel(affected(faces.clone(), roads.clone()), Some(&mut reserved));
         assert!(!map.lots().is_empty(), "face must parcel within budget");
+        assert!(
+            reserved < bound,
+            "the reservation must be drawn below the bound ({reserved} < {bound})"
+        );
+
+        // Exhaustion: a zero reservation places nothing and is never over-spent. This is the
+        // "exhaustion across runs" case — the reservation stops parcelling at the limit.
+        let (mut map0, roads0) = square_block(121.0);
+        map0.rebuild_blocks();
+        let faces0 = all_faces(&map0);
+        let mut zero = 0usize;
+        map0.reparcel(affected(faces0, roads0), Some(&mut zero));
+        assert!(map0.lots().is_empty(), "a zero reservation must place no lots");
+        assert_eq!(zero, 0, "a zero reservation stays at zero");
     }
 
     #[test]
     fn auto_reparcel_off_deletes_only_lots_on_the_edited_face() {
-        // A.7 / C4: with auto-reparcel OFF, re-running a face does not regenerate; it only
-        // removes empty lots that meet the edit's boldlines/decks. Faces that were not
-        // edited keep their lots.
-        let (mut map, roads) = square_block(121.0);
-        map.set_auto_reparcel(false);
+        // A.7 / C4 / R-review #9: a genuine two-face fixture pinning retained and removed
+        // IDs. With auto-reparcel OFF, touching face A removes only the empty lot that meets
+        // face A's boldline; every lot of the untouched face B is retained by ID, and nothing
+        // is regenerated.
+        let pitch = 121.0;
+        let (mut map, roads_a, roads_b) = two_square_blocks(pitch);
         map.rebuild_blocks();
         let faces = all_faces(&map);
-        assert!(faces.len() >= 2, "need at least two faces to test the toggle");
+        assert_eq!(faces.len(), 2, "the fixture must produce exactly two faces");
 
-        // Parcel everything with auto-reparcel ON first, so there are lots to keep.
-        map.set_auto_reparcel(true);
-        map.reparcel(affected(faces.clone(), roads.clone()), None);
-        let total = map.lots().len();
-        assert!(total > 0);
-
-        // With auto-reparcel OFF and only the first face touched, no regeneration happens
-        // and untouched lots survive.
-        map.set_auto_reparcel(false);
-        map.reparcel(affected(vec![faces[0]], roads.clone()), None);
+        // Parcel both faces with auto-reparcel ON.
+        let all_roads: Vec<RoadID> = roads_a.iter().chain(&roads_b).copied().collect();
+        map.reparcel(affected(faces.clone(), all_roads), None);
+        let face_b_ids: BTreeSet<LotID> = map
+            .lots()
+            .values()
+            .filter(|lot| roads_b.contains(&lot.parent))
+            .map(|lot| lot.id)
+            .collect();
         assert!(
-            map.lots().len() > 0,
-            "the untouched faces must keep their lots with auto-reparcel off"
+            !face_b_ids.is_empty(),
+            "face B must parcel into lots to be retained"
+        );
+
+        // A lot straddling a face-A road centreline: it meets the boldline, so the OFF rule
+        // removes it. Parented to a face-A road so it is an empty lot of the edited face.
+        let straddler_road = roads_a[0];
+        let r = &map.roads[straddler_road];
+        let p0 = r.points.first().xy();
+        let p1 = r.points.last().xy();
+        let axis = (p1 - p0).normalize();
+        let mid = (p0 + p1) * 0.5;
+        let straddler = OBB::new(mid, axis, 20.0, 20.0);
+        let straddler_id = Lot::insert(&mut map, straddler_road, straddler, 0.0);
+
+        // With auto-reparcel OFF and only face A's roads touched.
+        map.set_auto_reparcel(false);
+        let before = map.lots().len();
+        map.reparcel(affected(vec![faces[0]], roads_a.clone()), None);
+
+        // The straddler (meets face A's boldline) is removed ...
+        assert!(
+            map.lots().get(straddler_id).is_none(),
+            "the lot meeting the edited boldline must be removed with auto-reparcel off"
+        );
+        // ... every face-B lot is retained by ID (the untouched face keeps its lots) ...
+        for &id in &face_b_ids {
+            assert!(
+                map.lots().get(id).is_some(),
+                "untouched face-B lot {id:?} must be retained with auto-reparcel off"
+            );
+        }
+        // ... and OFF never regenerates: the lot count does not grow.
+        assert!(
+            map.lots().len() <= before,
+            "auto-reparcel off must not regenerate lots"
         );
     }
 
