@@ -1066,6 +1066,16 @@ fn routing_changed(
                     ParkingReserveError::NoSpotFoundAfterSearch,
                 ))
             } else {
+                // A deferred search must suspend before `steps_to` reserves a curb. Suspending
+                // afterwards would drop the plan without freeing the serialized spot, draining
+                // the street one trip at a time.
+                if let Some(pending) = parking_budget
+                    .as_mut()
+                    .and_then(|budget| budget.suspend(dest, router.personal_car))
+                {
+                    suspend_property_route(id, h, &mut driveways.properties, pending);
+                    return;
+                }
                 router.steps_to(
                     pos,
                     parking,
