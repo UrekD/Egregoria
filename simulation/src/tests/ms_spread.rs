@@ -502,6 +502,52 @@ fn b1_big_shop_two_tau_further_still_shares() {
     );
 }
 
+/// 14. Park attractiveness (MS-B1 addendum): a half-staffed park — capacity 100 of the
+///     reference 200, so A = 0.5 — loses the race to the fully staffed park at x = 140
+///     beyond its distance weight alone. Over 400 seeded claims the fully staffed park
+///     takes the weighted share of the two door distances (≈ 3/4 here); before the
+///     addendum the unweighted race gave it clearly less.
+#[test]
+fn b1_park_capacity_weights_the_race() {
+    let (mut ctx, human, origin) = park_fixture();
+    let speed = 1.2;
+    ctx.g.world.edit_human(human, |h| h.pedestrian.walking_speed = speed);
+    let full = park_at(&mut ctx, 140.0);
+    let half = park_at(&mut ctx, 185.0);
+    let Some(SoulID::GoodsCompany(company)) = ctx.g.read::<BuildingInfos>().owner(half) else {
+        panic!("the park has no company");
+    };
+    // A park runs on its staff: halve the roster, so its capacity is 100 of 200.
+    let staff = ctx.g.world.companies[company].comp.max_workers as usize / 2;
+    ctx.g.world.companies[company].workers.0 = vec![HumanID::default(); staff];
+    // The expected share from the true door distances (the Q16 kernel tracks them closely).
+    let tau = 120.0;
+    let door_distance = |b: BuildingID| origin.distance(ctx.g.map().get(b).unwrap().door_pos);
+    let w_full = (-door_distance(full) / tau).exp();
+    let w_half = 0.5 * (-door_distance(half) / tau).exp();
+    let expected = w_full / (w_full + w_half);
+    let unweighted = w_full / (w_full + (-door_distance(half) / tau).exp());
+    assert!(
+        expected - unweighted > 0.10,
+        "the fixture must separate the weighted ({expected:.2}) from the unweighted ({unweighted:.2}) share"
+    );
+    let mut counts = [0usize; 2];
+    for seed in 0..400u64 {
+        let picked = claim(&ctx, origin, speed, seed, tau);
+        let index = [full, half]
+            .iter()
+            .position(|&p| p == picked.unwrap_or_else(|| panic!("seed {seed} claimed nothing")))
+            .expect("the claimed park is a fixture park");
+        counts[index] += 1;
+    }
+    let share = counts[0] as f32 / 400.0;
+    assert!(
+        (expected as f32 - 0.09..=expected as f32 + 0.09).contains(&share),
+        "the fully staffed park took {}/400 claims (share {share:.2}), expected the weighted {expected:.2} ± 0.09; the unweighted race would give {unweighted:.2}",
+        counts[0]
+    );
+}
+
 /// 13. Kernel invariants: the reference attractiveness (Q8 256, A=1) reproduces the plain
 ///     `race_key` exactly, and a tiny attractiveness saturates the key (saturated keys
 ///     collide and order by the item-ID tie-break).

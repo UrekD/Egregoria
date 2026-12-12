@@ -34,6 +34,20 @@ pub(crate) fn leisure_score(stock: &HouseholdStock, time: &GameTime, now: u64) -
 
 pub(crate) type Companies = HopSlotMap<CompanyID, CompanyEnt>;
 
+/// The base park's capacity (base_mod `service("park", …, radius 300, capacity 200, …)`):
+/// a fully staffed base park has Huff attractiveness A = 1 (Q8 256) in the race
+/// (MS-B1 addendum). Parks are weighted by their current capacity — design capacity times
+/// staffing — so an understaffed park draws proportionally fewer visitors, and a modded
+/// larger park draws more.
+const PARK_REFERENCE_CAPACITY: usize = 200;
+
+/// The park attractiveness `A` in Q8 for the Huff race (MS-B1 addendum).
+pub(crate) fn park_attract_q8(capacity: usize) -> u32 {
+    let q8 =
+        (u64::try_from(capacity).unwrap_or(u64::MAX) * 256) / PARK_REFERENCE_CAPACITY as u64;
+    u32::try_from(q8).unwrap_or(u32::MAX).max(1)
+}
+
 fn operating_park(
     id: BuildingID,
     companies: &Companies,
@@ -113,8 +127,9 @@ impl ParkChoices<'_> {
     }
 
     /// The park this household claims now: an exponential race (MS part B1) over the parks
-    /// inside the catchment, keyed by `seed` and the park's `tau_park` decay length (both from
-    /// the caller, which reads the saved `ModeCosts`); the park ID stays the tie-break.
+    /// inside the catchment, keyed by `seed`, weighted by the park's Huff attractiveness
+    /// (its capacity over the base park's 200, MS-B1 addendum) and decayed by the caller's
+    /// `tau_park` (from the saved `ModeCosts`); the park ID stays the tie-break.
     pub(crate) fn claim(
         &self,
         claims: &HouseholdClaims,
@@ -151,7 +166,13 @@ impl ParkChoices<'_> {
                     return None;
                 }
                 Some((
-                    mode_choice::race_key(seed, id.data().as_ffi(), distance.sqrt(), tau_park),
+                    mode_choice::race_key_weighted(
+                        seed,
+                        id.data().as_ffi(),
+                        distance.sqrt(),
+                        tau_park,
+                        park_attract_q8(capacity),
+                    ),
                     id,
                 ))
             })
