@@ -216,7 +216,10 @@ mod inner {
             return false;
         };
 
-        let commands = std::mem::take(&mut *state.uiw.write::<WorldCommands>());
+        let mut commands = std::mem::take(&mut *state.uiw.write::<WorldCommands>());
+        // Calendar edits are local-only: the clock is not replicated, so a
+        // networked session strips them instead of asserting on the server.
+        super::strip_local_calendar_edits(&mut commands);
         *state.uiw.write::<ReceivedCommands>() = ReceivedCommands::default();
 
         let mut net_state = state.uiw.write::<NetworkState>();
@@ -696,4 +699,28 @@ fn pathpark_tools_lot_receipts_keep_rejected_original_input_indices() {
         receipts[1].result,
         Err(simulation::world_command::Rejection::StaleRoadQuote)
     );
+}
+
+/// Calendar edits are local-only: the clock is not replicated, so a
+/// networked session strips them from the command queue instead of
+/// asserting on the server.
+pub(crate) fn strip_local_calendar_edits(commands: &mut WorldCommands) {
+    commands.retain(|command| !matches!(command, WorldCommand::SetGameTime(_)));
+}
+
+#[cfg(test)]
+mod calendar_strip_tests {
+    use super::strip_local_calendar_edits;
+    use simulation::world_command::{WorldCommand, WorldCommands};
+
+    #[test]
+    fn networked_session_strips_local_calendar_edits() {
+        let mut commands = WorldCommands::from(vec![
+            WorldCommand::SetGameTime(prototypes::GameTime::new(prototypes::Tick(1))),
+            WorldCommand::UndoConstruction,
+        ]);
+        strip_local_calendar_edits(&mut commands);
+        assert_eq!(commands.as_ref().len(), 1);
+        assert!(matches!(commands.as_ref(), [WorldCommand::UndoConstruction]));
+    }
 }
