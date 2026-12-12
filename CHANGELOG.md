@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.16.1
+
+Changes since v0.16.0.
+
+### Changed
+- Trip planning measures the cost of walking, driving and transit and can resume alternative curb-parking searches, but the router does not yet rank a single trip across all three modes by those measured costs. The v0.16.0 note described that ranking as shipped; the mode-choice kernel measures only and no routing decision reads it yet.
+
 ## v0.16.0
 
 Changes since v0.15.1.
