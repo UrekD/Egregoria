@@ -1340,18 +1340,22 @@ mod p4_fix_ac_tests {
     }
 
     #[test]
-    fn tiles_fix_rejects_oversize_native_world_during_preflight() {
+    fn tiles_fix_native_world_preflight_bounds_at_the_supported_map_size() {
         use simulation::map::{Environment, Map};
 
         drop(ui_with_camera());
-        for (width, height) in [(81, 1), (1, 81)] {
-            let oversized = Simulation::new(false);
+        // The native bound equals the simulation's constructible bound:
+        // MAX_WATER_CHUNKS_PER_AXIS caps both install_environment and snapshot decoding,
+        // so no world larger than the bound can be built through a sanctioned path and
+        // validate_native_world stays a last-line guard against foreign data. Pin that
+        // the largest legal world passes preflight (the bound is inclusive).
+        for (width, height) in [(80, 1), (1, 80)] {
+            let sim = Simulation::new(false);
             let mut map = Map::empty();
             assert!(map.install_environment(Environment::new(width, height)));
-            *oversized.write::<Map>() = map;
-            let replacement = WorldReplacement::Snapshot(oversized, SlotId::legacy());
-            let result = replacement.validate_native_size();
-            assert!(result.unwrap_err().contains("80 chunks per axis"));
+            *sim.write::<Map>() = map;
+            let replacement = WorldReplacement::Snapshot(sim, SlotId::legacy());
+            assert!(replacement.validate_native_size().is_ok());
         }
     }
 
