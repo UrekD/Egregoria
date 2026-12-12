@@ -60,9 +60,16 @@ fn shortfall(warp: u32, actual: Option<f64>) -> Option<f64> {
 
 /// The achieved speed shown next to the clock.
 fn achieved_readout(warp: u32, actual: Option<f64>) -> Option<String> {
-    shortfall(warp, actual)
-        .filter(|_| warp != 0)
-        .map(|actual| format!("≈{actual:.0}×"))
+    // The clock shows whole numbers, so a rate that differs from the target at
+    // that precision is a shortfall even when it is within ten percent.
+    let shown = shortfall(warp, actual).or_else(|| {
+        actual.filter(|actual| {
+            warp != MAX_WARP
+                && warp != 0
+                && (*actual * 10.0).round() != f64::from(warp) * 10.0
+        })
+    })?;
+    Some(format!("≈{shown:.0}×"))
 }
 
 fn set_warp(warp: &mut u32, depause_warp: &mut u32, requested: u32) {

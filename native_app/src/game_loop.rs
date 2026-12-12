@@ -472,6 +472,10 @@ impl engine::framework::State for State {
         let view_input = !scripted && self.prepare_input(ctx, false);
         self.update_warp();
         let at_max = driver_view.is_some() && self.sent_warp == MAX_WARP;
+        // Fixed speeds freeze the same way MAX does when the worker is busy:
+        // sample on the worker instead of reserving a read that never lands.
+        let fast_forward =
+            at_max || (driver_view.is_some() && matches!(self.sent_warp, 8 | 20 | 50));
         let live_widgets = self.needs_live_presentation();
         let mut frame_only = false;
         let mut reserve_read = true;
@@ -487,9 +491,20 @@ impl engine::framework::State for State {
                 frame_only = age.is_some_and(|age| age < Duration::from_millis(250));
                 reserve_read = age.is_none_or(|age| age >= Duration::from_secs(1));
             }
+        } else if surface_ready
+            && fast_forward
+            && !live_widgets
+            && self.automation.is_none()
+            && !self.needs_live_input_at_max(ctx)
+        {
+            // Fixed speeds share MAX's periodic-sample policy: worker sampling
+            // keeps the view fresh while the worker is mid-step.
+            let age = self.last_live_ui.map(|at| at.elapsed());
+            frame_only = age.is_some_and(|age| age < Duration::from_millis(250));
+            reserve_read = age.is_none_or(|age| age >= Duration::from_secs(1));
         }
         if let Some(view) = &driver_view {
-            let request = (surface_ready && at_max && (frame_only || !reserve_read))
+            let request = (surface_ready && fast_forward && (frame_only || !reserve_read))
                 .then(|| self.view_request());
             if let Some(update) = view.poll_render(request) {
                 self.accept_render_update(update);

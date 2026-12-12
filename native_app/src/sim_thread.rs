@@ -1058,6 +1058,12 @@ impl Worker {
         !self.paused && self.replay.is_none() && self.clock.warp == MAX_WARP
     }
 
+    /// Fixed speeds sample too: their frames are mid-step far more often than
+    /// MAX's, so a reserved read would miss every capture while the worker steps.
+    fn live_sampling(&self) -> bool {
+        !self.paused && self.replay.is_none() && self.clock.warp != 0
+    }
+
     fn run_one(
         &mut self,
         view: &WorldView,
@@ -1174,7 +1180,7 @@ impl Worker {
             };
             view.completed_step
                 .store(self.status.boundary.completed_step, Ordering::Relaxed);
-            if self.live_max() {
+            if self.live_sampling() {
                 view.sample_render(&lease.guard, self.status.boundary);
             }
             reply

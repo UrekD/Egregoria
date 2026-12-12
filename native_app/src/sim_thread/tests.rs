@@ -239,7 +239,8 @@ fn fixed_busy_frames_publish() {
 
         // Pause responds while the worker is busy.
         assert!(driver.submit(Request::SetWarp(0)).is_ok());
-        let fence = driver
+        assert!(matches!(receive(&mut driver).kind, ReplyKind::WarpSet));
+        driver
             .submit(Request::PauseFence { through_batch: None })
             .ok()
             .unwrap();
