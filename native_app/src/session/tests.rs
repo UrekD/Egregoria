@@ -108,6 +108,62 @@ fn p9_recorded_p6_snapshot_warns_and_requires_new_slot() {
 }
 
 #[test]
+fn item1_migrated_city_can_create_new_save_roundtrip() {
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let root =
+        std::env::temp_dir().join(format!("egregoria-item1-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+
+    // The repo's v0.15.1 recorded slot is a legacy (PreTram) snapshot: loading
+    // it migrates the city and clears the session's slot.
+    let source = SlotId::new("lesce").unwrap();
+    let source_zip = root.join(format!("{}.zip", source.as_str()));
+    let fixture =
+        include_bytes!("../../../simulation/src/tests/fixtures/v0151-recorded-slot.zip");
+    std::fs::write(&source_zip, fixture).unwrap();
+    let original = std::fs::read(&source_zip).unwrap();
+
+    let loaded = Simulation::load_from_slot(&root, &source).unwrap();
+    assert!(loaded.read::<simulation::Replay>().migrated_from_legacy_slot());
+
+    let mut uiw = UiWorld::with_defaults();
+    let camera = Camera::new(vec3(4000.0, 4000.0, 25.0), 1280.0, 720.0);
+    uiw.insert(camera);
+    uiw.insert(OrbitCamera::from_camera(camera));
+    let city = install_world(&uiw, WorldReplacement::Snapshot(loaded, source), 1);
+
+    // The first rendered frame unblocks interaction (see game_loop).
+    uiw.write::<SessionState>().interaction_blocked = false;
+
+    // A migrated city has no slot of its own, but it must still be allowed to
+    // create a new save (Save As / autosave / save-and-exit).
+    assert!(uiw.read::<SessionState>().snapshot_slot().is_none());
+    assert!(can_save(&uiw), "migrated city must be able to create a new save");
+
+    // Edit the city so the round-trip proves the current state is captured.
+    let before = city.hashes();
+    city.write::<prototypes::GameTime>().tick.0 += 1;
+    let edited = city.hashes();
+    assert_ne!(edited, before, "the edit must change the saved state");
+
+    // A migrated city may not overwrite the source slot it was imported from.
+    let revision = snapshot_revision();
+    assert!(city.save_to_slot(&root, &source, revision).is_err());
+
+    // Save As a fresh slot, then reload it; it must equal the edited city.
+    let dest = SlotId::new("lesce-saved").unwrap();
+    city.save_to_slot(&root, &dest, revision).unwrap();
+    let saved = Simulation::load_from_slot(&root, &dest).unwrap();
+    assert_eq!(saved.hashes(), edited);
+
+    // The source slot's bytes are untouched.
+    assert_eq!(std::fs::read(&source_zip).unwrap(), original);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn p4_world_replacement_clears_world_identity_and_requires_fresh_input() {
     fn world(fare: i64) -> (Simulation, LineID, VehicleID) {
         let mut sim = ScenarioCtx::new(SimulationOptions {

@@ -99,6 +99,10 @@ pub struct SessionState {
     pub(crate) world_job_id: u64,
     pub(crate) replay_requested: bool,
     pub(crate) slot_error: Option<String>,
+    /// Set when the active city was imported from a legacy snapshot and has
+    /// no save slot of its own yet. It may still create a new save (Save As,
+    /// autosave, save-and-exit); it must not overwrite the source slot.
+    pub(crate) migrated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -812,9 +816,10 @@ pub fn world_interaction(uiw: &UiWorld) -> bool {
 }
 
 pub fn can_save(uiw: &UiWorld) -> bool {
+    let state = uiw.read::<SessionState>();
     playing(uiw)
-        && !uiw.read::<SessionState>().interaction_blocked
-        && uiw.read::<SessionState>().snapshot_slot().is_some()
+        && !state.interaction_blocked
+        && (state.snapshot_slot().is_some() || state.migrated)
         && !uiw.read::<SaveLoadState>().is_replaying()
 }
 
@@ -1007,6 +1012,7 @@ pub(crate) fn install_world(
         let mut session = uiw.write::<SessionState>();
         session.generation = generation;
         session.city_name = city_name;
+        session.migrated = migrated;
         session.set_snapshot_slot(slot);
         session.replay_requested = false;
         session.interaction_blocked = true;

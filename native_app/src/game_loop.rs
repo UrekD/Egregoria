@@ -2369,7 +2369,9 @@ impl State {
         }
         let threaded = crate::network::is_singleplayer(&self.uiw);
         let mut io = self.uiw.write::<SaveLoadState>();
-        io.notice = save_notice;
+        // `install_world` may have posted a migration notice; keep it rather
+        // than clobbering it with the (often absent) pre-replacement notice.
+        io.notice = io.notice.take().or(save_notice);
         io.threaded = threaded;
         if threaded {
             let replay = io.replay.take();
