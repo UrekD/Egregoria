@@ -2851,6 +2851,10 @@ fn apply_save_result(
                 if matches!(save.request.kind, SaveKind::SaveAs | SaveKind::Departure) {
                     session.set_snapshot_slot(Some(save.request.slot.clone()));
                     session.city_name = save.request.name;
+                    // The city has a slot of its own now; the legacy-import
+                    // restriction no longer applies (the simulation still
+                    // remembers the migration for replay purposes).
+                    session.migrated = false;
                 }
                 if !matches!(save.request.kind, SaveKind::Autosave) {
                     io.saved_progress = Some(progress);

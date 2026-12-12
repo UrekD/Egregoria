@@ -131,7 +131,7 @@ fn item1_migrated_city_can_create_new_save_roundtrip() {
     let camera = Camera::new(vec3(4000.0, 4000.0, 25.0), 1280.0, 720.0);
     uiw.insert(camera);
     uiw.insert(OrbitCamera::from_camera(camera));
-    let city = install_world(&uiw, WorldReplacement::Snapshot(loaded, source), 1);
+    let city = install_world(&uiw, WorldReplacement::Snapshot(loaded, source.clone()), 1);
 
     // The first rendered frame unblocks interaction (see game_loop).
     uiw.write::<SessionState>().interaction_blocked = false;
