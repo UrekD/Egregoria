@@ -330,15 +330,6 @@ impl WasteBook {
         Some(request)
     }
 
-    fn requeue_request(&mut self, site: BuildingID, request: PickupRequest) {
-        if let Some(record) = self.sites.get_mut(&site) {
-            record.request = Some(request);
-        }
-        if let Some(req) = self.sites.get(&site).and_then(|r| r.request) {
-            self.index_request(site, req);
-        }
-    }
-
     fn anchor_clear(&self, anchor: DirectedLaneAnchor) -> bool {
         anchor_clear(&self.anchors, anchor)
     }
@@ -491,6 +482,11 @@ impl GarbageDepot {
         self.outcomes.entry(now).or_default()[outcome as usize] += 1;
     }
     pub fn performance_permille(&self, now: u64) -> u16 {
+        // A depot without commissioned frontage or a live truck performs nothing;
+        // reporting full performance for it would credit collection that never runs.
+        if !self.has_access() || self.vehicles().next().is_none() {
+            return 0;
+        }
         let first = now.saturating_sub(PERFORMANCE_WINDOW - 1);
         let (on_time, count) = self.outcomes.range(first..=now).fold(
             (0u128, 0u128),
@@ -1483,7 +1479,14 @@ fn expire_requests(fleet: &mut GarbageFleet, waste: &mut WasteBook, now: u64) {
             let previous = *request;
             request.outcome_booked = true;
             book_outcome(fleet, waste, previous, due, Outcome::Late);
-        } else if let Some(request) = waste.remove_request(site) {
+        } else if let Some(request) = waste.sites.get(&site).and_then(|s| s.request) {
+            if request.outcome_booked {
+                // Already scored (a partial pickup after an earlier expiry left a
+                // dispatchable leftover). Keep the request and its flag; do not
+                // remove it or charge it a second time.
+                continue;
+            }
+            waste.remove_request(site);
             book_outcome(fleet, waste, request, due, Outcome::Late);
         }
     }
@@ -2037,16 +2040,10 @@ fn pickup(
                 waste.update_pile(building, false);
             }
         }
-        // Item 2 fix: requeue remaining waste with original deadline, book one outcome.
+        // Remaining waste keeps its request, original deadline and booking flag;
+        // release reindexes it as dispatchable, and expiry will not score it twice.
         let remaining = waste.units(claim.site);
-        if remaining >= PICKUP_THRESHOLD_Q8 {
-            // Remaining waste: requeue with original deadline, don't book outcome yet.
-            if let Some(mut request) = waste.remove_request(claim.site) {
-                request.outcome_booked = false;
-                waste.requeue_request(claim.site, request);
-            }
-            None
-        } else {
+        if remaining < PICKUP_THRESHOLD_Q8 {
             // Waste cleared or below threshold: book the outcome.
             waste.remove_request(claim.site).map(|request| {
                 let outcome = if now <= request.due_by {
@@ -2056,6 +2053,8 @@ fn pickup(
                 };
                 (request, outcome)
             })
+        } else {
+            None
         }
     };
     release_stop(sim, waste, claim, owner);
@@ -3055,19 +3054,32 @@ pub fn seed_fixture_storage(
     Ok(())
 }
 
-/// Commission garbage fleets for legacy depots that lack trucks.
+/// Commission garbage fleets for legacy depots that lack trucks. Legacy saves
+/// carry no fleet data, so the eligible sites come from the map itself, in a
+/// stable ID order; sites whose aprons cannot be placed are reported and left
+/// for the depot blocker to surface as `NoAccess`/`NoTruck`.
 pub(crate) fn migrate_legacy_fleets(sim: &mut Simulation) {
-    let uncommissioned: Vec<BuildingID> = sim
-        .read::<GarbageFleet>()
-        .depots()
-        .filter(|(_, depot)| {
-            // Commission if no trucks in any bay
-            depot.bays.iter().all(|bay| bay.truck.is_none())
+    let mut sites: Vec<BuildingID> = sim
+        .map()
+        .buildings()
+        .iter()
+        .filter(|(_, building)| {
+            building.connected_road.is_some()
+                && prototype(building).is_some()
+                && !sim
+                    .read::<GarbageFleet>()
+                    .depot(building.id)
+                    .is_some_and(|depot| depot.bays.iter().any(|bay| bay.truck.is_some()))
         })
         .map(|(site, _)| site)
         .collect();
-
-    for site in uncommissioned {
-        commission_new(sim, site);
+    sites.sort_unstable();
+    for site in sites {
+        match prepare_access(sim, site, &mut AccessBudget(APRON_WORK)) {
+            Ok(aprons) => commission(sim, site, aprons),
+            Err(error) => {
+                log::warn!("legacy garbage depot {site:?} was not commissioned: {error:?}");
+            }
+        }
     }
 }

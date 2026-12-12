@@ -1613,3 +1613,134 @@ fn p9b_1c_fix_reopens_when_shared_reconcile_allowance_is_spent() {
         .is_none());
     assert_eq!(resumed.hashes(), town.city.g.hashes());
 }
+
+#[test]
+fn p9b_1c_truckless_depot_scores_zero_garbage_performance() {
+    // Item 2: a depot with no live truck reports no performance, so coverage
+    // and the inspector never credit collection that cannot run.
+    let town = town(&[220.0]);
+    let site = town.depots[0];
+    assert_eq!(
+        town.city
+            .g
+            .read::<GarbageFleet>()
+            .depot(site)
+            .unwrap()
+            .performance_permille(1),
+        1000
+    );
+    town.city
+        .g
+        .write::<GarbageFleet>()
+        .depots
+        .get_mut(&site)
+        .unwrap()
+        .bays
+        .iter_mut()
+        .for_each(|bay| bay.truck = None);
+    assert_eq!(
+        town.city
+            .g
+            .read::<GarbageFleet>()
+            .depot(site)
+            .unwrap()
+            .performance_permille(1),
+        0
+    );
+}
+
+#[test]
+fn p9b_1c_r3_exhausted_attribution_clears_the_provider() {
+    // Item 6: when every candidate depot is exhausted the request keeps no
+    // provider instead of naming the first unreachable depot.
+    let mut town = town(&[220.0]);
+    let unreachable = town
+        .city
+        .g
+        .map_mut()
+        .build_special_building(
+            &OBB::new(vec2(25.0, 520.0), Vec2::Y, 8.0, 8.0),
+            BuildingKind::House,
+            BuildingGen::NoWalkway {
+                door_pos: Vec2::ZERO,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    town.city.g.write::<BuildingInfos>().insert(unreachable);
+    let map = town.city.g.map();
+    let spec = prototype(map.get(town.depots[0]).unwrap()).unwrap().1;
+    assert!(
+        dwell_anchor(
+            &map,
+            map.get(unreachable).unwrap().door_pos,
+            spec.max_stop_dwell_s
+        )
+        .is_none(),
+        "fixture stop must be unreachable"
+    );
+    seed_pickup(&town.city.g, unreachable, 12 * Q8);
+    let key = (elapsed_ticks(&town.city.g), unreachable);
+    town.city
+        .g
+        .write::<GarbageFleet>()
+        .routes
+        .requests
+        .insert(key, ());
+
+    let attribute = |sim: &mut Simulation, work: &mut AccessBudget| {
+        with_state(sim, |sim, fleet, waste| {
+            attribute_requests(&sim.map(), fleet, waste, work)
+        });
+        sim.read::<GarbageFleet>().routes.requests.contains_key(&key)
+    };
+    for _ in 0..64 {
+        if !attribute(&mut town.city.g, &mut AccessBudget(ROUTE_WORK)) {
+            break;
+        }
+    }
+    let request = town
+        .city
+        .g
+        .read::<WasteBook>()
+        .site(unreachable)
+        .unwrap()
+        .request
+        .unwrap();
+    assert_eq!(request.provider, None, "exhausted search must clear provider");
+    assert!(!request.reachable);
+}
+
+#[test]
+fn p9b_1c_expiry_keeps_a_scored_leftover_and_charges_once() {
+    let mut town = town(&[220.0]);
+    let site = town.pickup;
+    seed_pickup(&town.city.g, site, 12 * Q8);
+    let now = elapsed_ticks(&town.city.g);
+    with_state(&mut town.city.g, |sim, fleet, waste| {
+        // A partial pickup after an earlier expiry left a scored, dispatchable
+        // leftover. Mark it scored and put its deadline in the past so expiry
+        // fires; it must be charged once, not removed or charged again.
+        let request = *waste.sites.get(&site).unwrap().request.as_ref().unwrap();
+        let mut scored = request;
+        scored.outcome_booked = true;
+        scored.due_by = now;
+        scored.overdue_since = now;
+        waste.sites.get_mut(&site).unwrap().request = Some(scored);
+        let provider = fleet.depots.keys().copied().next().unwrap();
+        let before = fleet.depots.get(&provider).unwrap().outcomes.len();
+        expire_requests(fleet, waste, now + 1);
+        // The leftover keeps its request (still dispatchable) and gains no second
+        // outcome: the prior expiry already scored it.
+        assert!(
+            waste.sites.get(&site).unwrap().request.is_some(),
+            "expiry removed a scored leftover"
+        );
+        assert_eq!(
+            fleet.depots.get(&provider).unwrap().outcomes.len(),
+            before,
+            "expiry charged a scored leftover a second time"
+        );
+    });
+}

@@ -464,8 +464,9 @@ pub(super) fn attribute_requests(
             search.retire_proof(&mut fleet.routes.cleanup);
             fleet.routes.discard_request(key);
         } else if search.index == search.providers.len() {
-            // All providers exhausted: mark as unreachable with first provider as fallback.
-            request.provider = search.providers.first().copied();
+            // All providers exhausted: mark as unreachable. No depot serves it, so
+            // clear the provider rather than naming the first unreachable one.
+            request.provider = None;
             request.reachable = false;
             search.retire_proof(&mut fleet.routes.cleanup);
             fleet.routes.discard_request(key);

@@ -383,13 +383,21 @@ fn provider_capacity(
         company.raw_productivity(proto, building.zone.as_ref())
     };
     // Attendance and depot performance scale the nominal capacity: a sick crew or
-    // a struggling depot serves less, exactly as the allocation pass sees it.
+    // a struggling depot serves less, exactly as the allocation pass sees it. A
+    // depot without commissioned frontage or a live truck collects nothing, so
+    // it contributes no garbage capacity at all.
     let conditions = sim.read::<crate::health::Conditions>();
     let now = crate::souls::events::elapsed_tick(sim).0;
-    let depot_factor = sim
-        .read::<crate::services::garbage::GarbageFleet>()
-        .depot(building.id)
-        .map_or(1.0, |depot| f32::from(depot.performance_permille(now)) / 1000.0);
+    // Only garbage providers are gated on a commissioned depot with a live
+    // truck; other service kinds have no fleet depot and keep full capacity.
+    let depot_factor = if proto.service_kind == ServiceKind::Garbage {
+        sim.read::<crate::services::garbage::GarbageFleet>()
+            .depot(building.id)
+            .filter(|depot| depot.has_access() && depot.vehicles().next().is_some())
+            .map_or(0.0, |depot| f32::from(depot.performance_permille(now)) / 1000.0)
+    } else {
+        1.0
+    };
     let capacity = proto.capacity as f32
         * productivity
         * attendance_factor(company, &conditions)
