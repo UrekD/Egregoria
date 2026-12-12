@@ -81,6 +81,9 @@ pub struct GfxContext {
     pub bnoise_bg: wgpu::BindGroup,
     pub sky_bg: wgpu::BindGroup,
     pub water_bg: wgpu::BindGroup,
+    /// Group-2 fallback for a water draw with neither atlas: a 1x1 zero-depth texture
+    /// (WATERVIS-1 review, MEDIUM).
+    pub water_empty_bg: wgpu::BindGroup,
 
     #[allow(dead_code)] // keep adapter alive
     pub(crate) adapter: Adapter,
@@ -516,6 +519,7 @@ impl GfxContext {
             simplelit_bg: Uniform::new([0.0f32; 4], &device).bg, // bogus
             sky_bg: Uniform::new([0.0f32; 4], &device).bg,       // bogus
             water_bg: Uniform::new([0.0f32; 4], &device).bg,     // bogus
+            water_empty_bg: Uniform::new([0.0f32; 4], &device).bg, // bogus
             bnoise_bg,
             sun_shadowmap: Self::mk_shadowmap(&device, 2048),
             lamplights: LampLights::new(&device, &queue),
@@ -651,7 +655,15 @@ impl GfxContext {
     }
 
     pub fn texture(&mut self, path: impl Into<PathBuf>, label: &'static str) -> Arc<Texture> {
-        self.texture_inner(path.into(), label)
+        self.texture_inner(path.into(), label, true)
+            .expect("tex not found")
+    }
+
+    /// Loads a data texture without the sRGB decode: normal maps and noise must reach
+    /// the shader exactly as stored (WATERVIS-1 review, HIGH: an sRGB decode before the
+    /// shader's signed remap biases the mean XY and skews fresnel/sun highlights).
+    pub fn texture_linear(&mut self, path: impl Into<PathBuf>, label: &'static str) -> Arc<Texture> {
+        self.texture_inner(path.into(), label, false)
             .expect("tex not found")
     }
 
@@ -660,30 +672,53 @@ impl GfxContext {
         path: impl Into<PathBuf>,
         label: &'static str,
     ) -> Result<Arc<Texture>, TextureBuildError> {
-        self.texture_inner(path.into(), label)
+        self.texture_inner(path.into(), label, true)
     }
 
     fn texture_inner(
         &mut self,
         p: PathBuf,
         label: &'static str,
+        srgb: bool,
     ) -> Result<Arc<Texture>, TextureBuildError> {
         if let Some(tex) = self.texture_cache_paths.get(&p) {
             return Ok(tex.clone());
         }
 
-        let tex = Arc::new(
-            TextureBuilder::try_from_path(&p)?
-                .with_label(label)
-                .with_mipmaps(&self.mipmap_gen)
-                .build(&self.device, &self.queue),
-        );
+        let tex = Arc::new(Self::build_texture(
+            &self.device,
+            &self.queue,
+            &self.mipmap_gen,
+            &p,
+            label,
+            srgb,
+        )?);
         self.texture_cache_paths.insert(p, tex.clone());
         Ok(tex)
     }
 
     pub fn read_texture(&self, path: impl Into<PathBuf>) -> Option<&Arc<Texture>> {
         self.texture_cache_paths.get(&path.into())
+    }
+
+    /// Builds a texture from a file. `srgb = false` keeps the bytes as stored: data
+    /// textures (water normal maps, blue noise) must not pass through the sRGB decode
+    /// before the shader's signed remap (WATERVIS-1 review, HIGH).
+    pub(crate) fn build_texture(
+        device: &Device,
+        queue: &Queue,
+        mipmap_gen: &MipmapGenerator,
+        path: &Path,
+        label: &str,
+        srgb: bool,
+    ) -> Result<Texture, TextureBuildError> {
+        let mut builder = TextureBuilder::try_from_path(path)?
+            .with_label(label)
+            .with_mipmaps(mipmap_gen);
+        if !srgb {
+            builder = builder.with_srgb(false);
+        }
+        Ok(builder.build(device, queue))
     }
 
     pub fn mesh(&mut self, path: &Path) -> Result<Arc<Mesh>, LoadMeshError> {
@@ -1326,14 +1361,25 @@ impl GfxContext {
         );
         // PI-WATERVIS-1: the water surface's group 3 carries the fog binding plus the two
         // tiling normal maps (three texture+sampler pairs), keeping the water pipeline within
-        // the device's max_bind_groups = 4. The normal maps load with mipmaps + the default
-        // linear sampler, so distant tiling does not shimmer.
-        let water_normal_a = self.texture("assets/sprites/water_normal_a.png", "water normal a");
-        let water_normal_b = self.texture("assets/sprites/water_normal_b.png", "water normal b");
+        // the device's max_bind_groups = 4. The normal maps are data, not color: they load
+        // linear (`.with_srgb(false)`) so the shader's signed remap samples the stored
+        // normals, with mipmaps + the default linear sampler so distant tiling does not
+        // shimmer (WATERVIS-1 review, HIGH).
+        let water_normal_a =
+            self.texture_linear("assets/sprites/water_normal_a.png", "water normal a");
+        let water_normal_b =
+            self.texture_linear("assets/sprites/water_normal_b.png", "water normal b");
         self.water_bg = Texture::multi_bindgroup(
             &[&self.fbos.fog, &water_normal_a, &water_normal_b],
             &self.device,
             &self.get_pipeline(WaterPipeline).get_bind_group_layout(3),
+        );
+        // The zero-depth group-2 fallback for `Water::draw` when a prepared mesh carries
+        // neither atlas: one texture/sampler pair against the water pipeline's group 2.
+        self.water_empty_bg = crate::water_zero_depth_group(
+            &self.device,
+            &self.queue,
+            &self.get_pipeline(WaterPipeline).get_bind_group_layout(2),
         );
     }
 

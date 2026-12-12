@@ -79,11 +79,20 @@ fn shade(tint: vec4<f32>, world: vec3<f32>, texel: vec2<f32>) -> vec3<f32> {
     var color = (base * (1.0 - 0.6 * fresnel) + sky) * daylight;
 
 #ifdef WATER_HIGH
-    // Blinn sun specular, only while the sun is up.
+    // Blinn sun specular, only while the sun is up. At the horizon the sun and view can
+    // be exactly opposite, making the half-vector sum zero: guard the normalization with
+    // a squared-length floor instead of relying on the zero daylight contribution to
+    // suppress NaNs (WATERVIS-1 review, LOW).
     let sun_up = smoothstep(0.0, 0.25, params.sun.z);
-    let H = normalize(params.sun + view);
-    let spec = pow(max(dot(N, H), 0.0), 256.0);
-    color += spec * params.sun_col.rgb * 2.0 * sun_up * daylight;
+    if sun_up > 0.0 {
+        let hv = params.sun + view;
+        let hl = dot(hv, hv);
+        if hl > 1e-8 {
+            let H = normalize(hv);
+            let spec = pow(max(dot(N, H), 0.0), 256.0);
+            color += spec * params.sun_col.rgb * 2.0 * sun_up * daylight;
+        }
+    }
 #endif
 
     return color;

@@ -37,3 +37,7 @@ debug-ground-overlay = []
 profile = ["profiling/profile-with-tracy"]
 multiplayer = ["networking"]
 
+[dev-dependencies]
+# Headless test hooks for the water atlas deferral test (engine `test-util`).
+engine = { path = "../engine", features = ["yakui", "test-util"] }
+

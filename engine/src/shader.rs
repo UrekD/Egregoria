@@ -429,6 +429,46 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{label}: vertex parse error: {e:?}"));
             let fragm = naga::front::wgsl::parse_str(&frag_src)
                 .unwrap_or_else(|e| panic!("{label}: fragment parse error: {e:?}"));
+            // The design's explicit comparison (WATERVIS-1 review): the mesh vertex
+            // shaders must consume `MeshVertex::desc()` attribute for attribute — the
+            // engine binds that desc as the vertex layout for every mesh and water
+            // pipeline. Instanced meshes add their per-instance inputs (locations 5-7,
+            // second buffer) on top of the same desc.
+            let is_lit_mesh = vert_src == preprocess("lit_mesh.vert", &[]);
+            if is_lit_mesh || vert_src == preprocess("instanced_mesh.vert", &[]) {
+                let desc = crate::MeshVertex::desc();
+                let args = stage_locations(&vert, "vert", naga::ShaderStage::Vertex, false);
+                for attr in desc.attributes {
+                    let (_, ty, _, _) = args
+                        .iter()
+                        .find(|(location, _, _, _)| *location == attr.shader_location)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{label}: MeshVertex::desc() @location({}) has no vertex input",
+                                attr.shader_location
+                            )
+                        });
+                    let expected = match attr.format {
+                        crate::wgpu::VertexFormat::Float32x2 => "vec2Float",
+                        crate::wgpu::VertexFormat::Float32x3 => "vec3Float",
+                        crate::wgpu::VertexFormat::Float32x4 => "vec4Float",
+                        other => panic!("{label}: unsupported vertex format {other:?}"),
+                    };
+                    assert_eq!(
+                        type_sig(&vert, *ty),
+                        expected,
+                        "{label}: MeshVertex::desc() @location({}) format mismatch",
+                        attr.shader_location
+                    );
+                }
+                if is_lit_mesh {
+                    assert_eq!(
+                        args.len(),
+                        desc.attributes.len(),
+                        "{label}: lit_mesh.vert has inputs beyond MeshVertex::desc()"
+                    );
+                }
+            }
             let vouts = stage_locations(&vert, "vert", naga::ShaderStage::Vertex, true);
             let fins = stage_locations(&fragm, frag_entry, naga::ShaderStage::Fragment, false);
             for (loc, vty, vinterp, vsamp) in &vouts {

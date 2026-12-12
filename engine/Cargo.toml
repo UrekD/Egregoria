@@ -29,6 +29,7 @@ profiling     = { version = "1.0.1", default-features = false  }
 rayon         = "1.6"
 beul          = "1.0.0"
 slotmapd      = "1.0"
+pollster      = { version = "1.0", optional = true }
 
 inline_tweak = { version = "1.0.8", features = ["derive"] }
 egui-wgpu     = { git = "https://github.com/emilk/egui" }
@@ -43,6 +44,8 @@ lazy_static = "1.4.0"
 
 [features]
 yakui = ["dep:yakui", "dep:yakui-wgpu", "dep:yakui-winit"]
+# Headless test hooks for downstream crates (e.g. native_app's water deferral test).
+test-util = ["dep:pollster"]
 
 [dev-dependencies]
 # Validates the WGSL sources of the NIGHT-1 shaders without a GPU (same version wgpu uses).

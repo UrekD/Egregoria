@@ -35,7 +35,12 @@ pub(super) struct WaterRender {
 impl WaterRender {
     pub(super) fn new(changes: &MapSubscribers) -> Self {
         Self {
-            updates: changes.subscribe(UpdateType::Water),
+            // Bed changes publish as Terrain buckets while surface changes publish as
+            // Water; a Water-only filter drops the bed buckets when a Water bucket in the
+            // same batch suppresses the capture's full refresh (WATERVIS-1 review, MEDIUM).
+            updates: changes.subscribe(
+                UpdateType::Water | UpdateType::Terrain | UpdateType::RoadSupport,
+            ),
             revision: None,
             level_range: None,
             pending: BTreeSet::new(),
@@ -45,7 +50,10 @@ impl WaterRender {
         }
     }
 
-    pub(super) fn draw(&mut self, env: &Environment, ctx: &mut FrameContext<'_>) {
+    /// Consume one published batch: a water-revision change re-arms the level ranges,
+    /// and every dirty bucket (Water, Terrain or RoadSupport) re-arms its chunk's mesh
+    /// rebuild and field staging.
+    fn route(&mut self, env: &Environment) {
         let revision = env.water_revision();
         let dirty = self.updates.take_updated_chunks();
         let cleared = self.updates.take_cleared();
@@ -77,6 +85,21 @@ impl WaterRender {
                 });
         }
         self.revision = Some(revision);
+    }
+
+    /// Whether recording the upcoming water draws can allocate or write the atlas they
+    /// bind. Only the selected atlas counts (WATERVIS-1 review, MEDIUM): the overview
+    /// overlay draws bind coverage, so a field atlas that is never allocated (and vice
+    /// versa) must not defer the main pass every frame.
+    fn selected_needs_upload(&self) -> bool {
+        match self.overview.as_ref() {
+            Some(atlas) => atlas.needs_upload(),
+            None => self.field.as_ref().is_some_and(|atlas| atlas.needs_upload()),
+        }
+    }
+
+    pub(super) fn draw(&mut self, env: &Environment, ctx: &mut FrameContext<'_>) {
+        self.route(env);
         let Some((low, high)) = self.level_range else {
             self.pending.clear();
             self.meshes.clear();
@@ -107,16 +130,10 @@ impl WaterRender {
         for chunk in visible {
             self.pending.remove(&chunk);
             let tiles: Vec<WaterTile> = env.water_tiles(chunk).collect();
-            if let Some(field) = &self.field {
-                field.stage(
-                    [chunk.0 as u32 * RES as u32, chunk.1 as u32 * RES as u32],
-                    field_region(&tiles),
-                );
-            }
             let mut mesh = MeshBuilder::<false>::new_without_mat();
             let mut bounds: Option<AABB3> = None;
             let origin = chunk.bbox().ll;
-            for_each_rect(tiles.into_iter(), |rect| {
+            for_each_rect(tiles.iter().copied(), |rect| {
                 let ll = origin + vec2(rect.x as f32, rect.y as f32) * WATER_TILE_PITCH;
                 let ur = ll + vec2(rect.width as f32, rect.height as f32) * WATER_TILE_PITCH;
                 let z = rect.surface.z;
@@ -146,17 +163,19 @@ impl WaterRender {
             });
             if let Some(bounds) = bounds {
                 self.meshes.insert(chunk, (bounds, Water::prepare(mesh)));
+                // PI-WATERVIS-1: stage the field only for chunks with a drawable mesh.
+                // Dry regions are never sampled, so skipping them saves the 4 KiB
+                // staging copy per dry chunk (WATERVIS-1 review, MEDIUM).
+                if let Some(field) = &self.field {
+                    field.stage(
+                        [chunk.0 as u32 * RES as u32, chunk.1 as u32 * RES as u32],
+                        field_region(&tiles),
+                    );
+                }
             }
         }
 
-        let mut upload_pending = self
-            .overview
-            .as_ref()
-            .is_some_and(|atlas| atlas.needs_upload())
-            || self
-                .field
-                .as_ref()
-                .is_some_and(|atlas| atlas.needs_upload());
+        let mut upload_pending = self.selected_needs_upload();
         for (bounds, mesh) in self.meshes.values() {
             if ctx.gfx.frustrum.intersects(bounds) {
                 if upload_pending {
@@ -350,5 +369,93 @@ mod tests {
             }
             assert_eq!(rect.depth_m, min_depth, "rect depth mismatch");
         }
+    }
+
+    /// WATERVIS-1 review (MEDIUM): a capture batch can carry a bed change (Terrain
+    /// bucket) and a surface change (Water bucket) together. The Water-only subscription
+    /// dropped the bed bucket when a Water bucket in the same batch suppressed the
+    /// capture's full refresh, so the atlas never re-staged the submerged bed. Both
+    /// regions must refresh in one batch.
+    #[test]
+    fn water_render_refreshes_terrain_and_water_buckets_in_one_batch() {
+        use simulation::map::{WaterEdit, WaterStroke};
+        use simulation::Simulation;
+
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let mut sim = Simulation::new_authored_flat(5, 0).unwrap();
+        let river = |x| WaterEdit::CarveRiver {
+            polyline: WaterStroke::new(&[vec2(x, 96.0), vec2(x, 450.0)]).unwrap(),
+            width_m: 64.0,
+            depth_m: 5.0,
+            level_dm: Some(-10),
+        };
+        // Establish water config and advance the revision up front (both edits happen
+        // before we take the environment borrow below).
+        sim.edit_water(river(200.0)).unwrap();
+        sim.edit_water(river(1500.0)).unwrap();
+
+        let map = sim.map(); // keep the shared Ref alive for the `&Environment` borrow
+        let env = map.environment();
+
+        // Dispatch through a local subscriber set we own, so `&mut` dispatch is allowed.
+        let mut changes = MapSubscribers::default();
+        let mut water = WaterRender::new(&changes);
+        water.revision = Some(0); // force the bucket-routing path in `route`
+        water.pending.clear();
+
+        let chunks: Vec<_> = env.chunks().map(|(c, _)| c).collect();
+        let (a, b) = (chunks[0], *chunks.last().unwrap());
+        assert_ne!(a, b);
+        // One batch: a bed change in region A (Terrain bucket) and a surface change in
+        // region B (Water bucket). The Water-only filter dropped the Terrain bucket.
+        changes.dispatch_chunks(UpdateType::Terrain, std::iter::once(a.convert_up()));
+        changes.dispatch_chunks(UpdateType::Water, std::iter::once(b.convert_up()));
+
+        water.route(env);
+        assert!(
+            water.pending.contains(&a),
+            "bed change (Terrain bucket) must re-arm region A"
+        );
+        assert!(
+            water.pending.contains(&b),
+            "surface change (Water bucket) must re-arm region B"
+        );
+    }
+
+    /// WATERVIS-1 review (MEDIUM): deferral must consult only the atlas the next draws
+    /// actually bind. A staged-but-unselected field atlas must not defer the main pass
+    /// once the overview overlay is installed, and a dry chunk must not allocate a
+    /// 4 KiB staging copy.
+    #[test]
+    fn water_deferral_checks_only_the_selected_atlas_and_skips_dry_regions() {
+        let mut water = WaterRender::new(&MapSubscribers::default());
+        assert!(
+            !water.selected_needs_upload(),
+            "no atlas: nothing to defer"
+        );
+
+        let field = Arc::new(WaterFieldAtlas::new([64, 64], 32));
+        field.stage([0, 0], vec![0; 32 * 32 * 4]);
+        water.field = Some(field.clone());
+        assert!(
+            water.selected_needs_upload(),
+            "a staged field atlas defers the main pass"
+        );
+
+        // The overview overlay draws bind coverage: an uploaded overview stops deferral
+        // even while the field atlas still has pending regions.
+        let (device, _queue) = engine::headless_test_device();
+        let overview = Arc::new(WaterOverviewAtlas::new([64, 64], 8));
+        overview.mark_uploaded_for_test(&device);
+        water.overview = Some(overview);
+        assert!(
+            !water.selected_needs_upload(),
+            "only the selected atlas defers the main pass"
+        );
+        assert!(
+            field.needs_upload(),
+            "the unselected field atlas stays pending"
+        );
     }
 }
