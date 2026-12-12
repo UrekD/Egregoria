@@ -1058,6 +1058,9 @@ fn p10_saves_slot_with_district_commands_in_its_replay() {
     );
     assert!(Simulation::load_replay_from_slot(&root.0, &slot).is_ok());
 
+    // The bootstrap (Init + starter commands) is part of every recording; the
+    // district command must append to it, not replace it.
+    let before = city.read::<crate::Replay>().command_count();
     city.write::<crate::Replay>().push(
         Tick(city.get_tick()),
         WorldCommand::DistrictRemove { id: DistrictID(0) },
@@ -1069,7 +1072,10 @@ fn p10_saves_slot_with_district_commands_in_its_replay() {
     assert!(Simulation::load_from_slot(&root.0, &slot).is_ok());
     let replay = Simulation::load_replay_from_slot(&root.0, &slot).unwrap();
     assert!(!replay.obsolete_recording_discarded());
-    assert_eq!(replay.command_count(), 1);
+    let count = replay.command_count();
+    assert_eq!(count, before + 1);
+    let last = replay.commands(count - 1..count).next().expect("last command");
+    assert!(matches!(last, WorldCommand::DistrictRemove { .. }));
 }
 
 fn staged_district_commands() -> [WorldCommand; 5] {
