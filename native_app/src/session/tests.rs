@@ -111,21 +111,21 @@ fn p9_recorded_p6_snapshot_warns_and_requires_new_slot() {
 fn item1_migrated_city_can_create_new_save_roundtrip() {
     scenarios::ensure_repo_root_cwd();
     crate::init::init();
-    let root =
-        std::env::temp_dir().join(format!("egregoria-item1-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("egregoria-item1-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
 
     // The repo's v0.15.1 recorded slot is a legacy (PreTram) snapshot: loading
     // it migrates the city and clears the session's slot.
     let source = SlotId::new("lesce").unwrap();
     let source_zip = root.join(format!("{}.zip", source.as_str()));
-    let fixture =
-        include_bytes!("../../../simulation/src/tests/fixtures/v0151-recorded-slot.zip");
+    let fixture = include_bytes!("../../../simulation/src/tests/fixtures/v0151-recorded-slot.zip");
     std::fs::write(&source_zip, fixture).unwrap();
     let original = std::fs::read(&source_zip).unwrap();
 
     let loaded = Simulation::load_from_slot(&root, &source).unwrap();
-    assert!(loaded.read::<simulation::Replay>().migrated_from_legacy_slot());
+    assert!(loaded
+        .read::<simulation::Replay>()
+        .migrated_from_legacy_slot());
 
     let mut uiw = UiWorld::with_defaults();
     let camera = Camera::new(vec3(4000.0, 4000.0, 25.0), 1280.0, 720.0);
@@ -139,7 +139,10 @@ fn item1_migrated_city_can_create_new_save_roundtrip() {
     // A migrated city has no slot of its own, but it must still be allowed to
     // create a new save (Save As / autosave / save-and-exit).
     assert!(uiw.read::<SessionState>().snapshot_slot().is_none());
-    assert!(can_save(&uiw), "migrated city must be able to create a new save");
+    assert!(
+        can_save(&uiw),
+        "migrated city must be able to create a new save"
+    );
 
     // Edit the city so the round-trip proves the current state is captured.
     let before = city.hashes();
@@ -161,6 +164,28 @@ fn item1_migrated_city_can_create_new_save_roundtrip() {
     assert_eq!(std::fs::read(&source_zip).unwrap(), original);
 
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn item2_despawned_inspected_resident_cleared_before_dispatch() {
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let sim = Simulation::new(false);
+    let mut uiw = UiWorld::with_defaults();
+    let camera = Camera::new(vec3(4000.0, 4000.0, 25.0), 1280.0, 720.0);
+    uiw.insert(camera);
+    uiw.insert(OrbitCamera::from_camera(camera));
+    // Despawn between frames: the world no longer knows the selected resident.
+    let ghost = simulation::HumanID::from(slotmapd::KeyData::from_ffi(1 << 20));
+    assert!(sim.get(ghost).is_none());
+    *uiw.write::<InspectedEntity>() = InspectedEntity {
+        e: Some(AnyEntity::HumanID(ghost)),
+        ..Default::default()
+    };
+    // The stale selection must be validated before tool dispatch instead of
+    // panicking inside a tool system.
+    crate::gui::run_ui_systems(&sim, &uiw);
+    assert!(uiw.read::<InspectedEntity>().e.is_none());
 }
 
 #[test]
