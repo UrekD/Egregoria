@@ -135,6 +135,36 @@ impl ShadowQuality {
     }
 }
 
+/// PI-WATERVIS-1: water surface quality. Low = a single normal fetch, no sun specular.
+/// High adds the second scrolling normal layer and the Blinn sun specular (the WATER_HIGH
+/// define). The define is set in `update_settings`, so the water pipelines are rebuilt
+/// through the normal `defines_changed` path when this changes.
+#[derive(Serialize, Deserialize, Copy, Clone, Eq, PartialEq, Default)]
+pub enum WaterQuality {
+    Low,
+    #[default]
+    High,
+}
+
+impl AsRef<str> for WaterQuality {
+    fn as_ref(&self) -> &str {
+        match self {
+            WaterQuality::Low => "Low",
+            WaterQuality::High => "High",
+        }
+    }
+}
+
+impl From<u8> for WaterQuality {
+    fn from(v: u8) -> Self {
+        match v {
+            0 => WaterQuality::Low,
+            1 => WaterQuality::High,
+            _ => WaterQuality::High,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GfxSettings {
     pub vsync: bool,
@@ -148,6 +178,8 @@ pub struct GfxSettings {
     pub fog_shader_debug: bool,
     pub parallel_render: bool,
     pub msaa: bool,
+    #[serde(default)]
+    pub water: WaterQuality,
 }
 
 impl Default for GfxSettings {
@@ -164,6 +196,7 @@ impl Default for GfxSettings {
             fog_shader_debug: false,
             parallel_render: false,
             msaa: false,
+            water: WaterQuality::High,
         }
     }
 }
@@ -731,6 +764,7 @@ impl GfxContext {
         self.set_define_flag("FOG_DEBUG", settings.fog_shader_debug);
         self.set_define_flag("PBR_ENABLED", settings.pbr_enabled);
         self.set_define_flag("MSAA", settings.msaa);
+        self.set_define_flag("WATER_HIGH", settings.water == WaterQuality::High);
 
         if self.samples != samples {
             self.samples = samples;
@@ -1290,8 +1324,14 @@ impl GfxContext {
                 .get_pipeline(BackgroundPipeline)
                 .get_bind_group_layout(2),
         );
+        // PI-WATERVIS-1: the water surface's group 3 carries the fog binding plus the two
+        // tiling normal maps (three texture+sampler pairs), keeping the water pipeline within
+        // the device's max_bind_groups = 4. The normal maps load with mipmaps + the default
+        // linear sampler, so distant tiling does not shimmer.
+        let water_normal_a = self.texture("assets/sprites/water_normal_a.png", "water normal a");
+        let water_normal_b = self.texture("assets/sprites/water_normal_b.png", "water normal b");
         self.water_bg = Texture::multi_bindgroup(
-            &[&self.fbos.fog],
+            &[&self.fbos.fog, &water_normal_a, &water_normal_b],
             &self.device,
             &self.get_pipeline(WaterPipeline).get_bind_group_layout(3),
         );
@@ -1321,67 +1361,87 @@ impl GfxContext {
         shadow_map: bool,
         layouts: &[&BindGroupLayout],
     ) -> RenderPipeline {
-        let render_pipeline_layout =
-            self.device
-                .create_pipeline_layout(&PipelineLayoutDescriptor {
-                    label: Some("depth pipeline"),
-                    bind_group_layouts: layouts,
-                    push_constant_ranges: &[],
-                });
-
-        let render_pipeline_desc = RenderPipelineDescriptor {
-            label: Some("depth pipeline"),
-            layout: Some(&render_pipeline_layout),
-            vertex: VertexState {
-                module: vert_shader,
-                entry_point: "vert",
-                compilation_options: Default::default(),
-                buffers: vertex_buffers,
-            },
-            fragment: frag_shader.map(|frag_shader| FragmentState {
-                module: frag_shader,
-                entry_point: "frag",
-                compilation_options: Default::default(),
-                targets: &[],
-            }),
-            primitive: PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: Some(Face::Back),
-                front_face: FrontFace::Ccw,
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: TextureFormat::Depth32Float,
-                depth_write_enabled: true,
-                depth_compare: if shadow_map {
-                    wgpu::CompareFunction::LessEqual
-                } else {
-                    wgpu::CompareFunction::GreaterEqual
-                },
-                stencil: Default::default(),
-                bias: if shadow_map {
-                    DepthBiasState {
-                        constant: 1,
-                        slope_scale: 1.75,
-                        clamp: 0.0,
-                    }
-                } else {
-                    Default::default()
-                },
-            }),
-            multisample: MultisampleState {
-                count: if shadow_map { 1 } else { self.samples },
-                ..Default::default()
-            },
-            multiview: None,
-        };
-        self.device.create_render_pipeline(&render_pipeline_desc)
+        mk_depth_pipeline(
+            &self.device,
+            self.samples,
+            vertex_buffers,
+            vert_shader,
+            frag_shader,
+            shadow_map,
+            layouts,
+        )
     }
 
     pub fn get_pipeline(&self, obj: impl PipelineKey) -> &'static RenderPipeline {
         let pipelines = &mut *self.pipelines.write().unwrap();
         pipelines.get_pipeline(self, obj, &self.device)
     }
+}
+
+/// Builds a depth/shadow pipeline. Free function so the water module (and its headless
+/// smoke test) can build the fragment-less water depth pass without a `GfxContext`.
+pub fn mk_depth_pipeline(
+    device: &Device,
+    samples: u32,
+    vertex_buffers: &[VertexBufferLayout<'_>],
+    vert_shader: &CompiledModule,
+    frag_shader: Option<&CompiledModule>,
+    shadow_map: bool,
+    layouts: &[&BindGroupLayout],
+) -> RenderPipeline {
+    let render_pipeline_layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("depth pipeline"),
+        bind_group_layouts: layouts,
+        push_constant_ranges: &[],
+    });
+
+    let render_pipeline_desc = RenderPipelineDescriptor {
+        label: Some("depth pipeline"),
+        layout: Some(&render_pipeline_layout),
+        vertex: VertexState {
+            module: vert_shader,
+            entry_point: "vert",
+            compilation_options: Default::default(),
+            buffers: vertex_buffers,
+        },
+        fragment: frag_shader.map(|frag_shader| FragmentState {
+            module: frag_shader,
+            entry_point: "frag",
+            compilation_options: Default::default(),
+            targets: &[],
+        }),
+        primitive: PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            cull_mode: Some(Face::Back),
+            front_face: FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: TextureFormat::Depth32Float,
+            depth_write_enabled: true,
+            depth_compare: if shadow_map {
+                wgpu::CompareFunction::LessEqual
+            } else {
+                wgpu::CompareFunction::GreaterEqual
+            },
+            stencil: Default::default(),
+            bias: if shadow_map {
+                DepthBiasState {
+                    constant: 1,
+                    slope_scale: 1.75,
+                    clamp: 0.0,
+                }
+            } else {
+                Default::default()
+            },
+        }),
+        multisample: MultisampleState {
+            count: if shadow_map { 1 } else { samples },
+            ..Default::default()
+        },
+        multiview: None,
+    };
+    device.create_render_pipeline(&render_pipeline_desc)
 }
 
 const SCREEN_UV_VERTICES: &[UvVertex] = &[

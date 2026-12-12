@@ -23,6 +23,14 @@ impl CompiledModule {
     pub fn get_deps(&self) -> &[String] {
         &self.0 .1
     }
+
+    /// Test-only: wrap a module the test already created on its own device, so the
+    /// headless water pipeline smoke test can feed `build_water_pipeline` a `CompiledModule`
+    /// without going through `GfxContext`.
+    #[cfg(test)]
+    pub(crate) fn for_test(module: ShaderModule) -> Self {
+        CompiledModule(Arc::new((module, vec![])))
+    }
 }
 
 fn mk_module(data: String, device: &Device) -> ShaderModule {
@@ -141,22 +149,23 @@ fn apply_ifdefs_and_imports(
         .join("\n")
 }
 
+/// Preprocesses a shader the way `compile_shader` does, without a GPU. Shared with the
+/// water pipeline smoke test, so the fixture is exactly what the engine feeds the GPU.
+#[cfg(test)]
+pub(crate) fn preprocess(name: &str, defines: &[&str]) -> String {
+    let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders")).join(format!("{name}.wgsl"));
+    let source = std::fs::read_to_string(&path).unwrap();
+    let defines: FastMap<String, String> = defines
+        .iter()
+        .map(|d| (d.to_string(), String::new()))
+        .collect();
+    let mut deps = vec![];
+    apply_ifdefs_and_imports(&path, &defines, &source, &mut deps)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// Preprocesses a shader the way `compile_shader` does, without a GPU.
-    fn preprocess(name: &str, defines: &[&str]) -> String {
-        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/shaders"))
-            .join(format!("{name}.wgsl"));
-        let source = std::fs::read_to_string(&path).unwrap();
-        let defines: FastMap<String, String> = defines
-            .iter()
-            .map(|d| (d.to_string(), String::new()))
-            .collect();
-        let mut deps = vec![];
-        apply_ifdefs_and_imports(&path, &defines, &source, &mut deps)
-    }
+    use super::preprocess;
 
     /// Parses and validates a preprocessed shader with naga, the same frontend wgpu uses.
     fn validate(name: &str, defines: &[&str]) {
@@ -186,14 +195,27 @@ mod tests {
         validate("heightmap/heightmap.frag", &[]);
     }
 
+    /// PI-WATERVIS-1: every water.frag define combination the engine builds must parse
+    /// and validate (naga), without a GPU: the plain surface (WATER_HIGH toggles the
+    /// second normal layer and the sun specular) and the overview variant.
+    #[test]
+    fn water_frag_variants_parse_and_validate() {
+        for defines in [
+            &[] as &[&str],
+            &["WATER_HIGH"],
+            &["WATER_OVERVIEW"],
+            &["WATER_HIGH", "WATER_OVERVIEW"],
+        ] {
+            validate("water.frag", defines);
+        }
+    }
+
     /// One vertex/fragment pairing the engine builds a pipeline from: the preprocessed
     /// vertex source, and the fragment source with its entry point - `None` for the
     /// fragment-less depth/shadow passes. wgpu 0.21 only validates the vertex/fragment
     /// interface when a fragment stage exists (wgpu-core 0.21.1 validation.rs), so the
     /// `None` entries need no match; they are listed to keep the inventory complete.
     fn pipeline_pairings() -> Vec<(String, String, Option<(String, &'static str)>)> {
-        use crate::drawables::water::water_frag_source;
-
         let mut out = vec![];
         let pixel_defines: [&[&str]; 4] = [
             &[],
@@ -228,13 +250,20 @@ mod tests {
             Some((preprocess("pixel.frag", &[]), "frag")),
         ));
 
-        // WaterPipeline / WaterOverviewPipeline: lit_mesh.vert x the inline water frag,
-        // plus the fragment-less WaterDepthPipeline.
-        for overview in [false, true] {
+        // WaterPipeline / WaterOverviewPipeline: lit_mesh.vert x water.frag (the real
+        // file, preprocessed with the defines gfx.rs sets), plus the fragment-less
+        // WaterDepthPipeline. WATER_HIGH does not change the interface but its branch
+        // must still parse, so it is inventoried too.
+        for defines in [
+            &[] as &[&str],
+            &["WATER_HIGH"],
+            &["WATER_OVERVIEW"],
+            &["WATER_HIGH", "WATER_OVERVIEW"],
+        ] {
             out.push((
-                format!("lit_mesh.vert x water.frag (overview={overview})"),
+                format!("lit_mesh.vert x water.frag {defines:?}"),
                 preprocess("lit_mesh.vert", &[]),
-                Some((water_frag_source(overview), "frag")),
+                Some((preprocess("water.frag", defines), "frag")),
             ));
         }
         out.push((

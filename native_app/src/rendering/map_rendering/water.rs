@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use engine::{FrameContext, MeshBuilder, MeshVertex, Water, WaterOverviewAtlas};
+use engine::{FrameContext, MeshBuilder, MeshVertex, Water, WaterFieldAtlas, WaterOverviewAtlas};
 use geom::{vec2, Intersect3, LinearColor, AABB3};
 use simulation::map::{
     Environment, Heightmap, MapSubscriber, MapSubscribers, TerrainChunkID, UpdateType, WaterKind,
@@ -28,6 +28,8 @@ pub(super) struct WaterRender {
     pending: BTreeSet<TerrainChunkID>,
     meshes: BTreeMap<TerrainChunkID, (AABB3, Water)>,
     overview: Option<Arc<WaterOverviewAtlas>>,
+    /// PI-WATERVIS-1: per-tile water field (depth/shore/flow), one texel per water tile.
+    field: Option<Arc<WaterFieldAtlas>>,
 }
 
 impl WaterRender {
@@ -39,6 +41,7 @@ impl WaterRender {
             pending: BTreeSet::new(),
             meshes: BTreeMap::new(),
             overview: None,
+            field: None,
         }
     }
 
@@ -94,12 +97,26 @@ impl WaterRender {
             })
             .collect();
         let world_origin = env.bounds().ll;
+        if env.has_water_configuration() && self.field.is_none() {
+            let (w, h) = env.size();
+            self.field = Some(Arc::new(WaterFieldAtlas::new(
+                [u32::from(w) * RES as u32, u32::from(h) * RES as u32],
+                RES as u32,
+            )));
+        }
         for chunk in visible {
             self.pending.remove(&chunk);
+            let tiles: Vec<WaterTile> = env.water_tiles(chunk).collect();
+            if let Some(field) = &self.field {
+                field.stage(
+                    [chunk.0 as u32 * RES as u32, chunk.1 as u32 * RES as u32],
+                    field_region(&tiles),
+                );
+            }
             let mut mesh = MeshBuilder::<false>::new_without_mat();
             let mut bounds: Option<AABB3> = None;
             let origin = chunk.bbox().ll;
-            for_each_rect(env.water_tiles(chunk), |rect| {
+            for_each_rect(tiles.into_iter(), |rect| {
                 let ll = origin + vec2(rect.x as f32, rect.y as f32) * WATER_TILE_PITCH;
                 let ur = ll + vec2(rect.width as f32, rect.height as f32) * WATER_TILE_PITCH;
                 let z = rect.surface.z;
@@ -135,14 +152,22 @@ impl WaterRender {
         let mut upload_pending = self
             .overview
             .as_ref()
-            .is_some_and(|atlas| atlas.needs_upload());
+            .is_some_and(|atlas| atlas.needs_upload())
+            || self
+                .field
+                .as_ref()
+                .is_some_and(|atlas| atlas.needs_upload());
         for (bounds, mesh) in self.meshes.values() {
             if ctx.gfx.frustrum.intersects(bounds) {
                 if upload_pending {
                     ctx.defer_main_pass();
                     upload_pending = false;
                 }
-                ctx.draw(mesh.clone().with_overview(self.overview.as_ref()));
+                ctx.draw(
+                    mesh.clone()
+                        .with_overview(self.overview.as_ref())
+                        .with_field(self.field.as_ref()),
+                );
             }
         }
     }
@@ -179,6 +204,39 @@ struct SurfaceRect {
     width: usize,
     height: usize,
     surface: Surface,
+    /// Minimum `depth_m` over the rect's tiles (PI-WATERVIS-1 field atlas R channel).
+    depth_m: f32,
+}
+
+/// Per-tile water field for one chunk: R = depth/32 m, G = shore flag (any dry 4-neighbour
+/// inside the chunk), B/A = flow vector (stage 2, zero for now). Tile-adjacency only: a tile
+/// at the chunk border is never flagged from outside the chunk, so stage 2 refines the distance.
+fn field_region(tiles: &[WaterTile]) -> Vec<u8> {
+    let mut wet = [false; RES * RES];
+    let mut depth = [0.0f32; RES * RES];
+    for WaterTile { tile, sample } in tiles {
+        let i = tile.local_index();
+        wet[i] = true;
+        depth[i] = sample.depth_m;
+    }
+    let mut rgba = vec![0u8; RES * RES * 4];
+    for y in 0..RES {
+        for x in 0..RES {
+            let i = y * RES + x;
+            if !wet[i] {
+                continue;
+            }
+            let shore = (x > 0 && !wet[i - 1])
+                || (x + 1 < RES && !wet[i + 1])
+                || (y > 0 && !wet[i - RES])
+                || (y + 1 < RES && !wet[i + RES]);
+            let d = (depth[i] / 32.0).clamp(0.0, 1.0);
+            let o = i * 4;
+            rgba[o] = (d * 255.0 + 0.5) as u8;
+            rgba[o + 1] = if shore { 255 } else { 0 };
+        }
+    }
+    rgba
 }
 
 fn for_each_rect(tiles: impl Iterator<Item = WaterTile>, mut emit: impl FnMut(SurfaceRect)) {
@@ -187,11 +245,14 @@ fn for_each_rect(tiles: impl Iterator<Item = WaterTile>, mut emit: impl FnMut(Su
         return;
     }
     let mut cells = [None; RES * RES];
+    let mut depths = [f32::MAX; RES * RES];
     for WaterTile { tile, sample } in tiles {
-        cells[tile.local_index()] = Some(Surface {
+        let i = tile.local_index();
+        cells[i] = Some(Surface {
             kind: sample.kind,
             z: sample.surface_z,
         });
+        depths[i] = sample.depth_m;
     }
     for y in 0..RES {
         for x in 0..RES {
@@ -208,6 +269,9 @@ fn for_each_rect(tiles: impl Iterator<Item = WaterTile>, mut emit: impl FnMut(Su
                         .any(|cell| *cell != Some(surface))
                 })
                 .unwrap_or(RES);
+            let depth_m = (y..top)
+                .flat_map(|row| depths[row * RES + x..row * RES + right].iter().copied())
+                .fold(f32::MAX, f32::min);
             for row in y..top {
                 cells[row * RES + x..row * RES + right].fill(None);
             }
@@ -217,6 +281,7 @@ fn for_each_rect(tiles: impl Iterator<Item = WaterTile>, mut emit: impl FnMut(Su
                 width: right - x,
                 height: top - y,
                 surface,
+                depth_m,
             });
         }
     }
@@ -229,23 +294,23 @@ mod tests {
 
     #[test]
     fn water_w4_mesh_merges_matching_tiles_and_preserves_holes_kind_and_height() {
-        let tile = |x, y, kind, surface_z| WaterTile {
+        let tile = |x, y, kind, surface_z, depth_m| WaterTile {
             tile: WaterTileCoord(x, y),
             sample: WaterSample {
                 body: WaterBodyId(1),
                 kind,
                 surface_z,
-                depth_m: 1.0,
+                depth_m,
                 reach_m: None,
             },
         };
         let tiles = [
-            tile(30, 0, WaterKind::River, 1.0),
-            tile(31, 0, WaterKind::River, 1.0),
-            tile(30, 1, WaterKind::River, 1.0),
-            tile(31, 1, WaterKind::River, 1.0),
-            tile(29, 1, WaterKind::Lake, 1.0),
-            tile(31, 3, WaterKind::River, 2.0),
+            tile(30, 0, WaterKind::River, 1.0, 1.0),
+            tile(31, 0, WaterKind::River, 1.0, 2.0),
+            tile(30, 1, WaterKind::River, 1.0, 3.0),
+            tile(31, 1, WaterKind::River, 1.0, 4.0),
+            tile(29, 1, WaterKind::Lake, 1.0, 5.0),
+            tile(31, 3, WaterKind::River, 2.0, 6.0),
         ];
         let mut rects = Vec::new();
         for_each_rect(tiles.into_iter(), |rect| rects.push(rect));
@@ -270,5 +335,20 @@ mod tests {
 
         assert_eq!(coverage, expected);
         assert_eq!(rects.len(), 3);
+
+        // PI-WATERVIS-1: each rect keeps the minimum depth_m of the tiles it covers.
+        let depth_of: BTreeMap<_, _> = tiles
+            .iter()
+            .map(|tile| ((tile.tile.0, tile.tile.1), tile.sample.depth_m))
+            .collect();
+        for rect in &rects {
+            let mut min_depth = f32::MAX;
+            for y in rect.y..rect.y + rect.height {
+                for x in rect.x..rect.x + rect.width {
+                    min_depth = min_depth.min(depth_of[&(x as i16, y as i16)]);
+                }
+            }
+            assert_eq!(rect.depth_m, min_depth, "rect depth mismatch");
+        }
     }
 }

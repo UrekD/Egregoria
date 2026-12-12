@@ -924,6 +924,7 @@ dependencies = [
  "naga",
  "oddio",
  "ordered-float",
+ "pollster",
  "profiling",
  "rayon",
  "serde",
@@ -2254,6 +2255,12 @@ dependencies = [
  "tracing",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "pollster"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
 
 [[package]]
 name = "powerfmt"

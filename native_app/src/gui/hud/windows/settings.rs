@@ -8,6 +8,7 @@ use yakui::{
 use common::saveload::Encoder;
 use engine::GfxSettings;
 use engine::ShadowQuality;
+use engine::WaterQuality;
 use goryak::{
     button_primary, checkbox_value, combo_box, dragvalue, error, icon_button, mincolumn, minrow,
     on_secondary_container, outline, padx, padxy, textc, VertScrollSize, Window,
@@ -269,6 +270,18 @@ pub fn settings(uiw: &UiWorld, opened: &mut bool) {
                         settings.gfx.shadows = ShadowQuality::from(id as u8);
                     }
                     textc(on_secondary_container(), "Shadow Quality");
+                });
+
+                minrow(5.0, || {
+                    let mut id = settings.gfx.water as u8 as usize;
+                    if combo_box(
+                        &mut id,
+                        &[WaterQuality::Low.as_ref(), WaterQuality::High.as_ref()],
+                        200.0,
+                    ) {
+                        settings.gfx.water = WaterQuality::from(id as u8);
+                    }
+                    textc(on_secondary_container(), "Water Quality");
                 });
 
                 divider(outline(), 10.0, 1.0);

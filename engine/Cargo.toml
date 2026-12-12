@@ -47,3 +47,5 @@ yakui = ["dep:yakui", "dep:yakui-wgpu", "dep:yakui-winit"]
 [dev-dependencies]
 # Validates the WGSL sources of the NIGHT-1 shaders without a GPU (same version wgpu uses).
 naga          = { version = "0.20", default-features = false, features = ["wgsl-in"] }
+# Blocks on wgpu's async device/adapter requests in the headless water pipeline smoke test.
+pollster      = "1.0"
