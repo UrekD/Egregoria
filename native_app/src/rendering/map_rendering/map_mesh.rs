@@ -292,13 +292,13 @@ const ZONING_CHUNK_HEADROOM: Duration = Duration::from_millis(1);
 type ZoningChunk = ChunkID_32;
 type ZonedLot = (ZoneCell, Result<(), GrowableLotError>);
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ZoningPreviewMesh {
     fill: Option<ZoningPreviewFill>,
     outlines: Vec<LotOutline>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct ZoningPreviewFill {
     tiles: Vec<AABB>,
     color: [f32; 4],
@@ -310,19 +310,84 @@ struct PreviewLots {
     replaced: FastSet<LotID>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct LotOutline {
     corners: [Vec2; 4],
     width: f32,
     color: [f32; 4],
 }
 
+#[derive(Clone)]
 struct ZoningFrame {
     world: u64,
     grid: Arc<ZoneGrid>,
     view: ZoningView,
     preview: ZoningPreviewMesh,
     replaced_lots: FastSet<LotID>,
+}
+
+/// What the UI asked the renderer to draw this frame. A fresh request carries a
+/// complete frame; a reuse request keeps drawing the retained frame while the
+/// command queue blocks new ones. An absent request (no request at all) draws
+/// nothing.
+enum ZoningRequest {
+    Fresh(ZoningFrame),
+    Reuse,
+}
+
+/// Identifies the prepared snapshot a zoning frame was drawn for. A retained
+/// frame is only reused while the prepared stamp still matches, so a world
+/// replacement or a new snapshot never resurrects a stale overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ZoningStamp {
+    pub generation: u64,
+    pub map_epoch: u64,
+}
+
+/// The last drawn zoning frame and the stamp it was drawn for. While a command
+/// batch is in flight the UI cannot queue a fresh frame, so the renderer reuses
+/// this one to keep painted areas stable. It is replaced by every fresh request
+/// and cleared whenever reuse is not allowed.
+#[derive(Default)]
+struct ZoningRetention {
+    frame: Option<ZoningFrame>,
+    stamp: Option<ZoningStamp>,
+}
+
+impl ZoningRetention {
+    /// Pick the frame to draw and update the retention. Returns the frame to
+    /// draw and whether it was reused. A fresh request is drawn and retained
+    /// under the current stamp. A reuse request redraws the retained frame only
+    /// while its stamp still matches; otherwise the retention is cleared. An
+    /// absent request clears the retention and draws nothing.
+    fn select(
+        &mut self,
+        request: Option<ZoningRequest>,
+        stamp: Option<ZoningStamp>,
+    ) -> Option<(ZoningFrame, bool)> {
+        match request {
+            Some(ZoningRequest::Fresh(frame)) => {
+                self.frame = Some(frame.clone());
+                self.stamp = stamp;
+                Some((frame, false))
+            }
+            Some(ZoningRequest::Reuse) => match (&self.frame, self.stamp, stamp) {
+                (Some(frame), Some(retained), Some(current)) if retained == current => {
+                    Some((frame.clone(), true))
+                }
+                _ => {
+                    self.frame = None;
+                    self.stamp = None;
+                    None
+                }
+            },
+            None => {
+                self.frame = None;
+                self.stamp = None;
+                None
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -376,7 +441,7 @@ impl ZoningView {
 thread_local! {
     // UI systems have the simulation and pointer. The renderer consumes their latest request
     // on the same thread, where it has access to the GPU. No request means no zoning mesh.
-    static ZONING_FRAME: RefCell<Option<ZoningFrame>> = const { RefCell::new(None) };
+    static ZONING_FRAME: RefCell<Option<ZoningRequest>> = const { RefCell::new(None) };
 }
 
 #[derive(Default)]
@@ -452,14 +517,32 @@ struct ZoningMeshes {
     preview: Option<Arc<Mesh>>,
     preview_key: Option<ZoningPreviewMesh>,
     builder: MeshBuilder<false>,
+    retention: ZoningRetention,
 }
 
 impl ZoningMeshes {
-    fn draw(&mut self, map: &RenderMap, ctx: &mut FrameContext<'_>) {
-        let Some(frame) = ZONING_FRAME.take() else {
+    fn draw(
+        &mut self,
+        map: &RenderMap,
+        cam: &Camera,
+        options: MapRenderOptions,
+        ctx: &mut FrameContext<'_>,
+    ) {
+        let Some((mut frame, reused)) = self.retention.select(ZONING_FRAME.take(), options.zoning_stamp) else {
             return;
         };
         profiling::scope!("zoning_overlay");
+        if reused {
+            // Keep the committed fills covering the viewport while the camera
+            // moves during a batch. The preview is world-anchored, so only the
+            // view bounds need the fresh camera.
+            frame.view = ZoningView::new(
+                cam.pos.xy(),
+                cam.dist,
+                map.environment().bounds(),
+                frame.view.mode,
+            );
+        }
         let cleared = self.updates.take_cleared();
         let updated = self.updates.take_updated_chunks().next().is_some();
         if self.world != Some(frame.world) || cleared {
@@ -513,7 +596,7 @@ impl ZoningMeshes {
         }
 
         self.draw_chunks(map, &frame, ctx);
-        self.draw_preview(map, frame.preview, ctx);
+        self.draw_preview(map, &frame.preview, ctx);
     }
 
     fn draw_chunks(&mut self, map: &RenderMap, frame: &ZoningFrame, ctx: &mut FrameContext<'_>) {
@@ -570,10 +653,10 @@ impl ZoningMeshes {
     fn draw_preview(
         &mut self,
         map: &RenderMap,
-        preview: ZoningPreviewMesh,
+        preview: &ZoningPreviewMesh,
         ctx: &mut FrameContext<'_>,
     ) {
-        if self.preview_key.as_ref() != Some(&preview) {
+        if self.preview_key.as_ref() != Some(preview) {
             self.builder.clear();
             if let Some(fill) = &preview.fill {
                 for &tile in &fill.tiles {
@@ -597,7 +680,7 @@ impl ZoningMeshes {
                 );
             }
             self.preview = build_zoning_mesh(&mut self.builder, ctx.gfx).map(Arc::new);
-            self.preview_key = Some(preview);
+            self.preview_key = Some(preview.clone());
         }
         if let Some(mesh) = &self.preview {
             ctx.draw(mesh.clone());
@@ -742,6 +825,14 @@ impl super::MapRenderer {
         ZONING_FRAME.take();
     }
 
+    /// Keep drawing the retained zoning frame this frame without queuing a new
+    /// one. Used while a command batch is in flight so the painted area does not
+    /// blink; the renderer validates the stamp and clears the retention when it
+    /// is no longer valid.
+    pub(crate) fn reuse_zoning_overlay() {
+        ZONING_FRAME.replace(Some(ZoningRequest::Reuse));
+    }
+
     pub(crate) fn queue_zoning_overlay(
         map: &Map,
         grid: Arc<ZoneGrid>,
@@ -775,7 +866,7 @@ impl super::MapRenderer {
             || (PreviewLots::default(), None),
             |pointer| preview_lots(map, &grid, stamp, pointer, hover_radius, overview),
         );
-        ZONING_FRAME.replace(Some(ZoningFrame {
+        ZONING_FRAME.replace(Some(ZoningRequest::Fresh(ZoningFrame {
             world,
             grid,
             view,
@@ -784,7 +875,7 @@ impl super::MapRenderer {
                 outlines: lots.outlines,
             },
             replaced_lots: lots.replaced,
-        }));
+        })));
         warning
     }
 
@@ -1124,6 +1215,112 @@ fn add_zoning_tile(
 mod zoning_tests {
     use super::*;
 
+    /// Consume the thread-local zoning request, returning the fresh frame.
+    fn take_fresh() -> ZoningFrame {
+        match ZONING_FRAME.take().unwrap() {
+            ZoningRequest::Fresh(frame) => frame,
+            ZoningRequest::Reuse => panic!("expected a fresh zoning request"),
+        }
+    }
+
+    fn frame(world: u64) -> ZoningFrame {
+        ZoningFrame {
+            world,
+            grid: Arc::new(ZoneGrid::default()),
+            view: ZoningView::new(
+                Vec2::splat(64.0),
+                300.0,
+                AABB::new_ll_ur(Vec2::ZERO, Vec2::splat(2048.0)),
+                ZoningMode::Coarse,
+            ),
+            preview: ZoningPreviewMesh {
+                fill: None,
+                outlines: Vec::new(),
+            },
+            replaced_lots: FastSet::default(),
+        }
+    }
+
+    const STAMP_A: ZoningStamp = ZoningStamp {
+        generation: 1,
+        map_epoch: 1,
+    };
+    const STAMP_B: ZoningStamp = ZoningStamp {
+        generation: 2,
+        map_epoch: 1,
+    };
+
+    /// A fresh request is drawn and retained; while the stamp still matches a
+    /// reuse request redraws the retained frame instead of drawing nothing.
+    #[test]
+    fn zoning_retention_reuses_last_frame_while_stamp_matches() {
+        let mut retention = ZoningRetention::default();
+        let (drawn, reused) = retention
+            .select(Some(ZoningRequest::Fresh(frame(1))), Some(STAMP_A))
+            .unwrap();
+        assert_eq!(drawn.world, 1);
+        assert!(!reused);
+        let (drawn, reused) = retention
+            .select(Some(ZoningRequest::Reuse), Some(STAMP_A))
+            .unwrap();
+        assert_eq!(drawn.world, 1);
+        assert!(reused);
+    }
+
+    /// A new snapshot must not resurrect the previous world's overlay, and the
+    /// retention is cleared so later reuse cannot draw the stale frame either.
+    #[test]
+    fn zoning_retention_clears_when_stamp_changes() {
+        let mut retention = ZoningRetention::default();
+        retention.select(Some(ZoningRequest::Fresh(frame(1))), Some(STAMP_A));
+        assert!(retention
+            .select(Some(ZoningRequest::Reuse), Some(STAMP_B))
+            .is_none());
+        assert!(retention
+            .select(Some(ZoningRequest::Reuse), Some(STAMP_A))
+            .is_none());
+    }
+
+    /// An absent request (tool inactive, discarded, or not drawn) draws nothing
+    /// and clears the retention.
+    #[test]
+    fn zoning_retention_cleared_by_absent_request() {
+        let mut retention = ZoningRetention::default();
+        retention.select(Some(ZoningRequest::Fresh(frame(1))), Some(STAMP_A));
+        assert!(retention.select(None, Some(STAMP_A)).is_none());
+        assert!(retention
+            .select(Some(ZoningRequest::Reuse), Some(STAMP_A))
+            .is_none());
+    }
+
+    /// A newer fresh request replaces the retained frame.
+    #[test]
+    fn zoning_retention_fresh_request_replaces_retained_frame() {
+        let mut retention = ZoningRetention::default();
+        retention.select(Some(ZoningRequest::Fresh(frame(1))), Some(STAMP_A));
+        let (drawn, reused) = retention
+            .select(Some(ZoningRequest::Fresh(frame(2))), Some(STAMP_A))
+            .unwrap();
+        assert_eq!(drawn.world, 2);
+        assert!(!reused);
+        let (drawn, _) = retention
+            .select(Some(ZoningRequest::Reuse), Some(STAMP_A))
+            .unwrap();
+        assert_eq!(drawn.world, 2);
+    }
+
+    /// The blocked-input path queues a reuse request the renderer consumes once.
+    #[test]
+    fn reuse_request_is_queued_for_the_renderer() {
+        ZONING_FRAME.take();
+        super::super::MapRenderer::reuse_zoning_overlay();
+        assert!(matches!(
+            ZONING_FRAME.take(),
+            Some(ZoningRequest::Reuse)
+        ));
+        assert!(ZONING_FRAME.take().is_none());
+    }
+
     #[test]
     fn u1_zoning_pan_reuses_an_overlapping_chunk() {
         let map = AABB::new_ll_ur(Vec2::ZERO, Vec2::splat(2048.0));
@@ -1177,7 +1374,7 @@ mod zoning_tests {
                     held: true,
                 },
             );
-            let fill = ZONING_FRAME.take().unwrap().preview.fill.unwrap();
+            let fill = take_fresh().preview.fill.unwrap();
             assert_eq!(stamp.cells().len(), expected);
             for x in 0..4 {
                 for y in 0..2 {
@@ -1232,7 +1429,7 @@ mod zoning_tests {
                 held: true,
             },
         );
-        let fill = ZONING_FRAME.take().unwrap().preview.fill.unwrap();
+        let fill = take_fresh().preview.fill.unwrap();
         let covers = |point| fill.tiles.iter().any(|tile| tile.contains(point));
         assert!(covers(vec2(24.0, 24.0)), "first stamp is visible");
         assert!(covers(vec2(40.0, 24.0)));
@@ -1753,6 +1950,7 @@ impl MapMeshHandler {
                 preview: None,
                 preview_key: None,
                 builder: MeshBuilder::new(gfx.tess_material),
+                retention: ZoningRetention::default(),
             },
         }
     }
@@ -2010,7 +2208,7 @@ impl MapMeshHandler {
                 }
             }
         }
-        self.zoning.draw(map, ctx);
+        self.zoning.draw(map, cam, options, ctx);
     }
 }
 

@@ -38,7 +38,7 @@ use crate::gui::{render_newgui, GuiState, TimeAlways, Tool};
 use crate::inputmap::{Bindings, InputAction, InputMap, WorldInput};
 #[cfg(feature = "multiplayer")]
 use crate::network::NetworkState;
-use crate::rendering::{InstancedRender, MapRenderOptions, MapRenderer, OrbitCamera};
+use crate::rendering::{InstancedRender, MapRenderOptions, MapRenderer, OrbitCamera, ZoningStamp};
 use crate::session::save_coordinator::{SaveCoordinator, SavePermit};
 use crate::session::{
     self, CityProgress, Departure, DeparturePhase, DiscoveredSlots, FailedSnapshots, PreparedWorld,
@@ -1154,6 +1154,13 @@ impl State {
             self.invalidate_hand_click(&sample);
             if !self.uiw.can_author() {
                 self.defer_world_input(sample);
+                // The zoning display must not depend on permission to issue the
+                // next command. While a batch is in flight keep drawing the last
+                // frame so painted areas do not blink; never redispatch input,
+                // advance the brush or preview unsubmitted motion.
+                if world_draw && *self.uiw.read::<Tool>() == Tool::Zoning {
+                    MapRenderer::reuse_zoning_overlay();
+                }
             } else {
                 let deferred = self.deferred_input.pop_front();
                 if self
@@ -1419,6 +1426,10 @@ impl State {
             MapRenderOptions {
                 show_arrows: tool.show_arrows(),
                 show_lots: tool.show_lots(),
+                zoning_stamp: Some(ZoningStamp {
+                    generation: view.stamp.generation,
+                    map_epoch: view.stamp.map_epoch,
+                }),
             },
             &mut self.uiw.write::<ImmediateDraw>(),
             ctx,

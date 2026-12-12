@@ -8,6 +8,7 @@ use engine::{Context, FrameContext, GfxContext};
 use geom::{vec2, LinearColor, AABB};
 use geom::{Camera, Circle, InfiniteFrustrum, Intersect3};
 use map_mesh::MapMeshHandler;
+pub use map_mesh::ZoningStamp;
 use simulation::map::{
     Lane, LaneID, LaneKind, MapSubscribers, ProjectFilter, ProjectKind, RenderMap,
     SubscriberChunkID, TrafficBehavior, UpdateType,
@@ -75,6 +76,9 @@ pub struct MapRenderer {
 pub struct MapRenderOptions {
     pub show_arrows: bool,
     pub show_lots: bool,
+    /// Identifies the prepared snapshot the zoning overlay was drawn for. The
+    /// renderer reuses the retained zoning frame only while this still matches.
+    pub zoning_stamp: Option<ZoningStamp>,
 }
 
 impl MapRenderer {
