@@ -2,8 +2,12 @@ name: rust-build
 
 on:
   push:
+    # Release and integration lines only: agent feature branches are verified locally,
+    # and every run pulls the Git LFS assets.
     branches:
-      - '*'
+      - master
+      - 'int-*'
+      - 'hotfix-*'
     tags-ignore:
       - v*  # don't run on tags since release does that
   pull_request:
@@ -16,10 +20,21 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repo (no download lfs dependencies)
-        uses: actions/checkout@v2
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      # Model, texture and font tests read real Git LFS assets. Cache the LFS objects by their
+      # content IDs so each run downloads only assets that changed.
+      - name: List LFS assets
+        run: git lfs ls-files -l | cut -d' ' -f1 | sort > .lfs-assets-id
+      - name: Restore LFS cache
+        uses: actions/cache@v4
         with:
-          lfs: false
+          path: .git/lfs
+          key: lfs-${{ hashFiles('.lfs-assets-id') }}
+          restore-keys: lfs-
+      - name: Pull LFS assets
+        run: git lfs pull
       - name: Update things
         run: sudo apt-get update
       - name: install libs
