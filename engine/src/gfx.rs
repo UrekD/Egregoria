@@ -1263,6 +1263,15 @@ impl GfxContext {
         self.update_simplelit_bg();
     }
 
+    /// Replace the lamp lightmap textures and rebind every bind group that
+    /// samples them. Call after a world replacement: the lighting bind group
+    /// built from the old textures would otherwise keep sampling the previous
+    /// world's lamps until the next resize or settings change.
+    pub fn reset_lamplights(&mut self) {
+        self.lamplights.reset(&self.device, &self.queue);
+        self.update_simplelit_bg();
+    }
+
     pub fn update_simplelit_bg(&mut self) {
         self.simplelit_bg = Texture::multi_bindgroup(
             &[
