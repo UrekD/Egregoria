@@ -13,6 +13,7 @@ use std::sync::{Mutex, Once};
 
 mod citymap_bootstrap;
 mod construction_history;
+mod hotfix0161;
 mod lifecycle;
 mod ms_kernel;
 mod p1_fix2;
