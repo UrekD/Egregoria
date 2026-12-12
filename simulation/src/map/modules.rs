@@ -377,6 +377,58 @@ pub fn restore(
     }
 }
 
+/// Whether `building` is a core whose family accepts modules of `kind` (stage 1: the fire bay
+/// needs a fire station core).
+fn core_accepts(building: &Building, kind: ModuleKind) -> bool {
+    match kind.family() {
+        "fire" => crate::services::fire::is_fire_station(building.kind),
+        _ => false,
+    }
+}
+
+/// Rebuilds the ground guards of every loaded module, refusing records that do not match the
+/// map: each core must exist and be a core that accepts the module's family, each footprint
+/// must be exactly what `module_obb` derives from the core's snap (which also bounds it), and
+/// each road reference must be the core's connected road. The guards are derived data and the
+/// wire format omits them, so this is the only place they come back after a load. Every record
+/// is validated before any guard is installed, so a refused load leaves no partial guards.
+pub fn restore_ground_guards(sim: &Simulation) -> Result<(), &'static str> {
+    {
+        let modules = sim.read::<BuildingModules>();
+        if modules.is_empty() {
+            return Ok(());
+        }
+        let map = sim.map();
+        for (&core, list) in &modules.by_building {
+            let Some(building) = map.get(core) else {
+                return Err("module core does not exist");
+            };
+            for module in list {
+                if !core_accepts(building, module.kind) {
+                    return Err("module core does not accept the module");
+                }
+                if module_obb(building, module.kind, module.snap)
+                    .is_none_or(|derived| derived.corners != module.obb.corners)
+                {
+                    return Err("module footprint does not match its snap");
+                }
+                if module.road != building.connected_road {
+                    return Err("module road is not the core's connected road");
+                }
+            }
+        }
+    }
+    let mut map = sim.map_mut();
+    for (&core, list) in &sim.read::<BuildingModules>().by_building {
+        for module in list {
+            if let Some(key) = module.guard_key(core) {
+                map.guard_service_frontage(key, [module.obb, module.obb]);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Drops every module of a building that is gone (demolition, removal) and releases their
 /// guards. Idempotent: a building without modules changes nothing.
 pub fn forget(sim: &mut Simulation, core: BuildingID) {

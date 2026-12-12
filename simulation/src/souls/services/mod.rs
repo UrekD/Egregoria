@@ -29,6 +29,9 @@ pub(crate) fn restore_services(sim: &Simulation) -> Result<(), &'static str> {
         .restore(sim, &cases, &mut claims)?;
     drop(cases);
     claims.restore(sim)?;
+    // Module ground guards are derived data the wire format omits: rebuild them from the
+    // records, refusing any record that does not match the map (review finding 2).
+    crate::map::modules::restore_ground_guards(sim)?;
     sim.write::<garbage::GarbageFleet>().restore_indexes(sim);
     let mut fire = sim.write::<FireFleet>();
     fire.set_claim_registry(sim.read::<ClaimRegistry>().clone());
