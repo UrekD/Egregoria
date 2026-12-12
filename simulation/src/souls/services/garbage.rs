@@ -953,8 +953,8 @@ pub(crate) fn prepare_access(
             }
             let mut apron = bay.apron.clone();
             if !super::fire::reanchor_idle_apron(&map, site, &mut apron)
-                || apron.arrival != bay.apron.arrival
-                || apron.departure != bay.apron.departure
+                || !super::fire::anchor_matches(&apron.arrival, &bay.apron.arrival)
+                || !super::fire::anchor_matches(&apron.departure, &bay.apron.departure)
                 || super::fire::validate_apron(&map, &apron, false).is_err()
             {
                 return Err(AccessError::MissingFrontage);
@@ -2739,8 +2739,8 @@ impl GarbageFleet {
                 if !pending {
                     let mut reanchored = apron.clone();
                     if !super::fire::reanchor_idle_apron(&map, site, &mut reanchored)
-                        || apron.arrival != reanchored.arrival
-                        || apron.departure != reanchored.departure
+                        || !super::fire::anchor_matches(&apron.arrival, &reanchored.arrival)
+                        || !super::fire::anchor_matches(&apron.departure, &reanchored.departure)
                     {
                         return Err("invalid garbage depot access");
                     }

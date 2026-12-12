@@ -3901,7 +3901,15 @@ mod tests {
         recover(person, case, &mut cases, elapsed_tick(sim), true);
     }
 
-    fn ambulance_depot(mut test: TestCtx, x: f32) -> (TestCtx, BuildingID, CompanyID) {
+    fn ambulance_depot(test: TestCtx, x: f32) -> (TestCtx, BuildingID, CompanyID) {
+        ambulance_depot_with_door(test, x, vec2(0., -9.))
+    }
+
+    fn ambulance_depot_with_door(
+        mut test: TestCtx,
+        x: f32,
+        door_offset: Vec2,
+    ) -> (TestCtx, BuildingID, CompanyID) {
         use crate::world_command::WorldCommand;
 
         test.g = Simulation::new_authored_flat(1, 0).unwrap();
@@ -3924,7 +3932,7 @@ mod tests {
         let kind = BuildingKind::GoodsCompany(proto);
         let footprint = OBB::new(vec2(x, 147.), Vec2::Y, 20., 20.);
         let gen = BuildingGen::NoWalkway {
-            door_pos: vec2(0., -9.),
+            door_pos: door_offset,
         };
         let preview = preview_new_clinic_frontages(&test.g, footprint, kind, gen, road)
             .expect("clinic frontage preview");
@@ -4064,6 +4072,24 @@ mod tests {
         );
         drop(fleet);
         (test, home, clinic, patient, crew)
+    }
+
+    #[test]
+    fn a_clinic_door_rounded_outside_its_wall_still_commissions() {
+        // The wet Lesce town clinic: f32 rounding left the door point
+        // ~0.2 mm outside the building's wall, so the zero-tolerance point
+        // projection misses the clinic and its own wall blocks the walking
+        // corridor. The accessed_site fallback must find the building by
+        // its door instead. The fixture exaggerates the rounding error to
+        // 0.2 units: the door sits 0.2 units outside the 20x20 wall, and
+        // the corridor's 0.9-unit overshoot past the door reaches through
+        // the wall, so without the fallback the clinic blocks its own
+        // approach and commissioning fails.
+        let (test, clinic, _) =
+            ambulance_depot_with_door(TestCtx::new_fast(), 200.0, vec2(0., -10.2));
+        let resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert!(resumed.read::<HealthFleet>().is_commissioned(clinic));
+        assert_eq!(resumed.hashes(), test.g.hashes());
     }
 
     #[test]

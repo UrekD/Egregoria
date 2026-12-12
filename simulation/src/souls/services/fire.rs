@@ -2085,6 +2085,40 @@ pub(super) fn reanchor_idle_apron(map: &Map, site: BuildingID, apron: &mut FireA
     true
 }
 
+/// Whether a re-anchored lane anchor still matches the commissioned one.
+/// Re-anchoring re-projects the apron's sweep endpoints, which can sit one
+/// rounding step (1 cm) away from the commissioned entry/exit positions, so
+/// allow that drift; a genuinely drifted anchor lands on a different lane or
+/// a different segment, which this still rejects.
+pub(super) fn anchor_matches(
+    stored: &DirectedLaneAnchor,
+    reanchored: &DirectedLaneAnchor,
+) -> bool {
+    stored.lane == reanchored.lane && stored.offset_cm.abs_diff(reanchored.offset_cm) <= 1
+}
+
+#[cfg(test)]
+mod anchor_matches_tests {
+    use super::*;
+    use crate::map::LaneID;
+
+    fn anchor(cm: u32) -> DirectedLaneAnchor {
+        DirectedLaneAnchor {
+            lane: LaneID::default(),
+            offset_cm: cm,
+        }
+    }
+
+    #[test]
+    fn one_rounding_step_is_tolerated_two_are_not() {
+        let stored = anchor(48581);
+        assert!(anchor_matches(&stored, &anchor(48582)));
+        assert!(anchor_matches(&stored, &anchor(48580)));
+        assert!(anchor_matches(&stored, &anchor(48581)));
+        assert!(!anchor_matches(&stored, &anchor(48583)));
+    }
+}
+
 pub(crate) fn commission(
     sim: &mut Simulation,
     site: BuildingID,
