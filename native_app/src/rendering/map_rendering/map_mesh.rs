@@ -513,6 +513,9 @@ struct ZoningMeshes {
     map_revision: u64,
     view: Option<ZoningView>,
     visible: Vec<ZoningChunk>,
+    /// Chunks touched by the latest zone-grid diff: the live paint of an
+    /// in-progress stroke, rebuilt before farther cold chunks.
+    stroke_dirty: FastSet<ZoningChunk>,
     chunks: FastMap<(ZoningChunk, ZoningMode), ZoningChunkMesh>,
     preview: Option<Arc<Mesh>>,
     preview_key: Option<ZoningPreviewMesh>,
@@ -550,6 +553,7 @@ impl ZoningMeshes {
             self.grid = None;
             self.chunk_states.clear();
             self.chunks.clear();
+            self.stroke_dirty.clear();
             self.preview_key = None;
         }
         if updated {
@@ -569,6 +573,7 @@ impl ZoningMeshes {
                 &mut self.chunk_states,
                 self.grid.as_deref(),
                 &frame.grid,
+                &mut self.stroke_dirty,
             );
             self.grid = Some(frame.grid.clone());
         }
@@ -607,7 +612,7 @@ impl ZoningMeshes {
         let rebuild_until = Instant::now() + ZONING_REBUILD_BUDGET - ZONING_CHUNK_HEADROOM;
         let mode = frame.view.mode;
         let mut lots = Vec::new();
-        for &chunk in &self.visible {
+        for chunk in stroke_priority(&self.visible, &self.stroke_dirty) {
             let state = self.chunk_states.get(&chunk);
             let has_cells = state.is_some_and(|state| state.cells != 0);
             if mode == ZoningMode::Overview && !has_cells {
@@ -693,6 +698,7 @@ fn update_zone_chunks(
     chunks: &mut FastMap<ZoningChunk, ZoningChunkState>,
     previous: Option<&ZoneGrid>,
     grid: &ZoneGrid,
+    stroke: &mut FastSet<ZoningChunk>,
 ) {
     let Some(previous) = previous else {
         for &(x, y) in grid.cells().keys() {
@@ -726,6 +732,8 @@ fn update_zone_chunks(
         state.grid_revision = grid.generation();
         changed.entry(chunk).or_default().push(center);
     }
+    stroke.clear();
+    stroke.extend(changed.keys().copied());
 
     // A lot is drawn in its center chunk, but its vote can use cells across the boundary.
     for (chunk, cells) in changed {
@@ -745,6 +753,26 @@ fn update_zone_chunks(
 
 fn zone_cell_center(x: i32, y: i32) -> Vec2 {
     (vec2(x as f32, y as f32) + Vec2::splat(0.5)) * ZONE_CELL_SIZE
+}
+
+/// Rebuild order over the visible chunks: chunks touched by the latest zone-grid
+/// diff first — they carry the live paint whose coverage must not blink while the
+/// preview moves on — then the rest, each group keeping the distance order of
+/// `visible`.
+fn stroke_priority<'a>(
+    visible: &'a [ZoningChunk],
+    dirty: &'a FastSet<ZoningChunk>,
+) -> impl Iterator<Item = ZoningChunk> + 'a {
+    visible
+        .iter()
+        .copied()
+        .filter(|chunk| dirty.contains(chunk))
+        .chain(
+            visible
+                .iter()
+                .copied()
+                .filter(move |chunk| !dirty.contains(chunk)),
+        )
 }
 
 fn build_zoning_chunk(
@@ -1321,6 +1349,446 @@ mod zoning_tests {
         assert!(ZONING_FRAME.take().is_none());
     }
 
+    // --- State-level drag through an in-flight command batch -----------------
+
+    use crate::gui::zoning::{zoning, ZoningState};
+    use crate::gui::Tool;
+    use crate::inputmap::{InputAction, InputMap};
+    use crate::rendering::OrbitCamera;
+    use crate::session::SessionState;
+    use crate::uiworld::{SaveLoadState, UiWorld};
+
+    /// The single-cell paint area a radius-zero brush stamps at `cell`, matching
+    /// `paint_area` in the zoning UI.
+    fn brush_cell_area(cell: Vec2) -> OBB {
+        OBB::new(
+            (cell + Vec2::splat(0.5)) * ZONE_CELL_SIZE,
+            Vec2::X,
+            ZONE_CELL_SIZE,
+            ZONE_CELL_SIZE,
+        )
+    }
+
+    fn paintable_cells(sim: &simulation::Simulation, area: &OBB) -> Vec<(i32, i32)> {
+        let map = sim.map();
+        ZoneGrid::eligible_paint_stroke(&map, std::slice::from_ref(area), Some(ZoneKind::Residential), Density::Low)
+            .unwrap()
+            .cells()
+            .to_vec()
+    }
+
+    /// One presented frame: the frame the selector picked (None draws an empty
+    /// layer) and the zoning commands the UI queued this frame.
+    struct Presented {
+        frame: Option<ZoningFrame>,
+        commands: Vec<simulation::world_command::WorldCommand>,
+    }
+
+    impl Presented {
+        /// The cells this frame covers: committed grid cells plus preview tiles.
+        /// A missing request counts as an empty layer.
+        fn cells(&self) -> Vec<(i32, i32)> {
+            let mut cells: Vec<(i32, i32)> = self
+                .frame
+                .iter()
+                .flat_map(|frame| frame.grid.cells().keys().copied())
+                .collect();
+            if let Some(fill) = self.frame.as_ref().and_then(|frame| frame.preview.fill.as_ref()) {
+                cells.extend(fill.tiles.iter().map(|tile| {
+                    (
+                        (tile.ll.x / ZONE_CELL_SIZE) as i32,
+                        (tile.ll.y / ZONE_CELL_SIZE) as i32,
+                    )
+                }));
+            }
+            cells.sort_unstable();
+            cells.dedup();
+            cells
+        }
+    }
+
+    /// State-level replay of a zoning drag: every presented frame goes through
+    /// the production dispatch gate (`zoning_display_reuse`) and the production
+    /// frame selector (`ZoningRetention::select`).
+    struct DragRun {
+        sim: simulation::Simulation,
+        uiw: UiWorld,
+        retention: ZoningRetention,
+        stamp: ZoningStamp,
+    }
+
+    impl DragRun {
+        fn new() -> Self {
+            scenarios::ensure_repo_root_cwd();
+            crate::init::init();
+            let ctx = scenarios::ScenarioCtx::new(simulation::SimulationOptions {
+                terrain_size: 4,
+                ..simulation::SimulationOptions::LEGACY
+            });
+            let mut uiw = UiWorld::with_defaults();
+            let mut camera = geom::Camera::new(geom::vec3(1500.0, 1500.0, 0.0), 1280.0, 720.0);
+            camera.dist = 600.0; // below ZONING_OVERVIEW_DISTANCE: detail mode
+            uiw.insert(OrbitCamera::from_camera(camera));
+            *uiw.write::<Tool>() = Tool::Zoning;
+            uiw.write::<ZoningState>().start_detail_brush();
+            let generation = uiw.read::<SessionState>().generation;
+            Self {
+                sim: ctx.sim,
+                uiw,
+                retention: ZoningRetention::default(),
+                stamp: ZoningStamp {
+                    generation,
+                    map_epoch: 1,
+                },
+            }
+        }
+
+        /// A frame with authoring allowed: the zoning UI runs and queues a fresh
+        /// request; the frame selector consumes it.
+        fn presented(&mut self, fresh_press: bool, at: Vec2) -> Presented {
+            self.uiw.write::<SaveLoadState>().authoring_blocked = false;
+            let mut input = self.uiw.write::<InputMap>();
+            let was_left = input.act.contains(&InputAction::Select);
+            input.just_act.clear();
+            input.act.clear();
+            input.act.insert(InputAction::Select);
+            if !was_left || fresh_press {
+                input.just_act.insert(InputAction::Select);
+            }
+            input.screen = vec2(640.0, 360.0);
+            input.unprojected = Some(geom::vec3(at.x, at.y, 0.0));
+            drop(input);
+            zoning(&self.sim, &self.uiw);
+            let commands = self.uiw.commands().as_ref().to_vec();
+            *self.uiw.commands() = Default::default();
+            Presented {
+                frame: self
+                    .retention
+                    .select(ZONING_FRAME.take(), Some(self.stamp))
+                    .map(|(frame, _)| frame),
+                commands,
+            }
+        }
+
+        /// An erase frame (right button): same gate and selector, `kind: None`.
+        fn presented_erase(&mut self, _fresh_press: bool, at: Vec2) -> Presented {
+            self.uiw.write::<SaveLoadState>().authoring_blocked = false;
+            let mut input = self.uiw.write::<InputMap>();
+            input.act.clear();
+            input.just_act.clear();
+            input.secondary_held = true;
+            input.screen = vec2(640.0, 360.0);
+            input.unprojected = Some(geom::vec3(at.x, at.y, 0.0));
+            drop(input);
+            zoning(&self.sim, &self.uiw);
+            let commands = self.uiw.commands().as_ref().to_vec();
+            *self.uiw.commands() = Default::default();
+            Presented {
+                frame: self
+                    .retention
+                    .select(ZONING_FRAME.take(), Some(self.stamp))
+                    .map(|(frame, _)| frame),
+                commands,
+            }
+        }
+
+        /// Release every button so the next press starts a fresh stroke.
+        fn release(&mut self) -> Presented {
+            self.uiw.write::<SaveLoadState>().authoring_blocked = false;
+            let mut input = self.uiw.write::<InputMap>();
+            input.act.clear();
+            input.just_act.clear();
+            input.secondary_held = false;
+            input.screen = vec2(640.0, 360.0);
+            input.unprojected = Some(geom::vec3(8.0, 8.0, 0.0));
+            drop(input);
+            zoning(&self.sim, &self.uiw);
+            let commands = self.uiw.commands().as_ref().to_vec();
+            *self.uiw.commands() = Default::default();
+            Presented {
+                frame: self
+                    .retention
+                    .select(ZONING_FRAME.take(), Some(self.stamp))
+                    .map(|(frame, _)| frame),
+                commands,
+            }
+        }
+
+        /// A live frame while a command batch blocks authoring: input is
+        /// deferred, the production gate decides whether the retained frame
+        /// keeps drawing.
+        fn blocked(&mut self) -> Presented {
+            self.uiw.write::<SaveLoadState>().authoring_blocked = true;
+            if self.uiw.zoning_display_reuse(true) {
+                super::super::MapRenderer::reuse_zoning_overlay();
+            }
+            Presented {
+                frame: self
+                    .retention
+                    .select(ZONING_FRAME.take(), Some(self.stamp))
+                    .map(|(frame, _)| frame),
+                commands: Vec::new(),
+            }
+        }
+
+        fn apply(&mut self, commands: &[simulation::world_command::WorldCommand]) {
+            self.sim.apply_commands(commands.iter());
+        }
+    }
+
+    /// A drag through an in-flight batch must keep the union of committed zones
+    /// and preview stable across consecutive frames: the blocked frame redraws
+    /// the retained frame instead of dropping the whole zoning layer. Run twice,
+    /// with the press acknowledged before or after the blocked sample.
+    #[test]
+    fn zoning_drag_survives_in_flight_frame() {
+        use simulation::world_command::WorldCommand;
+        let cell_p = Vec2::splat(120.0);
+        let cell_a = Vec2::splat(187.0);
+        let cell_b = Vec2::new(188.0, 187.0);
+        let centre = |cell: Vec2| (cell + Vec2::splat(0.5)) * ZONE_CELL_SIZE;
+        for a_applied_first in [false, true] {
+            let mut run = DragRun::new();
+            // A distant pre-existing zone P, far from the drag.
+            run.apply(&[WorldCommand::ZonePaint {
+                area: brush_cell_area(cell_p),
+                kind: Some(ZoneKind::Residential),
+                density: Density::Low,
+            }]);
+            let p = run.sim.read::<ZoneGrid>().cells().keys().copied().collect::<Vec<_>>();
+            assert_eq!(p.len(), 1, "the pre-existing zone P is painted");
+
+            // Frame 1: press at A while authoring is allowed.
+            let f1 = run.presented(true, centre(cell_a));
+            assert_eq!(f1.commands.len(), 1, "the press stamps exactly one cell");
+            assert!(matches!(
+                &f1.commands[0],
+                WorldCommand::ZonePaint {
+                    kind: Some(ZoneKind::Residential),
+                    density: Density::Low,
+                    ..
+                }
+            ));
+            let a = paintable_cells(&run.sim, &brush_cell_area(cell_a));
+            assert_eq!(a, [(187, 187)], "anchor: the radius-zero area is one cell");
+            let mut union_pa = p.clone();
+            union_pa.extend(a.iter().copied());
+            union_pa.sort_unstable();
+            union_pa.dedup();
+            assert_eq!(f1.cells(), union_pa, "frame 1 draws P plus the A preview");
+
+            // The batch is sealed. A may land before or after the next sample.
+            if a_applied_first {
+                run.apply(&f1.commands);
+            }
+
+            // Frame 2: a blocked live frame. The display must not blink.
+            let f2 = run.blocked();
+            assert!(f2.commands.is_empty(), "a blocked frame must not queue commands");
+            assert_eq!(
+                run.uiw.read::<ZoningState>().test_cursor(),
+                Some(cell_a),
+                "the brush cursor must not advance while blocked"
+            );
+            assert_eq!(f2.cells(), union_pa, "the blocked frame still draws P plus A");
+
+            if !a_applied_first {
+                run.apply(&f1.commands);
+            }
+
+            // Frame 3: acknowledged; the drag moves to the adjacent cell B.
+            let f3 = run.presented(false, centre(cell_b));
+            let b = paintable_cells(&run.sim, &brush_cell_area(cell_b));
+            assert_eq!(b, [(188, 187)], "anchor: B is the adjacent cell");
+            assert_eq!(f3.commands.len(), 1, "only the B segment is queued, no duplicate");
+            let mut union_pab = union_pa;
+            union_pab.extend(b.iter().copied());
+            union_pab.sort_unstable();
+            union_pab.dedup();
+            assert_eq!(f3.cells(), union_pab, "frame 3 draws P, A and the B preview");
+        }
+    }
+
+    /// Retention must not outlive its validity at state level: erased cells
+    /// never ghost back, an expired stamp draws nothing, and leaving the tool
+    /// leaves no coverage behind.
+    #[test]
+    fn zoning_reuse_expires() {
+        use simulation::world_command::WorldCommand;
+        let centre = |cell: Vec2| (cell + Vec2::splat(0.5)) * ZONE_CELL_SIZE;
+        let cell_x = Vec2::splat(200.0);
+        let cell_y = Vec2::new(201.0, 200.0);
+        let cell_z = Vec2::new(200.0, 201.0);
+
+        // Paint a drag across X and Y, then erase it with a right-button drag.
+        let mut run = DragRun::new();
+        let paint = run.presented(true, centre(cell_x));
+        let paint_move = run.presented(false, centre(cell_y));
+        run.release();
+        let mut commands = paint.commands;
+        commands.extend(paint_move.commands);
+        run.apply(&commands);
+        let grid = run.sim.read::<ZoneGrid>();
+        assert!(grid.cells().contains_key(&(200, 200)), "X painted");
+        assert!(grid.cells().contains_key(&(201, 200)), "Y painted");
+        drop(grid);
+
+        let erase = run.presented_erase(true, centre(cell_x));
+        assert!(matches!(
+            erase.commands.as_slice(),
+            [WorldCommand::ZonePaint { kind: None, .. }]
+        ));
+        let erase_move = run.presented_erase(false, centre(cell_y));
+        run.release();
+        let mut commands = erase.commands;
+        commands.extend(erase_move.commands);
+        run.apply(&commands);
+        let grid = run.sim.read::<ZoneGrid>();
+        assert!(grid.cells().is_empty(), "the erase removed both cells");
+        drop(grid);
+
+        // A fresh paint at Z after the erase ack: only Z is covered, and the
+        // blocked frame that follows redraws exactly that frame.
+        let fresh = run.presented(true, centre(cell_z));
+        assert_eq!(fresh.commands.len(), 1);
+        assert_eq!(fresh.cells(), [(200, 201)], "no ghost of the erased cells");
+        let blocked = run.blocked();
+        assert_eq!(blocked.cells(), [(200, 201)], "the blocked frame keeps Z only");
+
+        // An expired stamp (map epoch change) clears the retention instead of
+        // drawing stale coverage, and the old stamp cannot revive it.
+        let foreign = ZoningStamp {
+            generation: run.stamp.generation,
+            map_epoch: run.stamp.map_epoch + 1,
+        };
+        assert!(run
+            .retention
+            .select(Some(ZoningRequest::Reuse), Some(foreign))
+            .is_none());
+        assert!(run
+            .retention
+            .select(Some(ZoningRequest::Reuse), Some(run.stamp))
+            .is_none());
+
+        // Leaving the tool draws nothing, stale or not.
+        *run.uiw.write::<Tool>() = Tool::Hand;
+        assert!(run.blocked().frame.is_none());
+    }
+
+    /// A rejected stroke still queues its frame (grid only): the empty stamp
+    /// never resurrects coverage, and a blocked frame afterwards redraws the
+    /// grid-only frame.
+    #[test]
+    fn zoning_rejected_stroke_draws_grid_only() {
+        let mut run = DragRun::new();
+        let bounds = run.sim.map().environment().bounds();
+        let lake_cell = ((bounds.ll + bounds.ur) * 0.5 / ZONE_CELL_SIZE).floor();
+        let lake_centre = (lake_cell + Vec2::splat(0.5)) * ZONE_CELL_SIZE;
+        let height = run.sim.map().environment().height(lake_centre).unwrap();
+        run.sim
+            .fill_lake(
+                &geom::Polygon::centered_rect(lake_centre, 24.0, 24.0),
+                (height * 10.0).ceil() as i16 + 1,
+                4.0,
+            )
+            .unwrap();
+        let eligible = ZoneGrid::eligible_paint_stroke(
+            &run.sim.map(),
+            std::slice::from_ref(&brush_cell_area(lake_cell)),
+            Some(ZoneKind::Residential),
+            Density::Low,
+        );
+        assert!(
+            eligible.as_ref().map_or(true, |stamp| stamp.cells().is_empty()),
+            "anchor: the lake cell is not paintable"
+        );
+
+        let rejected = run.presented(true, lake_centre);
+        assert_eq!(rejected.commands.len(), 1, "the command is still queued");
+        assert!(rejected.cells().is_empty(), "a rejected stroke draws no cells");
+        let blocked = run.blocked();
+        assert!(blocked.frame.is_some(), "the grid-only frame is retained");
+        assert!(blocked.cells().is_empty());
+    }
+
+    /// The chunk carrying the live stroke is rebuilt before nearer cold chunks,
+    /// and an erase advances the grid revision so a mesh cached before it is a
+    /// miss — never drawn stale.
+    #[test]
+    fn zoning_dirty_chunk_keeps_coverage() {
+        let centre = |cell: Vec2| (cell + Vec2::splat(0.5)) * ZONE_CELL_SIZE;
+        let cell_a = Vec2::splat(187.0);
+        let cell_b = Vec2::new(188.0, 187.0);
+        let chunk_a = ZoningChunk::new(centre(cell_a));
+        let chunk_b = ZoningChunk::new(centre(cell_b));
+        assert_ne!(chunk_a, chunk_b, "the stroke crosses a chunk boundary");
+
+        let view = ZoningView::new(
+            centre(cell_a),
+            600.0,
+            AABB::new_ll_ur(Vec2::ZERO, Vec2::splat(2048.0)),
+            ZoningMode::Detail,
+        );
+        let mut visible: Vec<ZoningChunk> = view.chunks().collect();
+        visible.sort_unstable_by_key(|chunk| {
+            let dx = i32::from(chunk.0) - i32::from(view.center.0);
+            let dy = i32::from(chunk.1) - i32::from(view.center.1);
+            dx * dx + dy * dy
+        });
+        let dirty: FastSet<ZoningChunk> = [chunk_b].into_iter().collect();
+        let order: Vec<ZoningChunk> = stroke_priority(&visible, &dirty).collect();
+        assert_eq!(order.len(), visible.len(), "nothing dropped or duplicated");
+        let pos_b = order.iter().position(|c| *c == chunk_b).unwrap();
+        let pos_a = order
+            .iter()
+            .position(|c| *c == chunk_a)
+            .expect("the centre chunk is visible");
+        assert!(
+            pos_b < pos_a,
+            "the stroke chunk is rebuilt before the nearer cold chunk"
+        );
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let ctx = scenarios::ScenarioCtx::new(simulation::SimulationOptions {
+            terrain_size: 4,
+            ..simulation::SimulationOptions::LEGACY
+        });
+        let sim = ctx.sim;
+        let map = sim.map();
+        let mut grid = ZoneGrid::default();
+        grid.paint_on_map(
+            &map,
+            &brush_cell_area(cell_a),
+            Some(ZoneKind::Residential),
+            Density::Low,
+        )
+        .unwrap();
+        let mut chunks = FastMap::default();
+        let mut stroke = FastSet::default();
+        update_zone_chunks(&map.render_snapshot(), &mut chunks, None, &grid, &mut stroke);
+        assert_eq!(chunks[&chunk_a].cells, 1);
+
+        let previous = grid.clone();
+        grid.paint_on_map(&map, &brush_cell_area(cell_a), None, Density::Low)
+            .unwrap();
+        let cached_revision = chunks[&chunk_a].grid_revision;
+        update_zone_chunks(
+            &map.render_snapshot(),
+            &mut chunks,
+            Some(&previous),
+            &grid,
+            &mut stroke,
+        );
+        assert_eq!(stroke, [chunk_a].into_iter().collect(), "the erase marks the chunk dirty");
+        assert_eq!(chunks[&chunk_a].cells, 0);
+        assert_ne!(
+            chunks[&chunk_a].grid_revision,
+            cached_revision,
+            "the erase advanced the revision: a mesh cached before it is a miss"
+        );
+    }
+
     #[test]
     fn u1_zoning_pan_reuses_an_overlapping_chunk() {
         let map = AABB::new_ll_ur(Vec2::ZERO, Vec2::splat(2048.0));
@@ -1458,21 +1926,22 @@ mod zoning_tests {
         grid.paint_on_map(&map, &right, Some(ZoneKind::Office), Density::Low)
             .unwrap();
         let mut chunks = FastMap::default();
-        update_zone_chunks(&map.render_snapshot(), &mut chunks, None, &grid);
+        let mut stroke = FastSet::default();
+        update_zone_chunks(&map.render_snapshot(), &mut chunks, None, &grid, &mut stroke);
 
         let previous = grid.clone();
         grid.paint_on_map(&map, &left, Some(ZoneKind::Office), Density::High)
             .unwrap();
         grid.paint_on_map(&map, &right, Some(ZoneKind::Office), Density::Low)
             .unwrap();
-        update_zone_chunks(&map.render_snapshot(), &mut chunks, Some(&previous), &grid);
+        update_zone_chunks(&map.render_snapshot(), &mut chunks, Some(&previous), &grid, &mut stroke);
         assert_eq!(chunks[&left_chunk].grid_revision, grid.generation());
         assert_eq!(chunks[&left_chunk].cells, 1);
         assert_eq!(chunks[&right_chunk].grid_revision, 0);
 
         let previous = grid.clone();
         grid.paint_on_map(&map, &left, None, Density::Low).unwrap();
-        update_zone_chunks(&map.render_snapshot(), &mut chunks, Some(&previous), &grid);
+        update_zone_chunks(&map.render_snapshot(), &mut chunks, Some(&previous), &grid, &mut stroke);
         assert_eq!(chunks[&left_chunk].grid_revision, grid.generation());
         assert_eq!(chunks[&left_chunk].cells, 0);
         assert_eq!(chunks[&right_chunk].grid_revision, 0);
@@ -1524,10 +1993,11 @@ mod zoning_tests {
         assert_eq!(preview.outlines[0].width, 0.3);
 
         let mut chunks = FastMap::default();
-        update_zone_chunks(&map.render_snapshot(), &mut chunks, None, &grid);
+        let mut stroke = FastSet::default();
+        update_zone_chunks(&map.render_snapshot(), &mut chunks, None, &grid, &mut stroke);
         let previous = grid.clone();
         grid.paint_on_map(&map, &area, None, Density::Low).unwrap();
-        update_zone_chunks(&map.render_snapshot(), &mut chunks, Some(&previous), &grid);
+        update_zone_chunks(&map.render_snapshot(), &mut chunks, Some(&previous), &grid, &mut stroke);
         assert_eq!(chunks[&painted].grid_revision, grid.generation());
         assert_eq!(chunks[&owner].lot_revision, grid.generation());
         assert_eq!(chunks[&owner].grid_revision, 0);
@@ -1946,6 +2416,7 @@ impl MapMeshHandler {
                 map_revision: 0,
                 view: None,
                 visible: Vec::new(),
+                stroke_dirty: Default::default(),
                 chunks: Default::default(),
                 preview: None,
                 preview_key: None,
