@@ -1750,7 +1750,17 @@ impl Simulation {
             SaveLoadError::Incompatible { version } => Some(version.as_str()),
             SaveLoadError::Corrupt { version, .. } => version.as_deref(),
             SaveLoadError::SnapshotTooLarge { .. } | SaveLoadError::PrototypeRegistry => None,
-            _ => unreachable!(),
+            // The snapshot is readable but its recording cannot drive this
+            // build: surface the diagnostic and keep the city untouched,
+            // rather than backing it up and starting a new world.
+            SaveLoadError::IncompatibleReplay { .. } => {
+                return Err(format!("{error}. The save was left untouched."));
+            }
+            SaveLoadError::NotFound
+            | SaveLoadError::SnapshotChanged
+            | SaveLoadError::Io(_)
+            | SaveLoadError::Encode(_)
+            | SaveLoadError::SnapshotWrite(_) => unreachable!("handled above"),
         };
         let backups = saveload::backup_save_files(save_name, version).map_err(|backup_error| {
             format!("{error}. Could not back up the save: {backup_error}")
@@ -1824,7 +1834,17 @@ impl Simulation {
     }
 
     /// Saves through the usual snapshot and replay paths and reports snapshot success.
+    ///
+    /// The capture is bounded by the restart reader's inflate limit, so a
+    /// city whose snapshot would exceed it is refused *before* any
+    /// replacement: the previous save survives byte for byte instead of
+    /// being swapped for a file the next start backs up and refuses.
     pub fn save_snapshot_and_replay(&self, save_name: &str) -> bool {
+        self.save_snapshot_and_replay_with_limit(save_name, MAX_SNAPSHOT_BYTES)
+    }
+
+    /// [Self::save_snapshot_and_replay] with an explicit capture limit.
+    pub fn save_snapshot_and_replay_with_limit(&self, save_name: &str, limit: usize) -> bool {
         if self.read::<Replay>().migrated_city() {
             let zip = CompressedBincode::filename(save_name);
             let bc = Bincode::filename(save_name);
@@ -1842,7 +1862,19 @@ impl Simulation {
                 }
             }
         }
-        if CompressedBincode::save(self, save_name).is_none() {
+        let encoded = self
+            .capture_slot_with_limit(SnapshotRevision::new(1), limit)
+            .and_then(|capture| capture.encode_with_limit(limit));
+        let encoded = match encoded {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                log::error!("Save {save_name} refused: {error}; the previous save is unchanged");
+                return false;
+            }
+        };
+        let zip = CompressedBincode::filename(save_name);
+        if let Err(error) = saveload::write_atomic(&zip, &encoded.into_snapshot_bytes()) {
+            log::error!("Could not publish save {save_name}: {error}");
             return false;
         }
         let replay = self.read::<Replay>();
@@ -1869,7 +1901,7 @@ impl Simulation {
         let zip = CompressedBincode::filename(save_name);
         let bc = Bincode::filename(save_name);
         let preserve = match open_snapshot(&zip, &bc) {
-            Ok((file, kind, _)) => current_snapshot_file(file, kind)
+            Ok((file, kind, _)) => !current_snapshot_file(file, kind)
                 .map_err(|error| format!("Could not check the save {save_name}: {error}"))?,
             Err(SaveLoadError::NotFound) => false,
             Err(error) => return Err(format!("Could not check the save {save_name}: {error}")),

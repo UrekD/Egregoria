@@ -886,17 +886,9 @@ fn is_background_import(commands: &WorldCommands) -> bool {
     }
 }
 
-fn is_background_replay_import(commands: &[(prototypes::Tick, WorldCommand)]) -> bool {
-    !cfg!(target_arch = "wasm32")
-        && commands.iter().any(|(_, command)| {
-            matches!(
-                command,
-                WorldCommand::MapLoadParis | WorldCommand::MapLoadTestField { .. }
-            )
-        })
-}
-
-pub(crate) use simulation::world_command::fits_replay_batch;
+pub(crate) use simulation::world_command::{
+    fits_replay_batch, import_admission, stages_map_import_as_background,
+};
 
 enum ImportKind {
     Live {
@@ -1135,7 +1127,14 @@ impl Worker {
         }
         if self.replay.is_none()
             && self.pending.as_ref().is_some_and(|pending| {
-                matches!(&pending.request, Request::Batch(commands) if is_background_import(commands))
+                matches!(&pending.request, Request::Batch(commands)
+                    if is_background_import(commands)
+                        // A rejected import stays on the inline path where
+                        // construction history is recorded; staging it on a
+                        // copy could publish over the live city and erase it.
+                        && view.try_read().is_none_or(|lease| {
+                            import_admission(&lease.guard.map(), commands.as_ref()).is_none()
+                        }))
             })
         {
             view.admission.cancel_write();
@@ -1232,15 +1231,24 @@ impl Worker {
             return matches!(pending.kind, ImportKind::Replay(staged) if staged == operation)
                 .then(|| self.poll_import(view, status, output));
         }
-        let commands = replay.commands_for(operation);
-        if !is_background_replay_import(commands) {
-            return None;
-        }
-        view.admission.cancel_write();
-        let commands: Vec<_> = commands
+        let operations = replay.commands_for(operation);
+        let commands: Vec<WorldCommand> = operations
             .iter()
             .map(|(_, command)| command.clone())
             .collect();
+        if cfg!(target_arch = "wasm32") || !stages_map_import_as_background(operations) {
+            return None;
+        }
+        // The shared admission decision keeps a rejected import on the
+        // inline path: staging it on a copy could publish over the live
+        // city and erase its construction history.
+        if view
+            .try_read()
+            .is_some_and(|lease| import_admission(&lease.guard.map(), &commands).is_some())
+        {
+            return None;
+        }
+        view.admission.cancel_write();
         self.import = Some(Self::start_import(
             view,
             WorldCommands::from(commands),
