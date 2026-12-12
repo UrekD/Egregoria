@@ -330,6 +330,13 @@ impl WasteBook {
         Some(request)
     }
 
+    fn requeue_request(&mut self, site: BuildingID, request: PickupRequest) {
+        if let Some(record) = self.sites.get_mut(&site) {
+            record.request = Some(request);
+            self.index_request(site, record.request.unwrap());
+        }
+    }
+
     fn anchor_clear(&self, anchor: DirectedLaneAnchor) -> bool {
         anchor_clear(&self.anchors, anchor)
     }
@@ -2028,14 +2035,26 @@ fn pickup(
                 waste.update_pile(building, false);
             }
         }
-        waste.remove_request(claim.site).map(|request| {
-            let outcome = if now <= request.due_by {
-                Outcome::OnTime
-            } else {
-                Outcome::Late
-            };
-            (request, outcome)
-        })
+        // Item 2 fix: requeue remaining waste with original deadline, book one outcome.
+        let remaining = waste.units(claim.site);
+        if remaining >= u64::from(PICKUP_THRESHOLD_Q8) {
+            // Remaining waste: requeue with original deadline, don't book outcome yet.
+            if let Some(mut request) = waste.remove_request(claim.site) {
+                request.outcome_booked = false;
+                waste.requeue_request(claim.site, request);
+            }
+            None
+        } else {
+            // Waste cleared or below threshold: book the outcome.
+            waste.remove_request(claim.site).map(|request| {
+                let outcome = if now <= request.due_by {
+                    Outcome::OnTime
+                } else {
+                    Outcome::Late
+                };
+                (request, outcome)
+            })
+        }
     };
     release_stop(sim, waste, claim, owner);
     trip.next_stop += 1;
