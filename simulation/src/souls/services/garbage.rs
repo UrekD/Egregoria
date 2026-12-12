@@ -333,7 +333,9 @@ impl WasteBook {
     fn requeue_request(&mut self, site: BuildingID, request: PickupRequest) {
         if let Some(record) = self.sites.get_mut(&site) {
             record.request = Some(request);
-            self.index_request(site, record.request.unwrap());
+        }
+        if let Some(req) = self.sites.get(&site).and_then(|r| r.request) {
+            self.index_request(site, req);
         }
     }
 
@@ -2037,7 +2039,7 @@ fn pickup(
         }
         // Item 2 fix: requeue remaining waste with original deadline, book one outcome.
         let remaining = waste.units(claim.site);
-        if remaining >= u64::from(PICKUP_THRESHOLD_Q8) {
+        if remaining >= PICKUP_THRESHOLD_Q8 {
             // Remaining waste: requeue with original deadline, don't book outcome yet.
             if let Some(mut request) = waste.remove_request(claim.site) {
                 request.outcome_booked = false;
