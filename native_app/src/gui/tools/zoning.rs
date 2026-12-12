@@ -526,6 +526,17 @@ impl ZoningState {
     pub(crate) fn gesture_is_clear(&self) -> bool {
         self.drag_start.is_none() && self.last_brush.is_none() && !self.over_controls
     }
+
+    /// Detail mode with a radius-zero brush, for state-level drag tests.
+    pub(crate) fn start_detail_brush(&mut self) {
+        self.detail = true;
+        self.brush_radius = 0;
+    }
+
+    /// The brush cursor cell of the active stroke, to observe cursor advance.
+    pub(crate) fn test_cursor(&self) -> Option<Vec2> {
+        self.last_brush
+    }
 }
 
 #[cfg(test)]

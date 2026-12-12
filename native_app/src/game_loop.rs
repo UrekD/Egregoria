@@ -1158,7 +1158,7 @@ impl State {
                 // next command. While a batch is in flight keep drawing the last
                 // frame so painted areas do not blink; never redispatch input,
                 // advance the brush or preview unsubmitted motion.
-                if world_draw && *self.uiw.read::<Tool>() == Tool::Zoning {
+                if self.uiw.zoning_display_reuse(world_draw) {
                     MapRenderer::reuse_zoning_overlay();
                 }
             } else {
