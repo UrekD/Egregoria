@@ -457,9 +457,16 @@ pub(super) fn attribute_requests(
                 }
             }
         }
-        if reachable || search.index == search.providers.len() {
+        if reachable {
+            // Item 3 fix: use the successful candidate index, not first().
+            request.provider = search.providers.get(search.index).copied();
+            request.reachable = true;
+            search.retire_proof(&mut fleet.routes.cleanup);
+            fleet.routes.discard_request(key);
+        } else if search.index == search.providers.len() {
+            // All providers exhausted: mark as unreachable with first provider as fallback.
             request.provider = search.providers.first().copied();
-            request.reachable = reachable;
+            request.reachable = false;
             search.retire_proof(&mut fleet.routes.cleanup);
             fleet.routes.discard_request(key);
         } else {
