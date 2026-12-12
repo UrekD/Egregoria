@@ -1113,6 +1113,17 @@ fn step_waiting(
             }
             if human.location == Location::Building(walk.clinic) && !human.router.has_route_step() {
                 if let Some(bed) = bed {
+                    // Item 4 fix: gate NEW admissions on powered, staffed capacity.
+                    if !clinic_operational(sim, walk.clinic) {
+                        // Clinic is not operational: keep waiting, don't admit.
+                        let arrived = *walk.arrived_at.get_or_insert(now);
+                        if now.0.saturating_sub(arrived.0) < BED_WAIT {
+                            case.walk_in = Some(walk);
+                            case.wake = Some(deadline(now, BED_RETRY));
+                            cases.write_case(person, case);
+                            return false;
+                        }
+                    }
                     if sim
                         .read::<ClaimRegistry>()
                         .write()
@@ -2337,6 +2348,27 @@ impl ClinicSearch {
 fn vacant_bed(sim: &Simulation, site: BuildingID, origin: geom::Vec3) -> Option<BedRef> {
     let spec = in_catchment(sim, site, origin)?;
     sim.read::<Conditions>().available_bed(site, spec)
+}
+
+/// Check if a clinic is operational (powered and staffed).
+fn clinic_operational(sim: &Simulation, clinic: BuildingID) -> bool {
+    let map = sim.map();
+    let Some(building) = map.get(clinic) else {
+        return false;
+    };
+    let electricity = sim.read::<crate::map_dynamic::ElectricityFlow>();
+    // Check power: clinic must not be in a blackout.
+    if let Some(net) = map.electricity.net_id(clinic) {
+        if electricity.blackout(net) {
+            return false;
+        }
+    }
+    // Check staffing: clinic must have workers.
+    let infos = sim.read::<crate::map_dynamic::BuildingInfos>();
+    let Some(business) = crate::map_dynamic::active_business(building, &infos, sim.world()) else {
+        return false;
+    };
+    business.rates().staffed_fraction > 0.0
 }
 
 fn next_stop(
