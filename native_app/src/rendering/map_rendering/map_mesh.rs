@@ -339,7 +339,7 @@ enum ZoningRequest {
 /// frame is only reused while the prepared stamp still matches, so a world
 /// replacement or a new snapshot never resurrects a stale overlay.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ZoningStamp {
+pub struct ZoningStamp {
     pub generation: u64,
     pub map_epoch: u64,
 }
