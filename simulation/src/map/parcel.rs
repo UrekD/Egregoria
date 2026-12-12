@@ -957,7 +957,6 @@ fn parcel_run(
                 // Even 18 m fails: the width becomes a void and the remaining span is
                 // re-tiled from this lot's start plus the width (A.2 step 6).
                 None => {
-                    eprintln!("DBG depth-fail at cursor={cursor:.1} width={width:.1} depth={depth:.1}");
                     cursor += width;
                     continue;
                 }
@@ -979,11 +978,9 @@ fn parcel_run(
             if !Lot::allows_frontage(map, road)
                 || !Lot::has_dry_frontage(map.environment(), road, &shape)
             {
-                eprintln!("DBG frontage-reject at front={front:?}");
                 continue;
             }
             if !Building::dry_footprint(map.environment(), &shape, None) {
-                eprintln!("DBG dry-footprint-reject at front={front:?}");
                 continue;
             }
             // Exact containment at commit (R-review #6): the 1 m raster samples cell centres
@@ -997,7 +994,6 @@ fn parcel_run(
                 .iter()
                 .all(|corner| curb.contains(*corner) || curb.distance(*corner) < 0.05)
             {
-                eprintln!("DBG containment-reject corners={:?}", shape.corners);
                 continue;
             }
             let Some(height) = map.environment().height(shape.center()) else {
@@ -1018,7 +1014,6 @@ fn parcel_run(
                 })
                 .any(|id| Lot::probe(map.lots[id].shape).intersects(&probe));
             if collides {
-                eprintln!("DBG collision-reject at front={front:?}");
                 continue;
             }
             let id = Lot::insert(map, parent, shape, height);
@@ -1593,24 +1588,6 @@ mod tests {
         assert!(curb_area > 0.0);
 
         map.reparcel(affected(faces.clone(), roads.clone()), None);
-        // --- DEBUG ---
-        for k in &faces {
-            if let Some(b) = blocks.get(*k) {
-                let rs = runs(&map, b);
-                eprintln!("DBG block {k:?} area={:.1} curb_verts={} runs={}", b.area, b.curb.0.len(), rs.len());
-                for r in &rs {
-                    eprintln!("DBG   run len={:.1} width={:.1} start={:?} end={:?} dir={:?} inward={:?}", r.length, r.width, r.start, r.end, r.dir, r.inward);
-                    eprintln!("DBG     clearance={:.1}", clearance(b, r));
-                }
-                eprintln!("DBG   pairs={:?}", pair_runs(&rs));
-            }
-        }
-        let dbg_zoned: f32 = map.lots().values().map(|l| obb_area(&l.shape)).sum();
-        eprintln!("DBG lots={} zoned={:.1}", map.lots().len(), dbg_zoned);
-        for l in map.lots().values() {
-            eprintln!("DBG   lot center={:?} area={:.1}", l.shape.center(), obb_area(&l.shape));
-        }
-        // --- END DEBUG ---
         let shapes: Vec<OBB> = map.lots().values().map(|lot| lot.shape).collect();
         assert!(!shapes.is_empty(), "the block must parcel into lots");
 

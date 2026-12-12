@@ -324,10 +324,6 @@ mod tests {
             .unwrap();
         map.finalize_import(&[joint, end], &[road]);
         let deck = junction_deck(&map, joint);
-        let j = map.intersections().get(joint).unwrap();
-        eprintln!("DBG single-arm deck verts={} radius={:.2} pos={:?} bcircle_center={:?} bcircle_r={:.2}", deck.0.len(), j.radius, j.pos, j.bcircle().center, j.bcircle().radius);
-        for p in &deck.0 { eprintln!("DBG   v={:?}", p); }
-        eprintln!("DBG   contains={}", deck.contains(center.xy()));
         assert!(!deck.0.is_empty(), "the single-arm fallback deck exists");
         assert!(
             deck.contains(center.xy()),
@@ -380,10 +376,6 @@ mod tests {
             .unwrap();
         map.finalize_import(&[joint, east, shallow], &[r1, r2]);
         let deck = junction_deck(&map, joint);
-        let j = map.intersections().get(joint).unwrap();
-        eprintln!("DBG acute deck verts={} radius={:.2} pos={:?}", deck.0.len(), j.radius, j.pos);
-        for p in &deck.0 { eprintln!("DBG   v={:?}", p); }
-        eprintln!("DBG   contains={}", deck.contains(center.xy()));
         assert!(!deck.0.is_empty(), "the acute deck exists");
         assert!(
             deck.contains(center.xy()),
