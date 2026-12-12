@@ -1344,14 +1344,14 @@ mod p4_fix_ac_tests {
         use simulation::map::{Environment, Map};
 
         drop(ui_with_camera());
-        for (width, height) in [(51, 1), (1, 51)] {
+        for (width, height) in [(81, 1), (1, 81)] {
             let oversized = Simulation::new(false);
             let mut map = Map::empty();
             assert!(map.install_environment(Environment::new(width, height)));
             *oversized.write::<Map>() = map;
             let replacement = WorldReplacement::Snapshot(oversized, SlotId::legacy());
             let result = replacement.validate_native_size();
-            assert!(result.unwrap_err().contains("50 chunks per axis"));
+            assert!(result.unwrap_err().contains("80 chunks per axis"));
         }
     }
 

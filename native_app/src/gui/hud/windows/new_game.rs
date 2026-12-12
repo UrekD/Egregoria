@@ -21,7 +21,7 @@ pub(super) struct NewGameForm {
     population_scale: PopulationScale,
     advanced: bool,
     record_replay: bool,
-    error: Option<&'static str>,
+    error: Option<String>,
 }
 
 impl NewGameForm {
@@ -36,7 +36,7 @@ impl NewGameForm {
         }
     }
 
-    fn options(&self) -> Result<NewGameOptions, &'static str> {
+    fn options(&self) -> Result<NewGameOptions, String> {
         let seed = self
             .seed
             .trim()
@@ -51,7 +51,12 @@ impl NewGameForm {
                 (NewGameOptions::MIN_TERRAIN_CHUNKS..=simulation::map::MAX_NATIVE_LAND_SIDE)
                     .contains(size)
             })
-            .ok_or("Enter a map size from 16 to 50 chunks.")?;
+            .ok_or_else(|| {
+                format!(
+                    "Enter a map size from {} to {} chunks.",
+                    NewGameOptions::MIN_TERRAIN_CHUNKS, simulation::map::MAX_NATIVE_LAND_SIDE
+                )
+            })?;
         let starting_money_bucks = self
             .money
             .trim()
@@ -62,7 +67,7 @@ impl NewGameForm {
                     ..=NewGameOptions::MAX_STARTING_MONEY_BUCKS)
                     .contains(money)
             })
-            .ok_or("Enter starting money from 10,000 to 10,000,000 bucks.")?;
+            .ok_or_else(|| "Enter starting money from 10,000 to 10,000,000 bucks.".to_string())?;
         Ok(NewGameOptions {
             preset: self.preset,
             seed,
@@ -87,7 +92,7 @@ pub(super) fn render(uiw: &UiWorld) {
             VertScrollSize::Percent(0.8).show(|| {
                 mincolumn(8.0, || render_fields(form));
             });
-            if let Some(message) = form.error {
+            if let Some(message) = form.error.clone() {
                 textc(error(), message);
             }
             minrow(8.0, || {
@@ -103,7 +108,7 @@ pub(super) fn render(uiw: &UiWorld) {
     } else if generate {
         let name = form.name.trim().to_owned();
         if name.is_empty() {
-            form.error = Some("Enter a city name.");
+            form.error = Some("Enter a city name.".into());
             return;
         }
         let options = match form.options() {

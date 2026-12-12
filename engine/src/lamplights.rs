@@ -70,7 +70,9 @@ pub struct LampLights {
 
 impl LampLights {
     pub const LIGHTCHUNK_SIZE: u32 = 32; // in meters, side length of a light chunk, can contain at most 4 lights
-    pub const MAP_SIZE: u32 = 50 * 512; // in meters, side length of the map
+    // Covers the full native map bound (simulation::map::MAX_NATIVE_LAND_SIDE = 80 chunks of
+    // 512 m); a smaller lightmap clamps edge lamps into the last light chunk.
+    pub const MAP_SIZE: u32 = 80 * 512; // in meters, side length of the map
     pub const LIGHTMAP_SIZE: u32 = Self::MAP_SIZE / Self::LIGHTCHUNK_SIZE; // in light chunks
 
     pub fn new(device: &Device, queue: &Queue) -> Self {
