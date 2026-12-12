@@ -49,6 +49,15 @@ fn main() {
         }
     };
 
+    // A legacy world can never overwrite itself, so migrate it once before
+    // play starts: preserve the original as .bak files, publish a current
+    // working copy, and verify it. Failures are surfaced; the server keeps
+    // running and autosave reports any persistent save failures.
+    if let Err(error) = w.migrate_legacy_save("world") {
+        log::error!("{error}");
+        eprintln!("{error}");
+    }
+
     let mut sched = Simulation::schedule();
 
     let mut server: Server<Simulation, WorldCommands> = match Server::start(ServerConfiguration {
@@ -79,7 +88,10 @@ fn main() {
         }
 
         if last_saved.elapsed().as_secs() > opt.autosave {
-            w.save_to_disk("world");
+            if !w.save_snapshot_and_replay("world") {
+                log::error!("Autosave failed; the previous save is unchanged");
+                eprintln!("Autosave failed; the previous save is unchanged");
+            }
             last_saved = Instant::now();
         }
 

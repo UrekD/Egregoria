@@ -1855,6 +1855,51 @@ impl Simulation {
         true
     }
 
+    /// One-time migration for a server that started on a legacy city. The
+    /// migrated-city guard refuses to overwrite the original file, so
+    /// without this the save can never be persisted. Preserves the original
+    /// files exactly once (moved to `.bak` files), publishes a current
+    /// working copy, and verifies that the copy loads and preserves the
+    /// city. Later saves update the working copy. A no-op for a city that
+    /// is not migrated or whose save is already current.
+    pub fn migrate_legacy_save(&self, save_name: &str) -> Result<(), String> {
+        if !self.read::<Replay>().migrated_city() {
+            return Ok(());
+        }
+        let zip = CompressedBincode::filename(save_name);
+        let bc = Bincode::filename(save_name);
+        let preserve = match open_snapshot(&zip, &bc) {
+            Ok((file, kind, _)) => current_snapshot_file(file, kind)
+                .map_err(|error| format!("Could not check the save {save_name}: {error}"))?,
+            Err(SaveLoadError::NotFound) => false,
+            Err(error) => return Err(format!("Could not check the save {save_name}: {error}")),
+        };
+        if !preserve {
+            // Nothing on disk, or already a current working copy.
+            return Ok(());
+        }
+        let backups = saveload::backup_save_files(save_name, Some(VERSION))
+            .map_err(|error| format!("Could not preserve the original save {save_name}: {error}"))?;
+        log::info!(
+            "Preserved {} original save file(s) for {save_name} as .bak files",
+            backups.len()
+        );
+        if !self.save_snapshot_and_replay(save_name) {
+            return Err(format!(
+                "Could not save the migrated city to {save_name}; the original was preserved as .bak files"
+            ));
+        }
+        let reopened = Self::load_from_disk(save_name)
+            .map_err(|error| format!("The migrated save {save_name} failed verification: {error}"))?;
+        if reopened.hashes() != self.hashes() {
+            return Err(format!(
+                "The migrated save {save_name} failed verification: the city hash changed"
+            ));
+        }
+        log::info!("Migrated save {save_name} and verified the working copy");
+        Ok(())
+    }
+
     pub fn pos<E: WorldTransform>(&self, id: E) -> Option<Vec3> {
         self.world.pos(id)
     }
