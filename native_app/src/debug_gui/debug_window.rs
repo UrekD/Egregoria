@@ -1,6 +1,7 @@
 #![allow(clippy::type_complexity)]
 
 use crate::game_loop::Timings;
+use crate::network::is_singleplayer;
 use crate::gui::{GuiState, InspectedEntity, Tool};
 use crate::uiworld::UiWorld;
 use simulation::map_dynamic::ParkingManagement;
@@ -138,20 +139,24 @@ fn debug(window: egui::Window<'_>, ui: &egui::Context, uiworld: &UiWorld, sim: &
             )
         };
 
-        if ui.small_button("set night").clicked() {
-            uiworld.commands().set_game_time(tomorrow_at(0, 0));
-        }
+        if is_singleplayer(uiworld) {
+            if ui.small_button("set night").clicked() {
+                uiworld.commands().set_game_time(tomorrow_at(0, 0));
+            }
 
-        if ui.small_button("set morning").clicked() {
-            uiworld.commands().set_game_time(tomorrow_at(6, 0));
-        }
+            if ui.small_button("set morning").clicked() {
+                uiworld.commands().set_game_time(tomorrow_at(6, 0));
+            }
 
-        if ui.small_button("set day").clicked() {
-            uiworld.commands().set_game_time(tomorrow_at(12, 0));
-        }
+            if ui.small_button("set day").clicked() {
+                uiworld.commands().set_game_time(tomorrow_at(12, 0));
+            }
 
-        if ui.small_button("set dawn").clicked() {
-            uiworld.commands().set_game_time(tomorrow_at(21, 42));
+            if ui.small_button("set dawn").clicked() {
+                uiworld.commands().set_game_time(tomorrow_at(21, 42));
+            }
+        } else {
+            ui.label("Calendar edits are disabled in multiplayer");
         }
 
         ui.label(format!(
