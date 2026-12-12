@@ -197,6 +197,64 @@ fn client_max_worker_publishes_owned_views_without_waiting_for_redraw() {
 }
 
 #[test]
+fn fixed_busy_frames_publish() {
+    // A busy city keeps the worker mid-step, so every fixed-speed frame read
+    // would miss. Snapshots must still advance from worker sampling, pause
+    // must respond, and the worker must never buy a redraw turn for a miss.
+    for warp in [8, 20, 50] {
+        let (sim, mut schedule) = world();
+        schedule.add_system(Box::new(simulation::utils::scheduler::RunnableFn {
+            name: "slow tick",
+            f: move |_: &mut Simulation| {
+                thread::sleep(Duration::from_millis(4));
+            },
+        }));
+        let mut driver = SimThread::start(sim, schedule, 21, None);
+        let view = driver.view();
+        view.enable_wait_profile();
+        assert!(driver.submit(Request::SetWarp(warp)).is_ok());
+        assert!(matches!(receive(&mut driver).kind, ReplyKind::WarpSet));
+
+        // The frame never takes a read lease while the worker steps.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last_step = 0;
+        let mut published = 0;
+        let mut request = Some(ViewRequest { camera: None });
+        while published < 3 {
+            if let Some(update) = view.poll_render(request.take()) {
+                let step = update.view.stamp.completed_step;
+                assert!(step > last_step, "a {warp}× snapshot did not advance");
+                last_step = step;
+                published += 1;
+            }
+            // A poll can miss while the worker is publishing. Requests coalesce.
+            request = Some(ViewRequest { camera: None });
+            assert!(
+                Instant::now() < deadline,
+                "{warp}× starved the snapshot publication"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(last_step >= 3, "{warp}× published too few steps");
+
+        // Pause responds while the worker is busy.
+        assert!(driver.submit(Request::SetWarp(0)).is_ok());
+        let fence = driver
+            .submit(Request::PauseFence { through_batch: None })
+            .ok()
+            .unwrap();
+        let ReplyKind::Paused(boundary) = receive(&mut driver).kind else {
+            panic!("{warp}× did not pause")
+        };
+        assert!(boundary.completed_step >= last_step);
+
+        // No ordinary redraw waits: the worker never parked for a redraw turn.
+        assert_eq!(view.work_totals().redraw_turn_ns, 0);
+        assert!(driver.submit(Request::Stop).is_ok());
+    }
+}
+
+#[test]
 fn winperf_writer_release_wakes_a_waiting_redraw_once() {
     let admission = Admission::default();
     let (wake, redraw) = mpsc::channel();

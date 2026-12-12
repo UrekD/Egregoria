@@ -270,7 +270,8 @@ mod tests {
             Some("≈312×")
         );
         assert_eq!(achieved_readout(50, Some(31.6)).as_deref(), Some("≈32×"));
-        assert_eq!(achieved_readout(50, Some(48.0)), None);
+        // 48× at a 50× target differs at the precision the clock displays.
+        assert_eq!(achieved_readout(50, Some(48.0)).as_deref(), Some("≈48×"));
         assert_eq!(achieved_readout(MAX_WARP, None), None);
         assert_eq!(achieved_readout(0, Some(0.0)), None);
     }
