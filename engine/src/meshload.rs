@@ -673,6 +673,13 @@ mod tests {
             "bus.glb",
             "fire_truck.glb",
             "delivery_van.glb",
+            "locomotive_diesel.glb",
+            "wagon_box.glb",
+            "passenger_emu_front.glb",
+            "passenger_emu_middle.glb",
+            "passenger_emu_rear.glb",
+            "coal_power_plant.glb",
+            "external_trading.glb",
         ] {
             let lods = lods_of(model);
             let levels: Vec<_> = lods.iter().map(|lod| lod.0).collect();
