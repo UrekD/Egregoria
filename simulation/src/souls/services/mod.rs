@@ -6,6 +6,9 @@ pub mod garbage;
 pub mod health;
 pub mod kernel;
 
+#[cfg(test)]
+mod tests;
+
 use crate::Simulation;
 
 use claims::{ClaimRegistry, ClaimSet};

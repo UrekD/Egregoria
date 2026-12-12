@@ -3033,3 +3033,20 @@ pub fn seed_fixture_storage(
     depot.storage.stored = stored_q8;
     Ok(())
 }
+
+/// Commission garbage fleets for legacy depots that lack trucks.
+pub(crate) fn migrate_legacy_fleets(sim: &mut Simulation) {
+    let uncommissioned: Vec<BuildingID> = sim
+        .read::<GarbageFleet>()
+        .depots()
+        .filter(|(_, depot)| {
+            // Commission if no trucks in any bay
+            depot.bays.iter().all(|bay| bay.truck.is_none())
+        })
+        .map(|(site, _)| site)
+        .collect();
+
+    for site in uncommissioned {
+        commission_new(sim, site);
+    }
+}

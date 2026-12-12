@@ -1674,6 +1674,11 @@ impl HealthFleet {
         (owner.fleet == ServiceKind::Health).then_some((owner.site, owner.bay))
     }
 
+    /// Iterate over all ambulance depots.
+    pub fn depots(&self) -> impl Iterator<Item = (BuildingID, &AmbulanceDepot)> {
+        self.depots.iter().map(|(&site, depot)| (site, depot))
+    }
+
     /// Assigned staff in seat order, including any hires beyond the ambulance shifts.
     pub fn roster(&self, site: BuildingID) -> &[HumanID] {
         self.depots
@@ -6687,5 +6692,22 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("duplicate health bed"));
+    }
+}
+
+/// Commission ambulance fleets for legacy clinics that lack vehicles.
+pub(crate) fn migrate_legacy_ambulances(sim: &mut Simulation) {
+    let uncommissioned: Vec<BuildingID> = sim
+        .read::<HealthFleet>()
+        .depots()
+        .filter(|(_, depot)| {
+            // Commission if no vehicles in any bay
+            depot.bays.iter().all(|bay| bay.vehicle.is_none())
+        })
+        .map(|(site, _)| site)
+        .collect();
+
+    for site in uncommissioned {
+        commission_new(sim, site);
     }
 }
