@@ -10,9 +10,9 @@ use prototypes::{
 use serde::{Deserialize, Serialize};
 
 use super::access::{
-    check_apron, check_garbage_apron, check_scene_apron, check_truck_envelope, corridor_clear, current_anchor,
-    walking_corridor, AccessBudget, AccessError, DirectedLaneAnchor, DriveSearch, FireApronPreview,
-    APRON_WORK, MAX_FIRE_ROUTE,
+    check_apron, check_garbage_apron, check_scene_apron, check_scene_roadside_stop, check_truck_envelope,
+    corridor_clear, current_anchor, walking_corridor, AccessBudget, AccessError, DirectedLaneAnchor,
+    DriveSearch, FireApronPreview, APRON_WORK, MAX_FIRE_ROUTE,
 };
 use crate::economy::{Market, WalkingComponents};
 use crate::map::{BuildingID, BuildingKind, Map, RecordPatch, RoadID, Traversable, TraverseKind};
@@ -3482,11 +3482,26 @@ fn prepare_trip(
                 target.door_pos,
                 &mut budget.geometry,
             )
-            .map_err(|reason| {
-                if reason == AccessError::WorkLimit {
+            .or_else(|reason| match reason {
+                // A dense street has no station-sized pull-off beside the
+                // door: fall back to a temporary roadside stop before giving
+                // up on scene access.
+                AccessError::WorkLimit => {
                     budget.geometry.0 = 0;
+                    Err(FireResponseBlocker::SceneAccess(reason))
                 }
-                FireResponseBlocker::SceneAccess(reason)
+                _ => check_scene_roadside_stop(
+                    sim,
+                    target.connected_road,
+                    target.door_pos,
+                    &mut budget.geometry,
+                )
+                .map_err(|reason| {
+                    if reason == AccessError::WorkLimit {
+                        budget.geometry.0 = 0;
+                    }
+                    FireResponseBlocker::SceneAccess(reason)
+                }),
             })?;
             DispatchSearch {
                 scene,
