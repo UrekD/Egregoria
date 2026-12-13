@@ -10,7 +10,7 @@ pub mod macros;
 pub mod population;
 pub mod rand;
 mod resource_root;
-pub use resource_root::resource_root;
+pub use resource_root::{resource_path, resource_path_from, resource_root};
 pub mod saveload;
 pub mod scroll;
 pub mod timestep;

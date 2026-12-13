@@ -530,7 +530,7 @@ impl GfxContext {
 
         me.update_simplelit_bg();
 
-        let palette = TextureBuilder::from_path("assets/sprites/palette.png")
+        let palette = TextureBuilder::from_path(common::resource_path("assets/sprites/palette.png"))
             .with_label("palette")
             .with_sampler(Texture::nearest_sampler())
             .with_mipmaps(&me.mipmap_gen)
@@ -644,7 +644,7 @@ impl GfxContext {
     }
 
     pub fn set_texture(&mut self, path: impl Into<PathBuf>, tex: Texture) {
-        let p = path.into();
+        let p = common::resource_path(path.into());
         self.texture_cache_paths.insert(p, Arc::new(tex));
     }
 
@@ -666,6 +666,10 @@ impl GfxContext {
         p: PathBuf,
         label: &'static str,
     ) -> Result<Arc<Texture>, TextureBuildError> {
+        // Resolve relative resource paths against the resource root so a
+        // packaged binary started from an empty cwd still loads assets
+        // (audit: gfx.rs texture accessors; common/src/resource_root.rs).
+        let p = common::resource_path(p);
         if let Some(tex) = self.texture_cache_paths.get(&p) {
             return Ok(tex.clone());
         }
@@ -681,7 +685,8 @@ impl GfxContext {
     }
 
     pub fn read_texture(&self, path: impl Into<PathBuf>) -> Option<&Arc<Texture>> {
-        self.texture_cache_paths.get(&path.into())
+        self.texture_cache_paths
+            .get(&common::resource_path(path.into()))
     }
 
     pub fn mesh(&mut self, path: &Path) -> Result<Arc<Mesh>, LoadMeshError> {
@@ -706,14 +711,14 @@ impl GfxContext {
 
     pub fn palette(&self) -> Arc<Texture> {
         self.texture_cache_paths
-            .get(&*PathBuf::from("assets/sprites/palette.png"))
+            .get(&common::resource_path("assets/sprites/palette.png"))
             .expect("palette not loaded")
             .clone()
     }
 
     pub fn palette_ref(&self) -> &Texture {
         self.texture_cache_paths
-            .get(&*PathBuf::from("assets/sprites/palette.png"))
+            .get(&common::resource_path("assets/sprites/palette.png"))
             .expect("palette not loaded")
     }
 

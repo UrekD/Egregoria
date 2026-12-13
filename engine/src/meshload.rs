@@ -550,7 +550,7 @@ fn load_mesh_impl(
     force_base_model: bool,
     scale: f32,
 ) -> Result<(Mesh, CPUMesh), LoadMeshError> {
-    let path = mesh_asset_path(Path::new("assets"), asset_name, force_base_model);
+    let path = mesh_asset_path(&common::resource_path("assets"), asset_name, force_base_model);
 
     let t = Instant::now();
 
