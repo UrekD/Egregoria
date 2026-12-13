@@ -980,6 +980,37 @@ mod tests {
         Simulation::load_compressed_snapshot(&data, crate::MAX_SNAPSHOT_BYTES).unwrap()
     }
 
+    /// Move a service site through the tracked construction pipeline so the move
+    /// is undoable, and fail loudly if the command is rejected.
+    fn move_site(sim: &mut Simulation, building: BuildingID, center: Vec2, frontage: RoadID) {
+        let cmd = crate::world_command::WorldCommand::MoveBuilding {
+            building,
+            destination: crate::world_command::BuildingMove::Site {
+                center,
+                facing: Vec2::X,
+                frontage: Some(frontage),
+            },
+        };
+        let mut batch = crate::world_command::WorldCommands::from(vec![cmd]);
+        batch.track_construction(sim);
+        sim.apply_commands(batch.iter());
+        assert!(
+            sim.read::<crate::world_command::CommandOutcomes>()
+                .rejections_for(0)
+                .is_empty(),
+            "site move was rejected"
+        );
+    }
+
+    /// A budget-day hiring pass with the job index left intact, as an uninterrupted
+    /// calendar runs it; unlike `tiered_pass` this must not re-derive the index.
+    fn daily_tiered_pass(sim: &mut Simulation) {
+        sim.write::<GameTime>().tick.0 =
+            crate::INITIAL_TICK + crate::economy::TICKS_PER_BUDGET_DAY + 1;
+        let (world, res) = sim.world_res();
+        crate::economy::market_update_tiered(world, res);
+    }
+
     #[test]
     fn p10_jobs_promotion_moves_standing_application_and_pending_assignment_reopens() {
         let mut ctx = TestCtx::new_fast();
@@ -2413,6 +2444,97 @@ mod tests {
                 resumed.world.companies[office].workers.0.len(),
             ),
             (1, 1),
+        );
+        assert_eq!(ctx.g.hashes(), resumed.hashes());
+    }
+
+    // A road-cut utility moved back onto valid frontage keeps its queued id. The
+    // next hiring pass must consult the site's current frontage, not the stale
+    // queue, so uninterrupted play agrees with save->reload.
+    #[test]
+    fn p10_jobs_move_a_road_cut_utility_before_queue_processing_matches_reload() {
+        let mut ctx = TestCtx::new_fast();
+        // Two road lines: the utility hangs off the first, which is severed, and
+        // is then moved onto the second while its queued id is still pending.
+        ctx.build_roads(&[vec3(100.0, 340.0, 0.0), vec3(300.0, 340.0, 0.0)]);
+        ctx.build_roads(&[vec3(100.0, 200.0, 0.0), vec3(300.0, 200.0, 0.0)]);
+        let cut = road_at(&ctx, vec3(200.0, 340.0, 0.0));
+        let restored = road_at(&ctx, vec3(200.0, 200.0, 0.0));
+        let orphan = company_at(&mut ctx, "water-pump", 3, vec2(200.0, 300.0), Some(cut));
+        crate::economy::jobtiers::migrate_filled_jobs(&ctx.g);
+        let building = ctx.g.world.companies[orphan].comp.building;
+        assert!(ctx.g.read::<JobTiers>().utility_companies.contains(&orphan));
+
+        ctx.g.map_mut().remove_road(cut).unwrap();
+        assert!(ctx.g.map().get(building).unwrap().is_orphaned());
+        move_site(&mut ctx.g, building, vec2(200.0, 220.0), restored);
+        assert!(!ctx.g.map().get(building).unwrap().is_orphaned());
+
+        let mut resumed = reopen(&ctx.g);
+        for sim in [&mut ctx.g, &mut resumed] {
+            daily_tiered_pass(sim);
+        }
+        assert!(
+            ctx.g.read::<JobTiers>().utility_companies.contains(&orphan),
+            "a site restored to valid frontage must stay on the hiring list"
+        );
+        assert!(resumed.read::<JobTiers>().utility_companies.contains(&orphan));
+        assert_eq!(ctx.g.hashes(), resumed.hashes());
+    }
+
+    // Draining the orphan queue before the move must not change the outcome: the
+    // restored site is re-derived from current frontage on both paths.
+    #[test]
+    fn p10_jobs_move_a_road_cut_utility_after_queue_processing_matches_reload() {
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 340.0, 0.0), vec3(300.0, 340.0, 0.0)]);
+        ctx.build_roads(&[vec3(100.0, 200.0, 0.0), vec3(300.0, 200.0, 0.0)]);
+        let cut = road_at(&ctx, vec3(200.0, 340.0, 0.0));
+        let restored = road_at(&ctx, vec3(200.0, 200.0, 0.0));
+        let orphan = company_at(&mut ctx, "water-pump", 3, vec2(200.0, 300.0), Some(cut));
+        crate::economy::jobtiers::migrate_filled_jobs(&ctx.g);
+        let building = ctx.g.world.companies[orphan].comp.building;
+
+        ctx.g.map_mut().remove_road(cut).unwrap();
+        daily_tiered_pass(&mut ctx.g);
+        move_site(&mut ctx.g, building, vec2(200.0, 220.0), restored);
+        assert!(!ctx.g.map().get(building).unwrap().is_orphaned());
+
+        let mut resumed = reopen(&ctx.g);
+        for sim in [&mut ctx.g, &mut resumed] {
+            daily_tiered_pass(sim);
+        }
+        assert_eq!(ctx.g.hashes(), resumed.hashes());
+    }
+
+    // Undoing the move returns the site to its severed road; both paths must
+    // still agree about the utility's hiring status.
+    #[test]
+    fn p10_jobs_undo_move_of_a_road_cut_utility_matches_reload() {
+        let mut ctx = TestCtx::new_fast();
+        ctx.build_roads(&[vec3(100.0, 340.0, 0.0), vec3(300.0, 340.0, 0.0)]);
+        ctx.build_roads(&[vec3(100.0, 200.0, 0.0), vec3(300.0, 200.0, 0.0)]);
+        let cut = road_at(&ctx, vec3(200.0, 340.0, 0.0));
+        let restored = road_at(&ctx, vec3(200.0, 200.0, 0.0));
+        let orphan = company_at(&mut ctx, "water-pump", 3, vec2(200.0, 300.0), Some(cut));
+        crate::economy::jobtiers::migrate_filled_jobs(&ctx.g);
+        let building = ctx.g.world.companies[orphan].comp.building;
+
+        ctx.g.map_mut().remove_road(cut).unwrap();
+        move_site(&mut ctx.g, building, vec2(200.0, 220.0), restored);
+        let mut batch = crate::world_command::WorldCommands::from(vec![
+            crate::world_command::WorldCommand::UndoConstruction,
+        ]);
+        batch.track_construction(&mut ctx.g);
+        ctx.g.apply_commands(batch.iter());
+
+        let mut resumed = reopen(&ctx.g);
+        for sim in [&mut ctx.g, &mut resumed] {
+            daily_tiered_pass(sim);
+        }
+        assert_eq!(
+            ctx.g.read::<JobTiers>().utility_companies.contains(&orphan),
+            resumed.read::<JobTiers>().utility_companies.contains(&orphan)
         );
         assert_eq!(ctx.g.hashes(), resumed.hashes());
     }

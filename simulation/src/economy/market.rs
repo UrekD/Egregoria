@@ -2701,8 +2701,16 @@ impl Market {
         let map = resources.read::<Map>();
         let infos = resources.read::<BuildingInfos>();
         for building in orphaned {
-            if let Some(SoulID::GoodsCompany(company)) = infos.owner(building) {
-                tiers.utility_companies.remove(&company);
+            // A site moved back onto valid frontage keeps its queued id but is no
+            // longer orphaned. Only a still-orphaned owner leaves the hiring list,
+            // which is exactly what a reload derives from current frontage.
+            let still_orphaned = map
+                .get(building)
+                .is_some_and(|site| site.is_orphaned());
+            if still_orphaned {
+                if let Some(SoulID::GoodsCompany(company)) = infos.owner(building) {
+                    tiers.utility_companies.remove(&company);
+                }
             }
         }
         if !tiers.indexed {
