@@ -886,17 +886,18 @@ fn is_background_import(commands: &WorldCommands) -> bool {
     }
 }
 
-fn is_background_replay_import(commands: &[(prototypes::Tick, WorldCommand)]) -> bool {
-    !cfg!(target_arch = "wasm32")
-        && commands.iter().any(|(_, command)| {
-            matches!(
-                command,
-                WorldCommand::MapLoadParis | WorldCommand::MapLoadTestField { .. }
-            )
-        })
-}
+pub(crate) use simulation::world_command::{
+    fits_replay_batch, import_admission, staged_map_import, stages_map_import_as_background,
+};
 
-pub(crate) use simulation::world_command::fits_replay_batch;
+/// Why a staged map import did not produce a publishable copy. Rejections
+/// are decided against the snapshot's own map, so both drivers can fall back
+/// to the inline path where construction history is recorded.
+#[derive(Debug)]
+enum ImportFailure {
+    Rejected(Rejection),
+    Failed(String),
+}
 
 enum ImportKind {
     Live {
@@ -908,7 +909,7 @@ enum ImportKind {
 
 struct PendingImport {
     kind: ImportKind,
-    result: Receiver<Result<PreparedImport, String>>,
+    result: Receiver<Result<PreparedImport, ImportFailure>>,
     prepared: Option<PreparedImport>,
     cancelled: Arc<AtomicBool>,
 }
@@ -1134,8 +1135,16 @@ impl Worker {
             return WorkerWait::Timeout(delay);
         }
         if self.replay.is_none()
+            && !cfg!(target_arch = "wasm32")
             && self.pending.as_ref().is_some_and(|pending| {
-                matches!(&pending.request, Request::Batch(commands) if is_background_import(commands))
+                matches!(&pending.request, Request::Batch(commands)
+                    if staged_map_import(commands.as_ref())
+                        // Admission is only trusted from a readable map; when
+                        // it is unavailable the worker decides against the
+                        // snapshot map and falls back inline on rejection.
+                        && view.try_read().is_none_or(|lease| {
+                            import_admission(&lease.guard.map(), commands.as_ref()).is_none()
+                        }))
             })
         {
             view.admission.cancel_write();
@@ -1232,15 +1241,24 @@ impl Worker {
             return matches!(pending.kind, ImportKind::Replay(staged) if staged == operation)
                 .then(|| self.poll_import(view, status, output));
         }
-        let commands = replay.commands_for(operation);
-        if !is_background_replay_import(commands) {
-            return None;
-        }
-        view.admission.cancel_write();
-        let commands: Vec<_> = commands
+        let operations = replay.commands_for(operation);
+        let commands: Vec<WorldCommand> = operations
             .iter()
             .map(|(_, command)| command.clone())
             .collect();
+        if cfg!(target_arch = "wasm32") || !stages_map_import_as_background(operations) {
+            return None;
+        }
+        // The shared admission decision keeps a rejected import on the
+        // inline path: staging it on a copy could publish over the live
+        // city and erase its construction history.
+        if view
+            .try_read()
+            .is_some_and(|lease| import_admission(&lease.guard.map(), &commands).is_some())
+        {
+            return None;
+        }
+        view.admission.cancel_write();
         self.import = Some(Self::start_import(
             view,
             WorldCommands::from(commands),
@@ -1261,15 +1279,43 @@ impl Worker {
         let job = thread::Builder::new()
             .name("map import".into())
             .spawn(move || {
-                let prepare = || -> Result<_, String> {
+                let prepare = || -> Result<_, ImportFailure> {
                     // This is an immutable capture concurrent with frame reads.
                     // Release the source before constructing or importing the copy.
                     let (snapshot, restore_traffic, stage_depot_events) = {
-                        let sim = source.read().map_err(|err| err.to_string())?;
-                        if is_cancelled.load(Ordering::Acquire) {
-                            return Err("Map import cancelled.".into());
+                    // A frame reader may hold the source for a tick or two;
+                    // the detached import waits for it instead of failing.
+                    let sim = {
+                        let mut sim = None;
+                        for _ in 0..5_000 {
+                            if is_cancelled.load(Ordering::Acquire) {
+                                return Err(ImportFailure::Failed("Map import cancelled.".into()));
+                            }
+                            match source.read() {
+                                Ok(lease) => {
+                                    sim = Some(lease);
+                                    break;
+                                }
+                                Err(_) => thread::sleep(Duration::from_millis(1)),
+                            }
                         }
-                        let snapshot = Bincode::encode(&*sim).map_err(|err| err.to_string())?;
+                        sim.ok_or_else(|| {
+                            ImportFailure::Failed("Source map stayed unreadable.".into())
+                        })?
+                    };
+                        if is_cancelled.load(Ordering::Acquire) {
+                            return Err(ImportFailure::Failed("Map import cancelled.".into()));
+                        }
+                        // The shared admission decision, against the snapshot's
+                        // own map: a rejected import never publishes a copy
+                        // over the live city, it falls back inline instead.
+                        if let Some(rejection) =
+                            import_admission(&sim.map(), commands.as_ref())
+                        {
+                            return Err(ImportFailure::Rejected(rejection));
+                        }
+                        let snapshot = Bincode::encode(&*sim)
+                            .map_err(|err| ImportFailure::Failed(err.to_string()))?;
                         let restore_traffic = sim.read::<RoadThroughput>().for_map_copy(&sim.map());
                         let stage_depot_events =
                             sim.read::<GarbageFleet>().depot_events_for_map_copy();
@@ -1277,13 +1323,13 @@ impl Worker {
                     };
                     drop(source);
                     if is_cancelled.load(Ordering::Acquire) {
-                        return Err("Map import cancelled.".into());
+                        return Err(ImportFailure::Failed("Map import cancelled.".into()));
                     }
-                    let mut sim: Simulation =
-                        Bincode::decode(&snapshot).map_err(|err| err.to_string())?;
+                    let mut sim: Simulation = Bincode::decode(&snapshot)
+                        .map_err(|err| ImportFailure::Failed(err.to_string()))?;
                     drop(snapshot);
                     if is_cancelled.load(Ordering::Acquire) {
-                        return Err("Map import cancelled.".into());
+                        return Err(ImportFailure::Failed("Map import cancelled.".into()));
                     }
                     let traffic = restore_traffic(&sim.map());
                     sim.insert(traffic);
@@ -1300,7 +1346,22 @@ impl Worker {
                         depot_events,
                     })
                 };
-                let _ = done.send(prepare());
+                // A panic in the import thread must not kill the worker
+                // loop silently: turn it into a reported failure instead.
+                let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(prepare));
+                let _ = done.send(match prepared {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        let message = payload
+                            .downcast_ref::<&str>()
+                            .map(|text| text.to_string())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "unknown panic".to_string());
+                        Err(ImportFailure::Failed(format!(
+                            "Map import thread panicked: {message}"
+                        )))
+                    }
+                });
             });
         if let Err(error) = job {
             log::error!("Could not start map import: {error}");
@@ -1326,13 +1387,47 @@ impl Worker {
                 Err(mpsc::TryRecvError::Empty) => {
                     return WorkerWait::Timeout(Duration::from_millis(2));
                 }
-                Err(mpsc::TryRecvError::Disconnected) => Err("Map import worker stopped.".into()),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(ImportFailure::Failed("Map import worker stopped.".into()))
+                }
             };
             match result {
                 Ok(prepared) => pending.prepared = Some(prepared),
                 Err(error) => {
-                    log::error!("Map import preparation failed: {error}");
                     let import = self.import.take().unwrap();
+                    // A live batch is never lost to a preparation failure:
+                    // whether admission rejected it or its detached worker
+                    // died, fall back to the inline path so construction
+                    // history is recorded and the reply carries the real
+                    // outcome. Replay operations have no inline equivalent.
+                    if let ImportKind::Live { id, commands } = &import.kind {
+                        log::warn!("Map import preparation failed ({error:?}); applying inline");
+                        let mut lease = match view.try_write() {
+                            Ok(lease) => lease,
+                            Err(wait) => {
+                                self.import = Some(import);
+                                return wait;
+                            }
+                        };
+                        let reply = self.handle(
+                            Envelope {
+                                id: *id,
+                                request: Request::Batch(commands.clone()),
+                            },
+                            Some(&mut lease.guard),
+                        );
+                        view.completed_step
+                            .store(self.status.boundary.completed_step, Ordering::Relaxed);
+                        if self.live_max() {
+                            view.sample_render(&lease.guard, self.status.boundary);
+                        }
+                        if let Some(reply) = reply {
+                            self.send_reply(output, reply);
+                        }
+                        *status.lock().unwrap() = self.status.clone();
+                        return WorkerWait::Yield;
+                    }
+                    log::error!("Map import preparation failed: {error:?}");
                     let reply_id = match import.kind {
                         ImportKind::Live { id, .. } => Some(id),
                         ImportKind::Replay(_) => {
