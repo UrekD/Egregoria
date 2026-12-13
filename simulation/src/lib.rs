@@ -31,6 +31,7 @@ use std::io::{Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::ptr::addr_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 use utils::rand_provider::RandProvider;
@@ -1872,11 +1873,6 @@ impl Simulation {
                 return false;
             }
         };
-        let zip = CompressedBincode::filename(save_name);
-        if let Err(error) = saveload::write_atomic(&zip, &encoded.into_snapshot_bytes()) {
-            log::error!("Could not publish save {save_name}: {error}");
-            return false;
-        }
         let replay = self.read::<Replay>();
         let name = format!("{save_name}_replay");
         if replay.enabled {
@@ -1887,14 +1883,40 @@ impl Simulation {
         true
     }
 
+    /// A fresh, non-zero snapshot revision for every save: time entropy
+    /// mixed with a per-process sequence, so two saves never share a
+    /// revision even on a coarse clock.
+    fn fresh_snapshot_revision() -> SnapshotRevision {
+        static SAVE_REVISION_SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| u128::from(elapsed.as_nanos()))
+            .unwrap_or(0);
+        let seq = u128::from(SAVE_REVISION_SEQ.fetch_add(1, Ordering::SeqCst) & 0xFFFFF);
+        SnapshotRevision::new((nanos << 20) | seq)
+    }
+
     /// One-time migration for a server that started on a legacy city. The
     /// migrated-city guard refuses to overwrite the original file, so
-    /// without this the save can never be persisted. Preserves the original
-    /// files exactly once (moved to `.bak` files), publishes a current
-    /// working copy, and verifies that the copy loads and preserves the
-    /// city. Later saves update the working copy. A no-op for a city that
-    /// is not migrated or whose save is already current.
+    /// without this the save can never be persisted. Encodes and verifies
+    /// the new working copy first, preserves the original by copying it to
+    /// `.bak` files, replaces atomically, and restores the original if the
+    /// published copy fails verification. Later saves update the working
+    /// copy. A no-op for a city that is not migrated or whose save is
+    /// already current.
     pub fn migrate_legacy_save(&self, save_name: &str) -> Result<(), String> {
+        self.migrate_legacy_save_with_limit(save_name, MAX_SNAPSHOT_BYTES)
+    }
+
+    /// [Self::migrate_legacy_save] with an explicit capture limit. The
+    /// failed-publication regression drives this with a one-byte limit: a
+    /// refused publication must leave the original world on the startup
+    /// path, loadable by the next start.
+    pub fn migrate_legacy_save_with_limit(
+        &self,
+        save_name: &str,
+        limit: usize,
+    ) -> Result<(), String> {
         if !self.read::<Replay>().migrated_city() {
             return Ok(());
         }
@@ -1910,26 +1932,92 @@ impl Simulation {
             // Nothing on disk, or already a current working copy.
             return Ok(());
         }
-        let backups = saveload::backup_save_files(save_name, Some(VERSION))
+        // Encode the new working copy in memory before the original leaves
+        // the startup path: a refused publication cannot strand the world
+        // with only .bak files behind it.
+        let revision = Self::fresh_snapshot_revision();
+        let encoded = self
+            .capture_slot_with_limit(revision, limit)
+            .and_then(|capture| capture.encode_with_limit(limit))
+            .map_err(|error| {
+                format!("Could not save the migrated city to {save_name}: {error}; the original is unchanged")
+            })?;
+        let sidecar = {
+            let replay = self.read::<Replay>();
+            if replay.enabled {
+                let name = format!("{save_name}_replay");
+                let mut bytes = Vec::new();
+                ReplayJson::write_sidecar(&replay.exportable(), revision, &mut bytes).map_err(|error| {
+                    format!("Could not export the migrated replay {name}: {error}; the original is unchanged")
+                })?;
+                Some(bytes)
+            } else {
+                None
+            }
+        };
+        // Preserve the original by copying; it stays on the startup path
+        // until the verified working copy replaces it atomically.
+        let backups = saveload::backup_save_files_copy(save_name, Some(VERSION))
             .map_err(|error| format!("Could not preserve the original save {save_name}: {error}"))?;
         log::info!(
             "Preserved {} original save file(s) for {save_name} as .bak files",
             backups.len()
         );
-        if !self.save_snapshot_and_replay(save_name) {
-            return Err(format!(
-                "Could not save the migrated city to {save_name}; the original was preserved as .bak files"
-            ));
-        }
-        let reopened = Self::load_from_disk(save_name)
-            .map_err(|error| format!("The migrated save {save_name} failed verification: {error}"))?;
-        if reopened.hashes() != self.hashes() {
-            return Err(format!(
-                "The migrated save {save_name} failed verification: the city hash changed"
-            ));
+        // Replace atomically, verify the published copy, and restore the
+        // original on any failure so the next start loads the legacy world
+        // instead of silently creating a fresh city.
+        let publish = self
+            .publish_migrated_working_copy(save_name, encoded, sidecar.as_ref())
+            .and_then(|_| {
+                let reopened = Self::load_from_disk(save_name)
+                    .map_err(|error| format!("The migrated save {save_name} failed verification: {error}"))?;
+                if reopened.hashes() != self.hashes() {
+                    return Err(format!(
+                        "The migrated save {save_name} failed verification: the city hash changed"
+                    ));
+                }
+                Ok(())
+            });
+        if let Err(error) = publish {
+            if let Err(restore_error) = saveload::restore_saved_files(&backups) {
+                log::error!("Could not restore the original save {save_name}: {restore_error}");
+            }
+            // Restore overwrites what was preserved; remove published files
+            // that did not exist before so the startup path is exactly the
+            // original legacy world again.
+            let zip = CompressedBincode::filename(save_name);
+            if !backups.iter().any(|(_, original)| original == &zip) {
+                let _ = std::fs::remove_file(&zip);
+            }
+            let sidecar_path = ReplayJson::filename(&format!("{save_name}_replay"));
+            if !backups.iter().any(|(_, original)| original == &sidecar_path) {
+                let _ = std::fs::remove_file(&sidecar_path);
+            }
+            return Err(error);
         }
         log::info!("Migrated save {save_name} and verified the working copy");
         Ok(())
+    }
+
+    /// Publish the migrated working copy over the preserved originals.
+    fn publish_migrated_working_copy(
+        &self,
+        save_name: &str,
+        encoded: EncodedSlot,
+        sidecar: Option<&Vec<u8>>,
+    ) -> Result<(), String> {
+        let zip = CompressedBincode::filename(save_name);
+        saveload::write_atomic(&zip, &encoded.into_snapshot_bytes())
+            .map_err(|error| format!("Could not publish save {save_name}: {error}"))?;
+        let name = format!("{save_name}_replay");
+        match sidecar {
+            Some(bytes) => saveload::write_atomic(&ReplayJson::filename(&name), bytes)
+                .map_err(|error| format!("Could not publish replay {name}: {error}"))
+                .map(|_| ()),
+            None => remove_replay(&ReplayJson::filename(&name))
+                .map_err(|error| format!("Could not remove replay {name}: {error}"))
+                .map(|_| ()),
+        }
     }
 
     pub fn pos<E: WorldTransform>(&self, id: E) -> Option<Vec3> {

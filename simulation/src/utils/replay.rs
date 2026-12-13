@@ -463,6 +463,21 @@ impl Replay {
         }
         self.commands.push((tick, command));
     }
+
+    /// The recording as it will be exported: an enabled recording with no
+    /// registry yet (no Init recorded) is stamped with the current
+    /// fingerprint so the paired reader accepts it. Deliberately not done
+    /// inside `ReplayJson::write_sidecar`, so deliberate exports of
+    /// pre-fingerprint data stay rejectable.
+    pub(crate) fn exportable(&self) -> std::borrow::Cow<'_, Self> {
+        if self.enabled && self.registry.is_none() {
+            let mut owned = self.clone();
+            owned.registry = prototypes::try_prototypes().map(|p| p.fingerprint());
+            std::borrow::Cow::Owned(owned)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
 }
 
 fn invalid_replay(message: &'static str) -> io::Error {

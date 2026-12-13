@@ -106,6 +106,80 @@ fn backup_save_files_in(dir: &Path, name: &str, version: Option<&str>) -> Result
     Ok(backups)
 }
 
+/// Copy the original save files to `.bak` backups without moving them: the
+/// originals stay on disk until a verified replacement publishes over them.
+/// Returns `(backup, original)` pairs so a failed migration can restore the
+/// originals byte-for-byte.
+pub fn backup_save_files_copy(name: &str, version: Option<&str>) -> Result<Vec<(PathBuf, PathBuf)>> {
+    backup_save_files_copy_in(save_dir(), name, version)
+}
+
+fn backup_save_files_copy_in(
+    dir: &Path,
+    name: &str,
+    version: Option<&str>,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let version = version
+        .map(str::trim)
+        .filter(|version| {
+            !version.is_empty()
+                && version.len() <= 64
+                && version
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-+_".contains(&b))
+        })
+        .unwrap_or("unknown");
+    let save_files = [
+        format!("{name}_replay.{}", JSONPretty::EXTENSION),
+        format!("{name}_replay.{}", CompressedBincode::EXTENSION),
+        format!("{name}.{}", Bincode::EXTENSION),
+        format!("{name}.{}", CompressedBincode::EXTENSION),
+    ];
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        let Some(index) = save_files.iter().position(|name| filename == name.as_str()) else {
+            continue;
+        };
+        let kind = entry.file_type()?;
+        if kind.is_file() || kind.is_symlink() {
+            files.push((index, entry.path()));
+        }
+    }
+    files.sort_by_key(|(index, _)| *index);
+    let mut backups = Vec::with_capacity(files.len());
+    for (index, source) in files {
+        let name = &save_files[index];
+        for suffix in 0.. {
+            let filename = if suffix == 0 {
+                format!("{name}.{version}.bak")
+            } else {
+                format!("{name}.{version}.{suffix}.bak")
+            };
+            let target = dir.join(filename);
+            // Copy instead of hard-link-and-remove: the original must stay
+            // loadable until the replacement is published and verified.
+            if target.exists() {
+                continue;
+            }
+            std::fs::copy(&source, &target)?;
+            backups.push((target, source));
+            break;
+        }
+    }
+    Ok(backups)
+}
+
+/// Restore saved files from the `(backup, original)` pairs produced by
+/// [backup_save_files_copy], overwriting whatever replaced them.
+pub fn restore_saved_files(pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
+    for (backup, original) in pairs {
+        std::fs::copy(backup, original)?;
+    }
+    Ok(())
+}
+
 pub fn walkdir(dir: &Path) -> impl Iterator<Item = PathBuf> {
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(dir).expect("dir not found") {

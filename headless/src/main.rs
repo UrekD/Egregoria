@@ -50,12 +50,14 @@ fn main() {
     };
 
     // A legacy world can never overwrite itself, so migrate it once before
-    // play starts: preserve the original as .bak files, publish a current
-    // working copy, and verify it. Failures are surfaced; the server keeps
-    // running and autosave reports any persistent save failures.
+    // play starts: encode and verify the migrated working copy first, keep
+    // the original by copying, and replace atomically. A failed migration
+    // stops startup: the original world stays loadable and no play is
+    // accepted on top of a broken save path.
     if let Err(error) = w.migrate_legacy_save("world") {
         log::error!("{error}");
         eprintln!("{error}");
+        std::process::exit(1);
     }
 
     let mut sched = Simulation::schedule();
@@ -98,3 +100,4 @@ fn main() {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+

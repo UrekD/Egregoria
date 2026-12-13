@@ -265,3 +265,60 @@ fn hotfix0161b_world_commands_retain_strips_calendar_edits() {
     commands.retain(|command| !matches!(command, WorldCommand::SetGameTime(_)));
     assert!(commands.as_ref().is_empty());
 }
+/// Item 2 (round f): every autosave was stamped snapshot revision 1 while
+/// the replay sidecar stayed unrevisioned, so the paired replay reader
+/// rejected the recording even though the city itself reopened. Each save
+/// now publishes one fresh matching revision through the bounded slot
+/// writer: the replay loads from disk after any number of saves, and a
+/// sidecar whose revision does not match the snapshot header is refused.
+#[test]
+fn hotfix0161b_failed_migration_publication_keeps_the_original() {
+    let dir = std::env::temp_dir().join(format!("egr-hotfix0161b-failpub-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    set_save_dir(dir).ok();
+
+    let test = TestCtx::new_fast();
+    let replay = format!(
+        r#"{{"version":"0.12.0+commands.2","enabled":true,"registry":{},"commands":[[1,{{"UnsupportedOldCommand":[]}}]]}}"#,
+        crate::STOCK_PRE_FIRE_REGISTRY
+    );
+    let snapshot = super::p9_fire::pre_fire_snapshot(&test, &replay);
+    let bytes = Bincode::encode(&SimulationSer {
+        header: snapshot._header,
+        world: &snapshot.world,
+        res: snapshot.res,
+    })
+    .unwrap();
+    let zip = CompressedBincode::filename("failedpub");
+    fs::write(&zip, CompressedBincode::compress(&bytes)).unwrap();
+    let original = fs::read(&zip).unwrap();
+
+    let (city, message) = Simulation::load_or_new("failedpub").unwrap();
+    assert!(message.is_none());
+    assert!(city.read::<Replay>().migrated_city());
+
+    // A one-byte capture limit refuses the publication. The refusal must
+    // happen before the original leaves the startup path.
+    assert!(
+        city.migrate_legacy_save_with_limit("failedpub", 1).is_err(),
+        "the one-byte limit must refuse the publication"
+    );
+    assert!(
+        zip.exists(),
+        "the original save must survive a refused publication"
+    );
+    assert_eq!(
+        fs::read(&zip).unwrap(),
+        original,
+        "the original save must be byte-for-byte intact"
+    );
+
+    // The restart loads the original world, not a fresh city.
+    let (restarted, message) = Simulation::load_or_new("failedpub").unwrap();
+    assert!(
+        message.is_none(),
+        "restart must load the original world: {message:?}"
+    );
+    assert_eq!(restarted.hashes(), city.hashes());
+}
