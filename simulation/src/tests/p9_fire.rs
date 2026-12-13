@@ -785,27 +785,21 @@ fn p9_staffed_truck_suppresses_and_returns_after_saved_boarding() {
     );
 }
 
-/// HOTFIX-J root cause 1: a fire on a fully built street must still be
-/// dispatched. The neighbours' fronts (y=110) sit inside the 55 m bay
-/// envelope a roadside pull-off sweeps along the y=95 street (it reaches
+/// HOTFIX-J root cause 1 fixture: a fire on a fully built street that must
+/// still be dispatched. The neighbours' fronts (y=110) sit inside the 55 m
+/// bay envelope a roadside pull-off sweeps along the y=95 street (it reaches
 /// y≈116 at every shift), so no station-sized apron fits anywhere along the
 /// block; a temporary roadside stop the neighbours merely sit beside must
-/// carry the dispatch.
-#[test]
-fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
-    use crate::map::BuildingKind;
-    use crate::souls::events::ServiceIncidents;
-    use crate::souls::service_dispatch::{
-        fire_response_blocker, service_station, FireFleet, FireResponseEventKind, ServiceTripPhase,
-    };
-    use geom::{vec2, Vec2, OBB};
+/// carry the dispatch. The target sits at x=121 on the y=95 circuit.
+pub(crate) fn dense_street_fire() -> (TestCtx, crate::map::BuildingID, crate::map::BuildingID) {
+    use crate::BuildingKind;
+    use geom::{OBB, Vec2};
     use prototypes::BuildingGen;
 
     let (mut test, station, target, _crew) = staffed_fire_at_alarm();
     // Line the target's street with houses whose fronts reach into the bay
     // envelope, so the burning property has no station-sized pull-off
-    // anywhere along its road — the shipped-Lesce failure mode. The target
-    // sits at x=121 on the y=95 circuit.
+    // anywhere along its road — the shipped-Lesce failure mode.
     let road = test.g.map().get(station).unwrap().connected_road.unwrap();
     for x in [77.0, 99.0, 143.0, 165.0] {
         test.g
@@ -835,6 +829,23 @@ fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
             )
             .unwrap_or_else(|| panic!("could not place a far-side neighbour at x={x}"));
     }
+    (test, station, target)
+}
+
+/// HOTFIX-J root cause 1: a fire on a fully built street must still be
+/// dispatched. The neighbours' fronts (y=110) sit inside the 55 m bay
+/// envelope a roadside pull-off sweeps along the y=95 street (it reaches
+/// y≈116 at every shift), so no station-sized apron fits anywhere along the
+/// block; a temporary roadside stop the neighbours merely sit beside must
+/// carry the dispatch.
+#[test]
+fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
+    use crate::souls::events::ServiceIncidents;
+    use crate::souls::service_dispatch::{
+        fire_response_blocker, service_station, FireFleet, FireResponseEventKind, ServiceTripPhase,
+    };
+
+    let (mut test, station, target) = dense_street_fire();
 
     // One active call on the first tick.
     test.tick_fast();

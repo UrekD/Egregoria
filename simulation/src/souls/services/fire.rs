@@ -4565,6 +4565,21 @@ pub(super) fn validate_apron(
     let bounds = shapes[0].bbox().union(shapes[1].bbox());
     let max_edge = map.get(apron.road).map_or(128.0, |road| road.width + 128.0);
     let size = bounds.ur - bounds.ll;
+    // A roadside stop drives its sweeps along the lane itself, far beyond the
+    // bay envelope; validate those paths against their own lane footprint
+    // instead of the envelope's neighbourhood.
+    let lane_id = apron.arrival.lane;
+    let entry_offset = apron.arrival.offset_cm as f32 / 100.0;
+    let exit_offset = apron.departure.offset_cm as f32 / 100.0;
+    let in_lane_corridor = |point: &Vec3| -> bool {
+        let Some(lane) = map.get(lane_id) else {
+            return false;
+        };
+        let along = lane.points.length_at_proj(lane.points.project(*point));
+        along >= entry_offset - 4.0
+            && along <= exit_offset + 4.0
+            && lane.points.point_along(along).xy().distance(point.xy()) <= 8.0
+    };
     if !valid_claim_bounds(bounds)
         || size.x > max_edge
         || size.y > max_edge
@@ -4580,7 +4595,7 @@ pub(super) fn validate_apron(
         if !path[bay_end].is_close(apron.bay.pos, 0.05)
             || path.iter().any(|point| {
                 !point.is_finite()
-                    || !bounds.expand(1.0).contains(point.xy())
+                    || !(bounds.expand(1.0).contains(point.xy()) || in_lane_corridor(point))
                     || (point.z - apron.bay.pos.z).abs() > 1.25
             })
             || !valid_claim_bounds(SweepClaim::new(path, pocket).bounds)
@@ -7510,6 +7525,101 @@ mod tests {
             "the turnover gap left the station unstaffed: {:?}",
             crate::souls::service_dispatch::fire_response_blocker(&test.g, target)
         );
+    }
+
+    /// HOTFIX-J blocker: a roadside response saved mid-flight used to make
+    /// the city unloadable — the loader measured the long driving paths
+    /// against the station-sized footprints and refused the sweep with
+    /// "invalid persisted fire sweep". Saving during the route search,
+    /// during boarding and after assignment must all reopen, and every
+    /// reload must run on to the return with identical hashes.
+    #[test]
+    fn p9_hotfix_161j_roadside_response_reopens_during_search_boarding_and_assignment() {
+        use crate::souls::service_dispatch::{service_station, ServiceTripPhase};
+        use crate::tests::p9_fire::dense_street_fire;
+
+        let (mut test, station, target) = dense_street_fire();
+
+        // Phase 1 — a suspended roadside route search. The fixture's search
+        // completes synchronously, so park one under the live alarm key: the
+        // loader validates a suspended search's scene with the same rule.
+        let mut incident = None;
+        for _ in 0..64 {
+            test.tick_fast();
+            if let Some(view) = fire_incident(&test.g, target) {
+                incident = Some(view);
+                break;
+            }
+        }
+        let incident = incident.expect("the fixture never raised an incident");
+        let scene = {
+            let map = test.g.map();
+            let target_building = map.get(target).unwrap();
+            check_scene_roadside_stop(
+                &test.g,
+                target_building.connected_road,
+                target_building.door_pos,
+                &mut AccessBudget(APRON_WORK),
+            )
+            .expect("the dense street must offer a roadside stop")
+        };
+        test.g.write::<FireFleet>().routes.dispatch.insert(
+            (incident.alarm_tick, target, incident.id),
+            DispatchSearch {
+                scene,
+                stations: vec![station],
+                search: None,
+                outgoing: None,
+                best: None,
+            },
+        );
+        let mut reloads: Vec<Simulation> = vec![
+            Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap(),
+        ];
+
+        // Phases 2 and 3 are observed live; the flags prove each phase was
+        // actually reached before the response returned.
+        let mut saved_boarding = false;
+        let mut saved_assigned = false;
+        let mut returned = false;
+        for _ in 0..28_000 {
+            test.tick_fast();
+            if let Some(view) = service_station(&test.g, station) {
+                match view.phase {
+                    Some(ServiceTripPhase::Boarding) if !saved_boarding => {
+                        saved_boarding = true;
+                        reloads.push(Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap());
+                    }
+                    Some(ServiceTripPhase::Outbound) if !saved_assigned => {
+                        saved_assigned = true;
+                        reloads.push(Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap());
+                    }
+                    _ => {}
+                }
+                if view.returned == 1 {
+                    returned = true;
+                    break;
+                }
+            }
+        }
+        assert!(saved_boarding, "the fixture never reached boarding");
+        assert!(saved_assigned, "the fixture never reached an assigned trip");
+        assert!(returned, "the response never returned to the door");
+        assert_eq!(reloads.len(), 3);
+
+        // Every reload reopens and runs on to the return with the same hashes
+        // as the primary sim.
+        let expected = test.g.hashes();
+        for mut reload in reloads {
+            let mut schedule = Simulation::schedule();
+            let mut steps = 0;
+            while service_station(&reload, station).map(|view| view.returned) != Some(1) {
+                reload.tick(&mut schedule, []);
+                steps += 1;
+                assert!(steps < 28_000, "a reload never returned");
+            }
+            assert_eq!(reload.hashes(), expected);
+        }
     }
 
     fn p9b_staff_a_roster_from_a_larger_prototype_is_off_duty_then_resized() {
