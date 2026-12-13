@@ -831,39 +831,54 @@ mod legacy_tests {
         let map = sim.map();
         let lanes = map.lanes();
         let inters = map.intersections();
-        // Walk the route the way traverse_forward does, to find the first
-        // three-road switch and the distance to it from the line start.
+        // Walk the route exactly the way traverse_forward does — every element
+        // (lanes AND turns) adds its length to the accumulator — so the recorded
+        // switch positions are the very `oldacc` values traverse_forward yields.
         let mut acc = 0.0;
-        let mut first_switch = None;
+        let mut switches = Vec::new();
         for v in route.iter().rev() {
             let l = v.kind.length(lanes, inters).unwrap_or_default();
             if let TraverseKind::Turn(id) = v.kind {
-                if inters.get(id.parent).is_some_and(|i| i.roads.len() > 2)
-                    && first_switch.is_none()
-                {
-                    first_switch = Some(acc);
+                if inters.get(id.parent).is_some_and(|i| i.roads.len() > 2) {
+                    switches.push(acc);
                 }
-            } else {
-                acc += l;
             }
+            acc += l;
         }
-        let s1 = first_switch.expect("three-road switch on the route");
-        // The switch sits just beyond the plain stopping-distance lookahead:
-        // only the switch extension can bring it in, and the extension must
-        // not chain into the next switch (a section longer than the extension).
-        let seen: Vec<_> = traverse_forward(&sim.map(), &itin, s1 - 1.0, 0.0, 30.0).collect();
-        let turns = seen
+        assert!(
+            switches.len() >= 2,
+            "need at least two three-road switches to test chaining, got {switches:?}"
+        );
+        let s1 = switches[0];
+        // Section length between the first two switches, measured on the route.
+        let section = switches[1] - s1;
+        assert!(
+            section > 1.0,
+            "fixture: switches too close together to isolate chaining (section={section})"
+        );
+        // Anchor the extension just past one section. The ORIGINAL predicate
+        // (`acc < dist || acc_l <= until_length`) resets acc_l at every switch,
+        // so it chains through the next switch whenever a section fits in the
+        // extension — here section <= until_length, so it reaches switch two and
+        // three. The FIXED predicate anchors at the first switch and stops after
+        // `until_length`, bounding how far the lookahead may reach.
+        let until_length = section + 1.0;
+        let seen: Vec<_> = traverse_forward(&sim.map(), &itin, s1 - 1.0, 0.0, until_length).collect();
+        assert!(
+            seen.iter()
+                .any(|(k, a, _, _)| matches!(k, TraverseKind::Turn(_)) && (*a - s1).abs() < 0.5),
+            "lookahead must reach the first switch, saw {seen:?}"
+        );
+        // Bounded span: no element may sit further than `until_length` past the
+        // first switch. Chaining (the bug) pushes the reach to ~2 sections out.
+        let reach = seen
             .iter()
-            .filter(|(k, _, _, _)| match k {
-                TraverseKind::Turn(turn) => {
-                    inters.get(turn.parent).is_some_and(|inter| inter.roads.len() > 2)
-                }
-                _ => false,
-            })
-            .count();
-        assert_eq!(
-            turns, 1,
-            "lookahead must stop after the first switch, saw {seen:?}"
+            .map(|(_, a, _, _)| *a)
+            .fold(f32::MIN, f32::max)
+            - s1;
+        assert!(
+            reach <= until_length + 0.5,
+            "lookahead chained past the first switch: reach={reach}, until_length={until_length}, seen={seen:?}"
         );
     }
 }

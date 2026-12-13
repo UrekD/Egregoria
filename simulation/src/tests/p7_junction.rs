@@ -5630,20 +5630,27 @@ fn a_short_link_between_t_junctions_is_not_a_permanent_exit_full() {
     );
     let _ = approach_len;
     // Control the junction so admission applies, and keep every turn allowed:
-    // the straight movement onto the short link must stay offered.
+    // the straight movement onto the short link must stay offered. Priority
+    // role, not Stop: the Stop role's StopDwell short-circuit would deny the
+    // car before the exit check ever runs and mask the ExitFull path.
     ctx.g
         .map_mut()
         .update_intersection(junction, |inter| inter.light_policy = LightPolicy::NoLights);
     let approach_road = ctx.g.map().get(turn.src).unwrap().parent;
     let rules =
-        JunctionRules::new(vec![(approach_road, ApproachRole::Stop)], Vec::new()).unwrap();
+        JunctionRules::new(vec![(approach_road, ApproachRole::Priority)], Vec::new()).unwrap();
     ctx.g.map_mut().install_junction_rules(junction, rules);
     let (pos, dir, itinerary) = {
         let map = ctx.g.map();
         let approach = map.get(turn.src).unwrap();
         let link = map.get(turn.dst).unwrap();
         let entry = approach.points.last();
-        let start = approach.points.point_along(approach.points.length() - 12.0);
+        let dir = approach.points.last_dir().unwrap();
+        // Stage at the junction mouth: the admission window is `speed * DELTA`
+        // wide, so a car parked a dozen metres back never makes a request and
+        // the exit check would go unexercised.
+        let half = VehicleKind::Car.width() * 0.5;
+        let start = *entry - dir * (half + 0.1);
         let itinerary = Itinerary {
             kind: ItineraryKind::Route(
                 Route {
@@ -5660,10 +5667,11 @@ fn a_short_link_between_t_junctions_is_not_a_permanent_exit_full() {
             reversed_local_path: vec![entry],
             ..Itinerary::default()
         };
-        (start, approach.points.last_dir().unwrap(), itinerary)
+        (start, dir, itinerary)
     };
     let car = spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, Transform { pos, dir }).unwrap();
     ctx.g.world.vehicles[car].it = itinerary;
+    ctx.g.world.vehicles[car].speed.0 = 30.0;
     let prepare = |sim: &mut Simulation| {
         let tick = crate::map_dynamic::transit::elapsed_ticks(&sim.resources).0;
         let (world, resources) = sim.world_res();
@@ -5688,8 +5696,8 @@ fn a_short_link_between_t_junctions_is_not_a_permanent_exit_full() {
 #[test]
 fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
     // Audit HOTFIX-D item 4: the raw grid-result cap cancels all new grants
-    // before relevance filtering. 300 humans scattered over the four sidewalk
-    // arms -- no arm holding more than the cap, nobody crossing the junction --
+    // before relevance filtering. 300 humans scattered over the sidewalk
+    // arms -- no approach holding more than the cap, nobody crossing the junction --
     // must not shut a configured junction down: the car on the stop approach
     // still earns its grant.
     let mut ctx = TestCtx::new();
