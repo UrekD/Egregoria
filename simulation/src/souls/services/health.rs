@@ -3294,7 +3294,7 @@ fn advance_ambulances(sim: &mut Simulation, budget: usize, slice: usize, work: &
             }
             AmbulanceStep::Docked => {
                 sim.write::<HealthFleet>().searches.retired.journey(search);
-                kernel::park_at(sim, vehicle, apron.bay);
+                kernel::park_at(sim, vehicle, apron.bay, false);
                 finish_ambulance(sim, key, &apron, vehicle, &mut trip, apron.door, true);
             }
             AmbulanceStep::Lost => {

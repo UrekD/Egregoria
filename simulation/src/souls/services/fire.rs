@@ -2548,7 +2548,7 @@ pub(crate) fn recover_edited_truck(sim: &mut Simulation, truck: VehicleID) -> bo
         return true;
     };
     release_scene(sim, (site, bay), &mut trip);
-    park_at(sim, truck, apron.bay);
+    park_at(sim, truck, apron.bay, false);
     for (seat, driver) in trip.crew.into_iter().enumerate() {
         if let Some(driver) = driver.filter(|&id| sim.world().humans.contains_key(id)) {
             exit_crew_truck(sim, driver, &apron, seat);
@@ -4291,7 +4291,7 @@ fn step_trip(
             if !vehicle.trans.pos.is_close(target.bay.pos, 0.15) {
                 return false;
             }
-            park_at(sim, truck, target.bay);
+            park_at(sim, truck, target.bay, trip.phase == ServiceTripPhase::Parking);
             sim.read::<ClaimRegistry>()
                 .write()
                 .unwrap()
@@ -4798,8 +4798,16 @@ impl FireFleet {
                     _ => None,
                 };
                 if let Some(parking) = parked {
+                    // A scene stop keeps its lane obstacle until departure;
+                    // a station bay must be clear of a collision body.
+                    let scene_stop = matches!(
+                        trip.phase,
+                        ServiceTripPhase::WalkingToSite
+                            | ServiceTripPhase::Working
+                            | ServiceTripPhase::WalkingToTruck
+                    );
                     if vehicle.trans != parking
-                        || vehicle.collider.is_some()
+                        || (!scene_stop && vehicle.collider.is_some())
                         || !matches!(vehicle.vehicle.state, VehicleState::ParkedAtDepot)
                     {
                         return Err("fire truck does not reciprocate the crew phase");
@@ -7560,6 +7568,7 @@ mod tests {
                 target_building.connected_road,
                 target_building.door_pos,
                 &mut AccessBudget(APRON_WORK),
+                0,
             )
             .expect("the dense street must offer a roadside stop")
         };
@@ -7620,6 +7629,101 @@ mod tests {
             }
             assert_eq!(reload.hashes(), expected);
         }
+    }
+
+    // A parked engine keeps its collision body until departure: following
+    // traffic queues behind it instead of driving through, and the body
+    // survives a save.
+    #[test]
+    fn p9_hotfix_161j_parked_engine_blocks_following_traffic_until_departure() {
+        use crate::map_dynamic::Itinerary;
+        use crate::souls::service_dispatch::{service_station, ServiceTripPhase};
+        use crate::tests::p9_fire::dense_street_fire;
+        use crate::transportation::{spawn_driving_vehicle, VehicleKind};
+
+        let (mut test, station, _target) = dense_street_fire();
+
+        // Run until the engine is parked at its roadside stop.
+        let mut parked = None;
+        for _ in 0..28_000 {
+            test.tick_fast();
+            if let Some(view) = service_station(&test.g, station) {
+                if matches!(
+                    view.phase,
+                    Some(
+                        ServiceTripPhase::WalkingToSite
+                            | ServiceTripPhase::Working
+                            | ServiceTripPhase::WalkingToTruck
+                    )
+                ) {
+                    let truck = view.truck;
+                    assert!(
+                        test.g.get(truck).unwrap().collider.is_some(),
+                        "the parked engine has no collision body"
+                    );
+                    parked = Some((truck, test.g.get(truck).unwrap().trans));
+                    break;
+                }
+            }
+        }
+        let (truck, stop) = parked.expect("the engine never parked at a roadside stop");
+
+        // A follower ten metres behind the engine, heading past it.
+        let dir = stop.dir.xy().normalize();
+        let car = spawn_driving_vehicle(
+            &mut test.g,
+            VehicleKind::Car,
+            Transform::new_dir(stop.pos - stop.dir * 10.0, stop.dir),
+        )
+        .expect("the follower could not spawn on the lane");
+        test.g.world_mut_unchecked().vehicles[car].it =
+            Itinerary::simple(vec![stop.pos + stop.dir * 30.0]);
+
+        // The follower must queue behind the engine, never through it.
+        let mut last_prog = f32::NEG_INFINITY;
+        let mut stalled = 0;
+        let mut blocked = false;
+        for _ in 0..1200 {
+            test.tick_fast();
+            let car_ent = test.g.get(car).expect("the follower was despawned");
+            let prog = (car_ent.trans.pos - stop.pos).xy().dot(dir);
+            assert!(prog < 2.0, "the follower drove through the parked engine");
+            if prog > last_prog + 0.01 {
+                stalled = 0;
+            } else {
+                stalled += 1;
+            }
+            last_prog = prog;
+            if stalled > 60 {
+                blocked = true;
+                break;
+            }
+        }
+        assert!(blocked, "the follower never queued behind the engine; progress={last_prog:?}");
+
+        // The collision body survives a save taken while the engine is out.
+        let bytes = Bincode::encode(&test.g).unwrap();
+        let mut restored = Simulation::decode_snapshot(&bytes).unwrap();
+        assert!(
+            restored.get(truck).unwrap().collider.is_some(),
+            "the engine's collision body did not survive the save"
+        );
+
+        // On the reopen the follower still queues until the engine departs.
+        let mut schedule = Simulation::schedule();
+        let mut released = false;
+        for _ in 0..28_000 {
+            restored.tick(&mut schedule, []);
+            let Some(car_ent) = restored.get(car) else { break };
+            if (car_ent.trans.pos - stop.pos).xy().dot(dir) > 5.0 {
+                released = true;
+                break;
+            }
+        }
+        assert!(
+            released,
+            "the reopened follower never passed the departed engine"
+        );
     }
 
     fn p9b_staff_a_roster_from_a_larger_prototype_is_off_duty_then_resized() {

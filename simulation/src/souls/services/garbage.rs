@@ -2191,7 +2191,7 @@ fn step_trip(
                     .pos
                     .is_close(apron.bay.pos, 1.0) =>
         {
-            kernel::park_at(sim, truck, apron.bay);
+            kernel::park_at(sim, truck, apron.bay, false);
             sim.read::<ClaimRegistry>()
                 .write()
                 .unwrap()

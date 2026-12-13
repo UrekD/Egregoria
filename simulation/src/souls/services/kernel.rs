@@ -225,19 +225,27 @@ pub(super) fn start_sweep(sim: &mut Simulation, truck: VehicleID, path: &[Vec3])
     vehicle.it = Itinerary::service_sweep(path);
 }
 
-pub(super) fn park_at(sim: &mut Simulation, truck: VehicleID, pose: Transform) {
+pub(super) fn park_at(sim: &mut Simulation, truck: VehicleID, pose: Transform, obstacle: bool) {
     let collider = {
         let vehicle = &mut sim.world.vehicles[truck];
         vehicle.trans = pose;
         vehicle.speed.0 = 0.0;
         vehicle.it = Itinerary::NONE;
         vehicle.vehicle.state = VehicleState::ParkedAtDepot;
-        vehicle.collider.take()
+        if obstacle {
+            // A temporary roadside stop keeps its collision body until
+            // departure so passing traffic queues behind the engine.
+            vehicle.collider
+        } else {
+            vehicle.collider.take()
+        }
     };
-    if let Some(collider) = collider {
-        sim.resources
-            .write::<TransportGrid>()
-            .remove_maintain(collider.0);
+    if !obstacle {
+        if let Some(collider) = collider {
+            sim.resources
+                .write::<TransportGrid>()
+                .remove_maintain(collider.0);
+        }
     }
 }
 
