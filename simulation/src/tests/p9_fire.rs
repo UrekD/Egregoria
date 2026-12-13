@@ -859,6 +859,7 @@ fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
     let mut outbound = None;
     let mut arrived = None;
     let mut returned = false;
+    let mut reload: Option<Simulation> = None;
     for _ in 0..28_000 {
         test.tick_fast();
         let now = test.g.get_tick();
@@ -876,6 +877,8 @@ fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
                 .is_some_and(|state| matches!(state.phase, Some(ServiceTripPhase::Outbound)))
         {
             outbound = Some(now);
+            // A save during the response must reopen and run on identically.
+            reload = Some(Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap());
         }
         if arrived.is_none()
             && test
@@ -918,6 +921,51 @@ fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
         test.g.map().get(target).is_some(),
         "the burning house was lost before the truck arrived"
     );
+
+    // The reopen during the response runs on to the same hashes.
+    let expected = test.g.hashes();
+    let mut restored = reload.expect("the response never reached the road");
+    let mut schedule = Simulation::schedule();
+    let mut steps = 0;
+    while service_station(&restored, station).map(|state| state.returned) != Some(1) {
+        restored.tick(&mut schedule, []);
+        steps += 1;
+        assert!(steps < 28_000, "the reopened response never returned");
+    }
+    assert_eq!(restored.hashes(), expected, "the reopened response diverged");
+
+    // Suppression: the truck extinguished the fire.
+    use crate::souls::events::FireEventKind;
+    assert!(
+        events
+            .iter()
+            .any(|(kind, _)| *kind == FireResponseEventKind::Suppressed),
+        "no suppression event; events={events:?}"
+    );
+    assert!(
+        test
+            .g
+            .read::<Fires>()
+            .events_since(0)
+            .any(|event| event.building == target && event.kind == FireEventKind::Extinguished),
+        "the truck never suppressed the fire; events={events:?}"
+    );
+
+    // Reservation release: the returned trip leaves no deployed claim.
+    let roster = test
+        .g
+        .read::<FireFleet>()
+        .station_roster(station)
+        .expect("the dense fixture stations its fleet")
+        .to_vec();
+    let registry = test.g.read::<crate::services::claims::ClaimRegistry>();
+    let claims = registry.read().unwrap();
+    for &worker in roster.iter().flatten() {
+        assert!(
+            !claims.deployed(worker),
+            "a crew claim outlived the trip; events={events:?}"
+        );
+    }
 }
 
 #[test]

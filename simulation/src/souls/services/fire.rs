@@ -1446,6 +1446,10 @@ impl FireFleet {
         self.claims.read().unwrap().deployed(id)
     }
 
+    pub(crate) fn station_roster(&self, site: BuildingID) -> Option<&[Option<HumanID>]> {
+        self.stations.get(&site).map(|station| station.roster.as_slice())
+    }
+
     pub(crate) fn owns_truck(&self, truck: VehicleID) -> bool {
         self.stations
             .values()
@@ -8102,6 +8106,7 @@ mod tests {
         assert_eq!(inside, 0, "on-window minutes are not overtime");
     }
 
+    #[test]
     fn p9b_staff_a_roster_from_a_larger_prototype_is_off_duty_then_resized() {
         let (mut test, station) = fire_station_on_parking_loop();
         let company = power_and_hire(&mut test, station);
