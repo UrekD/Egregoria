@@ -2472,15 +2472,11 @@ impl State {
             request.clone()
         } else {
             let state = self.uiw.read::<SessionState>();
-            // Slots the catalog reports as legacy/unreadable: the simulation
-            // gate would reject publishing over them (audit: session
-            // autosave_target).
-            let blocked: Vec<SlotId> = state
-                .slots
-                .iter()
-                .filter(|(_, compatibility)| !matches!(compatibility, SlotCompatibility::Compatible))
-                .map(|(entry, _)| entry.id.clone())
-                .collect();
+            // Slots an autosave must not touch: catalog-blocked entries plus,
+            // for a migrated city, load-compatible but legacy-format originals
+            // the simulation gate would reject publishing over (audit:
+            // session autosave_blocklist / autosave_target).
+            let blocked = session::autosave_blocklist(&state);
             let slot =
                 match session::autosave_target(&state, io.autosave_index, &blocked, &saveload::save_dir())
                 {
@@ -2873,10 +2869,9 @@ fn apply_save_result(
                 if matches!(save.request.kind, SaveKind::SaveAs | SaveKind::Departure) {
                     session.set_snapshot_slot(Some(save.request.slot.clone()));
                     session.city_name = save.request.name;
-                    // The city has a slot of its own now; the legacy-import
-                    // restriction no longer applies (the simulation still
-                    // remembers the migration for replay purposes).
-                    session.migrated = false;
+                    // Migration status persists across Save As: the simulation
+                    // still protects the legacy originals (its replay keeps
+                    // migrated_city), so autosaves must keep avoiding them.
                 }
                 if matches!(save.request.kind, SaveKind::Autosave) && session.migrated {
                     // Remember where the migrated series landed so the next
@@ -3452,6 +3447,22 @@ mod p4_fix_esc_tests {
             result,
         };
         (uiw, save, progress)
+    }
+
+    #[test]
+    fn save_as_f2_keeps_migration_status_so_autosave_still_protects_originals() {
+        let (uiw, mut save, progress) = save_ack_fixture();
+        save.request.kind = SaveKind::SaveAs;
+        uiw.write::<SessionState>().migrated = true;
+        apply_save_result(
+            &uiw,
+            save,
+            Ok((progress, simulation::SavePhase::Complete)),
+            SaveDisposition::Current,
+        );
+        // The simulation still protects the legacy originals (its replay
+        // keeps migrated_city), so the session must keep avoiding them.
+        assert!(uiw.read::<SessionState>().migrated);
     }
 
     #[test]

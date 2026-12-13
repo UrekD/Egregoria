@@ -401,6 +401,32 @@ pub(crate) fn autosave_target(
     free_autosave_slot(root, 3)
 }
 
+/// Slots an autosave must not target: entries the catalog reports as
+/// legacy/unreadable or load-incompatible, plus — for a migrated city —
+/// entries whose snapshot predates the current format. Overwrite eligibility
+/// is tracked separately from load compatibility: a v0.15.1 snapshot loads,
+/// but the simulation's migration gate refuses to publish over the original.
+pub(crate) fn autosave_blocklist(state: &SessionState) -> Vec<SlotId> {
+    let mut blocked: Vec<SlotId> = state
+        .slots
+        .iter()
+        .filter(|(_, compatibility)| !matches!(compatibility, SlotCompatibility::Compatible))
+        .map(|(entry, _)| entry.id.clone())
+        .collect();
+    if state.migrated {
+        blocked.extend(state.slots.iter().filter_map(|(entry, compatibility)| {
+            if !matches!(compatibility, SlotCompatibility::Compatible) {
+                return None;
+            }
+            let current =
+                simulation::slot_snapshot_is_current_format(entry.snapshot_path(), entry.snapshot)
+                    .unwrap_or(false);
+            (!current).then(|| entry.id.clone())
+        }));
+    }
+    blocked
+}
+
 pub(crate) fn random_seed() -> u64 {
     RandomState::new().hash_one(0u8).max(1)
 }
@@ -1058,8 +1084,14 @@ pub(crate) fn install_world(
     };
 
     let city_name = slot.as_ref().map(ToString::to_string).unwrap_or_default();
-    let migrated = next.read::<simulation::Replay>().migrated_from_legacy_slot();
-    if migrated {
+    let replay_state = next.read::<simulation::Replay>();
+    let migrated_from_legacy = replay_state.migrated_from_legacy_slot();
+    // Mirror the publication gate: the simulation protects originals for any
+    // migrated city — including one reloaded from its own adopted slot — so
+    // the session keeps avoiding legacy slots until the city migrates away.
+    let migrated = replay_state.migrated_city();
+    drop(replay_state);
+    if migrated_from_legacy {
         slot = None;
     }
     {
@@ -1067,6 +1099,9 @@ pub(crate) fn install_world(
         session.generation = generation;
         session.city_name = city_name;
         session.migrated = migrated;
+        // A replacement world must not inherit the previous city's recovery
+        // target, or a second imported city would overwrite its autosave.
+        session.autosave_recovery = None;
         session.set_snapshot_slot(slot);
         session.replay_requested = false;
         session.interaction_blocked = true;
@@ -1095,7 +1130,7 @@ pub(crate) fn install_world(
     for reset in hooks {
         reset(uiw, generation);
     }
-    if migrated {
+    if migrated_from_legacy {
         notify(uiw, "City migrated. Save to a new slot. Replay is unavailable for this city.");
     }
     next

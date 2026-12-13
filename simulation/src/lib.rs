@@ -2593,6 +2593,23 @@ fn current_snapshot_file(mut file: fs::File, kind: SnapshotKind) -> Result<bool,
     Ok(snapshot.schema()? == SnapshotSchema::Current)
 }
 
+/// Header-only twin of [`current_snapshot_file`]: whether the snapshot at
+/// `path` is already in the current format, which is exactly what the
+/// migrated-city publication gate requires before overwriting a slot.
+/// Overwrite eligibility is tracked separately from load compatibility: an
+/// older release loads, but a migrated city may not publish over it. The
+/// gate still re-checks with the full decode at publish time.
+pub fn slot_snapshot_is_current_format(
+    path: &Path,
+    kind: SnapshotKind,
+) -> io::Result<bool> {
+    let header = Simulation::read_slot_snapshot_header(path, kind).map_err(io::Error::other)?;
+    Ok(match header.registry {
+        Some(registry) if check_prototype_registry(Some(registry)).is_err() => false,
+        _ => header.version == VERSION,
+    })
+}
+
 fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, SaveLoadError> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(SaveLoadError::Io)?;
