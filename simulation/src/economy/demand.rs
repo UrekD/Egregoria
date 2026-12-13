@@ -2342,6 +2342,81 @@ mod tests {
         assert_eq!(ctx.g.hashes(), resumed.hashes());
     }
 
+    #[test]
+    fn p10_jobs_moving_a_utility_matches_reload() {
+        use crate::souls::desire::{Work, WorkKind};
+
+        let mut ctx = TestCtx::new_fast();
+        let house = home(&ctx, 3);
+        ctx.g
+            .write::<Demography>()
+            .ledger
+            .days
+            .insert(0, Default::default());
+        let road = road_at(&ctx, vec3(220.0, 100.0, 0.0));
+        ctx.build_roads(&[vec3(100.0, 340.0, 0.0), vec3(300.0, 340.0, 0.0)]);
+        let removed = road_at(&ctx, vec3(220.0, 340.0, 0.0));
+        let orphan = company_at(
+            &mut ctx,
+            "coal-power-plant",
+            0,
+            vec2(170.0, 285.0),
+            Some(removed),
+        );
+        let donor = company_at(
+            &mut ctx,
+            "coal-power-plant",
+            2,
+            vec2(170.0, 60.0),
+            Some(road),
+        );
+        let office = company_at(&mut ctx, "office-l1", 1, vec2(255.0, 60.0), Some(road));
+        let workplace = ctx.g.world.companies[donor].comp.building;
+        for _ in 0..2 {
+            let worker = spawn_human(&mut ctx.g, house).unwrap();
+            set_education(&ctx, worker, EduLevel::Secondary, vec2(170.0, 100.0));
+            labor::withdraw_application(&ctx.g.resources, worker);
+            crate::tests::staff(&mut ctx.g, donor, worker);
+            ctx.g.world.edit_human(worker, |human| {
+                human.work = Some(Work::new(workplace, WorkKind::Worker, 0.0));
+            });
+        }
+        crate::economy::jobtiers::migrate_filled_jobs(&ctx.g);
+        assert!(ctx.g.read::<JobTiers>().utility_companies.contains(&orphan));
+
+        // Sever the utility's road: a reload rebuilds it as orphaned and drops it
+        // from the utility hiring list, but the live list only refreshes when the
+        // site is re-anchored, as a move or queued road change does.
+        let building = ctx.g.world.companies[orphan].comp.building;
+        ctx.g.map_mut().remove_road(removed).unwrap();
+        assert!(ctx.g.map().get(building).unwrap().is_orphaned());
+        assert!(
+            ctx.g.read::<JobTiers>().utility_companies.contains(&orphan),
+            "the live hiring list is stale until the site is re-anchored"
+        );
+        crate::souls::lifecycle::reanchor_moved_site(&mut ctx.g, building);
+        assert!(
+            !ctx.g.read::<JobTiers>().utility_companies.contains(&orphan),
+            "re-anchoring must drop the orphaned utility from the hiring list"
+        );
+        set_fixture_power(&ctx, donor, 1, i64::MAX);
+
+        let mut resumed = reopen(&ctx.g);
+        for sim in [&mut ctx.g, &mut resumed] {
+            sim.write::<GameTime>().tick.0 =
+                crate::INITIAL_TICK + crate::economy::TICKS_PER_BUDGET_DAY + 1;
+            tiered_pass(sim);
+        }
+        assert_eq!(
+            (
+                ctx.g.world.companies[office].workers.0.len(),
+                resumed.world.companies[office].workers.0.len(),
+            ),
+            (1, 1),
+        );
+        assert_eq!(ctx.g.hashes(), resumed.hashes());
+    }
+
     fn check_reverse_with_orphaned_openings(orphan_count: usize) {
         use crate::economy::HiringPriority;
         use crate::souls::desire::{Work, WorkKind};

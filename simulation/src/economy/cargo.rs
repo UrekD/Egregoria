@@ -5986,6 +5986,22 @@ fn order_imports(
             })
         });
     }
+    // A road edit can leave an open order's station unable to reach its buyer
+    // by road even though both records are intact. Release those reservations
+    // so the shortfall is reordered from a reachable terminal; physical stock
+    // and loaded trucks stay put.
+    {
+        let routes = &mut book.routes;
+        for (&terminal, desk) in &mut book.imports {
+            if sweeps.pending_site(terminal.building) {
+                continue;
+            }
+            desk.orders.retain(|order| {
+                sweeps.pending_site(order.buyer.building)
+                    || routes.reaches(map, terminal.building, order.buyer.building)
+            });
+        }
+    }
     {
         let mut trace = resources.write::<FreightTrace>();
         for (&terminal, desk) in &book.imports {
@@ -13960,6 +13976,18 @@ mod lifecycle_tests {
     fn import_station(f: &mut Fixture) -> Endpoint {
         let terminal = station(f, true);
         spawn_train(f);
+        rail_served(f, terminal)
+    }
+
+    /// A rail-served station at an explicit position and frontage road. The
+    /// caller is responsible for having a train in play (see `spawn_train`).
+    fn import_station_at(f: &mut Fixture, position: Vec2, road: RoadID) -> Endpoint {
+        rail_served(f, station_at(f, position, Some(road)))
+    }
+
+    /// Simulated rail service for one station: no automatic train calls and a
+    /// forced gate to the outside market, so tests unload orders directly.
+    fn rail_served(f: &mut Fixture, terminal: Endpoint) -> Endpoint {
         f.ctx.apply(&[WorldCommand::SetFreightTerminalPolicy {
             terminal,
             expected_policy_revision: 0,
@@ -13968,6 +13996,14 @@ mod lifecycle_tests {
                 ..FreightTerminalPolicy::default()
             },
         }]);
+        force_rail_gate(f, terminal);
+        terminal
+    }
+
+    /// Re-points one station's rail gate at the outside market. Road edits drop
+    /// the route cache, so a test that cuts a road re-inserts the gate for the
+    /// stations it still expects to have rail service.
+    fn force_rail_gate(f: &mut Fixture, terminal: Endpoint) {
         let map = f.ctx.g.map();
         let mut book = f.ctx.g.write::<CargoBook>();
         book.routes.refresh(&map);
@@ -13982,7 +14018,96 @@ mod lifecycle_tests {
                 berth: gate,
             }],
         );
-        terminal
+    }
+
+    #[test]
+    fn hotfix0161e_imports_release_an_unreachable_order_and_reroute_the_shortfall() {
+        use crate::map::{LanePatternBuilder, ProjectFilter};
+
+        let mut f = Fixture::with_companies("industrial-l1", "commercial-l1");
+        let goods = ItemID::new("goods");
+        let buyer = f.destination;
+        let target = u64::from(import_target(
+            fixture_input(&f.ctx.g, buyer, goods).unwrap(),
+        ));
+
+        // Station A hangs off a stub sprouting from the ring's south-east corner:
+        // a link road runs from that corner out to A's frontage road Ra. Cutting
+        // the link leaves both frontages intact but strands A's road component
+        // away from the buyer. Station B sits on the far north road, reachable by
+        // road and rail the whole time. A is the nearer terminal, so it wins the
+        // order first.
+        let (link, ra) = {
+            let map = f.ctx.g.map_mut();
+            let pat = LanePatternBuilder::default().build();
+            let point = |x, y| map.project(vec3(x, y, 0.0), 0.0, ProjectFilter::ALL);
+            let corner = point(500.0, 500.0);
+            let knee = point(560.0, 500.0);
+            let link = map
+                .make_connection(corner, knee, None, &pat)
+                .expect("link road")
+                .1;
+            let knee = point(560.0, 500.0);
+            let tip = point(560.0, 580.0);
+            let ra = map
+                .make_connection(knee, tip, None, &pat)
+                .expect("frontage road")
+                .1;
+            (link, ra)
+        };
+        let a = import_station_at(&mut f, vec2(560.0, 540.0), ra);
+        let north = road_along(&f, None, Some(100.0));
+        let b = import_station_at(&mut f, vec2(150.0, 132.0), north);
+        spawn_train(&mut f);
+
+        let ordered = |f: &Fixture, station: Endpoint| -> u64 {
+            f.ctx
+                .g
+                .read::<CargoBook>()
+                .imports
+                .get(&station)
+                .map_or(0, |desk| {
+                    desk.orders
+                        .iter()
+                        .filter(|order| order.quantity.item == goods)
+                        .map(|order| u64::from(order.quantity.units))
+                        .sum()
+                })
+        };
+
+        for _ in 0..=FREIGHT_MATCH_INTERVAL {
+            f.ctx.tick_fast();
+        }
+        assert_eq!(ordered(&f, a), target, "the nearer terminal wins the order");
+        assert_eq!(ordered(&f, b), 0);
+
+        // Cut the link: A keeps its frontage record but can no longer reach the
+        // buyer by road. The open reservation is released and the shortfall is
+        // reordered from B.
+        f.ctx.apply(&[WorldCommand::MapRemoveRoad(link)]);
+        force_rail_gate(&mut f, b);
+        for _ in 0..=FREIGHT_MATCH_INTERVAL {
+            f.ctx.tick_fast();
+        }
+        assert_eq!(ordered(&f, a), 0, "the unreachable reservation is released");
+        assert_eq!(ordered(&f, b), target, "the shortfall is reordered from B");
+
+        // Restoring the link must not produce a second order or delivery.
+        {
+            let map = f.ctx.g.map_mut();
+            let pat = LanePatternBuilder::default().build();
+            let corner = map.project(vec3(500.0, 500.0, 0.0), 0.0, ProjectFilter::ALL);
+            let knee = map.project(vec3(560.0, 500.0, 0.0), 0.0, ProjectFilter::ALL);
+            map.make_connection(corner, knee, None, &pat)
+                .expect("relink the cut stub");
+        }
+        force_rail_gate(&mut f, a);
+        force_rail_gate(&mut f, b);
+        for _ in 0..=FREIGHT_MATCH_INTERVAL {
+            f.ctx.tick_fast();
+        }
+        assert_eq!(ordered(&f, a), 0, "restoring A adds no second order");
+        assert_eq!(ordered(&f, b), target, "B keeps the single order");
     }
 
     #[test]
