@@ -251,6 +251,10 @@ pub fn traverse_forward<'a>(
     let lanes = map.lanes();
     let inters = map.intersections();
     let mut acc_inter = 0.0;
+    // Audit HOTFIX-D item 6: the switch extension anchors at the first switch
+    // that can be cleared and must not chain through later switches; a chain
+    // would reserve whole lines to each of two meeting trains and deadlock.
+    let mut anchor: Option<f32> = None;
     route
         .into_iter()
         .flat_map(move |route| route.reversed_route.iter().rev())
@@ -266,7 +270,23 @@ pub fn traverse_forward<'a>(
             acc += l;
             Some((v.kind, oldacc, l, acc_inter))
         })
-        .take_while(move |(_, acc, _, acc_l)| *acc < dist || *acc_l <= until_length)
+        .take_while(move |(kind, acc, _, acc_l)| {
+            if *acc < dist {
+                return true;
+            }
+            match anchor {
+                Some(anchor) => *acc - anchor <= until_length,
+                None => {
+                    let is_switch = matches!(kind, TraverseKind::Turn(_)) && *acc_l == 0.0;
+                    if is_switch && until_length >= 0.0 && *acc <= dist + until_length {
+                        anchor = Some(*acc);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        })
 }
 
 pub(crate) fn occupied_lanes(
@@ -770,5 +790,80 @@ mod legacy_tests {
         let mut restored = snapshot.into_sim().unwrap();
         restored.apply_commands([&spawn]);
         assert_eq!(restored.world().trains.len(), 1);
+    }
+
+    /// HOTFIX-D item 6: the reservation lookahead must stop at the first safe
+    /// stopping position that clears a multi-road switch, instead of chaining
+    /// through every switch of the route (which deadlocks opposing trains on
+    /// sections barely longer than the consist).
+    #[test]
+    fn train_lookahead_stops_at_the_first_switch_that_can_be_cleared() {
+        drop(crate::tests::TestCtx::new_fast());
+        let mut sim = Simulation::new_authored_flat(8, 0).unwrap();
+        let p = |x, y| MapProject::ground(vec3(x, y, 0.0));
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: p(200.0, 200.0),
+            to: p(440.0, 200.0),
+            inter: None,
+            pat: LanePatternBuilder::new().rail(true).build(),
+        }]);
+        // Stub arms landing on the line make three-road switches.
+        for (x, y) in [(260.0, 280.0), (320.0, 120.0), (380.0, 280.0)] {
+            let onto = sim
+                .map()
+                .project(vec3(x, 200.0, 0.0), 2.0, crate::map::ProjectFilter::ROAD);
+            sim.apply_commands([&WorldCommand::MapMakeConnection {
+                from: p(x, y),
+                to: onto,
+                inter: None,
+                pat: LanePatternBuilder::new().rail(true).build(),
+            }]);
+        }
+        let itin = Itinerary::route(
+            prototypes::Tick(0),
+            vec3(205.0, 200.0, 0.0),
+            vec3(435.0, 200.0, 0.0),
+            &sim.map(),
+            crate::map::PathKind::Rail,
+        )
+        .expect("a rail route along the line");
+        let route = itin.get_route().expect("route").reversed_route.clone();
+        let map = sim.map();
+        let lanes = map.lanes();
+        let inters = map.intersections();
+        // Walk the route the way traverse_forward does, to find the first
+        // three-road switch and the distance to it from the line start.
+        let mut acc = 0.0;
+        let mut first_switch = None;
+        for v in route.iter().rev() {
+            let l = v.kind.length(lanes, inters).unwrap_or_default();
+            if let TraverseKind::Turn(id) = v.kind {
+                if inters.get(id.parent).is_some_and(|i| i.roads.len() > 2)
+                    && first_switch.is_none()
+                {
+                    first_switch = Some(acc);
+                }
+            } else {
+                acc += l;
+            }
+        }
+        let s1 = first_switch.expect("three-road switch on the route");
+        // The switch sits just beyond the plain stopping-distance lookahead:
+        // only the switch extension can bring it in, and the extension must
+        // not chain into the next switch (a section longer than the extension).
+        let seen: Vec<_> = traverse_forward(&sim.map(), &itin, s1 - 1.0, 0.0, 30.0).collect();
+        let turns = seen
+            .iter()
+            .filter(|(k, _, _, _)| match k {
+                TraverseKind::Turn(turn) => {
+                    inters.get(turn.parent).is_some_and(|inter| inter.roads.len() > 2)
+                }
+                _ => false,
+            })
+            .count();
+        assert_eq!(
+            turns, 1,
+            "lookahead must stop after the first switch, saw {seen:?}"
+        );
     }
 }

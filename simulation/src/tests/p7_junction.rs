@@ -5560,19 +5560,19 @@ fn staged_removals_beside_a_ring_keep_it_a_ring_after_a_save_and_load() {
 
 #[test]
 fn a_short_link_between_t_junctions_is_not_a_permanent_exit_full() {
-    // Audit HOTFIX-D item 5: a flat straight 22 m link between two T junctions
-    // loses at least 9 m of interface per end, so no car can stop inside it.
+    // Audit HOTFIX-D item 5: a flat straight short link between two T junctions
+    // loses interface at each end, so no car can stop inside it.
     // Routing still offers the turn; a car that can clear the link into the far
     // junction's arm must not be refused with a permanent ExitFull.
     let mut ctx = TestCtx::new();
     ctx.build_roads(&[
         vec3(-100.0, 0.0, 0.0),
         vec3(0.0, 0.0, 0.0),
-        vec3(22.0, 0.0, 0.0),
-        vec3(122.0, 0.0, 0.0),
+        vec3(8.49, 8.49, 0.0),
+        vec3(122.0, 122.0, 0.0),
     ]);
     ctx.build_roads(&[vec3(0.0, -80.0, 0.0), vec3(0.0, 0.0, 0.0)]);
-    ctx.build_roads(&[vec3(22.0, -80.0, 0.0), vec3(22.0, 0.0, 0.0)]);
+    ctx.build_roads(&[vec3(8.49, -71.51, 0.0), vec3(8.49, 8.49, 0.0)]);
 
     let (junction, turn, approach_len, link_len) = {
         let map = ctx.g.map();
@@ -5587,15 +5587,36 @@ fn a_short_link_between_t_junctions_is_not_a_permanent_exit_full() {
             .filter(|turn| turn.kind == TurnKind::Driving)
             .map(|turn| turn.id)
             .collect::<Vec<_>>();
-        let turn = *turns
+        let south: Vec<_> = turns
             .iter()
-            .find(|&&turn| {
-                let (Some(src), Some(dst)) = (map.get(turn.src), map.get(turn.dst)) else {
-                    return false;
-                };
-                src.points.first().y < -10.0 && dst.points.first().y.abs() < 1.0 && dst.points.last().x > 10.0
+            .filter(|&&turn| {
+                map.get(turn.src)
+                    .is_some_and(|src| src.points.first().y < -10.0)
             })
-            .unwrap_or_else(|| panic!("no straight turn from the south approach onto the link; turns={turns:?}"));
+            .collect();
+        let turn = **south
+            .iter()
+            .min_by_key(|&&turn| {
+                map.get(turn.dst)
+                    .map(|dst| (dst.points.length() * 100.0) as i32)
+                    .unwrap_or(i32::MAX)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "no turn from the south approach; turns={turns:?}; lengths={:?}",
+                    turns
+                        .iter()
+                        .map(|&turn| {
+                            (
+                                turn.src,
+                                turn.dst,
+                                map.get(turn.src).map(|l| l.points.length()),
+                                map.get(turn.dst).map(|l| l.points.length()),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                )
+            });
         (
             junction.id,
             turn,
@@ -5608,7 +5629,14 @@ fn a_short_link_between_t_junctions_is_not_a_permanent_exit_full() {
         "fixture geometry: the link lane ({link_len} m) must be too short for a car"
     );
     let _ = approach_len;
-    let rules = JunctionRules::new(Vec::new(), vec![turn]).unwrap();
+    // Control the junction so admission applies, and keep every turn allowed:
+    // the straight movement onto the short link must stay offered.
+    ctx.g
+        .map_mut()
+        .update_intersection(junction, |inter| inter.light_policy = LightPolicy::NoLights);
+    let approach_road = ctx.g.map().get(turn.src).unwrap().parent;
+    let rules =
+        JunctionRules::new(vec![(approach_road, ApproachRole::Stop)], Vec::new()).unwrap();
     ctx.g.map_mut().install_junction_rules(junction, rules);
     let (pos, dir, itinerary) = {
         let map = ctx.g.map();
@@ -5623,13 +5651,14 @@ fn a_short_link_between_t_junctions_is_not_a_permanent_exit_full() {
                         Traversable::new(TraverseKind::Lane(turn.dst), TraverseDirection::Forward),
                         Traversable::new(TraverseKind::Turn(turn), TraverseDirection::Forward),
                     ],
-                    end_pos: link.points.point_along(4.0),
+                    end_pos: link.points.point_along(2.0),
                     cur: Traversable::new(TraverseKind::Lane(turn.src), TraverseDirection::Forward),
-                    target: ItineraryTarget::DirectedLane(turn.dst, 4.0),
+                    target: ItineraryTarget::DirectedLane(turn.dst, 2.0),
                 },
                 PathKind::Vehicle,
             ),
             reversed_local_path: vec![entry],
+            ..Itinerary::default()
         };
         (start, approach.points.last_dir().unwrap(), itinerary)
     };
@@ -5649,9 +5678,115 @@ fn a_short_link_between_t_junctions_is_not_a_permanent_exit_full() {
         )
     };
     let denial = prepare(&mut ctx.g).denial(car);
+    eprintln!("TEMPDENIAL {denial:?}");
     assert_ne!(
         denial,
         Some(HoldReason::ExitFull),
         "the link cannot hold a car but the car clears it into the far junction's arm; entry must not be refused forever"
+    );
+}
+
+#[test]
+fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
+    // Audit HOTFIX-D item 4: the raw grid-result cap cancels all new grants
+    // before relevance filtering. 300 humans scattered over the four sidewalk
+    // arms -- no arm holding more than the cap, nobody crossing the junction --
+    // must not shut a configured junction down: the car on the stop approach
+    // still earns its grant.
+    let mut ctx = TestCtx::new();
+    let center = vec3(260.0, 260.0, 0.0);
+    ctx.build_roads(&[
+        vec3(160.0, 260.0, 0.0),
+        vec3(260.0, 260.0, 0.0),
+        vec3(360.0, 260.0, 0.0),
+    ]);
+    ctx.build_roads(&[vec3(260.0, 160.0, 0.0), vec3(260.0, 260.0, 0.0)]);
+    ctx.build_roads(&[vec3(260.0, 360.0, 0.0), vec3(260.0, 260.0, 0.0)]);
+    let junction = {
+        let map = ctx.g.map();
+        map.intersections()
+            .values()
+            .find(|i| i.pos.xy() == center.xy())
+            .unwrap_or_else(|| {
+                panic!(
+                    "no junction at {center:?}; have {:?}",
+                    map.intersections().values().map(|i| i.pos).collect::<Vec<_>>()
+                )
+            })
+            .id
+    };
+    // Configure the junction: the west approach carries a stop sign.
+    let (west_road, from, to) = {
+        let map = ctx.g.map();
+        let west = map
+            .lanes()
+            .values()
+            .find(|lane| {
+                lane.kind == LaneKind::Driving
+                    && (lane.src == junction || lane.dst == junction)
+                    && lane.points.first().x < 200.0
+            })
+            .unwrap();
+        let east = map
+            .lanes()
+            .values()
+            .find(|lane| {
+                lane.kind == LaneKind::Driving
+                    && (lane.src == junction || lane.dst == junction)
+                    && lane.points.first().x > 300.0
+            })
+            .unwrap();
+        (west.parent, west.id, east.id)
+    };
+    let rules =
+        JunctionRules::new(vec![(west_road, ApproachRole::Stop)], Vec::new()).unwrap();
+    ctx.g.map_mut().install_junction_rules(junction, rules);
+    let house = ctx.build_house_near(vec3(160.0, 260.0, 0.0).xy());
+    ctx.g
+        .write::<crate::souls::residence::Residences>()
+        .by_building
+        .get_mut(&house)
+        .unwrap()
+        .capacity = 4000;
+    // 300 humans over the sidewalk arms, walking away from the junction: no
+    // single approach holds more than the cap.
+    let sidewalks = {
+        let map = ctx.g.map();
+        map.lanes()
+            .values()
+            .filter(|lane| {
+                lane.kind == LaneKind::Walking
+                    && (lane.src == junction || lane.dst == junction)
+            })
+            .map(|lane| lane.points.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sidewalks.len(), 4, "expected four sidewalk arms");
+    eprintln!("TEMPWALKERS {}", sidewalks.len() * 75);
+    for sidewalk in &sidewalks {
+        let pts = sidewalk.clone();
+        let near_junction_at_start =
+            (pts.first() - center).mag2() <= (pts.last() - center).mag2();
+        let base = if near_junction_at_start { 0.0 } else { pts.length() };
+        let sign = if near_junction_at_start { 1.0 } else { -1.0 };
+        for i in 0..75 {
+            let off = 2.0 + (i % 13) as f32 * 1.4;
+            let position = pts.point_along(base + sign * off);
+            let route = Itinerary::simple(vec![
+                pts.point_along(base + sign * 5.0),
+                pts.point_along(base + sign * 85.0),
+            ]);
+            roundabout_hotfix_walker(&mut ctx.g, house, position, route);
+        }
+    }
+    let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 8.0);
+    let mut schedule = roundabout_hotfix_movement_only();
+    for _ in 0..350 {
+        ctx.g.tick(&mut schedule, &[]);
+    }
+    let car = &ctx.g.world.vehicles[car];
+    assert!(
+        car.it.get_travers().unwrap().kind != TraverseKind::Lane(from),
+        "the dense but irrelevant queue must not cancel the car's grant"
     );
 }

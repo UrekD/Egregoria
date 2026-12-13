@@ -4124,23 +4124,6 @@ mod tests {
                 break;
             }
         }
-        // TEMPORARY DEBUG (remove before commit)
-        eprintln!(
-            "DBG3 resolved_at={:?} step={:?} car={:?} held={:?} steps={} it_target={:?} wait_reroute={:?} ended={} speed={} path={}",
-            resolved_at,
-            ctx.g.world.humans[human].router.cur_step(),
-            ctx.g.world.vehicles[car].vehicle.state,
-            ctx.g
-                .read::<DrivewayTraffic>()
-                .properties
-                .held_access(car),
-            ctx.g.world.humans[human].router.steps.len(),
-            ctx.g.world.vehicles[car].it.target(),
-            ctx.g.world.vehicles[car].it.is_wait_for_reroute(),
-            ctx.g.world.vehicles[car].it.has_ended(0.0),
-            ctx.g.world.vehicles[car].speed.0,
-            ctx.g.world.vehicles[car].it.local_path().len(),
-        );
         assert!(
             resolved_at.is_some(),
             "the road edit stranded the driver: {:?} {:?}",
