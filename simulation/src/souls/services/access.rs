@@ -157,13 +157,15 @@ pub(crate) fn check_scene_apron(
 /// no station-sized pull-off beside the door, so the truck claims exclusive
 /// stopping space on the frontage lane instead: buildings may stand beside
 /// the stop and the crew walks from the lane to the door. Candidates follow
-/// the fixed lane order of the frontage and the first candidate that passes
-/// every check wins, so dispatch and a restored trip resolve the same stop.
+/// the fixed lane order of the frontage; `skip` physically eligible lanes
+/// were tried first and failed their round trip, so the caller can walk the
+/// stable lane order until a lane yields a dispatchable stop.
 pub(crate) fn check_scene_roadside_stop(
     sim: &Simulation,
     road: Option<RoadID>,
     door: Vec3,
     work: &mut AccessBudget,
+    skip: usize,
 ) -> Result<FireApronPreview, AccessError> {
     let map = sim.map();
     let road = road.and_then(|road| map.get(road)).ok_or(AccessError::MissingFrontage)?;
@@ -196,9 +198,14 @@ pub(crate) fn check_scene_roadside_stop(
     let parking = sim.read::<ParkingManagement>();
     let traffic = sim.read::<TransportGrid>();
     let radius = VehicleKind::Truck.width() * 0.5 + CLEARANCE;
-    let transition = 24.0;
-    let margin = transition + radius;
+    // Junction clearance identical to the ambulance kerb check: the stop and
+    // both approach anchors stay a truck width plus 8 m from the lane ends,
+    // and the approach is that short too — 28 m of stopping space end to
+    // end — so short blocks remain dispatchable.
+    let margin = VehicleKind::Truck.width() + 8.0;
+    let transition = margin;
     let mut failure = AccessError::NoTruckFit;
+    let mut eligible = 0;
     for (id, kind) in road.lanes_iter() {
         work.charge(1)?;
         if kind != LaneKind::Driving {
@@ -214,8 +221,16 @@ pub(crate) fn check_scene_roadside_stop(
         if door.distance2(stop) > 40.0 * 40.0 {
             continue;
         }
-        let (enter_pos, enter_dir) = lane.points.point_dir_along(offset - transition);
-        let (leave_pos, leave_dir) = lane.points.point_dir_along(offset + transition);
+        // Approach anchors never enter the junction zone; on a very short
+        // lane the approach shrinks instead of crossing the lane ends.
+        let entry_offset = (offset - transition).clamp(margin, lane.points.length() - margin);
+        let exit_offset = (offset + transition).clamp(margin, lane.points.length() - margin);
+        if entry_offset >= exit_offset {
+            failure = AccessError::NoTruckFit;
+            continue;
+        }
+        let (enter_pos, enter_dir) = lane.points.point_dir_along(entry_offset);
+        let (leave_pos, leave_dir) = lane.points.point_dir_along(exit_offset);
         if enter_dir.dot(bay_dir) < 0.995
             || leave_dir.dot(bay_dir) < 0.995
             || (enter_pos.z - leave_pos.z).abs() > MAX_LOCAL_GRADE
@@ -348,14 +363,21 @@ pub(crate) fn check_scene_roadside_stop(
                 failure = AccessError::OccupiedCurb;
                 continue;
             }
+            if eligible < skip {
+                // This lane physically fits, but its round trip failed and
+                // the caller is retrying the next eligible lane in order.
+                eligible += 1;
+                failure = AccessError::NoReturnLoop;
+                continue;
+            }
             let anchor = |position: f32| DirectedLaneAnchor {
                 lane: lane.id,
                 offset_cm: (position * 100.0).round() as u32,
             };
             return Ok(FireApronPreview {
                 road: road.id,
-                arrival: anchor(offset - transition),
-                departure: anchor(offset + transition),
+                arrival: anchor(entry_offset),
+                departure: anchor(exit_offset),
                 bay,
                 pocket,
                 door,

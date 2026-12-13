@@ -443,6 +443,11 @@ pub struct FireFleet {
     station_scan_after: BTreeMap<AlarmKey, StationScanCursor>,
     #[serde(skip)]
     station_scan_rank: BTreeMap<AlarmKey, StationScanRank>,
+    /// Roadside lanes already tried for an alarm's scene stop, in stable
+    /// frontage order; the alarm retries the next eligible lane when the
+    /// first fit cannot complete its round trip.
+    #[serde(skip)]
+    roadside_lane: BTreeMap<AlarmKey, usize>,
     #[serde(skip)]
     epoch_changed: bool,
     #[serde(skip)]
@@ -1213,6 +1218,7 @@ impl FireFleet {
         self.alarm_wakes.remove(&key);
         self.station_scan_after.remove(&key);
         self.station_scan_rank.remove(&key);
+        self.roadside_lane.remove(&key);
         if let Some(search) = self.routes.dispatch.remove(&key) {
             let mut work = RouteWork::default();
             work.dispatch.insert(key, search);
@@ -3479,6 +3485,12 @@ fn prepare_trip(
             }
             drop(fleet);
             let stations = stations?;
+            let skip = sim
+                .read::<FireFleet>()
+                .roadside_lane
+                .get(&key)
+                .copied()
+                .unwrap_or(0);
             let scene = check_scene_apron(
                 sim,
                 target.connected_road,
@@ -3498,6 +3510,7 @@ fn prepare_trip(
                     target.connected_road,
                     target.door_pos,
                     &mut budget.geometry,
+                    skip,
                 )
                 .map_err(|reason| {
                     if reason == AccessError::WorkLimit {
@@ -3533,6 +3546,13 @@ fn prepare_trip(
         if result.is_err() {
             // A previously preferred crew became unavailable while the search yielded.
             fleet.station_scan_rank.remove(&key);
+        }
+        // A lane whose round trip cannot complete is tried once; the next
+        // attempt walks to the next eligible lane in stable frontage order.
+        if result == Err(AccessError::NoReturnLoop) || (result.is_ok() && search.best.is_none()) {
+            *fleet.roadside_lane.entry(key).or_insert(0) += 1;
+        } else {
+            fleet.roadside_lane.remove(&key);
         }
     }
     result.map_err(FireResponseBlocker::Route)?;
@@ -7723,6 +7743,131 @@ mod tests {
         assert!(
             released,
             "the reopened follower never passed the departed engine"
+        );
+    }
+
+    // Lane choice: each eligible lane is tried in stable order, the retry
+    // cursor reaches the second lane and stops at exhaustion, a short block
+    // shrinks its approach while keeping junction clearance, and an isolated
+    // street fails the same way on every retry.
+    #[test]
+    fn p9_hotfix_161j_roadside_lane_choice_walks_eligible_lanes_in_stable_order() {
+        use crate::tests::TestCtx;
+        use crate::BuildingKind;
+
+        let mut test = TestCtx::new();
+        // A 40 m block: the 28 m approach cannot keep its full length near
+        // the lane ends, so it shrinks instead of crossing them.
+        test.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(140.0, 100.0, 0.0)]);
+        let road = test
+            .g
+            .map()
+            .roads()
+            .values()
+            .find(|r| {
+                r.points
+                    .iter()
+                    .any(|p| (p.x - 100.0).abs() < 0.01 && (p.z).abs() < 0.01)
+            })
+            .unwrap()
+            .id;
+        let target = test
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(138.0, 120.0), Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, -9.0),
+                },
+                None,
+                Some(road),
+            )
+            .unwrap();
+        let door = test.g.map().get(target).unwrap().door_pos;
+
+        // Short block: the stop fits near the lane end and the approach
+        // shortens while staying clear of the junctions.
+        let first = check_scene_roadside_stop(
+            &test.g,
+            Some(road),
+            door,
+            &mut AccessBudget(APRON_WORK),
+            0,
+        )
+        .expect("a short block must remain dispatchable");
+        assert!(
+            first.arrival.offset_cm >= 1400,
+            "the approach entered the junction clearance zone"
+        );
+        assert!(first.departure.offset_cm > first.arrival.offset_cm);
+        assert!(
+            first.departure.offset_cm - first.arrival.offset_cm < 2800,
+            "the approach did not shorten on a short block"
+        );
+
+        // A reachable second lane: the next eligible lane in stable order,
+        // then exhaustion reports no return loop.
+        let second = check_scene_roadside_stop(
+            &test.g,
+            Some(road),
+            door,
+            &mut AccessBudget(APRON_WORK),
+            1,
+        )
+        .expect("the second eligible lane must be reachable");
+        assert_ne!(
+            second.arrival.lane, first.arrival.lane,
+            "the retry revisited the same lane"
+        );
+        assert!(
+            matches!(
+                check_scene_roadside_stop(
+                    &test.g,
+                    Some(road),
+                    door,
+                    &mut AccessBudget(APRON_WORK),
+                    2
+                ),
+                Err(AccessError::NoReturnLoop)
+            ),
+            "exhausted lanes must report no return loop"
+        );
+
+        // Isolated street: no lane of another road can host this door, and
+        // the failure is stable across retries.
+        test.build_roads(&[vec3(300.0, 300.0, 0.0), vec3(340.0, 300.0, 0.0)]);
+        let far = test
+            .g
+            .map()
+            .roads()
+            .values()
+            .find(|r| {
+                r.points
+                    .iter()
+                    .any(|p| (p.x - 300.0).abs() < 0.01 && (p.z).abs() < 0.01)
+            })
+            .unwrap()
+            .id;
+        let isolated = check_scene_roadside_stop(
+            &test.g,
+            Some(far),
+            door,
+            &mut AccessBudget(APRON_WORK),
+            0,
+        );
+        let isolated_retry = check_scene_roadside_stop(
+            &test.g,
+            Some(far),
+            door,
+            &mut AccessBudget(APRON_WORK),
+            1,
+        );
+        assert!(isolated.is_err(), "an isolated street must not host a stop");
+        assert_eq!(
+            format!("{isolated:?}"),
+            format!("{isolated_retry:?}"),
+            "the isolated-street failure must be stable"
         );
     }
 
