@@ -5747,8 +5747,8 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
         .get_mut(&house)
         .unwrap()
         .capacity = 4000;
-    // 300 humans over the sidewalk arms, walking away from the junction: no
-    // single approach holds more than the cap.
+    // 300 humans over the sidewalk arms, walking away from the junction: the
+    // total exceeds the grant cap but no single approach holds more than it.
     let sidewalks = {
         let map = ctx.g.map();
         map.lanes()
@@ -5760,14 +5760,22 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
             .map(|lane| lane.points.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(sidewalks.len(), 4, "expected four sidewalk arms");
+    assert!(
+        sidewalks.len() >= 2,
+        "the fixture needs several sidewalk arms to spread the queue"
+    );
+    let per_arm = (300 + sidewalks.len() - 1) / sidewalks.len();
+    assert!(
+        per_arm * sidewalks.len() > 256,
+        "the fixture must exceed the raw grid cap (MAX_LOCAL_OWNERS) overall"
+    );
     for sidewalk in &sidewalks {
         let pts = sidewalk.clone();
         let near_junction_at_start =
             (pts.first() - center).mag2() <= (pts.last() - center).mag2();
         let base = if near_junction_at_start { 0.0 } else { pts.length() };
         let sign = if near_junction_at_start { 1.0 } else { -1.0 };
-        for i in 0..75 {
+        for i in 0..per_arm {
             let off = 2.0 + (i % 13) as f32 * 1.4;
             let position = pts.point_along(base + sign * off);
             let route = Itinerary::simple(vec![
