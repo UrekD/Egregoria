@@ -7,7 +7,17 @@ use simulation::map::LotLayout;
 use simulation::{MapPreset, NewGameOptions, Simulation};
 
 use super::{self as session, PreparedWorld, SessionUi, WorldJobKind, WorldReplacement};
+use engine::native_chunk_cap;
 use crate::uiworld::UiWorld;
+
+/// The picker's map-size bound: the GPU-derived native cap (granted
+/// `max_texture_dimension_2d` / 128 texels per chunk), clamped into the
+/// simulation's constructible range.
+fn picker_chunk_cap() -> u16 {
+    u16::try_from(native_chunk_cap())
+        .unwrap_or(u16::MAX)
+        .min(NewGameOptions::MAX_TERRAIN_CHUNKS)
+}
 
 #[derive(Default)]
 pub(super) struct NewGameForm {
@@ -42,19 +52,17 @@ impl NewGameForm {
             .trim()
             .parse()
             .map_err(|_| "Enter a whole seed from 0 to 18446744073709551615.")?;
+        let cap = picker_chunk_cap();
         let terrain_chunks = self
             .size
             .trim()
             .parse()
             .ok()
-            .filter(|size| {
-                (NewGameOptions::MIN_TERRAIN_CHUNKS..=simulation::map::MAX_NATIVE_LAND_SIDE)
-                    .contains(size)
-            })
+            .filter(|size| (NewGameOptions::MIN_TERRAIN_CHUNKS..=cap).contains(size))
             .ok_or_else(|| {
                 format!(
                     "Enter a map size from {} to {} chunks.",
-                    NewGameOptions::MIN_TERRAIN_CHUNKS, simulation::map::MAX_NATIVE_LAND_SIDE
+                    NewGameOptions::MIN_TERRAIN_CHUNKS, cap
                 )
             })?;
         let starting_money_bucks = self
@@ -182,12 +190,24 @@ fn render_fields(form: &mut NewGameForm) {
         }
     });
 
-    textc(on_secondary_container(), "Map size (16–80 chunks)");
+    let cap = picker_chunk_cap();
+    textc(
+        on_secondary_container(),
+        format!(
+            "Map size ({}–{} chunks)",
+            NewGameOptions::MIN_TERRAIN_CHUNKS, cap
+        ),
+    );
     minrow(8.0, || {
         text_edit(65.0, &mut form.size, "Size");
-        for (size, label) in [("16", "Small"), ("50", "Standard"), ("80", "Large")] {
-            if selectable_label_primary(form.size == size, label).clicked {
-                form.size = size.into();
+        let presets = [
+            ("16".to_string(), "Small"),
+            ("50".to_string(), "Standard"),
+            (cap.to_string(), "Large"),
+        ];
+        for (size, label) in &presets {
+            if selectable_label_primary(form.size == *size, label).clicked {
+                form.size = size.clone();
             }
         }
     });

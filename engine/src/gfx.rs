@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,7 @@ use crate::frame_profile::{timestamp_features, CpuPhase, FrameProfile, GpuPass, 
 use crate::meshload::{load_mesh, LoadMeshError};
 use crate::passes::{BackgroundPipeline, Pbr};
 use crate::perf_counters::PerfCounters;
+use crate::drawables::heightmap::HeightmapRender;
 use crate::{
     bg_layout_litmesh, passes, CompiledModule, Drawable, IndexType, LampLights, Material,
     MaterialID, MaterialMap, Mesh, MetallicRoughness, MipmapGenerator, PipelineKey, Pipelines,
@@ -41,8 +42,9 @@ pub struct FBOs {
 }
 
 pub struct GfxContext {
-    pub window: Arc<Window>,
-    pub surface: Surface<'static>,
+    /// `None` for headless contexts (tests): no window, no surface, no swapchain.
+    pub window: Option<Arc<Window>>,
+    pub surface: Option<Surface<'static>>,
     pub device: Device,
     pub queue: Queue,
     pub fbos: FBOs,
@@ -290,27 +292,35 @@ impl EncodeJobs {
     }
 }
 
+/// Native terrain height/normal maps run at 128 texels per chunk per axis
+/// (`HeightmapRender` LOD0 = CRESOLUTION 32 × 2^UPSCALE_LOD 2), so the granted
+/// `max_texture_dimension_2d` caps how large a map side can be.
+const HEIGHTMAP_TEXELS_PER_CHUNK: u32 = HeightmapRender::<512, 32>::LOD0_RESOLUTION as u32;
+
+/// Requested only where the adapter grants it — never above. wgpu's default
+/// grant is 8,192 (a 64-chunk cap); 10,240 lifts the cap to 80 chunks. Full
+/// 80-chunk support on default adapters lands in v0.17.
+const MAX_TEXTURE_DIMENSION_2D_REQUEST: u32 = 10_240;
+
+/// GPU-derived native map side cap in chunks.
+pub const fn native_chunk_cap_for_texture_limit(max_texture_dimension_2d: u32) -> u32 {
+    max_texture_dimension_2d / HEIGHTMAP_TEXELS_PER_CHUNK
+}
+
+/// The cap for this process, stored from the granted limit once a device
+/// exists. The initial value is the conservative default (the 8,192 grant →
+/// 64 chunks), so pickers built before the first frame never offer an
+/// unsupported map.
+static NATIVE_CHUNK_CAP: AtomicU32 = AtomicU32::new(native_chunk_cap_for_texture_limit(8_192));
+
+/// The native map side cap in chunks for this process.
+pub fn native_chunk_cap() -> u32 {
+    NATIVE_CHUNK_CAP.load(Ordering::Relaxed)
+}
+
 impl GfxContext {
     pub async fn new(window: Arc<Window>) -> Self {
-        let mut backends = backend_bits_from_env().unwrap_or_else(Backends::all);
-        if std::env::var("RENDERDOC").is_ok() {
-            backends = Backends::VULKAN;
-        }
-
-        let flags = if cfg!(debug_assertions) {
-            // TODO: re enable validation when https://github.com/gfx-rs/wgpu/issues/5231 is fixed
-            wgpu::InstanceFlags::DEBUG
-        } else {
-            wgpu::InstanceFlags::empty()
-        };
-
-        let instance = wgpu::Instance::new(InstanceDescriptor {
-            backends,
-            dx12_shader_compiler: Default::default(),
-            flags,
-            gles_minor_version: wgpu::Gles3MinorVersion::Automatic,
-        });
-
+        let instance = Self::create_instance();
         let surface = instance.create_surface(window.clone()).unwrap();
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -320,8 +330,7 @@ impl GfxContext {
             })
             .await
             .expect("failed to find a suitable adapter");
-
-        let limit = wgpu::Limits::default();
+        let limit = Self::device_limits(&adapter);
         let profile_mode = ProfileMode::from_env();
         let required_features = if profile_mode.is_some() {
             timestamp_features(
@@ -333,7 +342,6 @@ impl GfxContext {
         } else {
             wgpu::Features::empty()
         };
-
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
@@ -345,35 +353,145 @@ impl GfxContext {
             )
             .await
             .expect("failed to find a suitable device");
-
         let capabilities = surface.get_capabilities(&adapter);
-
         let format = *capabilities
             .formats
             .iter()
             .find(|x| x.is_srgb())
             .unwrap_or_else(|| &capabilities.formats[0]);
-
-        let win_width = window.inner_size().width;
-        let win_height = window.inner_size().height;
-        let win_scale_factor = window.scale_factor();
-
         let sc_desc = SurfaceConfiguration {
             usage: TextureUsages::RENDER_ATTACHMENT
                 | TextureUsages::TEXTURE_BINDING
                 | (capabilities.usages & TextureUsages::COPY_SRC),
             format,
-            width: win_width,
-            height: win_height,
+            width: window.inner_size().width,
+            height: window.inner_size().height,
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
             alpha_mode: CompositeAlphaMode::Auto,
             view_formats: vec![],
         };
+        let scale_factor = window.scale_factor();
+        Self::from_parts(
+            device,
+            queue,
+            adapter,
+            Some(window),
+            Some(surface),
+            sc_desc,
+            scale_factor,
+            profile_mode,
+        )
+    }
+
+    /// Headless context for tests: no window, no surface, no swapchain, same
+    /// device limits (and therefore the same native chunk cap) as the windowed
+    /// path. `None` when the machine has no adapter at all.
+    pub async fn new_headless() -> Option<Self> {
+        let instance = Self::create_instance();
+        let adapter = match instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            })
+            .await
+        {
+            Some(a) => Some(a),
+            None => {
+                instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::LowPower,
+                        force_fallback_adapter: true,
+                        compatible_surface: None,
+                    })
+                    .await
+            }
+        };
+        let adapter = adapter?;
+        let (device, queue) = adapter
+            .request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("headless"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: Self::device_limits(&adapter),
+                },
+                None,
+            )
+            .await
+            .ok()?;
+        Some(Self::from_parts(
+            device,
+            queue,
+            adapter,
+            None,
+            None,
+            SurfaceConfiguration {
+                usage: TextureUsages::RENDER_ATTACHMENT
+                    | TextureUsages::TEXTURE_BINDING
+                    | TextureUsages::COPY_SRC,
+                format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                width: 64,
+                height: 64,
+                present_mode: wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: CompositeAlphaMode::Auto,
+                view_formats: vec![],
+            },
+            1.0,
+            None,
+        ))
+    }
+
+    fn create_instance() -> wgpu::Instance {
+        let mut backends = backend_bits_from_env().unwrap_or_else(Backends::all);
+        if std::env::var("RENDERDOC").is_ok() {
+            backends = Backends::VULKAN;
+        }
+        let flags = if cfg!(debug_assertions) {
+            // TODO: re enable validation when https://github.com/gfx-rs/wgpu/issues/5231 is fixed
+            wgpu::InstanceFlags::DEBUG
+        } else {
+            wgpu::InstanceFlags::empty()
+        };
+        wgpu::Instance::new(InstanceDescriptor {
+            backends,
+            dx12_shader_compiler: Default::default(),
+            flags,
+            gles_minor_version: wgpu::Gles3MinorVersion::Automatic,
+        })
+    }
+
+    /// Request the terrain texture dimension only where the adapter grants it,
+    /// never above.
+    fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+        let mut limits = wgpu::Limits::default();
+        if adapter.limits().max_texture_dimension_2d >= MAX_TEXTURE_DIMENSION_2D_REQUEST {
+            limits.max_texture_dimension_2d = MAX_TEXTURE_DIMENSION_2D_REQUEST;
+        }
+        limits
+    }
+
+    fn from_parts(
+        device: Device,
+        queue: Queue,
+        adapter: wgpu::Adapter,
+        window: Option<Arc<Window>>,
+        surface: Option<Surface<'static>>,
+        sc_desc: SurfaceConfiguration,
+        win_scale_factor: f64,
+        profile_mode: Option<ProfileMode>,
+    ) -> Self {
+        NATIVE_CHUNK_CAP.store(
+            native_chunk_cap_for_texture_limit(device.limits().max_texture_dimension_2d),
+            Ordering::Relaxed,
+        );
         //        let samples = if cfg!(target_arch = "wasm32") { 1 } else { 4 };
         let samples = 1;
         let fbos = Self::create_textures(&device, &sc_desc, samples);
-        surface.configure(&device, &sc_desc);
+        if let Some(surface) = &surface {
+            surface.configure(&device, &sc_desc);
+        }
 
         let screen_uv_vertices = device.create_buffer_init(&BufferInitDescriptor {
             label: Some("screen quad vertices"),
@@ -457,7 +575,7 @@ impl GfxContext {
             profile_mode.map(|mode| Box::new(FrameProfile::new(mode, &device, &queue)));
         let mut me = Self {
             window,
-            size: (win_width, win_height, win_scale_factor),
+            size: (sc_desc.width, sc_desc.height, win_scale_factor),
             sc_desc,
             update_sc: false,
             adapter,
@@ -692,11 +810,10 @@ impl GfxContext {
         }
 
         if Some(settings.fullscreen) != self.settings.map(|s| s.fullscreen) {
-            self.window.set_fullscreen(
-                settings
-                    .fullscreen
-                    .then(|| Fullscreen::Borderless(self.window.current_monitor())),
-            )
+            if let Some(window) = &self.window {
+                let monitor = window.current_monitor();
+                window.set_fullscreen(settings.fullscreen.then(|| Fullscreen::Borderless(monitor)))
+            }
         }
 
         let present_mode = if settings.vsync {
@@ -1258,7 +1375,9 @@ impl GfxContext {
         self.sc_desc.width = self.size.0;
         self.sc_desc.height = self.size.1;
 
-        self.surface.configure(&self.device, &self.sc_desc);
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.sc_desc);
+        }
         self.fbos = Self::create_textures(&self.device, &self.sc_desc, self.samples);
         self.update_simplelit_bg();
     }
@@ -1427,5 +1546,33 @@ mod tests {
         }
         let copy = projs[1];
         assert_eq!(cascade_of(projs.iter(), &copy), None);
+    }
+
+    /// PI-HOTFIX-0161-F item 1: the native terrain height/normal maps consume
+    /// 128 texels per chunk per axis, so the granted `max_texture_dimension_2d`
+    /// caps the map side. Under the default 8,192 limit that cap is 64 chunks:
+    /// 64 × 128 = 8,192 fits, 65 and 80 do not. Where the adapter grants the
+    /// requested 10,240 the cap rises to 80.
+    #[test]
+    fn native_chunk_cap_tracks_the_granted_texture_limit() {
+        assert_eq!(HEIGHTMAP_TEXELS_PER_CHUNK, 128);
+        assert_eq!(native_chunk_cap_for_texture_limit(8_192), 64);
+        assert_eq!(native_chunk_cap_for_texture_limit(10_240), 80);
+        for (chunks, fits_8192, fits_10240) in [
+            (64, true, true),
+            (65, false, true),
+            (80, false, true),
+        ] {
+            assert_eq!(
+                chunks <= native_chunk_cap_for_texture_limit(8_192),
+                fits_8192,
+                "{chunks}-chunk map vs the 8,192 grant"
+            );
+            assert_eq!(
+                chunks <= native_chunk_cap_for_texture_limit(10_240),
+                fits_10240,
+                "{chunks}-chunk map vs the 10,240 grant"
+            );
+        }
     }
 }

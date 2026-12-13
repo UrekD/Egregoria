@@ -63,7 +63,7 @@ impl WorldReplacement {
         }
     }
 
-    pub(crate) fn validate_native_size(&self) -> Result<(), String> {
+    pub(crate) fn validate_native_size(&self, chunk_cap: u32) -> Result<(), String> {
         let sim = match self {
             Self::Snapshot(sim, _)
             | Self::SnapshotWithCamera(sim, ..)
@@ -72,7 +72,7 @@ impl WorldReplacement {
             #[cfg(feature = "multiplayer")]
             Self::Network(sim) => sim,
         };
-        validate_native_world(sim)
+        validate_native_world(sim, chunk_cap)
     }
 }
 
@@ -954,12 +954,12 @@ pub fn request_world_replacement(uiw: &UiWorld, replacement: WorldReplacement) -
     true
 }
 
-pub(crate) fn validate_native_world(sim: &Simulation) -> Result<(), String> {
+pub(crate) fn validate_native_world(sim: &Simulation, chunk_cap: u32) -> Result<(), String> {
     let (width, height) = sim.map().environment().size();
-    let limit = simulation::map::MAX_NATIVE_LAND_SIDE;
-    if width > limit || height > limit {
+    let (width, height) = (u32::from(width), u32::from(height));
+    if width > chunk_cap || height > chunk_cap {
         return Err(format!(
-            "This city is {width} × {height} terrain chunks. The native renderer supports up to {limit} chunks per axis."
+            "This city is {width} × {height} terrain chunks. The native renderer supports at most {chunk_cap} chunks per axis on this GPU."
         ));
     }
     Ok(())
@@ -1339,24 +1339,44 @@ mod p4_fix_ac_tests {
         uiw
     }
 
+    /// PI-HOTFIX-0161-F item 1: the preflight must enforce the GPU-derived cap
+    /// (granted `max_texture_dimension_2d` / 128 texels per chunk) before any
+    /// renderer allocation: under the default 8,192 grant that cap is 64
+    /// chunks — 64 fits, 65 and 80 do not. Where the adapter grants the
+    /// requested 10,240 the cap rises to 80.
     #[test]
-    fn tiles_fix_native_world_preflight_bounds_at_the_supported_map_size() {
+    fn tiles_fix_native_world_preflight_rejects_above_the_gpu_texture_cap() {
         use simulation::map::{Environment, Map};
 
         drop(ui_with_camera());
-        // The native bound equals the simulation's constructible bound:
-        // MAX_WATER_CHUNKS_PER_AXIS caps both install_environment and snapshot decoding,
-        // so no world larger than the bound can be built through a sanctioned path and
-        // validate_native_world stays a last-line guard against foreign data. Pin that
-        // the largest legal world passes preflight (the bound is inclusive).
-        for (width, height) in [(80, 1), (1, 80)] {
+
+        let world = |width, height| {
             let sim = Simulation::new(false);
             let mut map = Map::empty();
             assert!(map.install_environment(Environment::new(width, height)));
             *sim.write::<Map>() = map;
-            let replacement = WorldReplacement::Snapshot(sim, SlotId::legacy());
-            assert!(replacement.validate_native_size().is_ok());
+            WorldReplacement::Snapshot(sim, SlotId::legacy())
+        };
+
+        // 64 × 128 = 8,192 texels: fits the default grant.
+        for (width, height) in [(64, 1), (1, 64), (64, 64)] {
+            assert!(
+                world(width, height).validate_native_size(64).is_ok(),
+                "a {width}×{height} world fits under the 8,192-texel cap"
+            );
         }
+
+        // 65+ chunks exceed the default grant; the error must name the GPU cap.
+        for (width, height) in [(65, 1), (1, 65), (80, 80)] {
+            let err = world(width, height)
+                .validate_native_size(64)
+                .unwrap_err();
+            assert!(err.contains("64"), "error must name the GPU cap: {err}");
+        }
+
+        // Where the adapter grants 10,240 texels the cap rises to 80.
+        assert!(world(80, 80).validate_native_size(80).is_ok());
+        assert!(world(80, 1).validate_native_size(80).is_ok());
     }
 
     #[test]
