@@ -56,6 +56,16 @@ pub(crate) fn surface_usage(capabilities: TextureUsages) -> TextureUsages {
         & capabilities
 }
 
+/// Whether the presentation surface may be bound as a sampled texture. GLES
+/// presentable surfaces advertise render-attachment usage only; the UI blur
+/// samples the surface view every frame, so it must stay off when the
+/// configured usage lacks TEXTURE_BINDING (audit: gfx.rs:382,861;
+/// passes/blur.rs:61-69; texture.rs:857-863). Yakui keeps its fallback
+/// texture when the blur cannot run.
+pub(crate) fn surface_sampleable(usage: TextureUsages) -> bool {
+    usage.contains(TextureUsages::TEXTURE_BINDING)
+}
+
 pub struct GfxContext {
     pub window: Arc<Window>,
     pub surface: Surface<'static>,
@@ -858,7 +868,11 @@ impl GfxContext {
         let after_main = |encoder: &mut CommandEncoder| {
             encode.measure(|| {
                 passes::render_background(self, encoder, target);
-                passes::gen_ui_blur(self, encoder, target);
+                // The blur samples the surface view; skip it when the surface
+                // usage masks TEXTURE_BINDING (GLES presentation).
+                if surface_sampleable(self.sc_desc.usage) {
+                    passes::gen_ui_blur(self, encoder, target);
+                }
             });
         };
         let parallel = self.settings.is_some_and(|v| v.parallel_render);
@@ -1447,6 +1461,20 @@ mod tests {
         assert!(!surface_usage(gles).contains(TextureUsages::TEXTURE_BINDING));
         let full = gles | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC;
         assert_eq!(surface_usage(full), full);
+    }
+
+    #[test]
+    fn frame_blur_requires_a_sampleable_surface() {
+        // Frame-encoding decision with attachment-only usage: the blur samples
+        // the surface, so it must not run when TEXTURE_BINDING is masked off.
+        let gles = surface_usage(TextureUsages::RENDER_ATTACHMENT);
+        assert!(!surface_sampleable(gles));
+        let full = surface_usage(
+            TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
+        );
+        assert!(surface_sampleable(full));
     }
 
     #[test]
