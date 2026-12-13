@@ -7,15 +7,32 @@ pub const RESOURCE_ROOT_ENV: &str = "EGREGORIA_RESOURCE_ROOT";
 ///
 /// Order: explicit env override, then the directory next to the running
 /// executable (packaged installs), then the current directory (dev runs from
-/// the repo root). Keeping this separate from save-location logic means a
-/// missing resource file is diagnosed as a resource problem, not a save one.
+/// the repo root). The resolved root is made absolute exactly once here so
+/// callers can join freely: a relative override such as `pack` used to
+/// double-prefix lookups (`pack/pack/assets/…`) when the relative root was
+/// joined onto cwd-relative paths again (audit: gfx.rs blue-noise/UI walks).
+/// Keeping this separate from save-location logic means a missing resource
+/// file is diagnosed as a resource problem, not a save one.
 pub fn resource_root() -> PathBuf {
-    resource_root_from(
+    absolutise(resource_root_from(
         std::env::var_os(RESOURCE_ROOT_ENV)
             .as_deref()
             .map(Path::new),
         std::env::current_exe().ok().as_deref(),
-    )
+    ))
+}
+
+/// Make a resolved root absolute once, before any caller joins onto it.
+/// Canonicalise when possible (resolves symlinked override dirs); fall back
+/// to prefixing the cwd so a broken override still cannot double-prefix.
+fn absolutise(root: PathBuf) -> PathBuf {
+    if let Ok(abs) = root.canonicalize() {
+        return abs;
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(root),
+        Err(_) => root,
+    }
 }
 
 pub fn resource_root_from(env_root: Option<&Path>, exe: Option<&Path>) -> PathBuf {
@@ -50,6 +67,12 @@ pub fn resource_path_from(root: &Path, p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Guards the tests that mutate process state (cwd/env) so they run
+    /// serialised with respect to each other; restore happens even on panic
+    /// via the poison-tolerant lock.
+    static PROCESS_STATE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn resource_root_prefers_env_override() {
@@ -93,15 +116,19 @@ mod tests {
         );
     }
 
-    /// Smoke test of both scenarios from an empty temporary working directory:
-    /// with EGREGORIA_RESOURCE_ROOT pointing at the repo, every asset read
+    /// Smoke test of both scenarios from an empty temporary working directory
+    /// (an actual `set_current_dir`, restored afterwards): with
+    /// EGREGORIA_RESOURCE_ROOT pointing at the repo, every asset read
     /// resolves; without it, the cwd fallback finds nothing (the packaged
     /// failure mode the resolver exists to prevent).
     #[test]
     fn smoke_empty_cwd_with_and_without_resource_root() {
+        let _guard = PROCESS_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
         let empty_cwd = std::env::temp_dir().join("egr-resource-root-smoke-empty-cwd");
         std::fs::create_dir_all(&empty_cwd).unwrap();
+        let original_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&empty_cwd).unwrap();
 
         // With the override: assets resolve and read from the empty cwd.
         let root = resource_root_from(Some(&repo), None);
@@ -110,17 +137,62 @@ mod tests {
         assert!(std::fs::read(&palette).is_ok());
         let ui_dir = resource_path_from(&root, Path::new("assets/ui/icons"));
         assert!(ui_dir.is_dir(), "UI icon dir missing under override root");
+        std::env::set_var(RESOURCE_ROOT_ENV, &repo);
+        let root = resource_root();
+        assert!(root.is_absolute(), "resolved root must be absolute: {root:?}");
+        assert!(
+            std::fs::read(root.join("assets/sprites/palette.png")).is_ok(),
+            "override root must resolve from the empty cwd"
+        );
 
-        // Without the override the root falls back to cwd ("."), so an
+        // Without the override the root falls back to the (empty) cwd, so an
         // empty working directory resolves nothing: the packaged failure
         // mode the resolver exists to prevent.
-        let root = resource_root_from(None, None);
-        assert_eq!(root, PathBuf::from("."));
+        std::env::remove_var(RESOURCE_ROOT_ENV);
+        let root = resource_root();
+        assert_eq!(root, empty_cwd.canonicalize().unwrap());
         assert!(
-            !empty_cwd.join("assets/sprites/palette.png").exists(),
+            !root.join("assets/sprites/palette.png").exists(),
             "empty cwd must not resolve assets without the override"
         );
 
+        std::env::set_current_dir(original_cwd).unwrap();
         std::fs::remove_dir_all(&empty_cwd).unwrap();
+    }
+
+    /// A relative override (e.g. `pack` next to the cwd) must resolve exactly
+    /// once: the old code double-prefixed lookups (`pack/pack/assets/…`) and
+    /// panicked at startup on the first blue-noise read (audit: gfx.rs).
+    #[cfg(unix)]
+    #[test]
+    fn relative_resource_root_override_resolves_once() {
+        let _guard = PROCESS_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let sandbox = std::env::temp_dir().join("egr-resource-root-relative");
+        let _ = std::fs::remove_dir_all(&sandbox);
+        std::fs::create_dir_all(&sandbox).unwrap();
+        std::os::unix::fs::symlink(&repo, sandbox.join("pack")).unwrap();
+        let original_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&sandbox).unwrap();
+        std::env::set_var(RESOURCE_ROOT_ENV, "pack");
+
+        let root = resource_root();
+        assert!(root.is_absolute(), "resolved root must be absolute: {root:?}");
+        let palette = resource_path("assets/sprites/palette.png");
+        assert!(palette.is_absolute());
+        assert!(
+            !palette.to_string_lossy().contains("pack/pack"),
+            "relative override double-prefixed: {palette:?}"
+        );
+        assert!(
+            std::fs::read(&palette).is_ok(),
+            "relative override must resolve: {palette:?}"
+        );
+        // Directory-walk results (absolute, under the root) pass through unchanged.
+        assert_eq!(resource_path(palette.clone()), palette);
+
+        std::env::remove_var(RESOURCE_ROOT_ENV);
+        std::env::set_current_dir(original_cwd).unwrap();
+        std::fs::remove_dir_all(&sandbox).unwrap();
     }
 }
