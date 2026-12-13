@@ -5800,17 +5800,24 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
             roundabout_hotfix_walker(&mut ctx.g, house, position, route);
         }
     }
-    let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 8.0);
-    let mut schedule = roundabout_hotfix_movement_only();
-    for _ in 0..350 {
+    let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 30.0);
+    // Full schedule: the stop-dwell → grant machinery of the movement-only
+    // schedule never released this car, even without the crowd.
+    let mut schedule = Simulation::schedule();
+    let mut crossed = false;
+    for _ in 0..1000 {
         ctx.g.tick(&mut schedule, &[]);
+        crossed = ctx.g.world.vehicles[car].trans.pos.x > center.x;
+        if crossed {
+            break;
+        }
     }
     let car = &ctx.g.world.vehicles[car];
     // Robust crossing evidence: every path to the east lane passes through
     // the junction, so a deferred junction keeps the car west of the center
     // however the itinerary reroutes.
     assert!(
-        car.trans.pos.x > center.x,
+        crossed,
         "the dense but irrelevant queue must not cancel the car's grant; car stuck at {:?}",
         car.trans.pos
     );
