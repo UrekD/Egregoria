@@ -192,6 +192,7 @@ impl Connections {
                     // signals it and the writer stops on its next poll.
                     let shutdown = Arc::new(AtomicBool::new(false));
                     let shutdown_for_writer = shutdown.clone();
+                    let send_for_writer = tcp_conn_events_send.clone();
 
                     // Register before spawning: a client that departs at once
                     // must never be reported dead before it was seen alive.
@@ -249,6 +250,11 @@ impl Connections {
                                     if stream.write_all(&(data.len() as u32).to_le_bytes()).is_err()
                                         || stream.write_all(&data).is_err()
                                     {
+                                        // The peer is gone: report the connection
+                                        // dead so the owner removes it instead of
+                                        // trusting a silent writer exit.
+                                        log::error!("tcp send to {addr} failed; reporting it dead");
+                                        let _ = send_for_writer.send(TcpConnEvent::Killed { addr });
                                         break;
                                     }
                                 }
@@ -362,5 +368,50 @@ mod tests {
         });
         assert_eq!(receiver.buf, vec![0u8; 0]);
         assert_eq!(receiver.last_frame_size, 3);
+    }
+    /// The server-side writer that times out because its peer never reads
+    /// must report the connection dead (HOTFIX-B-f2 item 5): the owner only
+    /// learns through `handle_tcp_conns`, and the old code's writer exited
+    /// silently, leaving the connection listed as alive forever.
+    #[test]
+    fn server_writer_timeout_reports_the_connection_dead() {
+        use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+        use std::time::Instant;
+
+        let port = {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into();
+        let mut server = Connections::new(addr).unwrap();
+        // Raw peer: connects and never reads, so the server's writer blocks
+        // past the one-second write timeout.
+        let peer = TcpStream::connect(addr).unwrap();
+
+        let mut conn = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while conn.is_none() {
+            let (new, _) = server.handle_tcp_conns();
+            conn = new.into_iter().next();
+            assert!(Instant::now() < deadline, "server did not accept the peer");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let conn = conn.unwrap();
+
+        for _ in 0..32 {
+            let _ = server.send_tcp(conn, vec![0u8; 1 << 20]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut deleted = false;
+        while !deleted {
+            let (_, gone) = server.handle_tcp_conns();
+            deleted = gone.contains(&conn);
+            assert!(
+                Instant::now() < deadline,
+                "server never reported the timed-out writer's connection"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(peer);
     }
 }

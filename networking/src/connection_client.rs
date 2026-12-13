@@ -157,6 +157,7 @@ impl ConnectionClient {
         let shutdown_for_writer = shutdown.clone();
         let exited_for_reader = tcp_threads_exited.clone();
         let exited_for_writer = tcp_threads_exited;
+        let disconnected_for_writer = disconnected.clone();
 
         std::thread::spawn(move || {
             let _exit = ThreadExit(exited_for_reader);
@@ -210,6 +211,11 @@ impl ConnectionClient {
                         if tcp_stream.write_all(&(data.len() as u32).to_le_bytes()).is_err()
                             || tcp_stream.write_all(&data).is_err()
                         {
+                            // The peer is gone: tell the owner so it stops
+                            // trusting the connection instead of letting the
+                            // writer exit silently.
+                            log::error!("tcp send failed; marking the connection dead");
+                            disconnected_for_writer.store(true, Ordering::SeqCst);
                             break;
                         }
                     }
@@ -404,6 +410,36 @@ mod orderly_shutdown_tests {
             assert!(
                 Instant::now() < deadline,
                 "server did not detect the orderly client departure"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A writer that times out because the peer never reads must not exit
+    /// silently: the owner has to learn the connection is dead (HOTFIX-B-f2
+    /// item 5). The old code broke out of the writer loop and left the
+    /// owner believing it was still connected.
+    #[test]
+    fn client_writer_timeout_disconnects_the_owner() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // The peer accepts and never reads: the client's send buffer fills
+        // and its writer blocks past the one-second write timeout.
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            drop(stream);
+        });
+
+        let client = ConnectionClient::new(addr).unwrap();
+        for _ in 0..32 {
+            client.send_tcp(vec![0u8; 1 << 20]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !client.is_disconnected() {
+            assert!(
+                Instant::now() < deadline,
+                "the writer timeout left the owner believing the connection was alive"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
