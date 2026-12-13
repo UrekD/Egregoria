@@ -10,6 +10,10 @@ use std::time::Duration;
 /// socket read or channel receive.
 pub(crate) const THREAD_POLL: Duration = Duration::from_millis(250);
 
+/// How long a single TCP write may block before it is interrupted, so a
+/// stalled peer cannot keep a connection writer alive indefinitely.
+pub(crate) const WRITE_POLL: Duration = Duration::from_secs(1);
+
 pub struct Packet {
     pub addr: SocketAddr,
     pub data: Vec<u8>,
@@ -184,6 +188,15 @@ impl Connections {
                     let send_cpy = tcp_conn_events_send.clone();
                     let stopped_read = stopped.clone();
                     let stopped_write = stopped.clone();
+                    // An EOF shuts the whole connection down: the reader
+                    // signals it and the writer stops on its next poll.
+                    let shutdown = Arc::new(AtomicBool::new(false));
+                    let shutdown_for_writer = shutdown.clone();
+
+                    // Register before spawning: a client that departs at once
+                    // must never be reported dead before it was seen alive.
+                    let _ =
+                        tcp_conn_events_send.send(TcpConnEvent::New { addr, recv, send });
 
                     std::thread::spawn(move || {
                         let mut buf = [0u8; 65536];
@@ -199,6 +212,7 @@ impl Connections {
                                     // let the writer stop.
                                     log::info!("tcp peer {addr} closed the connection");
                                     let _ = send_cpy.send(TcpConnEvent::Killed { addr });
+                                    shutdown.store(true, Ordering::SeqCst);
                                     break;
                                 }
                                 Ok(size) => {
@@ -214,32 +228,42 @@ impl Connections {
                                 Err(e) => {
                                     log::error!("tcp recv error: {}", e);
                                     let _ = send_cpy.send(TcpConnEvent::Killed { addr });
+                                    shutdown.store(true, Ordering::SeqCst);
                                     break;
                                 }
                             }
                         }
                     });
 
-                    std::thread::spawn(move || loop {
-                        match recv_from_tcp.recv_timeout(THREAD_POLL) {
-                            Ok(data) if !data.is_empty() => {
-                                if stream.write_all(&(data.len() as u32).to_le_bytes()).is_err()
-                                    || stream.write_all(&data).is_err()
-                                {
-                                    break;
-                                }
+                    std::thread::spawn(move || {
+                        // A blocked write must not outlive the connection.
+                        let _ = stream.set_write_timeout(Some(WRITE_POLL));
+                        loop {
+                            if stopped_write.load(Ordering::SeqCst)
+                                || shutdown_for_writer.load(Ordering::SeqCst)
+                            {
+                                break;
                             }
-                            Ok(_) => {}
-                            Err(RecvTimeoutError::Timeout) => {
-                                if stopped_write.load(Ordering::SeqCst) {
-                                    break;
+                            match recv_from_tcp.recv_timeout(THREAD_POLL) {
+                                Ok(data) if !data.is_empty() => {
+                                    if stream.write_all(&(data.len() as u32).to_le_bytes()).is_err()
+                                        || stream.write_all(&data).is_err()
+                                    {
+                                        break;
+                                    }
                                 }
+                                Ok(_) => {}
+                                Err(RecvTimeoutError::Timeout) => {
+                                    if stopped_write.load(Ordering::SeqCst)
+                                        || shutdown_for_writer.load(Ordering::SeqCst)
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(RecvTimeoutError::Disconnected) => break,
                             }
-                            Err(RecvTimeoutError::Disconnected) => break,
                         }
                     });
-
-                    let _ = tcp_conn_events_send.send(TcpConnEvent::New { addr, recv, send });
                 }
                 Err(e) => {
                     log::error!("tcp accept error: {}", e);
