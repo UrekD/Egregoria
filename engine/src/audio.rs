@@ -121,7 +121,7 @@ impl AudioContext {
         if name.starts_with("music") {
             return None;
         }
-        let p = format!("assets/sounds/{name}.ogg");
+        let p = common::resource_root().join(format!("assets/sounds/{name}.ogg"));
         let t = Instant::now();
         let buf = match common::saveload::load_raw(&p) {
             Ok(x) => x,
@@ -161,7 +161,7 @@ impl AudioContext {
 
         log::info!(
             "decoding {}: {} sps|{} total samples|{} channels|took {}ms",
-            &p,
+            p.display(),
             decoder.ident_hdr.audio_sample_rate,
             samples.len(),
             decoder.ident_hdr.audio_channels,

@@ -169,9 +169,9 @@ impl Pipelines {
     pub fn check_shader_updates(&mut self, defines: &FastMap<String, String>, device: &Device) {
         let mut to_invalidate = HashSet::new();
         for (sname, (parents, entry)) in &mut self.shader_watcher {
-            let meta = unwrap_cont!(std::fs::metadata(Path::new(&format!(
-                "assets/shaders/{sname}.wgsl"
-            )))
+            let meta = unwrap_cont!(std::fs::metadata(
+                common::resource_root().join(format!("assets/shaders/{sname}.wgsl"))
+            )
             .ok());
             let filetime = unwrap_cont!(meta.modified().ok());
             match entry.as_mut() {

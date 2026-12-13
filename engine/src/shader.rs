@@ -48,7 +48,7 @@ pub fn compile_shader(
         name,
         t.elapsed()
     ));
-    let mut p = PathBuf::new();
+    let mut p = common::resource_root();
     p.push("assets/shaders");
     p.push(format!("{name}.wgsl"));
 

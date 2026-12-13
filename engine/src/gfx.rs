@@ -395,18 +395,20 @@ impl GfxContext {
 
         let mipmap_gen = MipmapGenerator::new(&device);
 
-        let blue_noise = TextureBuilder::from_path("assets/sprites/blue_noise_512.png")
-            .with_label("blue noise")
-            .with_srgb(false)
-            .with_sampler(Texture::nearest_sampler())
-            .build(&device, &queue);
+        let blue_noise = TextureBuilder::from_path(
+            common::resource_root().join("assets/sprites/blue_noise_512.png"),
+        )
+        .with_label("blue noise")
+        .with_srgb(false)
+        .with_sampler(Texture::nearest_sampler())
+        .build(&device, &queue);
 
         let bnoise_bg =
             blue_noise.bindgroup(&device, &Texture::bindgroup_layout(&device, [TL::Float]));
 
         let mut textures = FastMap::default();
         textures.insert(
-            PathBuf::from("assets/sprites/blue_noise_512.png"),
+            common::resource_root().join("assets/sprites/blue_noise_512.png"),
             Arc::new(blue_noise),
         );
 
@@ -1275,7 +1277,7 @@ impl GfxContext {
         self.simplelit_bg = Texture::multi_bindgroup(
             &[
                 &self
-                    .read_texture("assets/sprites/blue_noise_512.png")
+                    .read_texture(common::resource_root().join("assets/sprites/blue_noise_512.png"))
                     .expect("blue noise not initialized"),
                 &self.sun_shadowmap,
                 &self.pbr.diffuse_irradiance_cube,

@@ -192,11 +192,21 @@ mod tests {
 /// No other thread may access the prototype registry while it is being replaced.
 pub(crate) unsafe fn load_prototypes() {
     #[cfg(not(test))]
-    let base = "./";
+    let base = {
+        // Packaged installs resolve resources next to the executable; dev runs
+        // fall back to the repo root (current directory).
+        let root = common::resource_root();
+        format!(
+            "{}/",
+            root.display()
+                .to_string()
+                .replace(std::path::MAIN_SEPARATOR, "/")
+        )
+    };
     #[cfg(test)]
     let base = "../";
 
-    unsafe { prototypes::load_prototypes(base) }
+    unsafe { prototypes::load_prototypes(base.as_ref()) }
         .unwrap_or_else(|err| panic!("Error loading prototypes: {err}"));
 }
 
