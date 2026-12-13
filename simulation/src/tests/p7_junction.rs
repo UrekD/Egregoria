@@ -5678,7 +5678,6 @@ fn a_short_link_between_t_junctions_is_not_a_permanent_exit_full() {
         )
     };
     let denial = prepare(&mut ctx.g).denial(car);
-    eprintln!("TEMPDENIAL {denial:?}");
     assert_ne!(
         denial,
         Some(HoldReason::ExitFull),
@@ -5762,7 +5761,6 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
             .collect::<Vec<_>>()
     };
     assert_eq!(sidewalks.len(), 4, "expected four sidewalk arms");
-    eprintln!("TEMPWALKERS {}", sidewalks.len() * 75);
     for sidewalk in &sidewalks {
         let pts = sidewalk.clone();
         let near_junction_at_start =
