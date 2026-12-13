@@ -537,18 +537,24 @@ impl WorldView {
         let Ok(mut mailbox) = self.snapshots.try_lock() else {
             return;
         };
-        let Some(request) = mailbox.request.take() else {
+        // Peek the coalesced request; a capture that the view interval throttles
+        // away must leave it pending, so only consume it once a view is published.
+        let Some(request) = mailbox.request else {
             return;
         };
-        self.sample_requested.store(false, Ordering::Relaxed);
         let replaced = self.render_replaced.swap(false, Ordering::Relaxed);
         let start = self.snapshot_timer();
         mailbox
             .source
             .capture_map(sim, boundary.generation, replaced);
+        let before = mailbox.source.captures();
         let work = mailbox
             .source
             .capture_view(sim, boundary, request, false, false);
+        if mailbox.source.captures() != before {
+            mailbox.request = None;
+            self.sample_requested.store(false, Ordering::Relaxed);
+        }
         self.record_capture(start, &self.worker_snapshot_ns, work);
     }
 

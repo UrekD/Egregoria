@@ -206,6 +206,9 @@ pub(crate) struct SnapshotSource {
     last_markers: Option<(Instant, Camera)>,
     last_hud: Option<Instant>,
     last_view: Option<Instant>,
+    /// Number of views actually published, so a caller can tell whether a
+    /// requested capture ran or was throttled away.
+    captures: u64,
     actor_pool: Vec<Arc<EntitySamples>>,
     /// One for all pooled `EntitySamples`: a capture only runs when the boundary or the
     /// transit changes, so a cache per slot would almost never see the same tick twice.
@@ -393,8 +396,14 @@ impl SnapshotSource {
             tick: boundary.tick,
         }));
         self.last_view = Some(now);
+        self.captures = self.captures.wrapping_add(1);
         self.pending = true;
         work
+    }
+
+    /// Views published so far; a throttled capture leaves it unchanged.
+    pub(crate) fn captures(&self) -> u64 {
+        self.captures
     }
 
     fn capture_actors(

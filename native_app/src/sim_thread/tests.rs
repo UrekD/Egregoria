@@ -320,6 +320,49 @@ fn winperf_cancellation_during_a_read_wakes_on_reader_release() {
     assert!(admission.read().is_some());
 }
 
+#[test]
+fn early_sample_request_is_retained_until_the_view_interval_elapses() {
+    let (sim, _schedule) = world();
+    let view = WorldView::new(Arc::new(RwLock::new(sim)));
+    let lease = view.world.try_read().expect("smoke sim read");
+    let base = Boundary {
+        generation: 0,
+        completed_step: 0,
+        last_batch: None,
+        tick: 0,
+    };
+    let captured = || view.snapshots.lock().unwrap().source.captures();
+    let pending = || view.snapshots.lock().unwrap().request.is_some();
+
+    // The first request publishes a view and stamps the capture time.
+    view.poll_render(Some(ViewRequest { camera: None }));
+    view.sample_render(&lease, base);
+    assert_eq!(captured(), 1);
+    assert!(!pending());
+
+    // A request that lands inside the 16 ms view interval is throttled even
+    // though the boundary moved; sampling must retain it instead of consuming
+    // it, so one early poll is not dropped for a whole redraw interval.
+    let next = Boundary {
+        completed_step: base.completed_step + 1,
+        tick: base.tick + 1,
+        ..base
+    };
+    view.poll_render(Some(ViewRequest { camera: None }));
+    view.sample_render(&lease, next);
+    assert_eq!(captured(), 1, "the throttled capture must not publish");
+    assert!(
+        pending(),
+        "the early request was consumed by a throttled capture"
+    );
+
+    // Once the interval elapses the retained request is served with no new poll.
+    thread::sleep(Duration::from_millis(30));
+    view.sample_render(&lease, next);
+    assert_eq!(captured(), 2);
+    assert!(!pending());
+}
+
 fn sim_tick(driver: &SimThread) -> u64 {
     driver.status().unwrap().boundary.tick
 }
