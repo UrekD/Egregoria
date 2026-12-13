@@ -221,7 +221,7 @@ impl WorkMeter {
         self.limit.count(kind)
     }
 
-    pub(crate) fn remaining(&self, kind: WorkKind) -> u32 {
+    pub fn remaining(&self, kind: WorkKind) -> u32 {
         self.limit.count(kind) - self.spent.count(kind)
     }
 }

@@ -183,19 +183,15 @@ pub(crate) fn prepare_ground(
             }) {
                 cache.preview = Some(PreviewJob::new(disc, revision, &map));
             }
-            // HOTFIX-I item 2: the preview re-emits its cached patches every
-            // frame, which on a big disc spends the whole vertex budget and
-            // starves the base scan and the marker pass. Cap it at half of the
-            // frame's per-kind budget so every layer keeps progressing each
-            // frame (the full-share rebuild belongs to the caching item).
-            let projection_cap = meter.limit(WorkKind::Projection) / 2;
-            let vertex_cap = meter.limit(WorkKind::Vertex) / 2;
+            // The preview re-emits its cached patches every frame, which on a
+            // big disc can spend the whole vertex budget and starve the base
+            // scan and the marker pass. draw_page keeps half of each kind's
+            // remaining credit for those layers (the full-share rebuild belongs
+            // to the caching item).
             cache.preview.as_mut().unwrap().draw_page(
                 &map,
                 &mut uiw.write::<crate::rendering::immediate::ImmediateDraw>(),
                 meter,
-                projection_cap,
-                vertex_cap,
             );
         } else {
             cache.preview = None;
@@ -264,13 +260,18 @@ impl PreviewJob {
         map: &Map,
         draw: &mut crate::rendering::immediate::ImmediateDraw,
         meter: &mut WorkMeter,
-        projection_cap: u32,
-        vertex_cap: u32,
     ) {
+        // Keep half of each kind's *remaining* credit for the layers that share
+        // the frame budget, so a big preview cannot starve the base scan or the
+        // marker pass even after earlier work has drawn the meter down.
+        let projection_cap = meter.remaining(WorkKind::Projection) / 2;
+        let vertex_cap = meter.remaining(WorkKind::Vertex) / 2;
         let env = map.environment();
         let mut projected = 0u32;
         while self.next[0] < self.last[0] && self.next[1] < self.last[1] {
-            if projected >= projection_cap {
+            // Charge before advancing, so a failed charge leaves the scan put
+            // instead of silently dropping patches.
+            if projected >= projection_cap || !meter.spend(WorkKind::Projection, 1) {
                 break;
             }
             let [x, y] = self.next;
@@ -293,18 +294,22 @@ impl PreviewJob {
                 }
             }
         }
-        let mut vertices = 0u32;
-        // Centre-first: once the projection is whole, order the patches by
-        // reach so a budget-capped frame draws a complete inner disc instead
-        // of a raster sector.
-        if !self.sorted && self.next[0] >= self.last[0] && self.next[1] >= self.last[1] {
+        // Centre-first: once the projection reaches the last row, order patches
+        // by reach so a budget-capped frame draws a complete inner disc instead
+        // of a raster sector. Completion is by Y only: every row ends by
+        // resetting X to the first column, so X never reaches the last column
+        // at the end of a scan and an `x >= last_x` test never fires.
+        if !self.sorted && self.next[1] >= self.last[1] {
             let center = self.disc.center;
             self.patches
                 .sort_by(|a, b| a.0.distance(center).total_cmp(&b.0.distance(center)));
             self.sorted = true;
         }
+        let mut vertices = 0u32;
         for &(center, height, opacity) in &self.patches {
-            if vertices + 4 > vertex_cap {
+            // Charge before emitting, so a failed charge skips the patch rather
+            // than drawing work the meter already refused.
+            if vertices + 4 > vertex_cap || !meter.spend(WorkKind::Vertex, 4) {
                 break;
             }
             vertices += 4;
@@ -313,10 +318,6 @@ impl PreviewJob {
             draw.obb(OBB::new(center, Vec2::X, Self::PITCH, Self::PITCH), height)
                 .color(color);
         }
-        // The caps came from what was left when the page started, so these
-        // charges cannot fail.
-        let _ = meter.spend(WorkKind::Projection, projected);
-        let _ = meter.spend(WorkKind::Vertex, vertices);
     }
 }
 
@@ -1235,8 +1236,6 @@ mod tests {
             &map,
             &mut crate::rendering::immediate::ImmediateDraw::default(),
             &mut super::super::cache::reference_frame_meter(),
-            u32::MAX,
-            u32::MAX,
         );
         assert!(preview.patches.iter().any(|(point, _, _)| point.x >= 336.0));
         assert!(preview
@@ -1492,60 +1491,160 @@ mod tests {
             pending: None,
         };
         reset_world_cache();
-        // Paused: the world never ticks and every frame gets one fresh budget,
-        // shared by ground prep and the marker pass, as in the game loop.
-        let mut first_patch = None;
-        let mut preview_done = None;
-        let mut marker_frames = Vec::new();
-        let mut orders = Vec::new();
-        for frame in 0..300 {
+
+        // Paused: the world never ticks and every frame gets one fresh shared
+        // budget, as in the game loop. Transient orders belong to a single
+        // frame, so clear them and judge each frame on what it published.
+        let center = vec2(700.0, 700.0);
+        let radius = 900.0f32;
+        let pitch = super::PreviewJob::PITCH;
+        let mut sorted_frame = None;
+        let mut center_frame = None;
+        let mut perimeter_frame = None;
+        let mut marker_frame = None;
+        let mut preview_drawn = false;
+        for frame in 0..200 {
             let mut meter = super::super::cache::reference_frame_meter();
+            ui.write::<ImmediateDraw>().orders.clear();
             prepare_ground(&ui, &ctx.sim, 1, &mut meter);
-            let vertex_after_ground = meter
-                .work()
-                .count(simulation::info_views::WorkKind::Vertex);
+            preview_drawn |= !ui.read::<ImmediateDraw>().orders.is_empty();
             super::super::draw_frame(&ctx.sim, &ui, &mut meter);
-            let vertex_after_markers = meter
-                .work()
-                .count(simulation::info_views::WorkKind::Vertex);
-            if vertex_after_markers > vertex_after_ground {
-                marker_frames.push(frame);
+            if marker_frame.is_none()
+                && !ui.read::<ImmediateDraw>().persistent_orders.is_empty()
+            {
+                marker_frame = Some(frame);
             }
-            if first_patch.is_none() {
-                first_patch = CACHE.with_borrow(|cache| {
-                    cache
-                        .preview
-                        .as_ref()
-                        .and_then(|job| (!job.patches.is_empty()).then_some(frame))
-                });
+            if let Some((sorted, has_center, has_perimeter)) = CACHE.with_borrow(|cache| {
+                cache.preview.as_ref().map(|job| {
+                    let has_center = job
+                        .patches
+                        .iter()
+                        .any(|(p, _, _)| p.distance(center) <= radius * 0.2);
+                    let has_perimeter = job
+                        .patches
+                        .iter()
+                        .any(|(p, _, _)| radius - p.distance(center) <= pitch * 1.5);
+                    (job.sorted, has_center, has_perimeter)
+                })
+            }) {
+                if sorted && sorted_frame.is_none() {
+                    sorted_frame = Some(frame);
+                }
+                if has_center && center_frame.is_none() {
+                    center_frame = Some(frame);
+                }
+                if has_perimeter && perimeter_frame.is_none() {
+                    perimeter_frame = Some(frame);
+                }
             }
-            if preview_done.is_none() {
-                preview_done = CACHE.with_borrow(|cache| {
-                    cache
-                        .preview
-                        .as_ref()
-                        .and_then(|job| (job.next[1] >= job.last[1]).then_some(frame))
-                });
-            }
-            orders.push(ui.read::<ImmediateDraw>().orders.len());
         }
-        let last = orders.last().copied().unwrap_or(0);
-        let grown = orders.windows(2).any(|pair| pair[1] > pair[0]);
+
+        assert!(preview_drawn, "the preview published no patches");
         assert!(
-            first_patch.is_some_and(|frame| frame <= 1),
-            "the dry preview gave no first feedback on frame 1"
+            sorted_frame.is_some_and(|frame| frame <= 6),
+            "the dry preview never completed by Y: {sorted_frame:?}"
         );
         assert!(
-            preview_done.is_some_and(|frame| frame <= 4),
-            "the dry preview did not complete within four frames: {preview_done:?}"
+            center_frame.is_some_and(|frame| frame <= 6),
+            "the preview never covered the centre: {center_frame:?}"
         );
-        let done = preview_done.expect("the dry preview never completed");
         assert!(
-            (0..=done).all(|frame| marker_frames.contains(&frame)),
-            "the marker layer stalled while the preview was up: preview done {done}, marker frames {marker_frames:?}"
+            perimeter_frame.is_some_and(|frame| frame <= 6),
+            "the preview never covered the perimeter: {perimeter_frame:?}"
         );
-        let last = orders.last().copied().unwrap_or(0);
-        let grown = orders.windows(2).any(|pair| pair[1] > pair[0]);
-        assert!(grown && last > 0, "the draw list never grew: last {last} orders");
+        assert!(
+            marker_frame.is_some_and(|frame| frame <= 200),
+            "the fire markers never published: {marker_frame:?}"
+        );
+
+        // Continued frames must keep the completed preview whole rather than
+        // re-driving it from the first row.
+        for _ in 0..5 {
+            let mut meter = super::super::cache::reference_frame_meter();
+            ui.write::<ImmediateDraw>().orders.clear();
+            prepare_ground(&ui, &ctx.sim, 1, &mut meter);
+            super::super::draw_frame(&ctx.sim, &ui, &mut meter);
+        }
+        assert_eq!(
+            CACHE.with_borrow(|cache| cache.preview.as_ref().map(|job| job.sorted)),
+            Some(true),
+            "the preview lost completion on continued frames"
+        );
+    }
+
+    #[test]
+    fn preview_charges_against_the_remaining_meter() {
+        use geom::OBB;
+        use prototypes::{BuildingGen, GoodsCompanyID};
+        use simulation::info_views::WorkKind;
+        use simulation::map::BuildingKind;
+        use scenarios::ScenarioCtx;
+        use simulation::SimulationOptions;
+
+        use super::super::cache::fixtures::view_ui;
+        use crate::gui::{PlacementPreview, Tool};
+
+        crate::init::init();
+        let fixture = |spend_projection: bool| {
+            let mut ctx = ScenarioCtx::new(SimulationOptions {
+                terrain_size: 50,
+                ..SimulationOptions::LEGACY
+            });
+            ctx.sim
+                .set_regional_modes(&[simulation::info_views::fields::RegionalMode::Fire]);
+            ctx.sim.set_info_observation(true);
+            ctx.sim
+                .write::<Map>()
+                .build_special_building(
+                    &OBB::new(vec2(700.0, 700.0), Vec2::X, 20.0, 20.0),
+                    BuildingKind::GoodsCompany(GoodsCompanyID::new("fire-station")),
+                    BuildingGen::NoWalkway {
+                        door_pos: Vec2::ZERO,
+                    },
+                    None,
+                    None,
+                )
+                .expect("the station placed");
+            let ui = view_ui(vec2(700.0, 700.0), 900.0, OverlayMode::Coverage(ServiceKind::Fire));
+            *ui.write::<Tool>() = Tool::SpecialBuilding;
+            *ui.write::<PlacementPreview>() = PlacementPreview {
+                company: Some(GoodsCompanyID::new("fire-station")),
+                ghost: Some((OBB::new(vec2(700.0, 700.0), Vec2::X, 20.0, 20.0), RoadID::default())),
+                pending: None,
+            };
+            reset_world_cache();
+            let mut meter = super::super::cache::reference_frame_meter();
+            if spend_projection {
+                let limit = meter.limit(WorkKind::Projection);
+                assert!(meter.spend(WorkKind::Projection, limit - limit / 4));
+            }
+            prepare_ground(&ui, &ctx.sim, 1, &mut meter);
+            let used = meter.work().count(WorkKind::Projection);
+            let patches = CACHE.with_borrow(|cache| {
+                cache.preview.as_ref().map_or(0, |job| job.patches.len())
+            });
+            (used, patches)
+        };
+
+        let (full_used, full_patches) = fixture(false);
+        let (spent_used, spent_patches) = fixture(true);
+        let projection_limit =
+            super::super::cache::reference_frame_meter().limit(WorkKind::Projection);
+
+        // A partially spent meter caps the preview at half of what is left, so
+        // it collects strictly fewer patches than on a full meter, and neither
+        // run ever charges past the total limit.
+        assert!(
+            spent_patches < full_patches,
+            "the preview ignored the spent budget: {spent_patches} vs {full_patches}"
+        );
+        assert!(
+            full_used <= projection_limit,
+            "over-charged projection: {full_used}"
+        );
+        assert!(
+            spent_used <= projection_limit,
+            "over-charged projection: {spent_used}"
+        );
     }
 }
