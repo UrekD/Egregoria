@@ -5755,8 +5755,8 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
         .get_mut(&house)
         .unwrap()
         .capacity = 4000;
-    // 300 humans over the sidewalk arms, walking away from the junction: the
-    // total exceeds the grant cap but no single approach holds more than it.
+    // 300 humans parked over the sidewalk arms: the total exceeds the raw
+    // grid cap but no single approach holds more than it.
     let sidewalks = {
         let map = ctx.g.map();
         map.lanes()
@@ -5786,10 +5786,10 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
         for i in 0..per_arm {
             let off = 2.0 + (i % 13) as f32 * 1.4;
             let position = pts.point_along(base + sign * off);
-            let route = Itinerary::simple(vec![
-                pts.point_along(base + sign * 5.0),
-                pts.point_along(base + sign * 85.0),
-            ]);
+            // A half-metre stroll: the crowd stays inside the junction query
+            // box for the whole window, so the raw grid-result cap would defer
+            // the junction every tick without the fix.
+            let route = Itinerary::simple(vec![pts.point_along(base + sign * (off + 0.5))]);
             roundabout_hotfix_walker(&mut ctx.g, house, position, route);
         }
     }
