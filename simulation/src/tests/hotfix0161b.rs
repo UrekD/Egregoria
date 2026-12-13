@@ -8,7 +8,7 @@ use std::fs;
 use common::saveload::{save_dir, set_save_dir, Bincode, CompressedBincode, Encoder};
 
 use super::TestCtx;
-use crate::{Replay, Simulation, SimulationSer};
+use crate::{Replay, ReplayJson, Simulation, SimulationSer, SnapshotKind, SnapshotRevision};
 
 /// Items 1, 2 and 6 — the three disk-backed save regressions. The save
 /// directory is a process-wide one-shot setting (`set_save_dir`), so they
@@ -271,6 +271,52 @@ fn hotfix0161b_world_commands_retain_strips_calendar_edits() {
 /// now publishes one fresh matching revision through the bounded slot
 /// writer: the replay loads from disk after any number of saves, and a
 /// sidecar whose revision does not match the snapshot header is refused.
+#[test]
+fn hotfix0161b_autosaved_snapshots_keep_their_replay_loadable() {
+    let dir = std::env::temp_dir().join(format!("egr-hotfix0161b-rev-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // Another test may have claimed the one-shot save dir first; the saves
+    // land in whichever directory actually won.
+    set_save_dir(dir).ok();
+
+    let test = TestCtx::new_fast();
+    let city = &test.g;
+    city.write::<Replay>().enabled = true;
+
+    // Two consecutive saves: each republishes the slot, and the paired
+    // replay reader must load the recording after every save.
+    for save in 1..=2 {
+        assert!(city.save_snapshot_and_replay("revpair"), "save {save}");
+        let loaded = Simulation::load_replay_from_disk("revpair")
+            .unwrap_or_else(|| panic!("save {save}: the replay must load with its snapshot"));
+        assert_eq!(loaded.command_count(), city.read::<Replay>().command_count());
+    }
+
+    // The pair carries one real revision: the header's fresh revision, and
+    // a stale sidecar revision is refused.
+    let header = Simulation::read_slot_snapshot_header(
+        &CompressedBincode::filename("revpair"),
+        SnapshotKind::Zip,
+    )
+    .unwrap();
+    let revision = header.revision.expect("the published snapshot carries a revision");
+    assert_ne!(revision.get(), 1, "each save stamps a fresh revision");
+    let sidecar = ReplayJson::filename("revpair_replay");
+    let replay = city.read::<Replay>().clone();
+    let mut file = fs::File::create(&sidecar).unwrap();
+    ReplayJson::write_sidecar(&replay, SnapshotRevision::new(u128::MAX), &mut file).unwrap();
+    assert!(
+        Simulation::load_replay_from_disk("revpair").is_none(),
+        "a stale sidecar revision must be refused"
+    );
+}
+
+/// Item 1 (round f): migration moved the original save out of the startup
+/// path before the bounded publication, so a size refusal stranded the
+/// world: the next start found no save file and silently created a fresh
+/// city. Publication must refuse before the original leaves the startup
+/// path, and the restart must load the original world.
 #[test]
 fn hotfix0161b_failed_migration_publication_keeps_the_original() {
     let dir = std::env::temp_dir().join(format!("egr-hotfix0161b-failpub-{}", std::process::id()));

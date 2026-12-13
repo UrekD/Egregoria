@@ -1863,8 +1863,11 @@ impl Simulation {
                 }
             }
         }
+        // Every save stamps a fresh revision so the published snapshot and
+        // its replay sidecar always agree; a stale sidecar never matches.
+        let revision = Self::fresh_snapshot_revision();
         let encoded = self
-            .capture_slot_with_limit(SnapshotRevision::new(1), limit)
+            .capture_slot_with_limit(revision, limit)
             .and_then(|capture| capture.encode_with_limit(limit));
         let encoded = match encoded {
             Ok(encoded) => encoded,
@@ -1875,10 +1878,35 @@ impl Simulation {
         };
         let replay = self.read::<Replay>();
         let name = format!("{save_name}_replay");
-        if replay.enabled {
-            saveload::JSONPretty::save(&*replay, &name);
-        } else if let Err(error) = remove_replay(&ReplayJson::filename(&name)) {
-            log::error!("Could not remove replay {name}: {error}");
+        let sidecar = if replay.enabled {
+            let mut bytes = Vec::new();
+            match ReplayJson::write_sidecar(&replay.exportable(), revision, &mut bytes) {
+                Ok(()) => Some(bytes),
+                Err(error) => {
+                    log::error!("Save {save_name} refused: replay export failed: {error}; the previous save is unchanged");
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
+        let zip = CompressedBincode::filename(save_name);
+        if let Err(error) = saveload::write_atomic(&zip, &encoded.into_snapshot_bytes()) {
+            log::error!("Could not publish save {save_name}: {error}");
+            return false;
+        }
+        match &sidecar {
+            Some(bytes) => {
+                if let Err(error) = saveload::write_atomic(&ReplayJson::filename(&name), bytes) {
+                    log::error!("Could not publish replay {name}: {error}");
+                    return false;
+                }
+            }
+            None => {
+                if let Err(error) = remove_replay(&ReplayJson::filename(&name)) {
+                    log::error!("Could not remove replay {name}: {error}");
+                }
+            }
         }
         true
     }
@@ -2640,7 +2668,7 @@ impl EncodedSlot {
         // gate is taken. If staging fails, still try to publish the snapshot.
         let staged_replay = self.replay.as_ref().map(|replay| {
             saveload::write_atomic_with(&paths.replay, |output| {
-                ReplayJson::write_sidecar(replay, self.revision, &mut *output)?;
+                ReplayJson::write_sidecar(&replay.exportable(), self.revision, &mut *output)?;
                 output.flush()?;
                 if commit_snapshot() {
                     Ok(())
