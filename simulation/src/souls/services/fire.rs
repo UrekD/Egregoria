@@ -2729,10 +2729,10 @@ fn shift(seat: usize, spec: &FireServiceSpec, daytime: &prototypes::DayTime) -> 
     if seat < shift_seats {
         let per_shift = shift_seats / usize::from(spec.shift_count);
         let start = (seat / per_shift) as i32 * 8;
-        // Hold-over: the window reaches 45 min past the turnover so the
-        // outgoing crew stays on duty (and indoors) until the incoming pair
-        // has arrived; without it a call in the gap finds nobody on shift.
-        return RecTimeInterval::new((start, 0), ((start + 8) % 24, 45));
+        // The official window only: a past-turnover seat holds over through
+        // `holding_over`, so the extra minutes fall outside the window and
+        // account as overtime.
+        return RecTimeInterval::new((start, 0), ((start + 8) % 24, 0));
     }
     // The relief seats cover staggered windows at the next turnover.
     let relief = seat - shift_seats;
@@ -2749,6 +2749,58 @@ fn shift(seat: usize, spec: &FireServiceSpec, daytime: &prototypes::DayTime) -> 
         (start - start_before * 60).rem_euclid(24 * 3600),
         (start + end_after * 60).rem_euclid(24 * 3600),
     )
+}
+
+/// The seats of the crew replacing a shift seat's crew: the same crew
+/// position in the next shift. None for relief seats.
+fn incoming_crew(seat: usize, spec: &FireServiceSpec) -> Option<std::ops::Range<usize>> {
+    let shift_seats = spec.shift_seats();
+    if seat >= shift_seats || shift_seats == 0 {
+        return None;
+    }
+    let crew = usize::from(spec.crew_per_trip);
+    let per_shift = shift_seats / usize::from(spec.shift_count);
+    let offset = seat % per_shift;
+    let next = (seat / per_shift + 1) % usize::from(spec.shift_count);
+    let base = next * per_shift + offset / crew * crew;
+    Some(base..base + crew)
+}
+
+/// A shift seat past its official turnover holds the outgoing crew on duty
+/// (and indoors) until the replacement pair has arrived at the station; a
+/// pair still commuting keeps coverage alive. The hold never runs past the
+/// replacement's own shift end, and its minutes account as overtime because
+/// they fall outside the official window.
+fn holding_over(
+    seat: usize,
+    spec: &FireServiceSpec,
+    roster: &[Option<HumanID>],
+    sim: &Simulation,
+    site: BuildingID,
+    daytime: &prototypes::DayTime,
+) -> bool {
+    let Some(replacement) = incoming_crew(seat, spec) else {
+        return false;
+    };
+    let per_shift = spec.shift_seats() / usize::from(spec.shift_count);
+    let seat_start = ((seat / per_shift) * 8 * 3600) as i32;
+    let mut elapsed = daytime.daysec() - seat_start;
+    if elapsed < 0 {
+        elapsed += 24 * 3600;
+    }
+    if elapsed < 8 * 3600 || elapsed >= 16 * 3600 {
+        return false;
+    }
+    !replacement.clone().all(|seat| {
+        roster
+            .get(seat)
+            .copied()
+            .flatten()
+            .is_some_and(|id| {
+                sim.get(id)
+                    .is_some_and(|human| human.location == Location::Building(site))
+            })
+    })
 }
 
 /// Expand the old stock station's job cap and keep one crew in each of its
@@ -2903,14 +2955,22 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
                 *seat = None;
             }
         }
-        for (index, seat) in station.roster.iter_mut().enumerate() {
-            if seat.is_none() {
-                *seat = hired.pop_first();
+        for index in 0..station.roster.len() {
+            if station.roster[index].is_none() {
+                station.roster[index] = hired.pop_first();
             }
-            if let Some(id) = *seat {
+            if let Some(id) = station.roster[index] {
+                // A held-over seat keeps its crew indoors until the
+                // replacement pair arrives.
+                let hold =
+                    holding_over(index, &spec, &station.roster, sim, site, &daytime);
                 sim.world.edit_human(id, |human| {
                     if let Some(work) = &mut human.work {
-                        work.work_inter = shift(index, &spec, &daytime);
+                        work.work_inter = if hold {
+                            RecTimeInterval::always()
+                        } else {
+                            shift(index, &spec, &daytime)
+                        };
                     }
                 });
             }
@@ -3167,7 +3227,15 @@ fn home_crews(
                     .work
                     .as_ref()
                     .is_some_and(|work| work.workplace == station)
-                && shift(seat, &spec, &daytime).is_active(&daytime)
+                && (shift(seat, &spec, &daytime).is_active(&daytime)
+                    || holding_over(
+                        seat,
+                        &spec,
+                        &record.roster,
+                        sim,
+                        station,
+                        &daytime,
+                    ))
                 && !claims.deployed(id))
             .then_some(id)
         })
@@ -7492,7 +7560,6 @@ mod tests {
         assert_eq!(reloaded.read::<Market>().capital(soul, job), 6);
     }
 
-    #[test]
     /// HOTFIX-J root cause 2: at the turnover the overnight crew is still
     /// indoors and the incoming pair is still commuting; a call in that window
     /// must not go unanswered. The hold-over keeps the outgoing pair on duty
@@ -7505,8 +7572,13 @@ mod tests {
         use prototypes::GameTime;
 
         let (mut test, station, target, crew) = staffed_fire_at_alarm();
+        let crate::SoulID::GoodsCompany(company) =
+            test.g.read::<BuildingInfos>().owner(station).unwrap()
+        else {
+            panic!("the fixture station must have an owner");
+        };
         // Stage the turnover: the fixture crew holds the overnight seats
-        // (shift [0,8)) and is still inside; an incoming pair holds the
+        // (shift [0,8)) and is still inside; a hired incoming pair holds the
         // morning seats (shift [8,16)) but is still at home, commuting.
         let mut incoming = Vec::new();
         for x in [185.0, 255.0] {
@@ -7517,6 +7589,7 @@ mod tests {
                 human.location = Location::Building(home);
                 human.decision.wait = 100;
             });
+            test.g.world.companies[company].workers.0.push(worker);
             incoming.push(worker);
         }
         {
@@ -7524,13 +7597,15 @@ mod tests {
             let roster = &mut fleet.stations.get_mut(&station).unwrap().roster;
             roster[0] = Some(crew[0]);
             roster[1] = Some(crew[1]);
-            roster[2] = Some(incoming[0]);
-            roster[3] = Some(incoming[1]);
+            // Seats 2-3 are the second overnight crew; the morning shift's
+            // first crew sits in seats 4-5.
+            roster[4] = Some(incoming[0]);
+            roster[5] = Some(incoming[1]);
         }
         // Wall clock carries the +8 h calendar offset, so tick 5 min reads
         // 08:05 — five minutes past the overnight turnover.
         test.g.apply_commands([&crate::world_command::WorldCommand::SetGameTime(
-            GameTime::new(Tick(5 * prototypes::TICKS_PER_HOUR / 12)),
+            GameTime::new(Tick(5 * prototypes::TICKS_PER_MINUTE)),
         )]);
         test.tick_fast();
         let t0 = test.g.get_tick();
@@ -7553,6 +7628,29 @@ mod tests {
             "the turnover gap left the station unstaffed: {:?}",
             crate::souls::service_dispatch::fire_response_blocker(&test.g, target)
         );
+
+        // Once the commuting pair is indoors the hold-over ends: the
+        // overnight window reverts to its official shape.
+        for &worker in &incoming {
+            test.g.world.edit_human(worker, |human| {
+                human.location = Location::Building(station);
+            });
+        }
+        let spec = fire_spec(&test.g.map(), station).unwrap();
+        let daytime = test.g.read::<GameTime>().daytime;
+        for _ in 0..2 * prototypes::TICKS_PER_MINUTE {
+            test.tick_fast();
+        }
+        let roster = test.g.read::<FireFleet>().stations[&station].roster.clone();
+        for &worker in &crew {
+            let seat = roster.iter().position(|s| *s == Some(worker)).unwrap();
+            let human = test.g.get(worker).unwrap();
+            assert_eq!(
+                human.work.as_ref().unwrap().work_inter,
+                shift(seat, &spec, &daytime),
+                "the held-over crew must leave once the pair has arrived"
+            );
+        }
     }
 
     /// HOTFIX-J blocker: a roadside response saved mid-flight used to make
@@ -7869,6 +7967,139 @@ mod tests {
             format!("{isolated_retry:?}"),
             "the isolated-street failure must be stable"
         );
+    }
+
+    /// HOTFIX-J review: an early arrival needs no hold-over. The morning pair,
+    /// already indoors at the turnover, keeps its official window; the
+    /// overnight crew is not extended and the call is answered on time.
+    #[test]
+    fn p9_hotfix_161j_an_early_arrival_needs_no_hold_over() {
+        use crate::souls::desire::{Work, WorkKind};
+        use crate::souls::human::spawn_human;
+        use crate::transportation::Location;
+        use prototypes::GameTime;
+
+        let (mut test, station, target, crew) = staffed_fire_at_alarm();
+        let crate::SoulID::GoodsCompany(company) =
+            test.g.read::<BuildingInfos>().owner(station).unwrap()
+        else {
+            panic!("the fixture station must have an owner");
+        };
+        // A hired morning pair, already indoors before the turnover.
+        let mut morning = Vec::new();
+        for x in [185.0, 255.0] {
+            let home = test.build_house_near(vec2(x, 435.0));
+            let worker = spawn_human(&mut test.g, home).unwrap();
+            test.g.world.edit_human(worker, |human| {
+                human.work = Some(Work::new(station, WorkKind::Worker, 0.0));
+                human.location = Location::Building(station);
+                human.decision.wait = 100;
+            });
+            test.g.world.companies[company].workers.0.push(worker);
+            morning.push(worker);
+        }
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            let roster = &mut fleet.stations.get_mut(&station).unwrap().roster;
+            roster[0] = Some(crew[0]);
+            roster[1] = Some(crew[1]);
+            roster[4] = Some(morning[0]);
+            roster[5] = Some(morning[1]);
+        }
+        test.g.apply_commands([&crate::world_command::WorldCommand::SetGameTime(
+            GameTime::new(Tick(5 * prototypes::TICKS_PER_MINUTE)),
+        )]);
+        for _ in 0..2 * prototypes::TICKS_PER_MINUTE {
+            test.tick_fast();
+        }
+        let spec = fire_spec(&test.g.map(), station).unwrap();
+        let daytime = test.g.read::<GameTime>().daytime;
+        let roster = test.g.read::<FireFleet>().stations[&station].roster.clone();
+        for &worker in &crew {
+            let seat = roster.iter().position(|s| *s == Some(worker)).unwrap();
+            let human = test.g.get(worker).unwrap();
+            assert_eq!(
+                human.work.as_ref().unwrap().work_inter,
+                shift(seat, &spec, &daytime),
+                "an early arrival must not extend the overnight window"
+            );
+        }
+        // ...and the call is answered by the pair already indoors.
+        let mut assigned = false;
+        for _ in 0..3000 {
+            test.tick_fast();
+            let phase = crate::souls::service_dispatch::service_station(&test.g, station)
+                .unwrap()
+                .phase;
+            if matches!(
+                phase,
+                Some(ServiceTripPhase::Boarding | ServiceTripPhase::Outbound)
+            ) {
+                assigned = true;
+                break;
+            }
+        }
+        assert!(
+            assigned,
+            "the early pair did not cover the turnover: {:?}",
+            crate::souls::service_dispatch::fire_response_blocker(&test.g, target)
+        );
+    }
+
+    /// The hold-over minutes fall outside the official window and account as
+    /// overtime; on-window minutes do not.
+    #[test]
+    fn p9_hotfix_161j_holdover_minutes_account_as_overtime() {
+        let (test, station, _target, crew) = staffed_fire_at_alarm();
+        // Seat the fixture crew on the overnight shift deterministically.
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            let roster = &mut fleet.stations.get_mut(&station).unwrap().roster;
+            roster[0] = Some(crew[0]);
+            roster[1] = Some(crew[1]);
+        }
+        let spec = fire_spec(&test.g.map(), station).unwrap();
+        let apron = test.g.read::<FireFleet>().stations[&station].apron().clone();
+        let trip = Trip {
+            site: station,
+            incident: 0,
+            position: vec3(0.0, 0.0, 0.0),
+            scene: apron,
+            scene_reserved: false,
+            crew: [Some(crew[0]), Some(crew[1])],
+            phase: ServiceTripPhase::Outbound,
+            phase_since: Tick(0),
+            last_progress: Tick(0),
+            last_positions: [vec3(0.0, 0.0, 0.0); 3],
+            outbound: None,
+            inbound: None,
+            graph: None,
+            failed: false,
+            suppressed: false,
+            hold_reported: false,
+            retry_at: Tick(0),
+        };
+        let fleet = test.g.read::<FireFleet>();
+        let station_ref = &fleet.stations[&station];
+        // 08:05 — five minutes past the overnight turnover: those minutes
+        // fall outside the official window and must account as overtime.
+        let over = overtime_after_wake(
+            station_ref,
+            &spec,
+            &trip,
+            Tick(5 * prototypes::TICKS_PER_MINUTE),
+            5 * prototypes::TICKS_PER_MINUTE,
+        );
+        assert!(over > 0, "hold-over minutes must account as overtime");
+        // 07:30 the next morning — inside the overnight window: no overtime.
+        let inside = overtime_after_wake(
+            station_ref,
+            &spec,
+            &trip,
+            Tick(450 * prototypes::TICKS_PER_MINUTE),
+            5 * prototypes::TICKS_PER_MINUTE,
+        );
+        assert_eq!(inside, 0, "on-window minutes are not overtime");
     }
 
     fn p9b_staff_a_roster_from_a_larger_prototype_is_off_duty_then_resized() {
