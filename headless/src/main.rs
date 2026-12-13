@@ -1,7 +1,7 @@
 use common::logger::MyLog;
 use networking::{Frame, Server, ServerConfiguration, ServerPollResult};
 use simulation::world_command::{WorldCommand, WorldCommands};
-use simulation::Simulation;
+use simulation::{SaveOutcome, Simulation};
 use std::time::{Duration, Instant};
 use structopt::StructOpt;
 
@@ -93,9 +93,26 @@ fn main() {
         }
 
         if last_saved.elapsed().as_secs() > opt.autosave {
-            if !w.save_snapshot_and_replay("world") {
-                log::error!("Autosave failed; the previous save is unchanged");
-                eprintln!("Autosave failed; the previous save is unchanged");
+            match w.save_snapshot_and_replay("world") {
+                SaveOutcome::Saved => {}
+                SaveOutcome::SavedDurabilityUncertain => {
+                    log::error!(
+                        "Autosave published but durability is uncertain after a directory sync failure; the new save is visible"
+                    );
+                    eprintln!("Autosave saved; durability uncertain");
+                }
+                SaveOutcome::PartiallySaved => {
+                    log::error!(
+                        "Autosave partially published: the replay sidecar was replaced but the snapshot was not"
+                    );
+                    eprintln!(
+                        "Autosave partially saved; the replay sidecar changed without the snapshot"
+                    );
+                }
+                SaveOutcome::Refused => {
+                    log::error!("Autosave failed; the previous save is unchanged");
+                    eprintln!("Autosave failed; the previous save is unchanged");
+                }
             }
             last_saved = Instant::now();
         }
@@ -131,9 +148,8 @@ mod tests {
         });
         let mut schedule = Simulation::schedule();
         let start = world.get_tick();
-        let jump = WorldCommand::SetGameTime(prototypes::GameTime::new(prototypes::Tick(
-            start + 500,
-        )));
+        let jump =
+            WorldCommand::SetGameTime(prototypes::GameTime::new(prototypes::Tick(start + 500)));
         let frames = vec![
             (Frame(start + 1), vec![WorldCommands::from(vec![jump])]),
             (Frame(start + 2), vec![WorldCommands::default()]),

@@ -8,7 +8,9 @@ use std::fs;
 use common::saveload::{save_dir, set_save_dir, Bincode, CompressedBincode, Encoder};
 
 use super::TestCtx;
-use crate::{Replay, ReplayJson, Simulation, SimulationSer, SnapshotKind, SnapshotRevision};
+use crate::{
+    Replay, ReplayJson, SaveOutcome, Simulation, SimulationSer, SnapshotKind, SnapshotRevision,
+};
 
 /// Items 1, 2 and 6 — the three disk-backed save regressions. The save
 /// directory is a process-wide one-shot setting (`set_save_dir`), so they
@@ -52,7 +54,7 @@ fn hotfix0161b_save_replay_disk_regressions() {
 
     // The migrated-city guard still refuses to overwrite the legacy file,
     // and a refused save must not touch the original.
-    assert!(!city.save_snapshot_and_replay("legacy"));
+    assert!(!city.save_snapshot_and_replay("legacy").is_saved());
     assert_eq!(fs::read(&zip).unwrap(), original);
 
     // The one-time migration preserves the original exactly once and
@@ -77,7 +79,7 @@ fn hotfix0161b_save_replay_disk_regressions() {
     assert!(reopened.read::<Replay>().migrated_city());
 
     // Autosave now persists instead of failing forever.
-    assert!(reopened.save_snapshot_and_replay("legacy"));
+    assert!(reopened.save_snapshot_and_replay("legacy").is_saved());
 
     // ---- Item 2: headless autosave used the unbounded legacy encoder, so
     // a city whose snapshot exceeded the restart reader's inflate limit
@@ -94,10 +96,15 @@ fn hotfix0161b_save_replay_disk_regressions() {
     // still accepts the city's snapshot. Success is monotone in the limit.
     let mut low = 0usize;
     let mut high = crate::MAX_SNAPSHOT_BYTES;
-    assert!(city.save_snapshot_and_replay_with_limit("bounded", high));
+    assert!(city
+        .save_snapshot_and_replay_with_limit("bounded", high)
+        .is_saved());
     while high - low > 1 {
         let mid = low + (high - low) / 2;
-        if city.save_snapshot_and_replay_with_limit("bounded", mid) {
+        if city
+            .save_snapshot_and_replay_with_limit("bounded", mid)
+            .is_saved()
+        {
             high = mid;
         } else {
             low = mid;
@@ -106,14 +113,18 @@ fn hotfix0161b_save_replay_disk_regressions() {
     assert!(high > 0, "the city must have a nonzero snapshot");
 
     // The exact limit is accepted and the save reloads with the same city.
-    assert!(city.save_snapshot_and_replay_with_limit("bounded", high));
+    assert!(city
+        .save_snapshot_and_replay_with_limit("bounded", high)
+        .is_saved());
     let published = fs::read(&zip).unwrap();
     let reopened = Simulation::load_from_disk("bounded").unwrap();
     assert_eq!(reopened.hashes(), city.hashes());
 
     // One byte under the required size is refused and the previous save
     // survives untouched.
-    assert!(!city.save_snapshot_and_replay_with_limit("bounded", high - 1));
+    assert!(!city
+        .save_snapshot_and_replay_with_limit("bounded", high - 1)
+        .is_saved());
     assert_eq!(fs::read(&zip).unwrap(), published);
     let reopened = Simulation::load_from_disk("bounded").unwrap();
     assert_eq!(reopened.hashes(), city.hashes());
@@ -228,7 +239,10 @@ fn hotfix0161b_rejected_test_field_import_keeps_undo_outcome_live_vs_replay() {
     apply(&mut live, &[import.clone()]);
     assert_eq!(
         live.read::<CommandOutcomes>().rejections_for(0),
-        &[("MapLoadTestField", crate::world_command::Rejection::WaterConfigured)]
+        &[(
+            "MapLoadTestField",
+            crate::world_command::Rejection::WaterConfigured
+        )]
     );
 
     // Replay the same recorded batches: the city matches the live city.
@@ -242,7 +256,10 @@ fn hotfix0161b_rejected_test_field_import_keeps_undo_outcome_live_vs_replay() {
     live.apply_commands([&WorldCommand::UndoConstruction]);
     playback.apply_commands([&WorldCommand::UndoConstruction]);
     assert!(live.read::<CommandOutcomes>().rejections_for(0).is_empty());
-    assert!(playback.read::<CommandOutcomes>().rejections_for(0).is_empty());
+    assert!(playback
+        .read::<CommandOutcomes>()
+        .rejections_for(0)
+        .is_empty());
     assert!(live.read::<ZoneGrid>().cells().is_empty());
     assert_eq!(
         playback.read::<ZoneGrid>().cells(),
@@ -257,7 +274,17 @@ fn hotfix0161b_world_commands_retain_strips_calendar_edits() {
     use crate::world_command::WorldCommand;
     use prototypes::{DayTime, GameTime};
 
-    let time = |day| GameTime::new(DayTime { day, hour: 6, minute: 0, second: 0 }.tick());
+    let time = |day| {
+        GameTime::new(
+            DayTime {
+                day,
+                hour: 6,
+                minute: 0,
+                second: 0,
+            }
+            .tick(),
+        )
+    };
     let mut commands = crate::world_command::WorldCommands::from(vec![
         WorldCommand::SetGameTime(time(1)),
         WorldCommand::SetGameTime(time(2)),
@@ -287,10 +314,16 @@ fn hotfix0161b_autosaved_snapshots_keep_their_replay_loadable() {
     // Two consecutive saves: each republishes the slot, and the paired
     // replay reader must load the recording after every save.
     for save in 1..=2 {
-        assert!(city.save_snapshot_and_replay("revpair"), "save {save}");
+        assert!(
+            city.save_snapshot_and_replay("revpair").is_saved(),
+            "save {save}"
+        );
         let loaded = Simulation::load_replay_from_disk("revpair")
             .unwrap_or_else(|| panic!("save {save}: the replay must load with its snapshot"));
-        assert_eq!(loaded.command_count(), city.read::<Replay>().command_count());
+        assert_eq!(
+            loaded.command_count(),
+            city.read::<Replay>().command_count()
+        );
     }
 
     // The pair carries one real revision: the header's fresh revision, and
@@ -300,7 +333,9 @@ fn hotfix0161b_autosaved_snapshots_keep_their_replay_loadable() {
         SnapshotKind::Zip,
     )
     .unwrap();
-    let revision = header.revision.expect("the published snapshot carries a revision");
+    let revision = header
+        .revision
+        .expect("the published snapshot carries a revision");
     assert_ne!(revision.get(), 1, "each save stamps a fresh revision");
     let sidecar = ReplayJson::filename("revpair_replay");
     let replay = city.read::<Replay>().clone();
@@ -410,7 +445,7 @@ fn hotfix0161b_sidecar_failure_keeps_the_previous_pair() {
     fs::create_dir(&sidecar).unwrap();
 
     assert!(
-        !city.save_snapshot_and_replay("sidecarrow"),
+        !city.save_snapshot_and_replay("sidecarrow").is_saved(),
         "a failed sidecar must fail the save"
     );
     assert_eq!(
@@ -418,4 +453,271 @@ fn hotfix0161b_sidecar_failure_keeps_the_previous_pair() {
         published,
         "the published snapshot must stay intact when the sidecar fails"
     );
+}
+
+/// A migrated legacy city with replay enabled and one baseline save already
+/// on disk. The returned context owns the city; the slot is `save`.
+fn legacy_sidecar_city(save: &str) -> TestCtx {
+    let mut test = TestCtx::new_fast();
+    let replay = format!(
+        r#"{{"version":"0.12.0+commands.2","enabled":true,"registry":{},"commands":[[1,{{"UnsupportedOldCommand":[]}}]]}}"#,
+        crate::STOCK_PRE_FIRE_REGISTRY
+    );
+    let snapshot = super::p9_fire::pre_fire_snapshot(&test, &replay);
+    let bytes = Bincode::encode(&SimulationSer {
+        header: snapshot._header,
+        world: &snapshot.world,
+        res: snapshot.res,
+    })
+    .unwrap();
+    let zip = CompressedBincode::filename(save);
+    fs::write(&zip, CompressedBincode::compress(&bytes)).unwrap();
+    let (city, message) = Simulation::load_or_new(save).unwrap();
+    assert!(message.is_none());
+    test.g = city;
+    test.g.migrate_legacy_save(save).unwrap();
+    test.g.write::<Replay>().enabled = true;
+    assert!(test.g.save_snapshot_and_replay(save).is_saved());
+    test
+}
+
+/// HOTFIX-B-f3 items 1–2: once a rename has succeeded it is never rolled
+/// back. A post-rename durability failure keeps the published files visible
+/// and reports *uncertain* durability instead of claiming the previous save
+/// is unchanged; only a pre-rename failure leaves the previous save intact.
+///
+/// The three durability scenarios run as sequential phases over one directory
+/// because the save dir and the fault seam are both process-wide settings
+/// (parallel tests would race on them). Each phase counts the injected
+/// fault's invocations so none of them can pass vacuously.
+#[test]
+fn hotfix0161b_post_commit_durability_keeps_a_matching_pair() {
+    use common::saveload::set_directory_sync_fault;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("egr-hb-f3-dur-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // Another test may have claimed the one-shot save dir first; work in
+    // whichever directory actually won.
+    set_save_dir(dir).ok();
+    let _dir = save_dir().to_path_buf();
+
+    // ---- Phase 1: the ZIP rename commits, then its directory sync fails.
+    // The new snapshot and the sidecar published with it both stay visible
+    // (a matching pair) and the save reports uncertain durability.
+    let save = format!("unczip-{}", std::process::id());
+    let test = legacy_sidecar_city(&save);
+    let city = &test.g;
+    let zip = CompressedBincode::filename(&save);
+    let sidecar = ReplayJson::filename(&format!("{save}_replay"));
+    let baseline_zip = fs::read(&zip).unwrap();
+    let baseline_sidecar = fs::read(&sidecar).unwrap();
+
+    let zip_file = zip.file_name().unwrap().to_owned();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let counter = fired.clone();
+    let fault = move |path: &std::path::Path| -> std::io::Result<()> {
+        if path.file_name() == Some(zip_file.as_os_str()) {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("injected directory sync failure"))
+        } else {
+            Ok(())
+        }
+    };
+    set_directory_sync_fault(Some(Arc::new(fault)));
+    let outcome = city.save_snapshot_and_replay(&save);
+    set_directory_sync_fault(None);
+
+    assert!(
+        fired.load(Ordering::SeqCst) >= 1,
+        "the injected ZIP sync fault never fired"
+    );
+    assert_eq!(
+        outcome,
+        SaveOutcome::SavedDurabilityUncertain,
+        "a committed ZIP rename is never rolled back; report uncertain durability"
+    );
+    assert_ne!(
+        fs::read(&zip).unwrap(),
+        baseline_zip,
+        "a committed rename is never rolled back: the new snapshot must stay visible"
+    );
+    assert_ne!(
+        fs::read(&sidecar).unwrap(),
+        baseline_sidecar,
+        "the sidecar published with the new snapshot must stay visible too"
+    );
+    assert!(
+        Simulation::load_replay_from_disk(&save).is_some(),
+        "after a post-rename sync failure the pair on disk must match \
+         (both sides are the new state)"
+    );
+
+    // ---- Phase 2: the sidecar rename commits, then its directory sync
+    // fails. The new sidecar stays visible and the ZIP still publishes behind
+    // it, so the pair on disk is the new one again; the save reports
+    // uncertain durability rather than "the previous save is unchanged".
+    let save = format!("uncside-{}", std::process::id());
+    let test = legacy_sidecar_city(&save);
+    let city = &test.g;
+    let zip = CompressedBincode::filename(&save);
+    let sidecar = ReplayJson::filename(&format!("{save}_replay"));
+    let baseline_zip = fs::read(&zip).unwrap();
+    let baseline_sidecar = fs::read(&sidecar).unwrap();
+
+    let sidecar_file = sidecar.file_name().unwrap().to_owned();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let counter = fired.clone();
+    let fault = move |path: &std::path::Path| -> std::io::Result<()> {
+        if path.file_name() == Some(sidecar_file.as_os_str()) {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("injected directory sync failure"))
+        } else {
+            Ok(())
+        }
+    };
+    set_directory_sync_fault(Some(Arc::new(fault)));
+    let outcome = city.save_snapshot_and_replay(&save);
+    set_directory_sync_fault(None);
+
+    assert!(
+        fired.load(Ordering::SeqCst) >= 1,
+        "the injected sidecar sync fault never fired"
+    );
+    assert_eq!(
+        outcome,
+        SaveOutcome::SavedDurabilityUncertain,
+        "a committed sidecar rename is never rolled back; report uncertain durability"
+    );
+    assert_ne!(
+        fs::read(&sidecar).unwrap(),
+        baseline_sidecar,
+        "the committed sidecar must stay visible"
+    );
+    assert_ne!(
+        fs::read(&zip).unwrap(),
+        baseline_zip,
+        "the snapshot published behind an uncertain sidecar must stay visible"
+    );
+    assert!(
+        Simulation::load_replay_from_disk(&save).is_some(),
+        "after a post-rename sidecar failure the pair on disk must match \
+         (both sides are the new state)"
+    );
+
+    // ---- Phase 3: an unreadable previous replay aborts the save *before*
+    // anything is replaced, even when a later step would also fail. Only a
+    // `NotFound` previous replay may proceed without it.
+    let save = format!("lostrep-{}", std::process::id());
+    let test = legacy_sidecar_city(&save);
+    let city = &test.g;
+    let zip = CompressedBincode::filename(&save);
+    let sidecar = ReplayJson::filename(&format!("{save}_replay"));
+    let baseline_zip = fs::read(&zip).unwrap();
+    let published_sidecar = fs::read(&sidecar).unwrap();
+
+    // Make the previous replay unreadable, and arm a snapshot fault the old
+    // code reached only after it had already destroyed the previous one.
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o000)).unwrap();
+    let zip_file = zip.file_name().unwrap().to_owned();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let counter = fired.clone();
+    let fault = move |path: &std::path::Path| -> std::io::Result<()> {
+        if path.file_name() == Some(zip_file.as_os_str()) {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err(std::io::Error::other("injected directory sync failure"))
+        } else {
+            Ok(())
+        }
+    };
+    set_directory_sync_fault(Some(Arc::new(fault)));
+    let outcome = city.save_snapshot_and_replay(&save);
+    set_directory_sync_fault(None);
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        0,
+        "the save must abort at the replay-read gate before any replacement"
+    );
+    assert_eq!(
+        outcome,
+        SaveOutcome::Refused,
+        "an unreadable previous replay must abort the save"
+    );
+    assert_eq!(
+        fs::read(&sidecar).expect("the original replay must still be present"),
+        published_sidecar,
+        "the unreadable previous replay must be untouched, not replaced"
+    );
+    assert_eq!(
+        fs::read(&zip).unwrap(),
+        baseline_zip,
+        "the snapshot must be untouched when the save aborted on the replay read"
+    );
+
+    // ---- Phase 4 (item 4): a durability failure *after* the migration's
+    // atomic replacement restores the preserved original, so the next start
+    // still loads the legacy world instead of a fresh city.
+    let save = format!("migpost-{}", std::process::id());
+    let mut test = TestCtx::new_fast();
+    let replay = format!(
+        r#"{{"version":"0.12.0+commands.2","enabled":true,"registry":{},"commands":[[1,{{"UnsupportedOldCommand":[]}}]]}}"#,
+        crate::STOCK_PRE_FIRE_REGISTRY
+    );
+    let snapshot = super::p9_fire::pre_fire_snapshot(&test, &replay);
+    let bytes = Bincode::encode(&SimulationSer {
+        header: snapshot._header,
+        world: &snapshot.world,
+        res: snapshot.res,
+    })
+    .unwrap();
+    let zip = CompressedBincode::filename(&save);
+    fs::write(&zip, CompressedBincode::compress(&bytes)).unwrap();
+    let original = fs::read(&zip).unwrap();
+    let (city, message) = Simulation::load_or_new(&save).unwrap();
+    assert!(message.is_none());
+    assert!(city.read::<Replay>().migrated_city());
+    test.g = city;
+
+    // Fire exactly once: the first post-rename sync is the migration's own
+    // publication; the restore write that follows must not be blocked again.
+    let zip_file = zip.file_name().unwrap().to_owned();
+    let fired = Arc::new(AtomicUsize::new(0));
+    let counter = fired.clone();
+    let fault = move |path: &std::path::Path| -> std::io::Result<()> {
+        if path.file_name() == Some(zip_file.as_os_str())
+            && counter.fetch_add(1, Ordering::SeqCst) == 0
+        {
+            Err(std::io::Error::other("injected directory sync failure"))
+        } else {
+            Ok(())
+        }
+    };
+    set_directory_sync_fault(Some(Arc::new(fault)));
+    let migrated = test.g.migrate_legacy_save(&save);
+    set_directory_sync_fault(None);
+
+    assert!(
+        fired.load(Ordering::SeqCst) >= 1,
+        "the injected post-replacement fault never fired"
+    );
+    assert!(
+        migrated.is_err(),
+        "a post-replacement durability failure must fail the migration"
+    );
+    assert_eq!(
+        fs::read(&zip).unwrap(),
+        original,
+        "the preserved original must be restored after the failure"
+    );
+    let (restarted, message) = Simulation::load_or_new(&save).unwrap();
+    assert!(
+        message.is_none(),
+        "restart must load the original world: {message:?}"
+    );
+    assert_eq!(restarted.hashes(), test.g.hashes());
 }

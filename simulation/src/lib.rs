@@ -54,15 +54,15 @@ extern crate log as extern_log;
 mod construction_history;
 pub mod diagnostics;
 pub mod economy;
-pub mod init;
 pub mod info_views;
+pub mod init;
 pub mod map;
 pub mod map_dynamic;
 pub mod multiplayer;
 mod rerun;
-pub mod souls;
 #[path = "souls/services/mod.rs"]
 pub(crate) mod services;
+pub mod souls;
 pub use services::demand as service_demand;
 pub use services::{garbage, health};
 #[cfg(test)]
@@ -73,8 +73,8 @@ mod world;
 pub mod world_command;
 
 pub use common::saveload::{
-    list_slots_with_revisions, save_dir, slot_paths, SlotCamera, SlotId, SlotMeta, SlotPaths, SnapshotKind,
-    SnapshotRevision,
+    list_slots_with_revisions, save_dir, slot_paths, SlotCamera, SlotId, SlotMeta, SlotPaths,
+    SnapshotKind, SnapshotRevision,
 };
 pub use economy::population::PopulationScale;
 pub use map::{AuthoredTownError, AuthoredTownOptions};
@@ -220,11 +220,15 @@ impl SnapshotSchema {
             PRE_ORIGIN_VERSION => Self::PreOrigin,
             PRE_SCALE_VERSION => Self::PreScale,
             version if pathpark_preview_snapshot(version) => Self::PathPark,
-            version if ["0.12.", "0.13."].iter().any(|prefix| {
-                version.strip_prefix(prefix).is_some_and(|patch| {
-                    !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit())
-                })
-            }) => Self::P7P8,
+            version
+                if ["0.12.", "0.13."].iter().any(|prefix| {
+                    version.strip_prefix(prefix).is_some_and(|patch| {
+                        !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit())
+                    })
+                }) =>
+            {
+                Self::P7P8
+            }
             _ => return None,
         })
     }
@@ -234,13 +238,12 @@ impl SnapshotSchema {
             version: version.to_owned(),
         })?;
         // The unreleased P9 Wave 1 build shared the v0.13.0 version string.
-        let schema = if version == PRE_FLEET_VERSION
-            && Self::P9Wave1.check_registry(fingerprint).is_ok()
-        {
-            Self::P9Wave1
-        } else {
-            schema
-        };
+        let schema =
+            if version == PRE_FLEET_VERSION && Self::P9Wave1.check_registry(fingerprint).is_ok() {
+                Self::P9Wave1
+            } else {
+                schema
+            };
         schema.check_registry(fingerprint)?;
         Ok(schema)
     }
@@ -276,7 +279,12 @@ impl SnapshotSchema {
             Self::PrePassenger => Ok(installed.pre_passenger_fingerprint()),
             Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
             Self::PathPark => Ok(installed.pathpark_fingerprint()),
-            Self::PreScale if matches!(projection, STOCK_PRE_FIRE_REGISTRY | STOCK_PRE_SCALE_REGISTRY) => {
+            Self::PreScale
+                if matches!(
+                    projection,
+                    STOCK_PRE_FIRE_REGISTRY | STOCK_PRE_SCALE_REGISTRY
+                ) =>
+            {
                 Ok(STOCK_PRE_SCALE_REGISTRY)
             }
             Self::P7P8 | Self::P6 | Self::PreOrigin if projection == STOCK_PRE_FIRE_REGISTRY => {
@@ -289,9 +297,8 @@ impl SnapshotSchema {
     fn check_registry(self, fingerprint: Option<u64>) -> Result<(), SaveLoadError> {
         if fingerprint == Some(self.registry()?)
             || (self == Self::PathPark
-                && prototypes::try_prototypes().is_some_and(|installed| {
-                    fingerprint == Some(installed.pre_fire_fingerprint())
-                }))
+                && prototypes::try_prototypes()
+                    .is_some_and(|installed| fingerprint == Some(installed.pre_fire_fingerprint())))
         {
             Ok(())
         } else {
@@ -308,16 +315,22 @@ impl SnapshotSchema {
                 Some((release, "commands.7")) if pre_passenger_release(release)
             ),
             Self::P9Wave1 => version == "0.13.0+commands.3",
-            Self::PathPark => version == match snapshot_version {
-                PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
-                PROPERTY_PARKING_VERSION => "0.12.0+commands.4",
-                SURFACE_LOT_SNAPSHOT_VERSION => "0.12.0+commands.5",
-                _ => "0.12.0+commands.6",
-            },
+            Self::PathPark => {
+                version
+                    == match snapshot_version {
+                        PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
+                        PROPERTY_PARKING_VERSION => "0.12.0+commands.4",
+                        SURFACE_LOT_SNAPSHOT_VERSION => "0.12.0+commands.5",
+                        _ => "0.12.0+commands.6",
+                    }
+            }
             Self::P7P8 => version.split_once('+') == Some((snapshot_version, "commands.2")),
             Self::P6 => matches!(version, "0.11.1" | "0.11.1+commands.2"),
             Self::PreOrigin => matches!(version, "0.11.1" | "0.11.1-scale-p1"),
-            Self::PreScale => matches!(version, "0.11.0" | "0.11.0+commands.1" | "0.11.0+commands.2"),
+            Self::PreScale => matches!(
+                version,
+                "0.11.0" | "0.11.0+commands.1" | "0.11.0+commands.2"
+            ),
         }
     }
 }
@@ -550,7 +563,10 @@ enum MapConstructor {
 
 impl MapConstructor {
     fn is_authored(self) -> bool {
-        matches!(self, Self::AuthoredFlat | Self::AuthoredTown | Self::AuthoredTiled)
+        matches!(
+            self,
+            Self::AuthoredFlat | Self::AuthoredTown | Self::AuthoredTiled
+        )
     }
 }
 
@@ -592,7 +608,8 @@ impl MapOrigin {
             }
             MapConstructor::AuthoredFlat => {
                 authored_free_build()
-                    && options.starting_money_bucks == SimulationOptions::LEGACY.starting_money_bucks
+                    && options.starting_money_bucks
+                        == SimulationOptions::LEGACY.starting_money_bucks
                     && self.initial_lot_layout == Some(LotLayout::default())
             }
             MapConstructor::AuthoredTown => {
@@ -611,7 +628,9 @@ impl MapOrigin {
     }
 
     fn validate_options(self, options: SimulationOptions) -> Result<PopulationScale, String> {
-        let scale = options.population_scale().map_err(|error| error.to_string())?;
+        let scale = options
+            .population_scale()
+            .map_err(|error| error.to_string())?;
         if self.constructor.is_authored() && scale != PopulationScale::REALISTIC {
             return Err("Authored map constructors must use Realistic population".into());
         }
@@ -1395,7 +1414,10 @@ impl Simulation {
             }
             let (generation, driving) = {
                 let map = self.map();
-                (map.walking_topology_generation, map.driving_policy_generation)
+                (
+                    map.walking_topology_generation,
+                    map.driving_policy_generation,
+                )
             };
             let topology_changed = generation != apron_revision;
             if topology_changed {
@@ -1549,7 +1571,10 @@ impl Simulation {
         commands.len() <= self.command_batch_limit()
             && !Self::command_count_exceeds_preparation_limit(commands)
             && Self::command_descriptors_fit(
-                commands.iter().copied().filter(|command| command.wire_error().is_none()),
+                commands
+                    .iter()
+                    .copied()
+                    .filter(|command| command.wire_error().is_none()),
             )
     }
 
@@ -1834,32 +1859,35 @@ impl Simulation {
         self.save_snapshot_and_replay(save_name);
     }
 
-    /// Saves through the usual snapshot and replay paths and reports snapshot success.
-    ///
-    /// The capture is bounded by the restart reader's inflate limit, so a
-    /// city whose snapshot would exceed it is refused *before* any
-    /// replacement: the previous save survives byte for byte instead of
-    /// being swapped for a file the next start backs up and refuses.
-    pub fn save_snapshot_and_replay(&self, save_name: &str) -> bool {
+    /// Saves through the usual snapshot and replay paths and reports the
+    /// publication outcome; only [`SaveOutcome::Refused`] leaves the
+    /// previous save untouched.
+    pub fn save_snapshot_and_replay(&self, save_name: &str) -> SaveOutcome {
         self.save_snapshot_and_replay_with_limit(save_name, MAX_SNAPSHOT_BYTES)
     }
 
     /// [Self::save_snapshot_and_replay] with an explicit capture limit.
-    pub fn save_snapshot_and_replay_with_limit(&self, save_name: &str, limit: usize) -> bool {
+    pub fn save_snapshot_and_replay_with_limit(
+        &self,
+        save_name: &str,
+        limit: usize,
+    ) -> SaveOutcome {
         if self.read::<Replay>().migrated_city() {
             let zip = CompressedBincode::filename(save_name);
             let bc = Bincode::filename(save_name);
             match open_snapshot(&zip, &bc) {
                 Ok((file, kind, _)) => {
                     if !current_snapshot_file(file, kind).unwrap_or(false) {
-                        log::error!("Save the migrated city to a new slot to preserve the original");
-                        return false;
+                        log::error!(
+                            "Save the migrated city to a new slot to preserve the original"
+                        );
+                        return SaveOutcome::Refused;
                     }
                 }
                 Err(SaveLoadError::NotFound) => {}
                 Err(error) => {
                     log::error!("Could not check the original snapshot: {error}");
-                    return false;
+                    return SaveOutcome::Refused;
                 }
             }
         }
@@ -1873,7 +1901,7 @@ impl Simulation {
             Ok(encoded) => encoded,
             Err(error) => {
                 log::error!("Save {save_name} refused: {error}; the previous save is unchanged");
-                return false;
+                return SaveOutcome::Refused;
             }
         };
         let replay = self.read::<Replay>();
@@ -1884,7 +1912,7 @@ impl Simulation {
                 Ok(()) => Some(bytes),
                 Err(error) => {
                     log::error!("Save {save_name} refused: replay export failed: {error}; the previous save is unchanged");
-                    return false;
+                    return SaveOutcome::Refused;
                 }
             }
         } else {
@@ -1892,48 +1920,74 @@ impl Simulation {
         };
         let zip = CompressedBincode::filename(save_name);
         let sidecar_path = ReplayJson::filename(&name);
-        // Publish the sidecar before the snapshot: a failed sidecar write
-        // must not leave the new snapshot paired with a stale replay while
-        // claiming the previous save is unchanged. If the snapshot publish
-        // then fails, the previous sidecar goes back so the pair stays
-        // consistent.
-        match &sidecar {
-            Some(bytes) => {
-                let previous_sidecar = std::fs::read(&sidecar_path).ok();
-                if let Err(error) = saveload::write_atomic(&sidecar_path, bytes) {
-                    log::error!("Could not publish replay {name}: {error}; the previous save is unchanged");
-                    return false;
-                }
-                if let Err(error) = saveload::write_atomic(&zip, &encoded.into_snapshot_bytes()) {
-                    log::error!("Could not publish save {save_name}: {error}; restoring the previous replay");
-                    match previous_sidecar {
-                        Some(previous) => {
-                            if let Err(restore_error) =
-                                saveload::write_atomic(&sidecar_path, &previous)
-                            {
-                                log::error!("Could not restore the previous replay {name}: {restore_error}");
-                            }
-                        }
-                        None => {
-                            if let Err(error) = remove_replay(&sidecar_path) {
-                                log::error!("Could not remove the unpublished replay {name}: {error}");
-                            }
-                        }
-                    }
-                    return false;
-                }
-            }
-            None => {
-                if let Err(error) = saveload::write_atomic(&zip, &encoded.into_snapshot_bytes()) {
-                    log::error!("Could not publish save {save_name}: {error}");
-                    return false;
-                }
-                if let Err(error) = remove_replay(&sidecar_path) {
-                    log::error!("Could not remove replay {name}: {error}");
+        // Gate the save on the previous replay being fully readable, before
+        // anything is replaced (HOTFIX-B-f3): an unreadable sidecar aborts
+        // here while every artifact is still the previous save. Only a
+        // missing (NotFound) previous replay may proceed without it.
+        if sidecar.is_some() {
+            if let Err(error) = std::fs::read(&sidecar_path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::error!(
+                        "Save {save_name} refused: previous replay {name} unreadable: {error}; nothing was replaced"
+                    );
+                    return SaveOutcome::Refused;
                 }
             }
         }
-        true
+        // Publish the sidecar before the snapshot: a failed sidecar write
+        // must not leave the new snapshot paired with a stale replay while
+        // claiming the previous save is unchanged. A rename that succeeded
+        // is never rolled back: a post-rename durability failure keeps the
+        // new files visible and reports uncertain durability; only a
+        // pre-rename failure leaves the previous save untouched.
+        let mut uncertain = false;
+        if let Some(bytes) = &sidecar {
+            match saveload::write_atomic(&sidecar_path, bytes) {
+                Ok(()) => {}
+                Err(saveload::AtomicWriteError::PostCommitDurability(error)) => {
+                    uncertain = true;
+                    log::warn!(
+                        "Replay {name} was replaced but its durability is uncertain: {error}"
+                    );
+                }
+                Err(error) => {
+                    log::error!("Could not publish replay {name}: {error}; nothing was replaced");
+                    return SaveOutcome::Refused;
+                }
+            }
+        }
+        match saveload::write_atomic(&zip, &encoded.into_snapshot_bytes()) {
+            Ok(()) => {}
+            Err(saveload::AtomicWriteError::PostCommitDurability(error)) => {
+                log::warn!(
+                    "Save {save_name} was replaced but its durability is uncertain: {error}"
+                );
+                return SaveOutcome::SavedDurabilityUncertain;
+            }
+            Err(error) => {
+                if uncertain {
+                    // The sidecar rename committed: it stays visible (never
+                    // roll back a committed rename) even though the snapshot
+                    // was refused before its own rename.
+                    log::error!(
+                        "Could not publish save {save_name}: {error}; the replay sidecar was already replaced and stays visible"
+                    );
+                    return SaveOutcome::PartiallySaved;
+                }
+                log::error!("Could not publish save {save_name}: {error}; nothing was replaced");
+                return SaveOutcome::Refused;
+            }
+        }
+        if sidecar.is_none() {
+            if let Err(error) = remove_replay(&sidecar_path) {
+                log::error!("Could not remove replay {name}: {error}");
+            }
+        }
+        if uncertain {
+            SaveOutcome::SavedDurabilityUncertain
+        } else {
+            SaveOutcome::Saved
+        }
     }
 
     /// A fresh, non-zero snapshot revision for every save: time entropy
@@ -2015,10 +2069,10 @@ impl Simulation {
         let snapshot_bytes = encoded.into_snapshot_bytes();
         let staged = Simulation::load_compressed_snapshot(&snapshot_bytes, MAX_SNAPSHOT_BYTES)
             .map_err(|error| {
-            format!(
+                format!(
                 "Could not verify the staged save {save_name}: {error}; the original is unchanged"
             )
-        })?;
+            })?;
         if staged.hashes() != self.hashes() {
             return Err(format!(
                 "The staged save {save_name} failed verification: the city hash changed; the original is unchanged"
@@ -2026,8 +2080,10 @@ impl Simulation {
         }
         // Preserve the original by copying; it stays on the startup path
         // until the verified working copy replaces it atomically.
-        let backups = saveload::backup_save_files_copy(save_name, Some(VERSION))
-            .map_err(|error| format!("Could not preserve the original save {save_name}: {error}"))?;
+        let backups =
+            saveload::backup_save_files_copy(save_name, Some(VERSION)).map_err(|error| {
+                format!("Could not preserve the original save {save_name}: {error}")
+            })?;
         log::info!(
             "Preserved {} original save file(s) for {save_name} as .bak files",
             backups.len()
@@ -2038,8 +2094,9 @@ impl Simulation {
         let publish = self
             .publish_migrated_working_copy(save_name, &snapshot_bytes, sidecar.as_ref())
             .and_then(|_| {
-                let reopened = Self::load_from_disk(save_name)
-                    .map_err(|error| format!("The migrated save {save_name} failed verification: {error}"))?;
+                let reopened = Self::load_from_disk(save_name).map_err(|error| {
+                    format!("The migrated save {save_name} failed verification: {error}")
+                })?;
                 if reopened.hashes() != self.hashes() {
                     return Err(format!(
                         "The migrated save {save_name} failed verification: the city hash changed"
@@ -2059,9 +2116,7 @@ impl Simulation {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                error = format!(
-                    "{error}; restoring the original save failed: {restore_error}"
-                );
+                error = format!("{error}; restoring the original save failed: {restore_error}");
             }
             // Restore overwrites what was preserved; remove published files
             // that did not exist before so the startup path is exactly the
@@ -2071,7 +2126,10 @@ impl Simulation {
                 let _ = std::fs::remove_file(&zip);
             }
             let sidecar_path = ReplayJson::filename(&format!("{save_name}_replay"));
-            if !backups.iter().any(|(_, original)| original == &sidecar_path) {
+            if !backups
+                .iter()
+                .any(|(_, original)| original == &sidecar_path)
+            {
                 let _ = std::fs::remove_file(&sidecar_path);
             }
             return Err(error);
@@ -2317,7 +2375,8 @@ impl SnapshotHeader {
     }
 
     pub fn check_compatibility(&self) -> Result<(), SaveLoadError> {
-        SnapshotSchema::for_registry(&self.version, self.registry).map(|_| ())
+        SnapshotSchema::for_registry(&self.version, self.registry)
+            .map(|_| ())
             .or_else(|error| {
                 if self.version == "0.12.0" {
                     SnapshotSchema::PathPark.check_registry(self.registry)
@@ -2400,6 +2459,32 @@ fn deserialize_save_header<'de, D: Deserializer<'de>>(
         )));
     }
     Ok(header)
+}
+
+/// The outcome of [`Simulation::save_snapshot_and_replay`]: whether the save
+/// was published durably, published with uncertain durability, or refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// Both artifacts were replaced and synced: the save is durable.
+    Saved,
+    /// The renames succeeded but a final directory sync failed: the new pair
+    /// is visible on disk and its crash durability is uncertain. A committed
+    /// rename is never rolled back.
+    SavedDurabilityUncertain,
+    /// The replay sidecar was replaced but the snapshot was refused before
+    /// its rename: the pair on disk is inconsistent (new replay, old
+    /// snapshot) until the next save; nothing is rolled back.
+    PartiallySaved,
+    /// Refused before any replacement: the previous save is intact.
+    Refused,
+}
+
+impl SaveOutcome {
+    /// True when the save was published, durably or not: callers must not
+    /// claim the previous save is unchanged.
+    pub fn is_saved(self) -> bool {
+        !matches!(self, SaveOutcome::Refused)
+    }
 }
 
 #[derive(Debug)]
@@ -2980,7 +3065,10 @@ impl<'de> Deserialize<'de> for SnapshotResourceBytes {
                 Ok(SnapshotResourceBytes(bytes.to_vec()))
             }
 
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, input: A) -> Result<Self::Value, A::Error> {
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                input: A,
+            ) -> Result<Self::Value, A::Error> {
                 use serde::de::value::SeqAccessDeserializer;
                 Vec::deserialize(SeqAccessDeserializer::new(input)).map(SnapshotResourceBytes)
             }
@@ -2996,14 +3084,20 @@ impl<'de> Deserialize<'de> for Simulation {
     {
         let snapshot = SimulationDeser::deserialize(deserializer)?;
         if snapshot.schema().map_err(serde::de::Error::custom)? != SnapshotSchema::Current {
-            return Err(serde::de::Error::custom("current simulation schema required"));
+            return Err(serde::de::Error::custom(
+                "current simulation schema required",
+            ));
         }
         snapshot.into_sim().map_err(serde::de::Error::custom)
     }
 }
 
 const NEW_SERVICE_RESOURCES: [&str; 5] = [
-    "closure_sweeps", "service_demand", "fleet_garbage", "fleet_health", "fleet_police",
+    "closure_sweeps",
+    "service_demand",
+    "fleet_garbage",
+    "fleet_health",
+    "fleet_police",
 ];
 
 impl SimulationDeser {
@@ -3077,7 +3171,9 @@ impl SimulationDeser {
         .chain(HOUSEHOLD_RESOURCES.map(|resource| (resource, has_households)))
         {
             if self.res.contains_key(resource) != required {
-                return Err(corrupt(format!("Unexpected presence or absence of resource {resource}")));
+                return Err(corrupt(format!(
+                    "Unexpected presence or absence of resource {resource}"
+                )));
             }
         }
         // Resource initializers can rebuild derived indexes from the loaded world.
@@ -3114,7 +3210,10 @@ impl SimulationDeser {
             let requires_driveways =
                 schema.has_current_layout() || pathpark_preview_snapshot(version);
             let requires_surface_lots = schema.has_current_layout()
-                || matches!(version, SURFACE_LOT_SNAPSHOT_VERSION | PATHPARK_SNAPSHOT_VERSION);
+                || matches!(
+                    version,
+                    SURFACE_LOT_SNAPSHOT_VERSION | PATHPARK_SNAPSHOT_VERSION
+                );
             let requires_property_parking =
                 requires_surface_lots || version == PROPERTY_PARKING_VERSION;
             unsafe {
@@ -3197,8 +3296,9 @@ impl SimulationDeser {
         }
         let options = *sim.read::<SimulationOptions>();
         let origin: MapOrigin = match self.res.get("map_origin") {
-            Some(bytes) => Bincode::decode(bytes)
-                .map_err(|error| corrupt(format!("Could not decode snapshot map origin: {error}")))?,
+            Some(bytes) => Bincode::decode(bytes).map_err(|error| {
+                corrupt(format!("Could not decode snapshot map origin: {error}"))
+            })?,
             None if !matches!(schema, SnapshotSchema::PreOrigin | SnapshotSchema::PreScale) => {
                 return Err(corrupt("Missing snapshot map origin".into()));
             }
@@ -3210,10 +3310,14 @@ impl SimulationDeser {
                 "pre-SCALE snapshot must use Realistic population".into(),
             ));
         }
-        if matches!(origin.constructor, MapConstructor::AuthoredFlat | MapConstructor::AuthoredTown)
-            && sim.map().environment().size() != (options.terrain_size, options.terrain_size)
+        if matches!(
+            origin.constructor,
+            MapConstructor::AuthoredFlat | MapConstructor::AuthoredTown
+        ) && sim.map().environment().size() != (options.terrain_size, options.terrain_size)
         {
-            return Err(corrupt("Snapshot terrain extent does not match the map origin".into()));
+            return Err(corrupt(
+                "Snapshot terrain extent does not match the map origin".into(),
+            ));
         }
         sim.resources.insert(origin);
         sim.read::<Replay>()
@@ -3222,7 +3326,9 @@ impl SimulationDeser {
         if sim.read::<Replay>().enabled
             && *sim.read::<souls::events::FireScenarioRules>() != Default::default()
         {
-            return Err(corrupt("Recorded city contains fire scenario overrides".into()));
+            return Err(corrupt(
+                "Recorded city contains fire scenario overrides".into(),
+            ));
         }
         {
             let tram = sim.read::<transit::TramTransit>();
@@ -3276,11 +3382,13 @@ impl SimulationDeser {
             .map_err(|reason| corrupt(reason.into()))?;
         crate::souls::events::restore_incidents(&sim, !has_incidents)
             .map_err(|reason| corrupt(reason.into()))?;
-        if matches!(schema, SnapshotSchema::PreTram | SnapshotSchema::PrePassenger) {
+        if matches!(
+            schema,
+            SnapshotSchema::PreTram | SnapshotSchema::PrePassenger
+        ) {
             services::fire::migrate_legacy_staffing(&mut sim);
         }
-        services::restore_services(&sim)
-            .map_err(|reason| corrupt(reason.into()))?;
+        services::restore_services(&sim).map_err(|reason| corrupt(reason.into()))?;
         sim.read::<economy::cargo::FreightTrace>()
             .validate_ownership(
                 &sim.read::<economy::cargo::CargoBook>(),
@@ -3301,7 +3409,9 @@ impl SimulationDeser {
         crate::map::validate_loaded_land(&sim).map_err(&corrupt)?;
         sim.map()
             .validate_junction_policy_land()
-            .map_err(|reason| corrupt(format!("Invalid junction policy land effect: {reason:?}")))?;
+            .map_err(|reason| {
+                corrupt(format!("Invalid junction policy land effect: {reason:?}"))
+            })?;
         crate::map_dynamic::reconcile_roundabout_snapshot(&mut sim);
         let elapsed = transit::elapsed_ticks(&sim.resources).0;
         sim.write::<crate::transportation::junction_admission::JunctionAdmission>()
@@ -3375,7 +3485,9 @@ impl SimulationDeser {
             .and_then(crate::map::LaneScoringPilot::sampled_at)
             .is_some_and(|sampled| sampled > elapsed)
         {
-            return Err(corrupt("Lane scoring sample is ahead of the simulation".into()));
+            return Err(corrupt(
+                "Lane scoring sample is ahead of the simulation".into(),
+            ));
         }
         sim.map_mut()
             .rebuild_land_frontage()
@@ -3395,10 +3507,11 @@ impl SimulationDeser {
         }
         if sim.read::<souls::demography::Demography>().is_active() {
             // Restore vacancy eligibility before a saved placement search resumes.
-            sim.write::<map_dynamic::BuildingInfos>().rebuild_vacant_home_search(
-                &sim.map(),
-                &sim.read::<souls::residence::Residences>(),
-            );
+            sim.write::<map_dynamic::BuildingInfos>()
+                .rebuild_vacant_home_search(
+                    &sim.map(),
+                    &sim.read::<souls::residence::Residences>(),
+                );
         }
 
         // The map rebuilds above move the route-search counters. Searches that
@@ -3407,7 +3520,9 @@ impl SimulationDeser {
         // revision from the rebuild window.
         debug_assert!(
             sim.read::<ParkingManagement>().reroute_failures.is_empty()
-                && sim.read::<transportation::TransportGrid>().traversal_index_is_cold(),
+                && sim
+                    .read::<transportation::TransportGrid>()
+                    .traversal_index_is_cold(),
             "route-search caches were filled during the load"
         );
         // `Router` drive checks are per-entity and not serialized, so they start empty.
@@ -3521,15 +3636,22 @@ mod p4_fix_ac_tests {
     #[test]
     fn p8_w2_current_snapshot_requires_passenger_resources() {
         let ctx = crate::tests::TestCtx::new_fast();
-        for name in ["passenger_journey_stats", "passenger_rail", "passenger_rail_refresh"] {
+        for name in [
+            "passenger_journey_stats",
+            "passenger_rail",
+            "passenger_rail_refresh",
+        ] {
             let mut res = ctx.g.snapshot_resources(true, usize::MAX).unwrap();
             assert!(res.remove(name).is_some());
             let bytes = Bincode::encode(&SimulationSer {
                 header: SaveHeader::current(),
                 world: ctx.g.world(),
                 res,
-            }).unwrap();
-            let error = Bincode::decode::<Simulation>(&bytes).err().expect("missing resource accepted");
+            })
+            .unwrap();
+            let error = Bincode::decode::<Simulation>(&bytes)
+                .err()
+                .expect("missing resource accepted");
             assert!(error.to_string().contains(name), "{error}");
         }
     }
@@ -3576,15 +3698,25 @@ mod p4_fix_ac_tests {
             let road = map.get(site).unwrap().connected_road.unwrap();
             map.pick_curb(road, map::RoadSide::Right, 9500).unwrap()
         };
-        let request = |quote| WorldCommand::MapRetrofitServiceAccess { site, anchor, quote };
+        let request = |quote| WorldCommand::MapRetrofitServiceAccess {
+            site,
+            anchor,
+            quote,
+        };
         let before = city.g.hashes();
         for quote in [0, u64::MAX] {
-            let commands = world_command::WorldCommands { commands: vec![request(quote)] };
+            let commands = world_command::WorldCommands {
+                commands: vec![request(quote)],
+            };
             let bytes = Bincode::encode(&commands).unwrap();
             let received: world_command::WorldCommands = Bincode::decode(&bytes).unwrap();
             let command = &received.commands[0];
-            assert_eq!(command.validate_and_price(&city.g),
-                Err(Rejection::ServiceAccess(crate::services::access::AccessError::MissingStation)));
+            assert_eq!(
+                command.validate_and_price(&city.g),
+                Err(Rejection::ServiceAccess(
+                    crate::services::access::AccessError::MissingStation
+                ))
+            );
             city.g.apply_commands([command]);
             assert_eq!(city.g.hashes(), before);
         }
@@ -3747,24 +3879,35 @@ mod p4_fix_ac_tests {
                 for name in NEW_SERVICE_RESOURCES {
                     snapshot.res.remove(name);
                 }
-                snapshot.res.insert("replay".into(), format!(
-                    r#"{{"version":"{version}+commands.7","enabled":false,"commands":[]}}"#
-                ).into_bytes());
+                snapshot.res.insert(
+                    "replay".into(),
+                    format!(
+                        r#"{{"version":"{version}+commands.7","enabled":false,"commands":[]}}"#
+                    )
+                    .into_bytes(),
+                );
                 snapshot
             };
             let snapshot = legacy_snapshot();
             assert!(
-                snapshot.schema().is_ok_and(|actual| actual == SnapshotSchema::PrePassenger),
+                snapshot
+                    .schema()
+                    .is_ok_and(|actual| actual == SnapshotSchema::PrePassenger),
                 "{version} routes to PrePassenger"
             );
-            snapshot.into_sim().unwrap_or_else(|error| panic!("{version}: {error}"));
+            snapshot
+                .into_sim()
+                .unwrap_or_else(|error| panic!("{version}: {error}"));
             for name in NEW_SERVICE_RESOURCES {
                 let mut snapshot = legacy_snapshot();
                 snapshot.res.insert(name.into(), vec![0]);
-                assert!(matches!(
-                    snapshot.into_sim(),
-                    Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)
-                ), "{version} {name}");
+                assert!(
+                    matches!(
+                        snapshot.into_sim(),
+                        Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)
+                    ),
+                    "{version} {name}"
+                );
             }
         }
     }
@@ -3774,8 +3917,14 @@ mod p4_fix_ac_tests {
         let city = crate::tests::TestCtx::new_fast();
         let encoded = Bincode::encode(&city.g).unwrap();
         let huge = 1u64 << 40;
-        let demand_with_huge_map = Bincode::encode(&(None::<Tick>, 0u64,
-            None::<map::BuildingID>, None::<service_demand::Visit>, huge)).unwrap();
+        let demand_with_huge_map = Bincode::encode(&(
+            None::<Tick>,
+            0u64,
+            None::<map::BuildingID>,
+            None::<service_demand::Visit>,
+            huge,
+        ))
+        .unwrap();
         for (name, payload) in [
             ("service_demand", demand_with_huge_map),
             ("fleet_garbage", Bincode::encode(&huge).unwrap()),
@@ -3784,10 +3933,13 @@ mod p4_fix_ac_tests {
         ] {
             let mut snapshot: SimulationDeser = Bincode::decode(&encoded).unwrap();
             snapshot.res.insert(name.into(), payload);
-            assert!(matches!(
-                snapshot.into_sim(),
-                Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)
-            ), "{name}");
+            assert!(
+                matches!(
+                    snapshot.into_sim(),
+                    Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)
+                ),
+                "{name}"
+            );
         }
     }
 
@@ -3796,14 +3948,21 @@ mod p4_fix_ac_tests {
         let city = crate::tests::TestCtx::new_fast();
         let bytes = Bincode::encode(&city.g).unwrap();
         for name in [
-            "closure_sweeps", "service_demand", "fleet_garbage", "fleet_health", "fleet_police",
+            "closure_sweeps",
+            "service_demand",
+            "fleet_garbage",
+            "fleet_health",
+            "fleet_police",
         ] {
             let mut snapshot: SimulationDeser = Bincode::decode(&bytes).unwrap();
             snapshot.res.remove(name);
-            assert!(matches!(
-                snapshot.into_sim(),
-                Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)
-            ), "{name}");
+            assert!(
+                matches!(
+                    snapshot.into_sim(),
+                    Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)
+                ),
+                "{name}"
+            );
         }
     }
 
@@ -3827,7 +3986,11 @@ mod p4_fix_ac_tests {
         }
         Bincode::encode_writer(&("fixture_padding", PAYLOAD), &mut output).unwrap();
         let prefix = output.stream_position().unwrap();
-        output.into_inner().unwrap().set_len(prefix + PAYLOAD).unwrap();
+        output
+            .into_inner()
+            .unwrap()
+            .set_len(prefix + PAYLOAD)
+            .unwrap();
         let loaded = Simulation::load_from_slot(&root, &SlotId::new("large").unwrap());
         fs::remove_dir_all(&root).unwrap();
         assert!(loaded.is_ok(), "{:?}", loaded.err());

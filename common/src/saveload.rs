@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 mod atomic;
 mod slots;
 
+#[cfg(feature = "test-seams")]
+pub use atomic::set_directory_sync_fault;
 pub use atomic::{sweep_stale_tmp, write_atomic, AtomicWriteError};
 use atomic::{write_staged, Durability};
 
@@ -110,7 +112,10 @@ fn backup_save_files_in(dir: &Path, name: &str, version: Option<&str>) -> Result
 /// originals stay on disk until a verified replacement publishes over them.
 /// Returns `(backup, original)` pairs so a failed migration can restore the
 /// originals byte-for-byte.
-pub fn backup_save_files_copy(name: &str, version: Option<&str>) -> Result<Vec<(PathBuf, PathBuf)>> {
+pub fn backup_save_files_copy(
+    name: &str,
+    version: Option<&str>,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
     backup_save_files_copy_in(save_dir(), name, version)
 }
 
