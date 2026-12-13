@@ -520,12 +520,18 @@ impl WorldView {
         force: bool,
     ) -> Option<WorldUpdate> {
         let mut mailbox = self.snapshots.lock().unwrap();
-        mailbox.request = None;
-        self.sample_requested.store(false, Ordering::Relaxed);
+        // Clear the coalesced request only once a view is really published: a
+        // capture throttled by the view interval must leave it pending for the
+        // worker to sample, exactly like the worker path below.
+        let before = mailbox.source.captures();
         let start = self.snapshot_timer();
         let work = mailbox
             .source
             .capture_view(sim, boundary, request, paused, force);
+        if mailbox.source.captures() != before {
+            mailbox.request = None;
+            self.sample_requested.store(false, Ordering::Relaxed);
+        }
         self.record_capture(start, &self.client_snapshot_ns, work);
         mailbox.source.take()
     }

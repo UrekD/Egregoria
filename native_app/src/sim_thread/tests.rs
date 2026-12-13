@@ -363,6 +363,55 @@ fn early_sample_request_is_retained_until_the_view_interval_elapses() {
     assert!(!pending());
 }
 
+#[test]
+fn client_capture_keeps_a_pending_request_until_the_view_is_published() {
+    let (sim, _schedule) = world();
+    let view = WorldView::new(Arc::new(RwLock::new(sim)));
+    let lease = view.world.try_read().expect("smoke sim read");
+    let base = Boundary {
+        generation: 0,
+        completed_step: 0,
+        last_batch: None,
+        tick: 0,
+    };
+    let captured = || view.snapshots.lock().unwrap().source.captures();
+    let pending = || view.snapshots.lock().unwrap().request.is_some();
+
+    // The game loop captures the map before every client render capture.
+    view.capture_map(&lease, base.generation);
+
+    // The first client capture publishes a view and stamps the capture time.
+    assert!(view
+        .capture_render(&lease, base, ViewRequest { camera: None }, false, true)
+        .is_some());
+    assert_eq!(captured(), 1);
+    assert!(!pending());
+
+    // A fast-forward poll queues a request; the client capture that follows
+    // inside the 16 ms view interval is throttled and must leave the queued
+    // request pending instead of clearing it before the capture.
+    view.poll_render(Some(ViewRequest { camera: None }));
+    assert!(pending());
+    let throttled = view.capture_render(&lease, base, ViewRequest { camera: None }, false, false);
+    assert!(throttled.is_none(), "the second capture published unexpectedly");
+    assert_eq!(captured(), 1, "the throttled capture must not publish");
+    assert!(
+        pending(),
+        "the throttled client capture dropped the queued request"
+    );
+
+    // Worker sampling with no extra poll serves the retained request.
+    thread::sleep(Duration::from_millis(30));
+    let next = Boundary {
+        completed_step: base.completed_step + 1,
+        tick: base.tick + 1,
+        ..base
+    };
+    view.sample_render(&lease, next);
+    assert_eq!(captured(), 2);
+    assert!(!pending());
+}
+
 fn sim_tick(driver: &SimThread) -> u64 {
     driver.status().unwrap().boundary.tick
 }
