@@ -8,9 +8,13 @@ on:
   workflow_dispatch:
     inputs:
       gates:
-        description: "Comma-separated Makefile targets: check,test,test-sim,scenarios,determinism,determinism-threads,citymap-gate,clippy-sim,fmt-check"
+        description: "Comma-separated Makefile targets: check,test,test-sim,scenarios,determinism,determinism-threads,citymap-gate,clippy-sim,fmt-check — or nextest (the whole workspace test suite with one process per test, split over `shards` parallel jobs)"
         required: true
         default: "test,test-sim,scenarios,determinism,determinism-threads"
+      shards:
+        description: "Parallel jobs for the nextest gate"
+        required: false
+        default: "4"
 
 jobs:
   plan:
@@ -23,6 +27,9 @@ jobs:
           allowed=" check test test-sim scenarios determinism determinism-threads citymap-gate clippy-sim fmt-check "
           out="["
           for g in $(echo "${{ inputs.gates }}" | tr ',' ' '); do
+            if [ "$g" = nextest ]; then
+              n=${{ inputs.shards }}; for i in $(seq 1 "$n"); do out="$out\"nextest-$i-of-$n\","; done; continue
+            fi
             case "$allowed" in *" $g "*) out="$out\"$g\",";; *) echo "::error::unknown gate $g"; exit 1;; esac
           done
           echo "matrix=${out%,}]" >> "$GITHUB_OUTPUT"
@@ -57,15 +64,22 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Install cargo-nextest
+        if: startsWith(matrix.gate, 'nextest-')
+        uses: taiki-e/install-action@nextest
       - name: Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: gate-${{ matrix.gate }}
-      - name: make ${{ matrix.gate }}
+          key: gate-${{ startsWith(matrix.gate, 'nextest-') && 'nextest' || matrix.gate }}
+      - name: run ${{ matrix.gate }}
         run: |
           set -o pipefail
           start=$(date +%s)
-          make ${{ matrix.gate }} 2>&1 | tee gate-${{ matrix.gate }}.log
+          case "${{ matrix.gate }}" in
+            nextest-*) part=$(echo "${{ matrix.gate }}" | sed -E 's/nextest-([0-9]+)-of-([0-9]+)/\1\/\2/')
+                       cargo nextest run --locked --workspace --features multiplayer --partition "hash:$part" --no-fail-fast --test-threads 4 2>&1 | tee gate-${{ matrix.gate }}.log ;;
+            *)         make ${{ matrix.gate }} 2>&1 | tee gate-${{ matrix.gate }}.log ;;
+          esac
           echo "elapsed $(( $(date +%s) - start )) s" | tee -a gate-${{ matrix.gate }}.log
       - name: Summary
         if: always()
@@ -73,7 +87,7 @@ jobs:
           {
             echo "### ${{ matrix.gate }} @ ${GITHUB_SHA::8}"
             echo '```'
-            grep -E '^test result|FAILED|panicked|matched|mismatch|^error|elapsed' gate-${{ matrix.gate }}.log | tail -40 || true
+            grep -E '^test result|FAILED|FAIL \\[|panicked|matched|mismatch|^error|elapsed|Summary|tests run' gate-${{ matrix.gate }}.log | tail -40 || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload log
