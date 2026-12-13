@@ -225,7 +225,7 @@ fn p9b_1d_retains_depot_episodes_between_observations() {
     assert!(reader.take_events().is_empty());
 }
 
-fn seed_pickup(sim: &Simulation, site: BuildingID, units_q8: u64) {
+pub(crate) fn seed_pickup(sim: &Simulation, site: BuildingID, units_q8: u64) {
     let now = elapsed_tick(sim).0;
     let map = sim.map();
     let building = map.get(site).unwrap();

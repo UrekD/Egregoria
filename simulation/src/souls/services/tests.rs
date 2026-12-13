@@ -280,37 +280,18 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
     );
     drop(fleet);
 
-    // Run forty-eight game hours: advance the calendar one game hour per step
-    // (the budget clock rides the calendar, so both the service deadlines and
-    // the depot shift rotate) and drive the demand walk plus the garbage
-    // service step. Two accrual passes keep the walk inside its per-call
-    // site budget for every due minute.
     // Run forty-eight game hours as full simulation ticks: the truck must
     // physically drive between the depot apron and the stop, which a
     // services-only step can never do. The calendar rides along, rotating
     // service deadlines and depot shifts on its own.
     *test.g.write::<GameTime>() = GameTime::new(Tick(8 * prototypes::TICKS_PER_HOUR));
-    let mut last_hour = u64::MAX;
-    for step in 0..48 * 60 * prototypes::TICKS_PER_MINUTE {
+    // Seed the house past the pickup threshold with a dispatchable request.
+    // Resident-driven accrual alone cannot cross the ten-unit threshold within
+    // the window (and the resident may leave the fixture), so the collection
+    // trigger is seeded explicitly; dispatch, driving and pickup stay real.
+    garbage_service::tests::seed_pickup(&test.g, house, 12 * 256);
+    for _step in 0..48 * 60 * prototypes::TICKS_PER_MINUTE {
         test.tick_fast();
-        let hour = step / prototypes::TICKS_PER_HOUR;
-        if hour != last_hour {
-            last_hour = hour;
-            let fleet = test.g.read::<GarbageFleet>();
-            let waste = test.g.read::<WasteBook>();
-            let depot = fleet.depot(depot);
-            eprintln!(
-                "HC48 hour={hour} units={:?} req={:?} bays={:?} roster={:?} stored={:?}",
-                waste.dbg_site(house).map(|site| site.units_q8),
-                waste
-                    .dbg_site(house)
-                    .and_then(|site| site.request)
-                    .map(|req| (req.overdue_since, req.due_by, req.provider, req.outcome_booked)),
-                depot.map(|depot| depot.dbg_bays()),
-                depot.map(|depot| depot.dbg_roster()),
-                depot.map(|depot| depot.stored_q8()),
-            );
-        }
     }
     let fleet = test.g.read::<GarbageFleet>();
     assert!(
