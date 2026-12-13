@@ -796,20 +796,38 @@ fn assert_live_import_parity(water_configured: bool) {
     assert!(!view.take_replaced());
     drop(frame);
 
-    let ReplyKind::Applied(applied) = receive(&mut driver).kind else {
-        panic!("expected the detached import acknowledgement");
+    let reply = receive(&mut driver);
+    let described = match &reply.kind {
+        ReplyKind::Rejected(reason) => format!("Rejected({reason})"),
+        ReplyKind::Interrupted(_) => "Interrupted".to_string(),
+        _ => String::new(),
+    };
+    let ReplyKind::Applied(applied) = reply.kind else {
+        panic!(
+            "expected the detached import acknowledgement{}",
+            if described.is_empty() {
+                String::new()
+            } else {
+                format!(", got {described}")
+            }
+        );
     };
     assert_eq!(applied.id, id);
     if water_configured {
+        // The worker's admission rejected the import against the snapshot
+        // map, so the batch fell back to the inline path: construction
+        // history is recorded and the reply carries the rejection, but no
+        // staged copy was published over the live world.
         assert_eq!(
             applied.rejections,
             vec![(0, "MapLoadTestField", Rejection::WaterConfigured)]
         );
+        assert!(!view.take_replaced());
     } else {
         assert_eq!(applied.accepted_indices, vec![0]);
+        assert!(view.take_replaced());
     }
     let frame = view.try_read().unwrap();
-    assert!(view.take_replaced());
     assert_eq!(frame.hashes(), inline.hashes());
     assert!(frame.map().get(road).is_some());
     let expected = inline.read::<RoadThroughput>().current_window(road);

@@ -98,10 +98,11 @@ pub struct CommandGuard<'a> {
 }
 
 // The native and headless replay drivers share the same operation envelope.
+pub const REPLAY_WORK_LIMIT: usize = 32_768;
+
 pub fn fits_replay_batch(commands: &[(Tick, WorldCommand)]) -> bool {
     const REPLAY_COMMANDS: usize = 16_384;
     const REPLAY_BYTES: usize = 4 * 1024 * 1024;
-    const REPLAY_WORK: usize = 32_768;
 
     struct LimitedWriter(usize);
     impl Write for LimitedWriter {
@@ -118,7 +119,7 @@ pub fn fits_replay_batch(commands: &[(Tick, WorldCommand)]) -> bool {
     commands.len() <= REPLAY_COMMANDS
         && command_preparation_fits(
             commands.iter().map(|(_, command)| command),
-            REPLAY_WORK,
+            REPLAY_WORK_LIMIT,
             true,
         )
         && Bincode::encode_writer(&commands, LimitedWriter(REPLAY_BYTES)).is_ok()
@@ -137,15 +138,51 @@ pub fn import_admission(map: &Map, commands: &[WorldCommand]) -> Option<Rejectio
         })
 }
 
-/// The shared staging decision for map imports: the oversized imports that
-/// both drivers stage on a copy of the world, and only those. Everything
-/// else runs inline, so a staged copy can never publish over the live city
-/// for work the inline path already handles.
+/// The shared staging decision for map imports, used by both the live and
+/// the replay driver: a group stages on a copy of the world only when its
+/// first command is the map import (exactly one import in the group) and
+/// the group's preparation work stays inside the replay work limit. Any
+/// other group — a plain edit, or an import trailing other commands —
+/// always runs inline, so the two drivers never diverge on the same batch.
+/// Whether a staged import may publish is decided by [import_admission]
+/// against the readable map — never blind — and a rejected import stays on
+/// the inline path where construction history is recorded.
+pub fn staged_map_import(commands: &[WorldCommand]) -> bool {
+    staged_map_import_group(commands.iter())
+}
+
+/// The shared staging decision in replay-operation form; see
+/// [staged_map_import].
 pub fn stages_map_import_as_background(commands: &[(Tick, WorldCommand)]) -> bool {
-    !fits_replay_batch(commands)
-        && commands
-            .iter()
-            .any(|(_, command)| matches!(command, MapLoadParis | MapLoadTestField { .. }))
+    staged_map_import_group(commands.iter().map(|(_, command)| command))
+}
+
+fn staged_map_import_group<'a>(commands: impl Iterator<Item = &'a WorldCommand>) -> bool {
+    let collected: Vec<&WorldCommand> = commands.collect();
+    let mut imports = 0;
+    let mut commands_before_import = false;
+    for command in collected.iter().copied() {
+        match command {
+            WorldCommand::MapLoadParis => {
+                if commands_before_import || imports > 0 {
+                    return false;
+                }
+                imports += 1;
+            }
+            WorldCommand::MapLoadTestField { size, .. } => {
+                if commands_before_import || imports > 0 || *size > 100 {
+                    return false;
+                }
+                imports += 1;
+            }
+            // A group may carry non-map commands after the import (economy
+            // edits and the like); anything before the import keeps the
+            // group inline so the staged copy cannot diverge from the live
+            // city.
+            _ => commands_before_import = true,
+        }
+    }
+    imports == 1 && command_preparation_fits(collected.iter().copied(), REPLAY_WORK_LIMIT, true)
 }
 
 // Include generated objects and indexed outcomes as well as the command itself.
@@ -2335,7 +2372,7 @@ impl WorldCommands {
 
     /// Discards every command for which `keep` returns false. Networked
     /// sessions use it to strip local-only edits from the command queue.
-    pub fn retain(&mut self, mut keep: impl FnMut(&WorldCommand) -> bool) {
+    pub fn retain(&mut self, keep: impl FnMut(&WorldCommand) -> bool) {
         self.commands.retain(keep);
     }
 
