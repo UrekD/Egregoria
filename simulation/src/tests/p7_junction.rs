@@ -5650,7 +5650,7 @@ fn a_short_link_between_t_junctions_is_not_a_permanent_exit_full() {
         // wide, so a car parked a dozen metres back never makes a request and
         // the exit check would go unexercised.
         let half = VehicleKind::Car.width() * 0.5;
-        let start = *entry - dir * (half + 0.1);
+        let start = entry - dir * (half + 0.1);
         let itinerary = Itinerary {
             kind: ItineraryKind::Route(
                 Route {
