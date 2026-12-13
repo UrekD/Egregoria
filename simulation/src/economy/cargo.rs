@@ -13982,7 +13982,8 @@ mod lifecycle_tests {
     /// A rail-served station at an explicit position and frontage road. The
     /// caller is responsible for having a train in play (see `spawn_train`).
     fn import_station_at(f: &mut Fixture, position: Vec2, road: RoadID) -> Endpoint {
-        rail_served(f, station_at(f, position, Some(road)))
+        let terminal = station_at(f, position, Some(road));
+        rail_served(f, terminal)
     }
 
     /// Simulated rail service for one station: no automatic train calls and a
@@ -14038,17 +14039,16 @@ mod lifecycle_tests {
         // road and rail the whole time. A is the nearer terminal, so it wins the
         // order first.
         let (link, ra) = {
-            let map = f.ctx.g.map_mut();
+            let mut map = f.ctx.g.map_mut();
             let pat = LanePatternBuilder::default().build();
-            let point = |x, y| map.project(vec3(x, y, 0.0), 0.0, ProjectFilter::ALL);
-            let corner = point(500.0, 500.0);
-            let knee = point(560.0, 500.0);
+            let corner = map.project(vec3(500.0, 500.0, 0.0), 0.0, ProjectFilter::ALL);
+            let knee = map.project(vec3(560.0, 500.0, 0.0), 0.0, ProjectFilter::ALL);
             let link = map
                 .make_connection(corner, knee, None, &pat)
                 .expect("link road")
                 .1;
-            let knee = point(560.0, 500.0);
-            let tip = point(560.0, 580.0);
+            let knee = map.project(vec3(560.0, 500.0, 0.0), 0.0, ProjectFilter::ALL);
+            let tip = map.project(vec3(560.0, 580.0, 0.0), 0.0, ProjectFilter::ALL);
             let ra = map
                 .make_connection(knee, tip, None, &pat)
                 .expect("frontage road")
@@ -14094,7 +14094,7 @@ mod lifecycle_tests {
 
         // Restoring the link must not produce a second order or delivery.
         {
-            let map = f.ctx.g.map_mut();
+            let mut map = f.ctx.g.map_mut();
             let pat = LanePatternBuilder::default().build();
             let corner = map.project(vec3(500.0, 500.0, 0.0), 0.0, ProjectFilter::ALL);
             let knee = map.project(vec3(560.0, 500.0, 0.0), 0.0, ProjectFilter::ALL);
