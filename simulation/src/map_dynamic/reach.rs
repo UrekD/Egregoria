@@ -23,8 +23,21 @@ pub(crate) fn any_mode_reaches(
     transit: Option<&Transit>,
 ) -> bool {
     walk_reaches(map, walking, origin, target)
-        || car.is_some_and(|pos| can_drive(map, pos, target.door_pos))
+        || car.is_some_and(|pos| car_reaches(map, pos, target))
         || transit.is_some_and(|network| transit_connects(network, walking, map, origin, target))
+}
+
+/// Whether the household's car, standing at `car`, can drive to the road the
+/// building fronts. A door that happens to sit beside an unrelated stretch of
+/// asphalt must not make a disconnected frontage car-reachable: the building is
+/// only served by the road it is actually connected to, so the drive is aimed
+/// at that road's frontage point, not at the door.
+fn car_reaches(map: &Map, car: Vec3, target: &Building) -> bool {
+    let Some(road) = target.connected_road.and_then(|road| map.get(road)) else {
+        return false;
+    };
+    let anchor = road.points.project(target.door_pos);
+    can_drive(map, car, anchor)
 }
 
 /// Whether the resident can walk to the target's door: same walking component

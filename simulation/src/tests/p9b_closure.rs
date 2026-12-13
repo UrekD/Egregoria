@@ -9,7 +9,7 @@ use crate::map::{BuildingID, BuildingKind};
 use crate::map_dynamic::{routing_changed_system, Destination, Router, RoutingStep};
 use crate::souls::desire::{Work, WorkKind};
 use crate::souls::human::{spawn_human, update_decision_system, HumanDecisionKind};
-use crate::transportation::Location;
+use crate::transportation::{spawn_parked_vehicle, Location, VehicleKind};
 use crate::{HumanID, Simulation, VehicleID};
 use common::saveload::{Bincode, Encoder};
 use geom::{vec2, vec3};
@@ -1865,6 +1865,14 @@ mod staged {
             let mut town = Town::new(2);
             let house = town.houses[0];
             let human = spawn_human(&mut town.ctx.g, house).unwrap();
+            // PI-HOTFIX-0161-H: the first lot can sit off the street network,
+            // leaving the applicant with no walking route to the clinic. Park a
+            // car for them on the fixture street so the hiring gate judges a
+            // drivable commute instead of an isolated lot.
+            let car =
+                spawn_parked_vehicle(&mut town.ctx.g, VehicleKind::Car, vec3(300., 100., 0.))
+                    .unwrap();
+            town.ctx.g.world.humans[human].router.personal_car = Some(car);
             let (building, owner) = company_at(&mut town, 433., "clinic");
             let SoulID::GoodsCompany(company) = owner else {
                 panic!("the clinic has no company");
