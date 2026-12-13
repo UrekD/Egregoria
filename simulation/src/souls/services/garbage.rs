@@ -3088,3 +3088,32 @@ pub(crate) fn migrate_legacy_fleets(sim: &mut Simulation) {
         }
     }
 }
+
+#[cfg(test)]
+impl WasteBook {
+    /// Test-only snapshot of one site's waste and request state.
+    pub(crate) fn dbg_site(&self, site: BuildingID) -> Option<&SiteWaste> {
+        self.sites.get(&site)
+    }
+}
+
+#[cfg(test)]
+impl GarbageDepot {
+    /// Test-only per-bay (truck present, trip phase) snapshot.
+    pub(crate) fn dbg_bays(&self) -> Vec<(bool, Option<String>)> {
+        self.bays
+            .iter()
+            .map(|bay| {
+                (
+                    bay.truck.is_some(),
+                    bay.trip.as_ref().map(|trip| format!("{:?}", trip.phase)),
+                )
+            })
+            .collect()
+    }
+
+    /// Test-only roster occupancy snapshot.
+    pub(crate) fn dbg_roster(&self) -> Vec<bool> {
+        self.roster.iter().map(|seat| seat.is_some()).collect()
+    }
+}

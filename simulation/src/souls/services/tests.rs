@@ -290,8 +290,27 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
     // services-only step can never do. The calendar rides along, rotating
     // service deadlines and depot shifts on its own.
     *test.g.write::<GameTime>() = GameTime::new(Tick(8 * prototypes::TICKS_PER_HOUR));
-    for _ in 0..48 * 60 * prototypes::TICKS_PER_MINUTE {
+    let mut last_hour = u64::MAX;
+    for step in 0..48 * 60 * prototypes::TICKS_PER_MINUTE {
         test.tick_fast();
+        let hour = step / prototypes::TICKS_PER_HOUR;
+        if hour != last_hour {
+            last_hour = hour;
+            let fleet = test.g.read::<GarbageFleet>();
+            let waste = test.g.read::<WasteBook>();
+            let depot = fleet.depot(depot);
+            eprintln!(
+                "HC48 hour={hour} units={:?} req={:?} bays={:?} roster={:?} stored={:?}",
+                waste.dbg_site(house).map(|site| site.units_q8),
+                waste
+                    .dbg_site(house)
+                    .and_then(|site| site.request)
+                    .map(|req| (req.overdue_since, req.due_by, req.provider, req.outcome_booked)),
+                depot.map(|depot| depot.dbg_bays()),
+                depot.map(|depot| depot.dbg_roster()),
+                depot.map(|depot| depot.stored_q8()),
+            );
+        }
     }
     let fleet = test.g.read::<GarbageFleet>();
     assert!(
