@@ -1228,7 +1228,7 @@ fn p4_departure_detects_paused_edits_since_the_snapshot() {
     use simulation::world_command::WorldCommand;
     use simulation::SimulationOptions;
 
-    crate::init::init();
+    crate::init::ensure_test_env();
     let mut sim = Simulation::new_with_options(SimulationOptions {
         terrain_size: 0,
         save_replay: false,

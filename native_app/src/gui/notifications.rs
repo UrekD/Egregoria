@@ -2095,7 +2095,7 @@ mod tests {
         use crate::session::{apply_world_replacement, WorldReplacement};
         use crate::uiworld::UiWorld;
 
-        crate::init::init();
+        crate::init::ensure_test_env();
         let (mut test, house) = city();
         let (replacement, new_house) = city();
         assert_eq!(house, new_house);

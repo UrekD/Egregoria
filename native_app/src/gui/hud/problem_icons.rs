@@ -888,6 +888,8 @@ mod tests {
         use simulation::map_dynamic::{electricity_flow_system, utility_flow_update};
         use simulation::SimulationOptions;
 
+        // Must pass alone (nextest): set the cwd and init the registries.
+        crate::init::ensure_test_env();
         let mut test = ScenarioCtx::new(SimulationOptions {
             terrain_size: 1,
             save_replay: false,
