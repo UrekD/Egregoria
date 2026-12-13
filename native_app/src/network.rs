@@ -709,12 +709,15 @@ fn pathpark_tools_lot_receipts_keep_rejected_original_input_indices() {
 
 /// Calendar edits are local-only: the clock is not replicated, so a
 /// networked session strips them from the command queue instead of
-/// asserting on the server.
+/// asserting on the server. The helper exists only for the networked
+/// builds: the default singleplayer binary has neither the command
+/// imports nor a call site.
+#[cfg(feature = "multiplayer")]
 pub(crate) fn strip_local_calendar_edits(commands: &mut WorldCommands) {
     commands.retain(|command| !matches!(command, WorldCommand::SetGameTime(_)));
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "multiplayer"))]
 mod calendar_strip_tests {
     use super::strip_local_calendar_edits;
     use networking::{Frame, FrameInputs, ServerInput};
@@ -726,6 +729,11 @@ mod calendar_strip_tests {
     #[test]
     fn peer_calendar_edits_do_not_jump_the_clock_between_frames() {
         use simulation::{MapPreset, NewGameOptions, Simulation, SimulationOptions};
+
+        // Building a Simulation needs the resource registry registered, and
+        // prototype loading resolves relative to the repository root.
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
 
         let mut sim = Simulation::new_with_options(SimulationOptions {
             terrain_size: NewGameOptions::MIN_TERRAIN_CHUNKS,
