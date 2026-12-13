@@ -5748,6 +5748,12 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
     let rules =
         JunctionRules::new(vec![(west_road, ApproachRole::Stop)], Vec::new()).unwrap();
     ctx.g.map_mut().install_junction_rules(junction, rules);
+    // Without an explicit policy the cross resolves to Lights, and a Lights
+    // junction is not "configured" for admission at all — the crowd would be
+    // irrelevant by construction.
+    ctx.g
+        .map_mut()
+        .update_intersection(junction, |inter| inter.light_policy = LightPolicy::StopSigns);
     let house = ctx.build_house_near(vec3(160.0, 260.0, 0.0).xy());
     ctx.g
         .write::<crate::souls::residence::Residences>()
@@ -5799,8 +5805,12 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
         ctx.g.tick(&mut schedule, &[]);
     }
     let car = &ctx.g.world.vehicles[car];
+    // Robust crossing evidence: every path to the east lane passes through
+    // the junction, so a deferred junction keeps the car west of the center
+    // however the itinerary reroutes.
     assert!(
-        car.it.get_travers().unwrap().kind != TraverseKind::Lane(from),
-        "the dense but irrelevant queue must not cancel the car's grant"
+        car.trans.pos.x > center.x,
+        "the dense but irrelevant queue must not cancel the car's grant; car stuck at {:?}",
+        car.trans.pos
     );
 }
