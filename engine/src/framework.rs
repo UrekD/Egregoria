@@ -114,19 +114,29 @@ async fn run<S: State>(el: EventLoop<()>, window: Arc<Window>) {
 
                 if ctx.gfx.update_sc {
                     ctx.gfx.update_sc = false;
-                    let size = (ctx.gfx.size.0, ctx.gfx.size.1, scale_factor);
-                    ctx.next_surface = None;
-                    ctx.gfx.resize(size);
-                    state.resized(&mut ctx, size);
+                    if ctx.gfx.size.0 > 0 && ctx.gfx.size.1 > 0 {
+                        let size = (ctx.gfx.size.0, ctx.gfx.size.1, scale_factor);
+                        ctx.next_surface = None;
+                        ctx.gfx.resize(size);
+                        state.resized(&mut ctx, size);
+                    }
                 }
 
                 match event {
                     WindowEvent::Resized(physical_size) => {
                         log::info!("resized: {:?}", physical_size);
-                        let size = (physical_size.width, physical_size.height, scale_factor);
-                        ctx.next_surface = None;
-                        ctx.gfx.resize(size);
-                        state.resized(&mut ctx, size);
+                        if physical_size.width == 0 || physical_size.height == 0 {
+                            // A minimized/zero-sized window cannot configure a surface;
+                            // suspend acquisition and rendering until a valid resize.
+                            ctx.next_surface = None;
+                            ctx.gfx.suspended = true;
+                        } else {
+                            ctx.gfx.suspended = false;
+                            let size = (physical_size.width, physical_size.height, scale_factor);
+                            ctx.next_surface = None;
+                            ctx.gfx.resize(size);
+                            state.resized(&mut ctx, size);
+                        }
                     }
                     WindowEvent::ScaleFactorChanged {
                         scale_factor: sf, ..
@@ -406,6 +416,10 @@ impl Context {
     /// this before taking its read lease so graphics backpressure does not hold it.
     pub fn acquire_surface(&mut self) -> bool {
         if self.exit_requested {
+            return false;
+        }
+        if self.gfx.suspended {
+            // Zero-sized window: skip acquisition entirely (wgpu rejects zero area).
             return false;
         }
         if self.next_surface.is_some() {

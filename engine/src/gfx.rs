@@ -40,6 +40,11 @@ pub struct FBOs {
     pub format: TextureFormat,
 }
 
+/// Surface-derived extents; wgpu rejects zero-area textures and surfaces.
+pub(crate) fn clamp_extents(size: (u32, u32)) -> (u32, u32) {
+    (size.0.max(1), size.1.max(1))
+}
+
 pub struct GfxContext {
     pub window: Arc<Window>,
     pub surface: Surface<'static>,
@@ -50,6 +55,7 @@ pub struct GfxContext {
     pub size: (u32, u32, f64),
     pub(crate) sc_desc: SurfaceConfiguration,
     pub update_sc: bool,
+    pub suspended: bool,
     settings: Option<GfxSettings>,
 
     pub(crate) materials: MaterialMap,
@@ -354,8 +360,8 @@ impl GfxContext {
             .find(|x| x.is_srgb())
             .unwrap_or_else(|| &capabilities.formats[0]);
 
-        let win_width = window.inner_size().width;
-        let win_height = window.inner_size().height;
+        let win_width = window.inner_size().width.max(1);
+        let win_height = window.inner_size().height.max(1);
         let win_scale_factor = window.scale_factor();
 
         let sc_desc = SurfaceConfiguration {
@@ -460,6 +466,7 @@ impl GfxContext {
             size: (win_width, win_height, win_scale_factor),
             sc_desc,
             update_sc: false,
+            suspended: false,
             adapter,
             fbos,
             surface,
@@ -1231,7 +1238,7 @@ impl GfxContext {
         );
         let fog = Texture::create_fbo(
             device,
-            (size.0 / 3, size.1 / 3),
+            ((size.0 / 3).max(1), (size.1 / 3).max(1)),
             TextureFormat::Rgba16Float,
             TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             None,
@@ -1255,8 +1262,9 @@ impl GfxContext {
 
     pub fn resize(&mut self, size: (u32, u32, f64)) {
         self.size = size;
-        self.sc_desc.width = self.size.0;
-        self.sc_desc.height = self.size.1;
+        let (w, h) = clamp_extents((self.size.0, self.size.1));
+        self.sc_desc.width = w;
+        self.sc_desc.height = h;
 
         self.surface.configure(&self.device, &self.sc_desc);
         self.fbos = Self::create_textures(&self.device, &self.sc_desc, self.samples);
@@ -1408,6 +1416,13 @@ const UV_INDICES: &[IndexType] = &[0, 1, 2, 0, 2, 3];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_extents_never_zero() {
+        // Zero-area extents abort surface configuration and texture creation.
+        assert_eq!(clamp_extents((0, 0)), (1, 1));
+        assert_eq!(clamp_extents((2, 600)), (2, 600));
+    }
 
     #[test]
     fn a_cascade_is_found_by_address_not_by_value() {

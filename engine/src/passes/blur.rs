@@ -127,10 +127,11 @@ fn do_pass(
 }
 
 pub fn gen_blur_texture(device: &Device, sc: &SurfaceConfiguration) -> Texture {
-    TextureBuilder::empty(sc.width / 2, sc.height / 2, 1, sc.format)
+    let (w, h) = ((sc.width / 2).max(1), (sc.height / 2).max(1));
+    TextureBuilder::empty(w, h, 1, sc.format)
         .with_usage(TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING)
         .with_no_anisotropy()
-        .with_fixed_mipmaps(1 + DOWNSCALE_PASSES)
+        .with_fixed_mipmaps(blur_mip_levels(w, h))
         .build_no_queue(device)
 }
 
@@ -195,5 +196,24 @@ impl PipelineKey for UIBlurPipeline {
             multiview: None,
         };
         gfx.device.create_render_pipeline(&render_pipeline_desc)
+    }
+}
+
+/// Blur mip levels for a (w, h) texture: never more than fit the smallest side.
+fn blur_mip_levels(w: u32, h: u32) -> u32 {
+    let available = w.max(1).min(h.max(1)).ilog2() + 1;
+    available.min(1 + DOWNSCALE_PASSES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blur_mips_fit_tiny_surfaces() {
+        // A 6x6 window yields a 3x3 blur texture: only two mip levels fit.
+        assert_eq!(blur_mip_levels(3, 3), 2);
+        assert_eq!(blur_mip_levels(0, 0), 1);
+        assert_eq!(blur_mip_levels(512, 512), 1 + DOWNSCALE_PASSES);
     }
 }
