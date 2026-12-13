@@ -675,6 +675,7 @@ pub fn rail_service_update(sim: &mut Simulation) {
         }
     }
     let now = elapsed_ticks(&sim.resources);
+    eprintln!("DBG8 rail_service_update now={}", now.0);
     let budget = rail_refresh_work_per_tick();
     let starts = {
         let (world, resources) = sim.world_res();
@@ -734,6 +735,7 @@ pub fn rail_service_update(sim: &mut Simulation) {
                         .saturating_mul(3)
                         .max(super::GIVE_UP_TICKS)
                 {
+                    eprintln!("DBG8 leg-timeout fires line={:?} elapsed={} budget={}", run.line, now.0.saturating_sub(run.leg_started.0), config.leg_ticks[previous].saturating_mul(3).max(super::GIVE_UP_TICKS));
                     suspend.insert(run.line);
                 }
                 continue;
@@ -854,6 +856,16 @@ pub fn rail_service_update(sim: &mut Simulation) {
             let Some(line) = transit.lines.get(id) else {
                 continue;
             };
+            eprintln!(
+                "DBG8 alloc id={:?} susp={} topo={} rem={} tgt={} counts={:?} ready={:?}",
+                id,
+                line.suspended,
+                *topology_dirty,
+                config.removing,
+                line.target_vehicles,
+                counts.get(&id),
+                ready.get(&id),
+            );
             if *topology_dirty || config.removing || line.suspended || line.target_vehicles == 0 {
                 continue;
             }
@@ -876,6 +888,7 @@ pub fn rail_service_update(sim: &mut Simulation) {
             }
             if counts.get(&id).copied().unwrap_or(0) < usize::from(line.target_vehicles) {
                 let spec = platforms[&line.stops[0]];
+                eprintln!("DBG8 purchase-candidate id={:?} counts={:?} tgt={} pose0={}", id, counts.get(&id), line.target_vehicles, poses.contains_key(&line.stops[0]));
                 if poses.contains_key(&line.stops[0]) {
                     starts.push((id, spec, config.consist.clone()));
                 }
@@ -943,11 +956,14 @@ pub fn rail_service_update(sim: &mut Simulation) {
 
     for (line, platform, consist) in starts {
         let Some((_, price, _)) = fleet_spec(&consist) else {
+            eprintln!("DBG8 buy id={:?} no fleet_spec", line);
             continue;
         };
         if sim.read::<Government>().money < price {
+            eprintln!("DBG8 buy id={:?} poor money={} price={}", line, sim.read::<Government>().money, price);
             continue;
         }
+        eprintln!("DBG8 buying id={:?} price={}", line, price);
         let Some(train) = spawn_train(
             sim,
             &consist,
@@ -2533,6 +2549,97 @@ mod tests {
         assert!(sim.read::<RailTransit>().runs[&train].close_at.is_none());
         assert_eq!(sim.get(rider).unwrap().location, Location::RailTransit(train));
         (sim, line, train, rider)
+    }
+
+    /// HOTFIX-D item 7: a leg timeout suspends the line on this tick. The slot
+    /// allocation still reads the stale flag and buys a spare train for the
+    /// suspended line, which then stands with no service to run.
+    #[test]
+    fn a_line_suspended_this_tick_does_not_buy_a_replacement_train() {
+        let (mut sim, line) = passenger_rail_loop();
+        let train = start_train(&mut sim, line);
+        // Run until the train is under way between platforms.
+        tick_while(&mut sim, 3_000, |sim| {
+            sim.read::<RailTransit>()
+                .runs
+                .get(&train)
+                .is_some_and(|run| run.close_at.is_some())
+        });
+        assert!(sim.read::<RailTransit>().runs[&train].close_at.is_none());
+        // Let the departed train clear the first berth so a replacement could start there.
+        let berth = {
+            let rail = sim.read::<RailTransit>();
+            let stop = sim.read::<Transit>().lines[line].stops[0];
+            let spec = rail.platforms.get(&stop).copied().unwrap();
+            platform_pose(sim.map(), spec).unwrap().berth
+        };
+        let mut clear_schedule = Simulation::schedule();
+        for _ in 0..2_000 {
+            sim.tick(&mut clear_schedule, []);
+            let pos = sim.world.trains[train].trans.pos;
+            if pos.distance2(berth) > 80.0 * 80.0 {
+                break;
+            }
+        }
+        assert!(
+            sim.world.trains[train].trans.pos.distance2(berth) > 40.0 * 40.0,
+            "the train must clear the berth for the purchase to be possible"
+        );
+        // The leg blew its give-up budget: the next service tick suspends the line.
+        // Move the clock past the budget floor so the backdate below cannot saturate.
+        use prototypes::GameTime;
+        sim.write::<GameTime>().tick =
+            Tick(crate::INITIAL_TICK + super::super::GIVE_UP_TICKS + 2);
+        let now = elapsed_ticks(&sim.resources);
+        sim.write::<RailTransit>()
+            .runs
+            .get_mut(&train)
+            .unwrap()
+            .leg_started = Tick(now.0.saturating_sub(super::super::GIVE_UP_TICKS + 1));
+        // One spare slot of fleet capacity, and a service slot due this tick.
+        sim.write::<Transit>().lines[line].target_vehicles = 2;
+        {
+            let mut rail = sim.write::<RailTransit>();
+            let config = rail.lines.get_mut(&line).unwrap();
+            config.next_slot = 0;
+            config.schedule.anchor_elapsed = Tick(now.0);
+        }
+        let money = sim.read::<crate::economy::Government>().money;
+        let price = fleet_spec(&sim.read::<RailTransit>().lines[&line].consist)
+            .unwrap()
+            .1;
+        assert!(money >= price, "the fixture must afford the purchase");
+        // TEMPORARY DEBUG (remove before commit)
+        {
+            let rail = sim.read::<RailTransit>();
+            let config = &rail.lines[&line];
+            let stops = sim.read::<Transit>().lines[line].stops.clone();
+            eprintln!(
+                "DBG7 poses0={} plat0={} target={} slot={:?} next_slot={} anchor={:?} headway={} dwell={} leg_ticks={:?} topo_dirty={} removing={} missed={}",
+                rail.poses.contains_key(&stops[0]),
+                rail.platforms.contains_key(&stops[0]),
+                sim.read::<Transit>().lines[line].target_vehicles,
+                rail.runs[&train].slot,
+                config.next_slot,
+                config.schedule.anchor_elapsed,
+                config.schedule.headway_ticks,
+                config.schedule.dwell_ticks,
+                config.leg_ticks,
+                rail.topology_dirty,
+                config.removing,
+                config.missed_slots,
+            );
+        }
+        let mut schedule = Simulation::schedule();
+        schedule.retain_systems(|name| name == "transit_board_update");
+        sim.tick(&mut schedule, []);
+        assert!(sim.read::<Transit>().lines[line].suspended);
+        assert_eq!(
+            sim.read::<RailTransit>().runs.len(),
+            1,
+            "a line suspended this tick must not buy a train"
+        );
+        assert_eq!(sim.read::<crate::economy::Government>().money, money);
     }
 
     #[test]

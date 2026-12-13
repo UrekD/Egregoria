@@ -5557,3 +5557,101 @@ fn removals_beside_a_ring_keep_it_a_ring_after_a_save_and_load() {
 fn staged_removals_beside_a_ring_keep_it_a_ring_after_a_save_and_load() {
     removals_beside_a_ring(true);
 }
+
+#[test]
+fn a_short_link_between_t_junctions_is_not_a_permanent_exit_full() {
+    // Audit HOTFIX-D item 5: a flat straight 22 m link between two T junctions
+    // loses at least 9 m of interface per end, so no car can stop inside it.
+    // Routing still offers the turn; a car that can clear the link into the far
+    // junction's arm must not be refused with a permanent ExitFull.
+    let mut ctx = TestCtx::new();
+    ctx.build_roads(&[
+        vec3(-100.0, 0.0, 0.0),
+        vec3(0.0, 0.0, 0.0),
+        vec3(22.0, 0.0, 0.0),
+        vec3(122.0, 0.0, 0.0),
+    ]);
+    ctx.build_roads(&[vec3(0.0, -80.0, 0.0), vec3(0.0, 0.0, 0.0)]);
+    ctx.build_roads(&[vec3(22.0, -80.0, 0.0), vec3(22.0, 0.0, 0.0)]);
+
+    let (junction, turn, approach_len, link_len) = {
+        let map = ctx.g.map();
+        let origin = vec3(0.0, 0.0, 0.0);
+        let junction = map
+            .intersections()
+            .values()
+            .find(|i| i.pos.xy() == origin.xy())
+            .unwrap();
+        let turns = junction
+            .turns()
+            .filter(|turn| turn.kind == TurnKind::Driving)
+            .map(|turn| turn.id)
+            .collect::<Vec<_>>();
+        let turn = *turns
+            .iter()
+            .find(|&&turn| {
+                let (Some(src), Some(dst)) = (map.get(turn.src), map.get(turn.dst)) else {
+                    return false;
+                };
+                src.points.first().y < -10.0 && dst.points.first().y.abs() < 1.0 && dst.points.last().x > 10.0
+            })
+            .unwrap_or_else(|| panic!("no straight turn from the south approach onto the link; turns={turns:?}"));
+        (
+            junction.id,
+            turn,
+            map.get(turn.src).unwrap().points.length(),
+            map.get(turn.dst).unwrap().points.length(),
+        )
+    };
+    assert!(
+        link_len < crate::transportation::junction_admission::receiving_storage(VehicleKind::Car.body_length()),
+        "fixture geometry: the link lane ({link_len} m) must be too short for a car"
+    );
+    let _ = approach_len;
+    let rules = JunctionRules::new(Vec::new(), vec![turn]).unwrap();
+    ctx.g.map_mut().install_junction_rules(junction, rules);
+    let (pos, dir, itinerary) = {
+        let map = ctx.g.map();
+        let approach = map.get(turn.src).unwrap();
+        let link = map.get(turn.dst).unwrap();
+        let entry = approach.points.last();
+        let start = approach.points.point_along(approach.points.length() - 12.0);
+        let itinerary = Itinerary {
+            kind: ItineraryKind::Route(
+                Route {
+                    reversed_route: vec![
+                        Traversable::new(TraverseKind::Lane(turn.dst), TraverseDirection::Forward),
+                        Traversable::new(TraverseKind::Turn(turn), TraverseDirection::Forward),
+                    ],
+                    end_pos: link.points.point_along(4.0),
+                    cur: Traversable::new(TraverseKind::Lane(turn.src), TraverseDirection::Forward),
+                    target: ItineraryTarget::DirectedLane(turn.dst, 4.0),
+                },
+                PathKind::Vehicle,
+            ),
+            reversed_local_path: vec![entry],
+        };
+        (start, approach.points.last_dir().unwrap(), itinerary)
+    };
+    let car = spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, Transform { pos, dir }).unwrap();
+    ctx.g.world.vehicles[car].it = itinerary;
+    let prepare = |sim: &mut Simulation| {
+        let tick = crate::map_dynamic::transit::elapsed_ticks(&sim.resources).0;
+        let (world, resources) = sim.world_res();
+        crate::transportation::transport_grid_synchronize(world, resources);
+        JunctionFrame::prepare(
+            world,
+            &resources.read::<Map>(),
+            &resources.read::<TransportGrid>(),
+            &mut resources.write::<JunctionAdmission>(),
+            tick,
+            &|_| false,
+        )
+    };
+    let denial = prepare(&mut ctx.g).denial(car);
+    assert_ne!(
+        denial,
+        Some(HoldReason::ExitFull),
+        "the link cannot hold a car but the car clears it into the far junction's arm; entry must not be refused forever"
+    );
+}
