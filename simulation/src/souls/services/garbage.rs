@@ -1851,7 +1851,7 @@ fn assign(
     let idle = owner(item.site, item.bay, None);
     let trip_owner = owner(item.site, item.bay, Some(serial));
     let sweep = SweepClaim::new(bay.apron.departure_sweep, None);
-    if !kernel::sweep_clear(sim, item.truck, &sweep, [None; 0]) {
+    if !kernel::sweep_clear(sim, item.truck, &sweep, [None; 0], false) {
         return false;
     }
     let mut keys = vec![(ClaimKey::Vehicle(item.truck), trip_owner)];
@@ -2171,7 +2171,7 @@ fn step_trip(
         }
         Returning if arrived(sim, truck, apron.arrival) => {
             let sweep = SweepClaim::new(apron.arrival_sweep, None);
-            if kernel::sweep_clear(sim, truck, &sweep, [None; 0])
+            if kernel::sweep_clear(sim, truck, &sweep, [None; 0], false)
                 && sim
                     .read::<ClaimRegistry>()
                     .write()

@@ -2439,7 +2439,7 @@ impl DispatchSearch {
                     if let Some(spec) = in_catchment(sim, site, origin) {
                         let sweep = SweepClaim::new(bay.apron.departure_sweep, None);
                         if available_crew(sim, &depot.roster, site, spec, index, work)?.is_some()
-                            && kernel::sweep_clear(sim, vehicle, &sweep, [None; 0])
+                            && kernel::sweep_clear(sim, vehicle, &sweep, [None; 0], false)
                             && depot.next_serial < u64::MAX
                         {
                             self.pickup = Some(PickupSearch {
@@ -2501,7 +2501,7 @@ impl DispatchSearch {
             return Ok(None);
         };
         Ok(
-            kernel::sweep_clear(sim, vehicle, &sweep, [None; 0]).then_some(DispatchPlan {
+            kernel::sweep_clear(sim, vehicle, &sweep, [None; 0], false).then_some(DispatchPlan {
                 key,
                 vehicle,
                 crew,
@@ -3186,7 +3186,7 @@ fn step_ambulance(
         Returning => {
             if kernel::arrived(sim, vehicle, apron.arrival) {
                 let sweep = SweepClaim::new(apron.arrival_sweep, None);
-                if kernel::sweep_clear(sim, vehicle, &sweep, [None; 0])
+                if kernel::sweep_clear(sim, vehicle, &sweep, [None; 0], false)
                     && sim
                         .read::<ClaimRegistry>()
                         .write()

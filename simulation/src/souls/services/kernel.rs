@@ -271,11 +271,15 @@ pub(super) fn exit_truck(sim: &mut Simulation, id: HumanID, position: Vec3, door
     });
 }
 
+/// Whether the sweep corridor is free of other actors. `ignore_behind` exempts
+/// actors queued behind the path's start segment: a departing truck pulls out
+/// forward, and traffic waiting at its tail must not hold it in place forever.
 pub(super) fn sweep_clear<const N: usize>(
     sim: &Simulation,
     truck: VehicleID,
     claim: &SweepClaim,
     crew: [Option<HumanID>; N],
+    ignore_behind: bool,
 ) -> bool {
     let own = sim
         .get(truck)
@@ -293,14 +297,24 @@ pub(super) fn sweep_clear<const N: usize>(
         }
         if grid.get(handle).is_some_and(|(_, actor)| {
             let pos = position.z(actor.height);
-            claim.path.windows(2).any(|pair| {
+            let on_path = claim.path.windows(2).enumerate().any(|(window, pair)| {
                 let nearest = Segment3::new(pair[0], pair[1]).project(pos);
-                (nearest.z - pos.z).abs() <= SWEEP_DECK
-                    && nearest.xy().is_close(position, SWEEP_RADIUS + actor.radius)
-            }) || claim.pocket.is_some_and(|pocket| {
-                (pocket.z - pos.z).abs() <= SWEEP_DECK
-                    && pocket.xy().is_close(position, 1.1 + actor.radius)
-            })
+                if (nearest.z - pos.z).abs() > SWEEP_DECK
+                    || !nearest.xy().is_close(position, SWEEP_RADIUS + actor.radius)
+                {
+                    return false;
+                }
+                if ignore_behind && window == 0 {
+                    let seg = pair[1] - pair[0];
+                    return (pos - pair[0]).dot(seg) >= 0.0;
+                }
+                true
+            });
+            on_path
+                || claim.pocket.is_some_and(|pocket| {
+                    (pocket.z - pos.z).abs() <= SWEEP_DECK
+                        && pocket.xy().is_close(position, 1.1 + actor.radius)
+                })
         }) {
             return false;
         }

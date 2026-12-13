@@ -3621,7 +3621,8 @@ fn prepare_trip(
         }
         // A lane whose round trip cannot complete is tried once; the next
         // attempt walks to the next eligible lane in stable frontage order.
-        if result == Err(AccessError::NoReturnLoop) || (result.is_ok() && search.best.is_none()) {
+        // A deferred scan (no candidate this batch) is no lane failure.
+        if result == Err(AccessError::NoReturnLoop) {
             *fleet.roadside_lane.entry(key).or_insert(0) += 1;
         } else {
             fleet.roadside_lane.remove(&key);
@@ -3880,13 +3881,14 @@ fn claim_sweep(
     trip: &mut Trip,
     now: Tick,
     checks_left: &mut usize,
+    ignore_behind: bool,
 ) -> bool {
     if now < trip.retry_at || *checks_left == 0 {
         return false;
     }
     *checks_left -= 1;
     let claim = SweepClaim::new(path, pocket);
-    if sweep_clear(sim, truck, &claim, trip.crew)
+    if sweep_clear(sim, truck, &claim, trip.crew, ignore_behind)
         && sim
             .read::<ClaimRegistry>()
             .write()
@@ -4205,6 +4207,7 @@ fn step_trip(
                         trip,
                         now,
                         work.sweep_checks,
+                        false,
                     ) {
                         return false;
                     }
@@ -4363,6 +4366,7 @@ fn step_trip(
                     trip,
                     now,
                     work.sweep_checks,
+                    false,
                 ) {
                     return false;
                 }
@@ -4432,7 +4436,7 @@ fn step_trip(
                 .all(|(seat, id)| id.is_none_or(|id| at(sim, id, pocket(&trip.scene, seat))))
             {
                 let sweep = trip.scene.departure_sweep;
-                if !claim_sweep(sim, truck, sweep, None, trip, now, work.sweep_checks) {
+                if !claim_sweep(sim, truck, sweep, None, trip, now, work.sweep_checks, true) {
                     return false;
                 }
                 for id in crew.into_iter().flatten() {
@@ -7593,7 +7597,7 @@ mod tests {
                 human.location = Location::Building(home);
                 human.decision.wait = 100;
             });
-            test.g.world.companies[company].workers.0.push(worker);
+            crate::tests::staff(&mut test.g, company, worker);
             incoming.push(worker);
         }
         {
@@ -7763,7 +7767,7 @@ mod tests {
         use crate::tests::p9_fire::dense_street_fire;
         use crate::transportation::{spawn_driving_vehicle, VehicleKind};
 
-        let (mut test, station, _target) = dense_street_fire();
+        let (mut test, station, target) = dense_street_fire();
 
         // Run until the engine is parked at its roadside stop.
         let mut parked = None;
@@ -7834,7 +7838,7 @@ mod tests {
         // On the reopen the follower still queues until the engine departs.
         let mut schedule = Simulation::schedule();
         let mut released = false;
-        for _ in 0..28_000 {
+        for i in 0..28_000 {
             restored.tick(&mut schedule, []);
             let Some(car_ent) = restored.get(car) else { break };
             if (car_ent.trans.pos - stop.pos).xy().dot(dir) > 5.0 {
@@ -7858,26 +7862,22 @@ mod tests {
         use crate::BuildingKind;
 
         let mut test = TestCtx::new();
-        // A 40 m block: the 28 m approach cannot keep its full length near
+        // An 80 m block: the 28 m approach cannot keep its full length near
         // the lane ends, so it shrinks instead of crossing them.
-        test.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(140.0, 100.0, 0.0)]);
+        test.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(180.0, 100.0, 0.0)]);
         let road = test
             .g
             .map()
             .roads()
             .values()
-            .find(|r| {
-                r.points
-                    .iter()
-                    .any(|p| (p.x - 100.0).abs() < 0.01 && (p.z).abs() < 0.01)
-            })
+            .find(|r| r.points.first().x == 100.0)
             .unwrap()
             .id;
         let target = test
             .g
             .map_mut()
             .build_special_building(
-                &OBB::new(vec2(138.0, 120.0), Vec2::Y, 20.0, 20.0),
+                &OBB::new(vec2(130.0, 127.0), Vec2::Y, 20.0, 20.0),
                 BuildingKind::House,
                 BuildingGen::NoWalkway {
                     door_pos: vec2(0.0, -9.0),
@@ -7944,11 +7944,7 @@ mod tests {
             .map()
             .roads()
             .values()
-            .find(|r| {
-                r.points
-                    .iter()
-                    .any(|p| (p.x - 300.0).abs() < 0.01 && (p.z).abs() < 0.01)
-            })
+            .find(|r| r.points.first().x == 300.0)
             .unwrap()
             .id;
         let isolated = check_scene_roadside_stop(
@@ -7999,7 +7995,7 @@ mod tests {
                 human.location = Location::Building(station);
                 human.decision.wait = 100;
             });
-            test.g.world.companies[company].workers.0.push(worker);
+            crate::tests::staff(&mut test.g, company, worker);
             morning.push(worker);
         }
         {
@@ -8013,9 +8009,36 @@ mod tests {
         test.g.apply_commands([&crate::world_command::WorldCommand::SetGameTime(
             GameTime::new(Tick(5 * prototypes::TICKS_PER_MINUTE)),
         )]);
-        for _ in 0..2 * prototypes::TICKS_PER_MINUTE {
-            test.tick_fast();
+        // The wall clock jumped backwards onto the turnover, so the roster
+        // pass scheduled from the fixture's later time is not due: wake it
+        // for this station the way a roster edit would, and let the dispatch
+        // pass run again at the earlier wall clock.
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            fleet.roster_dirty.insert(station);
+            fleet.dispatch_at = Tick(0);
         }
+        // The fixture's clock ran past the pair's official window, so put the
+        // already-hired pair back indoors at the rewound turnover the way the
+        // scenario intends.
+        for worker in &morning {
+            test.g.world.edit_human(*worker, |human| {
+                human.location = Location::Building(station);
+                human.decision.wait = u8::MAX;
+            });
+        }
+        // Let the woken roster pass run once, then read the turnover window
+        // before the dispatch pass walks the relieved pair out to its truck.
+        for _ in 0..prototypes::TICKS_PER_MINUTE {
+            test.tick_fast();
+            if !test.g.read::<FireFleet>().roster_dirty.contains(&station) {
+                break;
+            }
+        }
+        assert!(
+            !test.g.read::<FireFleet>().roster_dirty.contains(&station),
+            "the woken roster pass never ran"
+        );
         let spec = fire_spec(&test.g.map(), station).unwrap();
         let daytime = test.g.read::<GameTime>().daytime;
         let roster = test.g.read::<FireFleet>().stations[&station].roster.clone();
@@ -8095,12 +8118,13 @@ mod tests {
             5 * prototypes::TICKS_PER_MINUTE,
         );
         assert!(over > 0, "hold-over minutes must account as overtime");
-        // 07:30 the next morning — inside the overnight window: no overtime.
+        // 07:30 the next morning (+23.5 h) — inside the overnight window:
+        // no overtime.
         let inside = overtime_after_wake(
             station_ref,
             &spec,
             &trip,
-            Tick(450 * prototypes::TICKS_PER_MINUTE),
+            Tick(1410 * prototypes::TICKS_PER_MINUTE),
             5 * prototypes::TICKS_PER_MINUTE,
         );
         assert_eq!(inside, 0, "on-window minutes are not overtime");
