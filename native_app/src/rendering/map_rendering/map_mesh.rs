@@ -350,7 +350,7 @@ pub struct ZoningStamp {
 /// and cleared whenever reuse is not allowed.
 #[derive(Default)]
 struct ZoningRetention {
-    frame: Option<ZoningFrame>,
+    frame: Option<Arc<ZoningFrame>>,
     stamp: Option<ZoningStamp>,
 }
 
@@ -364,9 +364,10 @@ impl ZoningRetention {
         &mut self,
         request: Option<ZoningRequest>,
         stamp: Option<ZoningStamp>,
-    ) -> Option<(ZoningFrame, bool)> {
+    ) -> Option<(Arc<ZoningFrame>, bool)> {
         match request {
             Some(ZoningRequest::Fresh(frame)) => {
+                let frame = Arc::new(frame);
                 self.frame = Some(frame.clone());
                 self.stamp = stamp;
                 Some((frame, false))
@@ -516,6 +517,14 @@ struct ZoningMeshes {
     /// Chunks touched by the latest zone-grid diff: the live paint of an
     /// in-progress stroke, rebuilt before farther cold chunks.
     stroke_dirty: FastSet<ZoningChunk>,
+    /// Chunks whose latest diff added cells: they carry coverage that must be
+    /// preserved across budget skips, unlike erase/recolor-only diffs.
+    extended: FastSet<ZoningChunk>,
+    /// Chunks whose painted coverage the rebuild budget skipped: promoted
+    /// (rebuilt even at zero budget) until their mesh is valid again, so a
+    /// wide drag cannot lose coverage when the next diff replaces the
+    /// outstanding priorities.
+    pending_coverage: FastSet<ZoningChunk>,
     chunks: FastMap<(ZoningChunk, ZoningMode), ZoningChunkMesh>,
     preview: Option<Arc<Mesh>>,
     preview_key: Option<ZoningPreviewMesh>,
@@ -531,21 +540,27 @@ impl ZoningMeshes {
         options: MapRenderOptions,
         ctx: &mut FrameContext<'_>,
     ) {
-        let Some((mut frame, reused)) = self.retention.select(ZONING_FRAME.take(), options.zoning_stamp) else {
+        let Some((frame, reused)) =
+            self.retention.select(ZONING_FRAME.take(), options.zoning_stamp)
+        else {
             return;
         };
         profiling::scope!("zoning_overlay");
-        if reused {
+        // The retained frame is shared through an Arc; a reuse only refreshes
+        // the camera view.
+        let view = if reused {
             // Keep the committed fills covering the viewport while the camera
             // moves during a batch. The preview is world-anchored, so only the
             // view bounds need the fresh camera.
-            frame.view = ZoningView::new(
+            ZoningView::new(
                 cam.pos.xy(),
                 cam.dist,
                 map.environment().bounds(),
                 frame.view.mode,
-            );
-        }
+            )
+        } else {
+            frame.view
+        };
         let cleared = self.updates.take_cleared();
         let updated = self.updates.take_updated_chunks().next().is_some();
         if self.world != Some(frame.world) || cleared {
@@ -554,6 +569,8 @@ impl ZoningMeshes {
             self.chunk_states.clear();
             self.chunks.clear();
             self.stroke_dirty.clear();
+            self.extended.clear();
+            self.pending_coverage.clear();
             self.preview_key = None;
         }
         if updated {
@@ -574,45 +591,58 @@ impl ZoningMeshes {
                 self.grid.as_deref(),
                 &frame.grid,
                 &mut self.stroke_dirty,
+                &mut self.extended,
             );
             self.grid = Some(frame.grid.clone());
         }
 
-        if self.view != Some(frame.view)
-            || (grid_changed && frame.view.mode == ZoningMode::Overview)
-        {
+        if self.view != Some(view) || (grid_changed && view.mode == ZoningMode::Overview) {
             self.visible.clear();
-            if frame.view.mode == ZoningMode::Overview {
+            if view.mode == ZoningMode::Overview {
                 self.visible
                     .extend(self.chunk_states.iter().filter_map(|(&chunk, state)| {
-                        (state.cells != 0
-                            && frame.view.bounds.intersection(chunk.bbox()).area() > 0.0)
+                        (state.cells != 0 && view.bounds.intersection(chunk.bbox()).area() > 0.0)
                             .then_some(chunk)
                     }));
             } else {
-                self.visible.extend(frame.view.chunks());
+                self.visible.extend(view.chunks());
             }
             self.visible.sort_unstable_by_key(|chunk| {
-                let dx = i32::from(chunk.0) - i32::from(frame.view.center.0);
-                let dy = i32::from(chunk.1) - i32::from(frame.view.center.1);
+                let dx = i32::from(chunk.0) - i32::from(view.center.0);
+                let dy = i32::from(chunk.1) - i32::from(view.center.1);
                 dx * dx + dy * dy
             });
-            self.view = Some(frame.view);
+            self.view = Some(view);
         }
 
-        self.draw_chunks(map, &frame, ctx);
+        self.draw_chunks(map, &frame, view, ctx);
         self.draw_preview(map, &frame.preview, ctx);
     }
 
-    fn draw_chunks(&mut self, map: &RenderMap, frame: &ZoningFrame, ctx: &mut FrameContext<'_>) {
+    fn draw_chunks(
+        &mut self,
+        map: &RenderMap,
+        frame: &ZoningFrame,
+        view: ZoningView,
+        ctx: &mut FrameContext<'_>,
+    ) {
         if frame.grid.cells().is_empty() {
             return;
         }
         profiling::scope!("zoning chunks");
         let rebuild_until = Instant::now() + ZONING_REBUILD_BUDGET - ZONING_CHUNK_HEADROOM;
-        let mode = frame.view.mode;
+        let mode = view.mode;
         let mut lots = Vec::new();
-        for chunk in stroke_priority(&self.visible, &self.stroke_dirty) {
+        // Pending coverage joins the stroke chunks in the rebuild order: the
+        // next diff replaces the outstanding priorities, so skipped chunks stay
+        // promoted until their mesh is valid again.
+        let dirty: FastSet<ZoningChunk> = self
+            .stroke_dirty
+            .iter()
+            .copied()
+            .chain(self.pending_coverage.iter().copied())
+            .collect();
+        for chunk in stroke_priority(&self.visible, &dirty) {
             let state = self.chunk_states.get(&chunk);
             let has_cells = state.is_some_and(|state| state.cells != 0);
             if mode == ZoningMode::Overview && !has_cells {
@@ -629,8 +659,14 @@ impl ZoningMeshes {
             };
             let key = (chunk, mode);
             let cached = match self.chunks.entry(key) {
-                Entry::Occupied(entry) if entry.get().revision == revision => entry.into_mut(),
-                entry if Instant::now() < rebuild_until => {
+                Entry::Occupied(entry) if entry.get().revision == revision => {
+                    self.pending_coverage.remove(&chunk);
+                    entry.into_mut()
+                }
+                // Zero-budget promotion: a stale chunk whose painted coverage
+                // is still pending is rebuilt even when the budget expired.
+                entry if Instant::now() < rebuild_until || self.pending_coverage.contains(&chunk) => {
+                    self.pending_coverage.remove(&chunk);
                     let rebuilt = build_zoning_chunk(
                         &mut self.builder,
                         map,
@@ -638,11 +674,23 @@ impl ZoningMeshes {
                         chunk,
                         revision,
                         has_cells,
+                        mode,
                         ctx.gfx,
                     );
                     entry.insert_entry(rebuilt).into_mut()
                 }
-                _ => continue,
+                _ => {
+                    // Budget exhausted: keep the painted coverage pending
+                    // unless the chunk has no cells (erased) or the latest diff
+                    // only erased or recolored it.
+                    if preserves_pending_coverage(has_cells, &self.stroke_dirty, &self.extended, chunk)
+                    {
+                        self.pending_coverage.insert(chunk);
+                    } else {
+                        self.pending_coverage.remove(&chunk);
+                    }
+                    continue;
+                }
             };
             if let Some(fill) = &cached.fill {
                 ctx.draw(fill.clone());
@@ -699,6 +747,7 @@ fn update_zone_chunks(
     previous: Option<&ZoneGrid>,
     grid: &ZoneGrid,
     stroke: &mut FastSet<ZoningChunk>,
+    extended: &mut FastSet<ZoningChunk>,
 ) {
     let Some(previous) = previous else {
         for &(x, y) in grid.cells().keys() {
@@ -710,6 +759,7 @@ fn update_zone_chunks(
 
     // The simulation exposes a global generation. Diff its sorted cells to recover exact
     // chunk revisions, including unzones and paints received while the tool was closed.
+    extended.clear();
     let mut changed: FastMap<ZoningChunk, Vec<Vec2>> = FastMap::default();
     for change in previous
         .cells()
@@ -730,6 +780,9 @@ fn update_zone_chunks(
             .checked_add_signed(delta)
             .expect("zone chunk cell count");
         state.grid_revision = grid.generation();
+        if delta > 0 {
+            extended.insert(chunk);
+        }
         changed.entry(chunk).or_default().push(center);
     }
     stroke.clear();
@@ -753,6 +806,20 @@ fn update_zone_chunks(
 
 fn zone_cell_center(x: i32, y: i32) -> Vec2 {
     (vec2(x as f32, y as f32) + Vec2::splat(0.5)) * ZONE_CELL_SIZE
+}
+
+/// Whether a chunk the rebuild budget skipped keeps its pending coverage: it
+/// must have painted cells, and the latest diff either did not touch the chunk
+/// or added cells (coverage). Erased chunks and erase/recolor-only diffs are
+/// excluded — their rebuild is a correctness update on the stroke path, not
+/// coverage to preserve.
+fn preserves_pending_coverage(
+    has_cells: bool,
+    stroke_dirty: &FastSet<ZoningChunk>,
+    extended: &FastSet<ZoningChunk>,
+    chunk: ZoningChunk,
+) -> bool {
+    has_cells && (!stroke_dirty.contains(&chunk) || extended.contains(&chunk))
 }
 
 /// Rebuild order over the visible chunks: chunks touched by the latest zone-grid
@@ -782,11 +849,11 @@ fn build_zoning_chunk(
     chunk: ZoningChunk,
     revision: ZoningChunkRevision,
     has_cells: bool,
+    mode: ZoningMode,
     gfx: &GfxContext,
 ) -> ZoningChunkMesh {
     profiling::scope!("build zoning chunk");
     builder.clear();
-    let mode = frame.view.mode;
     if has_cells {
         build_painted_cells(map, &frame.grid, chunk, mode, builder);
     }
@@ -859,6 +926,19 @@ impl super::MapRenderer {
     /// is no longer valid.
     pub(crate) fn reuse_zoning_overlay() {
         ZONING_FRAME.replace(Some(ZoningRequest::Reuse));
+    }
+
+    /// A blocked frame queues a reuse request before the HUD runs, and a
+    /// toolbar click can close zoning after that while the stamp still matches.
+    /// Drop the pending request when it is no longer valid to draw — the tool
+    /// left zoning or the interaction ended — so the departed tool cannot draw
+    /// the retained frame for one extra frame.
+    pub(crate) fn discard_stale_zoning_request(uiw: &crate::uiworld::UiWorld) {
+        if *uiw.read::<crate::gui::Tool>() != crate::gui::Tool::Zoning
+            || !crate::session::world_interaction(uiw)
+        {
+            ZONING_FRAME.take();
+        }
     }
 
     pub(crate) fn queue_zoning_overlay(
@@ -1349,6 +1429,28 @@ mod zoning_tests {
         assert!(ZONING_FRAME.take().is_none());
     }
 
+    /// Closing the tool after a blocked frame queued reuse must drop the pending
+    /// request immediately before rendering: the departed tool must not draw the
+    /// retained frame for one extra frame, even while the stamp still matches.
+    #[test]
+    fn closing_tool_after_queued_reuse_discards_request() {
+        let run = DragRun::new();
+        ZONING_FRAME.take();
+        super::super::MapRenderer::reuse_zoning_overlay();
+
+        // The request is still valid: the tool is zoning and interaction lives.
+        super::super::MapRenderer::discard_stale_zoning_request(&run.uiw);
+        assert!(matches!(
+            ZONING_FRAME.take(),
+            Some(ZoningRequest::Reuse)
+        ));
+
+        // Closing the tool drops the pending request even though the stamp matches.
+        *run.uiw.write::<Tool>() = Tool::Hand;
+        super::super::MapRenderer::discard_stale_zoning_request(&run.uiw);
+        assert!(ZONING_FRAME.take().is_none());
+    }
+
     // --- State-level drag through an in-flight command batch -----------------
 
     use crate::gui::zoning::{zoning, ZoningState};
@@ -1380,7 +1482,7 @@ mod zoning_tests {
     /// One presented frame: the frame the selector picked (None draws an empty
     /// layer) and the zoning commands the UI queued this frame.
     struct Presented {
-        frame: Option<ZoningFrame>,
+        frame: Option<Arc<ZoningFrame>>,
         commands: Vec<simulation::world_command::WorldCommand>,
     }
 
@@ -1515,19 +1617,26 @@ mod zoning_tests {
         }
 
         /// A live frame while a command batch blocks authoring: input is
-        /// deferred, the production gate decides whether the retained frame
-        /// keeps drawing.
-        fn blocked(&mut self) -> Presented {
+        /// deferred, the production dispatch branch (`blocked_frame_zoning_reuse`,
+        /// the same function the game loop calls) decides whether the retained
+        /// frame keeps drawing. `at` samples pointer motion while blocked — the
+        /// display must not redispatch input, advance the brush or queue commands.
+        fn blocked(&mut self, at: Vec2) -> Presented {
             self.uiw.write::<SaveLoadState>().authoring_blocked = true;
-            if self.uiw.zoning_display_reuse(true) {
-                super::super::MapRenderer::reuse_zoning_overlay();
-            }
+            let mut input = self.uiw.write::<InputMap>();
+            input.act.clear();
+            input.act.insert(InputAction::Select);
+            input.just_act.clear();
+            input.screen = vec2(640.0, 360.0);
+            input.unprojected = Some(geom::vec3(at.x, at.y, 0.0));
+            drop(input);
+            crate::game_loop::blocked_frame_zoning_reuse(&self.uiw, true);
             Presented {
                 frame: self
                     .retention
                     .select(ZONING_FRAME.take(), Some(self.stamp))
                     .map(|(frame, _)| frame),
-                commands: Vec::new(),
+                commands: self.uiw.commands().as_ref().to_vec(),
             }
         }
 
@@ -1582,8 +1691,9 @@ mod zoning_tests {
                 run.apply(&f1.commands);
             }
 
-            // Frame 2: a blocked live frame. The display must not blink.
-            let f2 = run.blocked();
+            // Frame 2: a blocked live frame with motion toward B. The display
+            // must not blink, redispatch or advance the brush.
+            let f2 = run.blocked(centre(cell_b));
             assert!(f2.commands.is_empty(), "a blocked frame must not queue commands");
             assert_eq!(
                 run.uiw.read::<ZoningState>().test_cursor(),
@@ -1652,7 +1762,7 @@ mod zoning_tests {
         let fresh = run.presented(true, centre(cell_z));
         assert_eq!(fresh.commands.len(), 1);
         assert_eq!(fresh.cells(), [(200, 201)], "no ghost of the erased cells");
-        let blocked = run.blocked();
+        let blocked = run.blocked(centre(cell_z));
         assert_eq!(blocked.cells(), [(200, 201)], "the blocked frame keeps Z only");
 
         // An expired stamp (map epoch change) clears the retention instead of
@@ -1670,9 +1780,19 @@ mod zoning_tests {
             .select(Some(ZoningRequest::Reuse), Some(run.stamp))
             .is_none());
 
+        // The probe above emptied retention. Seed a visible preview again so
+        // the exit assertion tests a live retention leaving, not an empty one.
+        let cell_w = Vec2::new(202.0, 200.0);
+        let seeded = run.presented(true, centre(cell_w));
+        assert!(!seeded.cells().is_empty(), "the seed paints a visible preview");
+        assert!(run
+            .retention
+            .select(Some(ZoningRequest::Reuse), Some(run.stamp))
+            .is_some());
+
         // Leaving the tool draws nothing, stale or not.
         *run.uiw.write::<Tool>() = Tool::Hand;
-        assert!(run.blocked().frame.is_none());
+        assert!(run.blocked(centre(cell_w)).frame.is_none());
     }
 
     /// A rejected stroke still queues its frame (grid only): the empty stamp
@@ -1703,12 +1823,24 @@ mod zoning_tests {
             "anchor: the lake cell is not paintable"
         );
 
+        // Seed committed coverage away from the lake so the rejection is tested
+        // against a live layer with an unchanged generation, not an empty one.
+        let seed = Vec2::splat(120.0);
+        let seeded = run.presented(true, (seed + Vec2::splat(0.5)) * ZONE_CELL_SIZE);
+        let seed_cells = paintable_cells(&run.sim, &brush_cell_area(seed));
+        assert_eq!(seeded.cells(), seed_cells, "the seed paints one cell");
+        run.apply(&seeded.commands);
+
         let rejected = run.presented(true, lake_centre);
         assert_eq!(rejected.commands.len(), 1, "the command is still queued");
-        assert!(rejected.cells().is_empty(), "a rejected stroke draws no cells");
-        let blocked = run.blocked();
+        assert_eq!(
+            rejected.cells(),
+            seed_cells,
+            "a rejected stroke draws the committed seed only"
+        );
+        let blocked = run.blocked(lake_centre);
         assert!(blocked.frame.is_some(), "the grid-only frame is retained");
-        assert!(blocked.cells().is_empty());
+        assert_eq!(blocked.cells(), seed_cells, "the blocked frame keeps the seed");
     }
 
     /// The chunk carrying the live stroke is rebuilt before nearer cold chunks,
@@ -1766,7 +1898,15 @@ mod zoning_tests {
         .unwrap();
         let mut chunks = FastMap::default();
         let mut stroke = FastSet::default();
-        update_zone_chunks(&map.render_snapshot(), &mut chunks, None, &grid, &mut stroke);
+        let mut extended = FastSet::default();
+        update_zone_chunks(
+            &map.render_snapshot(),
+            &mut chunks,
+            None,
+            &grid,
+            &mut stroke,
+            &mut extended,
+        );
         assert_eq!(chunks[&chunk_a].cells, 1);
 
         let previous = grid.clone();
@@ -1779,6 +1919,7 @@ mod zoning_tests {
             Some(&previous),
             &grid,
             &mut stroke,
+            &mut extended,
         );
         assert_eq!(stroke, [chunk_a].into_iter().collect(), "the erase marks the chunk dirty");
         assert_eq!(chunks[&chunk_a].cells, 0);
@@ -1786,6 +1927,107 @@ mod zoning_tests {
             chunks[&chunk_a].grid_revision,
             cached_revision,
             "the erase advanced the revision: a mesh cached before it is a miss"
+        );
+    }
+
+    /// The zero-budget skip decision: a chunk the rebuild budget skipped keeps
+    /// its pending coverage only when painted coverage must survive — cells
+    /// present and the latest diff either untouched the chunk or added cells.
+    /// Erased chunks and erase/recolor-only diffs are correctness updates on
+    /// the stroke path, not coverage to preserve.
+    #[test]
+    fn zero_budget_skip_preserves_coverage_only_when_cells_added() {
+        let chunk = ZoningChunk::new(vec2(64.0, 64.0));
+        let other = ZoningChunk::new(vec2(320.0, 320.0));
+        let mut stroke = FastSet::default();
+        let mut extended = FastSet::default();
+        // Untouched cold chunk: its coverage survives the skip.
+        assert!(preserves_pending_coverage(true, &stroke, &extended, chunk));
+        // Latest diff added cells to a dirty chunk: coverage survives.
+        stroke.insert(chunk);
+        extended.insert(chunk);
+        assert!(preserves_pending_coverage(true, &stroke, &extended, chunk));
+        // Latest diff only erased or recolored the dirty chunk: not coverage.
+        extended.clear();
+        assert!(!preserves_pending_coverage(true, &stroke, &extended, chunk));
+        // An erased chunk never keeps pending coverage.
+        assert!(!preserves_pending_coverage(false, &stroke, &extended, chunk));
+        // Untouched chunks follow the same rule.
+        assert!(preserves_pending_coverage(true, &stroke, &extended, other));
+        assert!(!preserves_pending_coverage(false, &stroke, &extended, other));
+    }
+
+    /// The diff tracker marks exactly the chunks whose latest diff added cells:
+    /// a fresh paint extends, a recolor and an erase only dirty.
+    #[test]
+    fn zone_diff_tracks_extended_chunks_separately_from_stroke() {
+        let mut map = Map::default();
+        assert!(map.install_environment(Environment::new(1, 1)));
+        let mut grid = ZoneGrid::default();
+        let area_a = OBB::new(vec2(60.0, 4.0), Vec2::X, 8.0, 8.0);
+        let chunk_a = ZoningChunk::new(area_a.center());
+        let mut chunks = FastMap::default();
+        let mut stroke = FastSet::default();
+        let mut extended = FastSet::default();
+        update_zone_chunks(
+            &map.render_snapshot(),
+            &mut chunks,
+            None,
+            &grid,
+            &mut stroke,
+            &mut extended,
+        );
+        assert!(extended.is_empty(), "the first grid has no diff");
+
+        let previous = grid.clone();
+        grid.paint_on_map(&map, &area_a, Some(ZoneKind::Office), Density::Low)
+            .unwrap();
+        update_zone_chunks(
+            &map.render_snapshot(),
+            &mut chunks,
+            Some(&previous),
+            &grid,
+            &mut stroke,
+            &mut extended,
+        );
+        assert_eq!(stroke, [chunk_a].into_iter().collect());
+        assert_eq!(
+            extended,
+            [chunk_a].into_iter().collect(),
+            "a fresh paint adds cells: coverage pending"
+        );
+
+        let previous = grid.clone();
+        grid.paint_on_map(&map, &area_a, Some(ZoneKind::Residential), Density::Low)
+            .unwrap();
+        update_zone_chunks(
+            &map.render_snapshot(),
+            &mut chunks,
+            Some(&previous),
+            &grid,
+            &mut stroke,
+            &mut extended,
+        );
+        assert_eq!(stroke, [chunk_a].into_iter().collect());
+        assert!(
+            extended.is_empty(),
+            "a recolor changes no cell count: no coverage pending"
+        );
+
+        let previous = grid.clone();
+        grid.paint_on_map(&map, &area_a, None, Density::Low).unwrap();
+        update_zone_chunks(
+            &map.render_snapshot(),
+            &mut chunks,
+            Some(&previous),
+            &grid,
+            &mut stroke,
+            &mut extended,
+        );
+        assert_eq!(stroke, [chunk_a].into_iter().collect());
+        assert!(
+            extended.is_empty(),
+            "an erase adds no cells: no coverage pending"
         );
     }
 
@@ -1927,21 +2169,43 @@ mod zoning_tests {
             .unwrap();
         let mut chunks = FastMap::default();
         let mut stroke = FastSet::default();
-        update_zone_chunks(&map.render_snapshot(), &mut chunks, None, &grid, &mut stroke);
+        let mut extended = FastSet::default();
+        update_zone_chunks(
+            &map.render_snapshot(),
+            &mut chunks,
+            None,
+            &grid,
+            &mut stroke,
+            &mut extended,
+        );
 
         let previous = grid.clone();
         grid.paint_on_map(&map, &left, Some(ZoneKind::Office), Density::High)
             .unwrap();
         grid.paint_on_map(&map, &right, Some(ZoneKind::Office), Density::Low)
             .unwrap();
-        update_zone_chunks(&map.render_snapshot(), &mut chunks, Some(&previous), &grid, &mut stroke);
+        update_zone_chunks(
+            &map.render_snapshot(),
+            &mut chunks,
+            Some(&previous),
+            &grid,
+            &mut stroke,
+            &mut extended,
+        );
         assert_eq!(chunks[&left_chunk].grid_revision, grid.generation());
         assert_eq!(chunks[&left_chunk].cells, 1);
         assert_eq!(chunks[&right_chunk].grid_revision, 0);
 
         let previous = grid.clone();
         grid.paint_on_map(&map, &left, None, Density::Low).unwrap();
-        update_zone_chunks(&map.render_snapshot(), &mut chunks, Some(&previous), &grid, &mut stroke);
+        update_zone_chunks(
+            &map.render_snapshot(),
+            &mut chunks,
+            Some(&previous),
+            &grid,
+            &mut stroke,
+            &mut extended,
+        );
         assert_eq!(chunks[&left_chunk].grid_revision, grid.generation());
         assert_eq!(chunks[&left_chunk].cells, 0);
         assert_eq!(chunks[&right_chunk].grid_revision, 0);
@@ -1994,10 +2258,25 @@ mod zoning_tests {
 
         let mut chunks = FastMap::default();
         let mut stroke = FastSet::default();
-        update_zone_chunks(&map.render_snapshot(), &mut chunks, None, &grid, &mut stroke);
+        let mut extended = FastSet::default();
+        update_zone_chunks(
+            &map.render_snapshot(),
+            &mut chunks,
+            None,
+            &grid,
+            &mut stroke,
+            &mut extended,
+        );
         let previous = grid.clone();
         grid.paint_on_map(&map, &area, None, Density::Low).unwrap();
-        update_zone_chunks(&map.render_snapshot(), &mut chunks, Some(&previous), &grid, &mut stroke);
+        update_zone_chunks(
+            &map.render_snapshot(),
+            &mut chunks,
+            Some(&previous),
+            &grid,
+            &mut stroke,
+            &mut extended,
+        );
         assert_eq!(chunks[&painted].grid_revision, grid.generation());
         assert_eq!(chunks[&owner].lot_revision, grid.generation());
         assert_eq!(chunks[&owner].grid_revision, 0);
@@ -2417,6 +2696,8 @@ impl MapMeshHandler {
                 view: None,
                 visible: Vec::new(),
                 stroke_dirty: Default::default(),
+                extended: Default::default(),
+                pending_coverage: Default::default(),
                 chunks: Default::default(),
                 preview: None,
                 preview_key: None,

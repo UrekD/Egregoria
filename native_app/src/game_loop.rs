@@ -659,6 +659,17 @@ fn can_present_owned(available: bool, live_widgets: bool) -> bool {
     available && !live_widgets
 }
 
+/// The blocked-frame zoning hook of the input dispatch: a command batch is in
+/// flight, so input is deferred elsewhere and the zoning display must keep
+/// drawing the retained frame. Shared by the production dispatch and the
+/// state-level regression test; disabling it makes the drag-survival coverage
+/// assertion fail.
+pub(crate) fn blocked_frame_zoning_reuse(uiw: &UiWorld, world_draw: bool) {
+    if uiw.zoning_display_reuse(world_draw) {
+        MapRenderer::reuse_zoning_overlay();
+    }
+}
+
 impl State {
     fn view_request(&self) -> ViewRequest {
         ViewRequest {
@@ -1158,9 +1169,7 @@ impl State {
                 // next command. While a batch is in flight keep drawing the last
                 // frame so painted areas do not blink; never redispatch input,
                 // advance the brush or preview unsubmitted motion.
-                if self.uiw.zoning_display_reuse(world_draw) {
-                    MapRenderer::reuse_zoning_overlay();
-                }
+                blocked_frame_zoning_reuse(&self.uiw, world_draw);
             } else {
                 let deferred = self.deferred_input.pop_front();
                 if self
@@ -1419,6 +1428,10 @@ impl State {
             self.rendered_batch = view.applied_batch;
         }
         let tool = *self.uiw.read::<Tool>();
+        // A blocked frame queued a reuse before the HUD ran; a toolbar click
+        // can close zoning after that. Drop the stale request so the departed
+        // tool does not draw the retained frame for one extra frame.
+        MapRenderer::discard_stale_zoning_request(&self.uiw);
         map_renderer.render(
             &prepared.map,
             view.hud.time.seconds,
