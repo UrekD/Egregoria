@@ -196,14 +196,15 @@ impl Connections {
 
                     // Register before spawning: a client that departs at once
                     // must never be reported dead before it was seen alive.
-                    let _ =
-                        tcp_conn_events_send.send(TcpConnEvent::New { addr, recv, send });
+                    let _ = tcp_conn_events_send.send(TcpConnEvent::New { addr, recv, send });
 
                     std::thread::spawn(move || {
                         let mut buf = [0u8; 65536];
                         let _ = stream_cpy.set_read_timeout(Some(THREAD_POLL));
                         loop {
-                            if stopped_read.load(Ordering::SeqCst) {
+                            if stopped_read.load(Ordering::SeqCst)
+                                || shutdown.load(Ordering::SeqCst)
+                            {
                                 break;
                             }
                             match stream_cpy.read(&mut buf) {
@@ -218,7 +219,15 @@ impl Connections {
                                 }
                                 Ok(size) => {
                                     let data = buf[..size].to_vec();
-                                    send_from_tcp.send(data).unwrap();
+                                    // The owner may have removed this connection
+                                    // (e.g. after a write timeout): its receiver
+                                    // is gone, which reads as "shut down" — stop
+                                    // quietly instead of panicking on the closed
+                                    // channel.
+                                    if send_from_tcp.send(data).is_err() {
+                                        shutdown.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
                                 }
                                 Err(e)
                                     if matches!(
@@ -247,14 +256,18 @@ impl Connections {
                             }
                             match recv_from_tcp.recv_timeout(THREAD_POLL) {
                                 Ok(data) if !data.is_empty() => {
-                                    if stream.write_all(&(data.len() as u32).to_le_bytes()).is_err()
+                                    if stream
+                                        .write_all(&(data.len() as u32).to_le_bytes())
+                                        .is_err()
                                         || stream.write_all(&data).is_err()
                                     {
                                         // The peer is gone: report the connection
                                         // dead so the owner removes it instead of
-                                        // trusting a silent writer exit.
+                                        // trusting a silent writer exit, and shut
+                                        // the reader down on its next poll.
                                         log::error!("tcp send to {addr} failed; reporting it dead");
                                         let _ = send_for_writer.send(TcpConnEvent::Killed { addr });
+                                        shutdown_for_writer.store(true, Ordering::SeqCst);
                                         break;
                                     }
                                 }
@@ -413,5 +426,90 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(peer);
+    }
+
+    /// HOTFIX-B-f3: when the owner removes a dead connection, its receiver
+    /// is dropped. A reader that keeps running panics on the next
+    /// `send(...).unwrap()`; the closed channel must read as "shut down"
+    /// (and the writer's failure must signal the shared shutdown), so no
+    /// panic may be recorded here even while the owner is retained.
+    #[test]
+    fn server_reader_survives_owner_removal_without_panicking() -> Result<(), String> {
+        use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        static SEND_ERROR_PANICS: AtomicUsize = AtomicUsize::new(0);
+        // Restore the default hook even if an assert below fails.
+        struct RestorePanicHook(Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>>);
+        impl Drop for RestorePanicHook {
+            fn drop(&mut self) {
+                if let Some(hook) = self.0.take() {
+                    std::panic::set_hook(hook);
+                }
+            }
+        }
+        let _restore = RestorePanicHook(Some(std::panic::take_hook()));
+        std::panic::set_hook(Box::new(|info| {
+            if info.payload_as_str().unwrap_or("").contains("SendError") {
+                SEND_ERROR_PANICS.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+
+        let port = {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into();
+        let mut server = Connections::new(addr).unwrap();
+        // Raw peer: connects and never reads, so the server's writer blocks
+        // past the one-second write timeout and reports the connection dead.
+        let mut peer = TcpStream::connect(addr).unwrap();
+
+        let mut conn = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while conn.is_none() {
+            let (new, _) = server.handle_tcp_conns();
+            conn = new.into_iter().next();
+            assert!(Instant::now() < deadline, "server did not accept the peer");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let conn = conn.unwrap();
+
+        for _ in 0..32 {
+            let _ = server.send_tcp(conn, vec![0u8; 1 << 20]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut deleted = false;
+        while !deleted {
+            let (_, gone) = server.handle_tcp_conns();
+            deleted = gone.contains(&conn);
+            assert!(
+                Instant::now() < deadline,
+                "server never reported the timed-out writer's connection"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The owner removed the connection: its receivers are dropped while
+        // the peer keeps talking. A live reader panics on the closed
+        // channel; a reader that honours the writer's shutdown is already gone.
+        for _ in 0..8 {
+            let _ = peer.write_all(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(600));
+
+        let panics = SEND_ERROR_PANICS.load(Ordering::SeqCst);
+        drop(peer);
+        drop(server);
+        // Return Err instead of asserting: a main-thread panic here runs
+        // through this test's panic hook and (observed on the host) aborts
+        // the process while a background reader panic unwinds.
+        if panics != 0 {
+            return Err(format!(
+                "a reader panicked on the removed connection's closed channel ({panics}x)"
+            ));
+        }
+        Ok(())
     }
 }

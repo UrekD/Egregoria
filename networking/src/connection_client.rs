@@ -164,7 +164,7 @@ impl ConnectionClient {
             let mut buf = [0u8; 65536];
             let _ = stream_cpy.set_read_timeout(Some(THREAD_POLL));
             loop {
-                if stopped.load(Ordering::SeqCst) {
+                if stopped.load(Ordering::SeqCst) || shutdown.load(Ordering::SeqCst) {
                     break;
                 }
                 match stream_cpy.read(&mut buf) {
@@ -178,7 +178,12 @@ impl ConnectionClient {
                     }
                     Ok(size) => {
                         let data = buf[..size].to_vec();
-                        tcp_send.send(data).unwrap();
+                        // The owner dropping the connection drops its
+                        // receiver; read that as "shut down" instead of
+                        // panicking on the closed channel.
+                        if tcp_send.send(data).is_err() {
+                            break;
+                        }
                     }
                     Err(e)
                         if matches!(
@@ -208,14 +213,18 @@ impl ConnectionClient {
                 }
                 match tcp_recv.recv_timeout(THREAD_POLL) {
                     Ok(data) if !data.is_empty() => {
-                        if tcp_stream.write_all(&(data.len() as u32).to_le_bytes()).is_err()
+                        if tcp_stream
+                            .write_all(&(data.len() as u32).to_le_bytes())
+                            .is_err()
                             || tcp_stream.write_all(&data).is_err()
                         {
                             // The peer is gone: tell the owner so it stops
                             // trusting the connection instead of letting the
-                            // writer exit silently.
+                            // writer exit silently, and shut the reader down
+                            // on its next poll.
                             log::error!("tcp send failed; marking the connection dead");
                             disconnected_for_writer.store(true, Ordering::SeqCst);
+                            shutdown_for_writer.store(true, Ordering::SeqCst);
                             break;
                         }
                     }
@@ -440,6 +449,18 @@ mod orderly_shutdown_tests {
             assert!(
                 Instant::now() < deadline,
                 "the writer timeout left the owner believing the connection was alive"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // HOTFIX-B-f3: the writer failure must shut the reader down too.
+        // With the owner retained, both per-connection threads have to exit
+        // — the old code left the reader polling a dead connection forever.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !client.tcp_threads_exited() {
+            assert!(
+                Instant::now() < deadline,
+                "a connection thread outlived the writer failure with the owner retained"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
