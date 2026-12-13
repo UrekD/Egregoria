@@ -323,104 +323,68 @@ impl LampLights {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::task::{Context, Poll, Wake, Waker};
-
-    struct NoopWaker;
-    impl Wake for NoopWaker {
-        fn wake(self: std::sync::Arc<Self>) {}
-    }
-
-    fn block_on<F: std::future::Future>(f: F) -> F::Output {
-        let waker = Waker::from(std::sync::Arc::new(NoopWaker));
-        let mut cx = Context::from_waker(&waker);
-        let mut f = std::pin::pin!(f);
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        struct NoopWaker;
+        impl std::task::Wake for NoopWaker {
+            fn wake(self: std::sync::Arc<Self>) {}
+        }
+        let waker =
+            std::task::Waker::from(std::sync::Arc::new(NoopWaker));
+        let mut cx = std::task::Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
         loop {
-            match f.as_mut().poll(&mut cx) {
-                Poll::Ready(v) => return v,
-                Poll::Pending => std::thread::yield_now(),
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(v) => return v,
+                std::task::Poll::Pending => std::thread::yield_now(),
             }
         }
     }
 
-    /// Headless device (lavapipe/llvmpipe); `None` when no adapter is available.
-    fn test_device() -> Option<(Device, Queue)> {
-        for backends in [wgpu::Backends::VULKAN, wgpu::Backends::all()] {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-                backends,
-                dx12_shader_compiler: Default::default(),
-                flags: wgpu::InstanceFlags::empty(),
-                gles_minor_version: wgpu::Gles3MinorVersion::Automatic,
-            });
-            let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                force_fallback_adapter: true,
-                compatible_surface: None,
-            })) else {
-                continue;
-            };
-            if let Ok((device, queue)) = block_on(adapter.request_device(
-                &wgpu::DeviceDescriptor {
-                    label: None,
-                    required_features: wgpu::Features::MAPPABLE_PRIMARY_BUFFERS,
-                    required_limits: wgpu::Limits::downlevel_defaults(),
-                },
-                None,
-            )) {
-                return Some((device, queue));
-            }
-        }
-        None
-    }
-
-    /// Samples the top-left 4x4 texels of a uint lightmap through a bind group,
-    /// the way the lighting bind group samples it.
-    const SAMPLE_WGSL: &str = r#"
-@group(0) @binding(0) var t: texture_2d<u32>;
-@group(0) @binding(1) var<storage, read_write> out: array<u32>;
-
-@compute @workgroup_size(64)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= 16u) {
-        return;
-    }
-    let c = textureLoad(t, vec2<i32>(i32(i % 4u), i32(i / 4u)), 0);
-    out[i * 4u] = c.x;
-    out[i * 4u + 1u] = c.y;
-    out[i * 4u + 2u] = c.z;
-    out[i * 4u + 3u] = c.w;
-}
-"#;
-
-    /// Reusable sampler: one pipeline + readback buffer, a fresh bind group per
-    /// sample so the sampled texture is kept alive by that bind group.
-    struct Sampler {
+    /// Samples the production lighting bind group (`simplelit_bg`) through its
+    /// own layout: `lightdata` is texture 7 (bindings 14/15) and `lightdata2`
+    /// texture 8 (bindings 16/17) of `bg_layout_litmesh`. Both maps come back
+    /// as four RGBA words each, sampled from a 4×4 patch in every lightmap.
+    struct LightmapProbe {
         pipeline: wgpu::ComputePipeline,
-        layout: wgpu::BindGroupLayout,
         buffer: wgpu::Buffer,
+        readback: wgpu::Buffer,
+        out_bg: wgpu::BindGroup,
     }
 
-    fn make_sampler(device: &Device) -> Sampler {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lightmap_sample"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SAMPLE_WGSL)),
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("lightmap_sample"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
+    const PROBE_WGSL: &str = r"
+        @group(0) @binding(14) var light: texture_2d<u32>;
+        @group(0) @binding(16) var light2: texture_2d<u32>;
+        @group(1) @binding(0) var<storage, read_write> out: array<u32>;
+
+        @compute @workgroup_size(64)
+        fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+            let i = gid.x;
+            if (i >= 16u) { return; }
+            let p = vec2<i32>(i32(i % 4u), i32(i / 4u));
+            let a = textureLoad(light, p, 0);
+            let b = textureLoad(light2, p, 0);
+            out[i * 4u] = a.x;
+            out[i * 4u + 1u] = a.y;
+            out[i * 4u + 2u] = a.z;
+            out[i * 4u + 3u] = a.w;
+            out[64u + i * 4u] = b.x;
+            out[64u + i * 4u + 1u] = b.y;
+            out[64u + i * 4u + 2u] = b.z;
+            out[64u + i * 4u + 3u] = b.w;
+        }
+    ";
+
+    struct LightmapSample {
+        lightdata: Vec<u32>,
+        light2: Vec<u32>,
+    }
+
+    impl LightmapProbe {
+        fn new(device: &wgpu::Device) -> Self {
+            let out_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("lightmap probe output"),
+                entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Uint,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: false },
@@ -428,140 +392,178 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                         min_binding_size: None,
                     },
                     count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("lightmap_sample"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("lightmap_sample"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: "main",
-            compilation_options: Default::default(),
-        });
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lightmap_sample_out"),
-            size: 64 * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        Sampler { pipeline, layout, buffer }
-    }
-
-    fn sample_with_bg(device: &Device, queue: &Queue, s: &Sampler, bg: &wgpu::BindGroup) -> Vec<u32> {
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("lightmap_sample"),
-        });
-        {
-            let mut compute = encoder.begin_compute_pass(&ComputePassDescriptor {
-                label: Some("lightmap_sample"),
-                timestamp_writes: None,
+                }],
             });
-            compute.set_pipeline(&s.pipeline);
-            compute.set_bind_group(0, bg, &[]);
-            compute.dispatch_workgroups(1, 1, 1);
-        }
-        queue.submit([encoder.finish()]);
-        let slice = s.buffer.slice(..);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| sender.send(r).unwrap());
-        device.poll(wgpu::Maintain::Wait);
-        receiver.recv().unwrap().expect("lightmap map_async failed");
-        let data = slice.get_mapped_range();
-        let out: Vec<u32> = data
-            .chunks_exact(4)
-            .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        drop(data);
-        s.buffer.unmap();
-        out
-    }
-
-    fn make_bg(device: &Device, s: &Sampler, view: &wgpu::TextureView) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("lightmap_sample"),
-            layout: &s.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
+            let litmesh = crate::bg_layout_litmesh(device);
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("lightmap probe"),
+                bind_group_layouts: &[&litmesh, &out_layout],
+                push_constant_ranges: &[],
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("lightmap probe"),
+                layout: Some(&pipeline_layout),
+                module: &device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("lightmap probe"),
+                    source: wgpu::ShaderSource::Wgsl(PROBE_WGSL.into()),
+                }),
+                entry_point: "main",
+                compilation_options: Default::default(),
+            });
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lightmap probe output"),
+                size: 512,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lightmap probe readback"),
+                size: 512,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let out_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lightmap probe output"),
+                layout: &out_layout,
+                entries: &[wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &s.buffer,
+                        buffer: &buffer,
                         offset: 0,
                         size: None,
                     }),
-                },
-            ],
-        })
+                }],
+            });
+            Self {
+                pipeline,
+                buffer,
+                readback,
+                out_bg,
+            }
+        }
+
+        fn sample(&self, gfx: &crate::GfxContext) -> LightmapSample {
+            let mut encoder = gfx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lightmap probe"),
+            });
+            {
+                let mut compute = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("lightmap probe"),
+                    timestamp_writes: None,
+                });
+                compute.set_pipeline(&self.pipeline);
+                compute.set_bind_group(0, &gfx.simplelit_bg, &[]);
+                compute.set_bind_group(1, &self.out_bg, &[]);
+                compute.dispatch_workgroups(1, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&self.buffer, 0, &self.readback, 0, 512);
+            gfx.queue.submit([encoder.finish()]);
+
+            let slice = self.readback.slice(..);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| sender.send(r).unwrap());
+            gfx
+                .device
+                .poll(wgpu::Maintain::Wait);
+            receiver.recv().unwrap().expect("lightmap probe map_async failed");
+            let data = slice.get_mapped_range();
+            let words: Vec<u32> = data
+                .chunks_exact(4)
+                .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            drop(data);
+            self.readback.unmap();
+            assert_eq!(words.len(), 128);
+            LightmapSample {
+                lightdata: words[..64].to_vec(),
+                light2: words[64..].to_vec(),
+            }
+        }
     }
 
-    /// PI-HOTFIX-0161-F item 1: a world replacement must leave the lighting
-    /// bind group sampling an empty lightmap. World A writes lamps, the reset
-    /// replaces the textures, and a bind group built before the reset would
-    /// still sample the stale lamps until it is rebuilt.
+    /// PI-HOTFIX-0161-F items 1+2: a world replacement must leave the
+    /// *production* lighting bind group sampling empty lightmaps — both of
+    /// them. Five lamps in one light chunk overflow into the second lightmap
+    /// (4 lamps per chunk per pass), so checking only `lightdata` would miss a
+    /// stale `lightdata2` and vice versa. Removing the production reset or its
+    /// bind-group rebuild must fail this test.
     #[test]
-    fn hotfix_0161_f_world_replacement_empties_lightmap_and_rebind_is_required() {
-        let Some((device, queue)) = test_device() else {
+    fn hotfix_0161_f_world_replacement_empties_both_lightmaps_and_rebinds_the_lighting_group()
+    {
+        // LampLights::new compiles compute/texture_write and the context loads
+        // sprites from assets/; resolve them against a stable root instead of
+        // mutating the process working directory.
+        crate::set_asset_root(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."));
+
+        let Some(mut gfx) = block_on(crate::GfxContext::new_headless()) else {
             eprintln!("skipping lamp lightmap test: no wgpu adapter");
             return;
         };
-        // LampLights::new compiles compute/texture_write from assets/shaders.
-        std::env::set_current_dir("..").ok();
+        let probe = LightmapProbe::new(&gfx.device);
 
-        let sampler = make_sampler(&device);
-        let mut ll = LampLights::new(&device, &queue);
+        // Five lamps inside light chunk (1, 1): four fill `lights` (lightdata),
+        // the fifth overflows into `lights2` (lightdata2).
+        let lamps = || {
+            [
+                geom::Vec3::new(40.0, 40.0, 8.0),
+                geom::Vec3::new(44.0, 40.0, 8.0),
+                geom::Vec3::new(48.0, 40.0, 8.0),
+                geom::Vec3::new(52.0, 40.0, 8.0),
+                geom::Vec3::new(56.0, 44.0, 8.0),
+            ]
+        };
+        let write_lamps = |gfx: &mut crate::GfxContext| {
+            gfx.lamplights.register_update((1, 1), lamps().into_iter());
+            let mut encoder = gfx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lamp write"),
+            });
+            gfx.lamplights
+                .apply_changes(&gfx.queue, &gfx.device, &mut encoder);
+            gfx.queue.submit([encoder.finish()]);
+        };
+
+        // Fresh context: both lightmaps empty through the active binding.
+        let fresh = probe.sample(&gfx);
         assert!(
-            sample_with_bg(&device, &queue, &sampler, &make_bg(&device, &sampler, &ll.lightdata.view))
-                .iter()
-                .all(|&x| x == 0),
-            "a freshly created lightmap must be empty"
+            fresh.lightdata.iter().all(|&x| x == 0) && fresh.light2.iter().all(|&x| x == 0),
+            "a freshly created pair of lightmaps must be empty through the active binding"
         );
 
-        // World A: one lamp inside light chunk (1, 1).
-        ll.register_update((1, 1), [geom::Vec3::new(48.0, 48.0, 8.0)].into_iter());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        ll.apply_changes(&queue, &device, &mut encoder);
-        queue.submit([encoder.finish()]);
+        // World A writes lamps: the first four reach lightdata, the fifth
+        // reaches lightdata2.
+        write_lamps(&mut gfx);
+        let staged = probe.sample(&gfx);
         assert!(
-            sample_with_bg(&device, &queue, &sampler, &make_bg(&device, &sampler, &ll.lightdata.view))
-                .iter()
-                .any(|&x| x != 0),
-            "world A lamps must reach the lightmap"
+            staged.lightdata.iter().any(|&x| x != 0),
+            "the four primary lamps must reach lightdata through the active binding"
+        );
+        assert!(
+            staged.light2.iter().any(|&x| x != 0),
+            "the fifth lamp must overflow into lightdata2 through the active binding"
         );
 
-        // Emulate a lighting bind group built before the replacement; it keeps
-        // the old textures alive exactly like the real simplelit bind group.
-        let stale_bg = make_bg(&device, &sampler, &ll.lightdata.view);
-
-        // World replacement: reset swaps in fresh textures.
-        ll.reset(&device, &queue);
+        // Production world replacement: the reset swaps both textures and the
+        // context rebinds the lighting group. Sampling the old group would
+        // still show the lamps above.
+        gfx.reset_lamplights();
+        let replaced = probe.sample(&gfx);
         assert!(
-            sample_with_bg(&device, &queue, &sampler, &make_bg(&device, &sampler, &ll.lightdata.view))
-                .iter()
-                .all(|&x| x == 0),
-            "reset must empty the lightmap for a lamp-less world"
+            replaced.lightdata.iter().all(|&x| x == 0),
+            "reset must empty lightdata for a lamp-less world"
+        );
+        assert!(
+            replaced.light2.iter().all(|&x| x == 0),
+            "reset must empty lightdata2 for a lamp-less world"
         );
 
-        // Without a rebind the old bind group still samples world A's lamps.
+        // The new world's lamps must reach the new textures through the
+        // rebound write pipeline — a stale texture_write binding would drop
+        // them silently.
+        write_lamps(&mut gfx);
+        let reborn = probe.sample(&gfx);
         assert!(
-            sample_with_bg(&device, &queue, &sampler, &stale_bg)
-                .iter()
-                .any(|&x| x != 0),
-            "a bind group built before the reset must still see the stale lamps"
-        );
-        // Rebuilding it on the fresh texture samples the empty lightmap.
-        assert!(
-            sample_with_bg(&device, &queue, &sampler, &make_bg(&device, &sampler, &ll.lightdata.view))
-                .iter()
-                .all(|&x| x == 0),
-            "the rebound bind group must sample the empty lightmap"
+            reborn.lightdata.iter().any(|&x| x != 0) && reborn.light2.iter().any(|&x| x != 0),
+            "post-replacement lamps must reach both lightmaps through the active binding"
         );
     }
 }
