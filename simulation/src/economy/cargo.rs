@@ -14110,6 +14110,95 @@ mod lifecycle_tests {
         assert_eq!(ordered(&f, b), target, "B keeps the single order");
     }
 
+    /// A partial-load companion to the reroute test above: station A already
+    /// holds part of the target as stock, so it covers that share itself and only
+    /// the exact remainder goes on order by rail. The partial load must still
+    /// reach the buyer.
+    #[test]
+    fn hotfix0161e_partial_load_at_a_station_keeps_the_remainder_and_delivers() {
+        let mut f = Fixture::with_companies("industrial-l1", "commercial-l1");
+        let goods = ItemID::new("goods");
+        let buyer = f.destination;
+        let target = import_target(fixture_input(&f.ctx.g, buyer, goods).unwrap());
+        let a = import_station(&mut f);
+
+        // Seed A with a strict subset of the target before any order is placed.
+        let held = (target / 2).max(1);
+        assert!(held < target, "a partial load must be a strict subset");
+        f.ctx
+            .g
+            .write::<CargoBook>()
+            .imports
+            .entry(a)
+            .or_default()
+            .restock(&[ItemQuantity {
+                item: goods,
+                units: held,
+            }]);
+
+        let ordered = |f: &Fixture| -> u64 {
+            f.ctx
+                .g
+                .read::<CargoBook>()
+                .imports
+                .get(&a)
+                .map_or(0, |desk| {
+                    desk.orders
+                        .iter()
+                        .filter(|order| order.quantity.item == goods)
+                        .map(|order| u64::from(order.quantity.units))
+                        .sum()
+                })
+        };
+        let on_rail = |f: &Fixture| -> u64 {
+            f.ctx
+                .g
+                .read::<CargoBook>()
+                .imports
+                .get(&a)
+                .map_or(0, |desk| desk.on_rail.get(&goods).copied().unwrap_or(0))
+        };
+        let stock = |f: &Fixture| -> u64 {
+            f.ctx
+                .g
+                .read::<CargoBook>()
+                .import_stock(a.building)
+                .get(&goods)
+                .copied()
+                .unwrap_or(0)
+        };
+
+        for _ in 0..=FREIGHT_MATCH_INTERVAL {
+            f.ctx.tick_fast();
+        }
+        assert_eq!(
+            ordered(&f),
+            u64::from(target),
+            "A's stock does not shrink the order itself"
+        );
+        assert_eq!(
+            on_rail(&f),
+            u64::from(target) - u64::from(held),
+            "A covers its own stock; only the exact remainder is reordered"
+        );
+
+        // The partial load at A is carried to the buyer: delivery is eventual.
+        let mut delivered = false;
+        for _ in 0..TRUCK_TRIP {
+            f.ctx.tick_fast();
+            let credited = f.ctx.g.read::<Market>().capital(buyer.soul, goods) > 0;
+            let drawn = stock(&f) < u64::from(held);
+            if credited || drawn {
+                delivered = true;
+                break;
+            }
+        }
+        assert!(
+            delivered,
+            "the partial load held at A is eventually delivered"
+        );
+    }
+
     #[test]
     fn z3_fix_station_aggregates_and_bounds_transfers() {
         let mut f = Fixture::with_companies("industrial-l1", "commercial-l1");
