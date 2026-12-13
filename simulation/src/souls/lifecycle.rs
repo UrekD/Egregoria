@@ -163,9 +163,6 @@ pub(crate) fn close_site(
     id: BuildingID,
     cause: super::demolition::SiteRemnantCause,
 ) -> bool {
-    if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-        eprintln!("DIAG close-site id={id:?}");
-    }
     if drain_site_parking(sim, id) {
         return false;
     }
@@ -184,9 +181,6 @@ pub(crate) fn close_site(
 
 /// Remove timed collapses in stable ID order and defer their shared address scrub.
 pub(crate) fn remove_collapsed_sites(sim: &mut Simulation, ids: Vec<BuildingID>) {
-    if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() && !ids.is_empty() {
-        eprintln!("DIAG collapse-remove ids={ids:?}");
-    }
     for id in ids {
         if super::events::fire_incident(sim, id).is_none() {
             super::demolition::ruin_site(sim, id, super::demolition::SiteRemnantCause::Decline).ok();

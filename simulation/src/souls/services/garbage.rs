@@ -1415,9 +1415,6 @@ fn accrue(sim: &Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBook, vis
         .entry(site)
         .or_insert_with(|| cell(building.door_pos.xy(), CELL));
     if waste.units(site) >= PICKUP_THRESHOLD_Q8 && waste.sites[&site].request.is_none() {
-        if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-            eprintln!("DIAG threshold site={site:?} units={} queued={}", waste.units(site), !fleet.provider_cells.is_empty());
-        }
         let request = PickupRequest {
             overdue_since: now,
             due_by: now + 2 * COLLECTION_INTERVAL,
@@ -1523,8 +1520,6 @@ fn plan_route(
         first_candidates.retain(|candidate| candidate != key);
         first_candidates.insert(0, *key);
     }
-    let bay_apron_dep = apron.departure;
-    let bay_apron_arr = apron.arrival;
     let mut from = apron.departure;
     let mut stops: Vec<PlannedStop> = Vec::new();
     let mut returning = None;
@@ -1583,28 +1578,7 @@ fn plan_route(
                         search.pending = Some((key, proof));
                         return None;
                     }
-                    Err(err) => {
-                        if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                            eprintln!(
-                                "DIAG roundtrip-err key={key:?} err={err:?} from={from:?} to={to:?} apron_dep={:?} apron_arr={:?}",
-                                bay_apron_dep, bay_apron_arr,
-                            );
-                            for lane in [from.lane, to.lane] {
-                                if let Some(l) = map.get(lane) {
-                                    eprintln!(
-                                        "DIAG lane {lane:?} parent={:?} kind={:?} src={:?} dst={:?} len={}",
-                                        l.parent, l.kind, l.src, l.dst, l.points.length(),
-                                    );
-                                    if let Some(j) = map.get(l.dst) {
-                                        for t in j.turns() {
-                                            eprintln!(
-                                                "DIAG   turn {t:?}"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    Err(_) => {
                         proof.retire(cleanup);
                         search.rejected(key);
                         if work.0 == 0 {
@@ -1688,27 +1662,13 @@ fn stop_anchor(
         || waste.claims.contains_key(&site)
         || stops.iter().any(|stop| stop.claim.site == site)
     {
-        if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-            eprintln!(
-                "DIAG stop-anchor stale key={:?} overdue={} due_by={} now={} claimed={} already={}",
-                (overdue, site), request.overdue_since, request.due_by, now,
-                waste.claims.contains_key(&site),
-                stops.iter().any(|stop| stop.claim.site == site),
-            );
-        }
         return None;
     }
     let building = map.get(site).filter(|site| map.is_open_site(site.id))?;
     if building.door_pos.xy().distance2(depot.door_pos.xy()) > radius * radius {
-        if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-            eprintln!("DIAG stop-anchor too-far site={site:?}");
-        }
         return None;
     }
     let Some(to) = dwell_anchor(map, building.door_pos, spec.max_stop_dwell_s) else {
-        if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-            eprintln!("DIAG stop-anchor no-dwell site={site:?} door={:?}", building.door_pos);
-        }
         return None;
     };
     if !(waste.anchor_clear(to)
@@ -1719,9 +1679,6 @@ fn stop_anchor(
                     <= (VehicleKind::Truck.width() * 100.0) as u32
         }))
     {
-        if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-            eprintln!("DIAG stop-anchor unclear site={site:?} anchor={to:?}");
-        }
         return None;
     }
     Some(to)
@@ -1737,14 +1694,6 @@ struct Assignment {
 }
 
 fn dispatch(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBook, now: u64) {
-    if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() && now != 0 && now % TICKS_PER_HOUR == 0 {
-        eprintln!(
-            "DIAG dispatch now={now} req_cells={} attempts={:?} providers={}",
-            waste.request_cells.len(),
-            fleet.attempts.iter().copied().take(3).collect::<Vec<_>>(),
-            fleet.provider_cells.len(),
-        );
-    }
     if waste.request_cells.is_empty() {
         return;
     }
@@ -1766,13 +1715,6 @@ fn dispatch(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBoo
         drop(map);
         let hired = refresh_roster(sim, site, &mut depot, spec);
         let rate = processing_rate(sim, site, spec, hired);
-        if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() && now % TICKS_PER_HOUR == 0 {
-            eprintln!(
-                "DIAG attempt site={site:?} hired={hired} rate={rate} powered={} pending={}",
-                powered(sim, site),
-                fleet.access_changes.depot_pending(&fleet.access_index, site),
-            );
-        }
         let mut blocker = if powered(sim, site) {
             GarbageBlocker::Staffing
         } else {
@@ -1794,9 +1736,6 @@ fn dispatch(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBoo
                     continue;
                 };
                 let Some(crew) = crew(sim, spec, site, &depot, index) else {
-                    if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() && now % TICKS_PER_HOUR == 0 {
-                        eprintln!("DIAG no-crew site={site:?} bay={index} roster={:?}", depot.roster);
-                    }
                     continue;
                 };
                 blocker = GarbageBlocker::NoReachableStop;
@@ -1819,9 +1758,6 @@ fn dispatch(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut WasteBoo
                     &mut AccessBudget(ROUTE_WORK),
                     &mut fleet.routes.cleanup,
                 ) else {
-                    if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() && now % TICKS_PER_HOUR == 0 {
-                        eprintln!("DIAG no-route site={site:?} bay={index} pending={}", search.pending.is_some());
-                    }
                     if search.pending.is_some() {
                         depot.next_bay = index;
                     }
@@ -1915,9 +1851,6 @@ fn assign(
         .iter()
         .any(|stop| !waste.anchor_clear(stop.claim.anchor))
     {
-            if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                eprintln!("DIAG assign anchor-blocked site={:?}", item.site);
-            }
         if item
             .offer
             .stops
@@ -1936,9 +1869,6 @@ fn assign(
     let trip_owner = owner(item.site, item.bay, Some(serial));
     let sweep = SweepClaim::new(bay.apron.departure_sweep, None);
     if !kernel::sweep_clear(sim, item.truck, &sweep, [None; 0]) {
-        if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-            eprintln!("DIAG assign sweep-blocked site={:?} truck={:?}", item.site, item.truck);
-        }
         return false;
     }
     let mut keys = vec![(ClaimKey::Vehicle(item.truck), trip_owner)];
@@ -1966,9 +1896,6 @@ fn assign(
         )
         .is_err()
     {
-        if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-            eprintln!("DIAG assign kernel-rejected site={:?} truck={:?}", item.site, item.truck);
-        }
         return false;
     }
     for stop in &item.offer.stops {
@@ -1979,9 +1906,6 @@ fn assign(
     }
     depot.next_serial = serial;
     depot.blocker = GarbageBlocker::None;
-    if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-        eprintln!("DIAG assign trip-start site={:?} bay={} serial={} stops={}", item.site, item.bay, serial, item.offer.stops.len());
-    }
     bay.trip = Some(GarbageTrip {
         serial,
         phase: ServiceTripPhase::Boarding,
@@ -2165,10 +2089,6 @@ fn step_trip(
     let owner = owner(site, bay, Some(trip.serial));
     let noop = TripStep::Continue(None);
     if sim.get(truck).is_none() {
-        if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-            let ph = trip.phase;
-            eprintln!("DIAG trip-vehicle-lost site={site:?} bay={bay} phase={ph:?}");
-        }
         return TripStep::VehicleLost;
     }
 
@@ -2202,10 +2122,6 @@ fn step_trip(
                 begin_recovery(sim, waste, trip, owner, now);
                 trip.movement_deadline = now + MOTION_TIMEOUT;
             } else {
-                if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                    let ph = trip.phase;
-            eprintln!("DIAG trip-vehicle-lost site={site:?} bay={bay} phase={ph:?}");
-                }
                 return TripStep::VehicleLost;
             }
         }
@@ -2215,10 +2131,6 @@ fn step_trip(
         Boarding => {
             kernel::start_sweep(sim, truck, &apron.departure_sweep[1..]);
             trip.phase = Merging;
-            if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                let (w, ns) = (trip.wake_at, trip.next_stop);
-                eprintln!("DIAG trip-phase key=({site:?},{bay}) Merging now={now} wake={w} next_stop={ns}");
-            }
         }
         Merging if arrived(sim, truck, apron.departure) => {
             sim.read::<ClaimRegistry>()
@@ -2232,17 +2144,9 @@ fn step_trip(
                     .is_some_and(|stop| install_leg(sim, truck, &stop.leg))
             {
                 trip.phase = Outbound;
-                if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                    let (w, ns) = (trip.wake_at, trip.next_stop);
-                    eprintln!("DIAG trip-phase key=({site:?},{bay}) Outbound now={now} wake={w} next_stop={ns}");
-                }
             } else {
                 begin_recovery(sim, waste, trip, owner, now);
                 trip.phase = Returning;
-                if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                    let (w, ns) = (trip.wake_at, trip.next_stop);
-                    eprintln!("DIAG trip-phase key=({site:?},{bay}) Returning now={now} wake={w} next_stop={ns}");
-                }
             }
         }
         Outbound => {
@@ -2250,10 +2154,6 @@ fn step_trip(
             if arrived(sim, truck, stop.leg.to) {
                 let take = take_units(waste, trip, spec, stop.claim);
                 trip.phase = Servicing;
-                if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                    let (w, ns) = (trip.wake_at, trip.next_stop);
-                    eprintln!("DIAG trip-phase key=({site:?},{bay}) Servicing now={now} wake={w} next_stop={ns}");
-                }
                 trip.wake_at = now + dwell_ticks(take, spec.max_stop_dwell_s);
             }
         }
@@ -2262,19 +2162,11 @@ fn step_trip(
             if let Some(stop) = trip.stops.get(usize::from(trip.next_stop)) {
                 if install_leg(sim, truck, &stop.leg) {
                     trip.phase = Outbound;
-                    if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                        let (w, ns) = (trip.wake_at, trip.next_stop);
-                        eprintln!("DIAG trip-phase key=({site:?},{bay}) Outbound now={now} wake={w} next_stop={ns}");
-                    }
                 } else {
                     begin_recovery(sim, waste, trip, owner, now);
                 }
             } else {
                 trip.phase = Returning;
-                if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                    let (w, ns) = (trip.wake_at, trip.next_stop);
-                    eprintln!("DIAG trip-phase key=({site:?},{bay}) Returning now={now} wake={w} next_stop={ns}");
-                }
             }
             trip.movement_deadline = now + MOTION_TIMEOUT;
             return TripStep::Continue(outcome);
@@ -2313,10 +2205,6 @@ fn step_trip(
             {
                 kernel::start_sweep(sim, truck, &apron.arrival_sweep[1..]);
                 trip.phase = Docking;
-                if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                    let (w, ns) = (trip.wake_at, trip.next_stop);
-                    eprintln!("DIAG trip-phase key=({site:?},{bay}) Docking now={now} wake={w} next_stop={ns}");
-                }
             }
         }
         Docking
@@ -2336,18 +2224,10 @@ fn step_trip(
             trip.unloading_since = Some(now);
             trip.unload_deadline = now + UNLOAD_TIMEOUT;
             trip.phase = Staging;
-            if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                let (w, ns) = (trip.wake_at, trip.next_stop);
-                eprintln!("DIAG trip-phase key=({site:?},{bay}) Staging now={now} wake={w} next_stop={ns}");
-            }
         }
         Staging | Unloading => {
             if unload_bay == Some(bay) {
                 trip.phase = Unloading;
-                if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                    let (w, ns) = (trip.wake_at, trip.next_stop);
-                    eprintln!("DIAG trip-phase key=({site:?},{bay}) Unloading now={now} wake={w} next_stop={ns}");
-                }
                 storage.unload(
                     &mut trip.onboard_q8,
                     capacity_q8(spec),
@@ -2359,10 +2239,6 @@ fn step_trip(
             }
             if trip.onboard_q8 == 0 {
                 trip.phase = LeavingTruck;
-                if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-                    let (w, ns) = (trip.wake_at, trip.next_stop);
-                    eprintln!("DIAG trip-phase key=({site:?},{bay}) LeavingTruck now={now} wake={w} next_stop={ns}");
-                }
             }
         }
         LeavingTruck => return TripStep::Done,
@@ -2611,11 +2487,6 @@ pub(super) fn accrue_demand(sim: &mut Simulation) {
     with_state(sim, |sim, fleet, waste| {
         super::health::accrue(sim, waste, |waste, visit| accrue(sim, fleet, waste, visit));
     });
-    if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
-        let waste = sim.read::<WasteBook>();
-        let total: u64 = waste.sites.values().map(|site| u64::from(site.units_q8)).sum();
-        eprintln!("DIAG accrue sites={} total_q8={} enabled={}", waste.sites.len(), total, waste.enabled);
-    }
 }
 
 pub(crate) fn update(sim: &mut Simulation) {
