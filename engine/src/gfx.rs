@@ -45,6 +45,17 @@ pub(crate) fn clamp_extents(size: (u32, u32)) -> (u32, u32) {
     (size.0.max(1), size.1.max(1))
 }
 
+/// Presentation-surface usage mask. GLES advertises `COLOR_TARGET` alone for
+/// presentable surfaces; asking for `TEXTURE_BINDING` it does not advertise
+/// fails `configure_surface` later (audit: engine/src/gfx.rs:337-376). Ask only
+/// for what the surface supports; the surface view is render-attachment-only.
+pub(crate) fn surface_usage(capabilities: TextureUsages) -> TextureUsages {
+    (TextureUsages::RENDER_ATTACHMENT
+        | TextureUsages::TEXTURE_BINDING
+        | (capabilities & TextureUsages::COPY_SRC))
+        & capabilities
+}
+
 pub struct GfxContext {
     pub window: Arc<Window>,
     pub surface: Surface<'static>,
@@ -353,6 +364,9 @@ impl GfxContext {
             .expect("failed to find a suitable device");
 
         let capabilities = surface.get_capabilities(&adapter);
+        if !capabilities.usages.contains(TextureUsages::TEXTURE_BINDING) {
+            log::warn!("presentation surface lacks TEXTURE_BINDING; using attachment-only usage");
+        }
 
         let format = *capabilities
             .formats
@@ -365,9 +379,7 @@ impl GfxContext {
         let win_scale_factor = window.scale_factor();
 
         let sc_desc = SurfaceConfiguration {
-            usage: TextureUsages::RENDER_ATTACHMENT
-                | TextureUsages::TEXTURE_BINDING
-                | (capabilities.usages & TextureUsages::COPY_SRC),
+            usage: surface_usage(capabilities.usages),
             format,
             width: win_width,
             height: win_height,
@@ -1424,6 +1436,17 @@ mod tests {
         // Zero-area extents abort surface configuration and texture creation.
         assert_eq!(clamp_extents((0, 0)), (1, 1));
         assert_eq!(clamp_extents((2, 600)), (2, 600));
+    }
+
+    #[test]
+    fn surface_usage_masks_unadvertised_bits() {
+        // GLES advertises render-attachment-only for presentation surfaces; asking
+        // for TEXTURE_BINDING it lacks fails configuration (gfx.rs:337-376).
+        let gles = TextureUsages::RENDER_ATTACHMENT;
+        assert_eq!(surface_usage(gles), TextureUsages::RENDER_ATTACHMENT);
+        assert!(!surface_usage(gles).contains(TextureUsages::TEXTURE_BINDING));
+        let full = gles | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC;
+        assert_eq!(surface_usage(full), full);
     }
 
     #[test]

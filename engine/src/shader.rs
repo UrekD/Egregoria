@@ -4,7 +4,7 @@ use crate::wgpu::ShaderSource;
 use common::FastMap;
 use std::borrow::Cow;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use wgpu::{Device, ShaderModule};
