@@ -1,0 +1,99 @@
+name: gates
+
+# Long gates on GitHub-hosted runners (free for this public repo), triggered on demand:
+#   gh workflow run gates.yml --repo UrekD/Egregoria --ref <branch> -f gates="test,test-sim,scenarios,determinism,determinism-threads"
+#   gh run watch <run-id> --repo UrekD/Egregoria --exit-status ; gh run download <run-id> --repo UrekD/Egregoria
+# Each gate runs as its own parallel job; logs are uploaded as artifacts and the result lines go to the job summary.
+on:
+  workflow_dispatch:
+    inputs:
+      gates:
+        description: "Comma-separated Makefile targets: check,test,test-sim,scenarios,determinism,determinism-threads,citymap-gate,clippy-sim,fmt-check — or nextest (the whole workspace test suite with one process per test, split over `shards` parallel jobs)"
+        required: true
+        default: "test,test-sim,scenarios,determinism,determinism-threads"
+      shards:
+        description: "Parallel jobs for the nextest gate"
+        required: false
+        default: "4"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          allowed=" check test test-sim scenarios determinism determinism-threads citymap-gate clippy-sim fmt-check "
+          out="["
+          for g in $(echo "${{ inputs.gates }}" | tr ',' ' '); do
+            if [ "$g" = nextest ]; then
+              n=${{ inputs.shards }}; for i in $(seq 1 "$n"); do out="$out\"nextest-$i-of-$n\","; done; continue
+            fi
+            case "$allowed" in *" $g "*) out="$out\"$g\",";; *) echo "::error::unknown gate $g"; exit 1;; esac
+          done
+          echo "matrix=${out%,}]" >> "$GITHUB_OUTPUT"
+
+  gate:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: List LFS assets
+        run: git lfs ls-files -l | cut -d' ' -f1 | sort > .lfs-assets-id
+      - name: Restore LFS cache
+        uses: actions/cache@v4
+        with:
+          path: .git/lfs
+          key: lfs-${{ hashFiles('.lfs-assets-id') }}
+          restore-keys: lfs-
+      - name: Pull LFS assets
+        run: git lfs pull
+      - name: System libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev libudev-dev pkg-config
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Install cargo-nextest
+        if: startsWith(matrix.gate, 'nextest-')
+        uses: taiki-e/install-action@nextest
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: gate-${{ startsWith(matrix.gate, 'nextest-') && 'nextest' || matrix.gate }}
+      - name: run ${{ matrix.gate }}
+        run: |
+          set -o pipefail
+          start=$(date +%s)
+          case "${{ matrix.gate }}" in
+            nextest-*) part=$(echo "${{ matrix.gate }}" | sed -E 's/nextest-([0-9]+)-of-([0-9]+)/\1\/\2/')
+                       cargo nextest run --locked --workspace --features multiplayer --partition "hash:$part" --no-fail-fast --test-threads 4 2>&1 | tee gate-${{ matrix.gate }}.log ;;
+            *)         make ${{ matrix.gate }} 2>&1 | tee gate-${{ matrix.gate }}.log ;;
+          esac
+          echo "elapsed $(( $(date +%s) - start )) s" | tee -a gate-${{ matrix.gate }}.log
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### ${{ matrix.gate }} @ ${GITHUB_SHA::8}"
+            echo '```'
+            grep -E '^test result|FAILED|FAIL \\[|panicked|matched|mismatch|^error|elapsed|Summary|tests run' gate-${{ matrix.gate }}.log | tail -40 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-${{ matrix.gate }}-log
+          path: gate-${{ matrix.gate }}.log
+          retention-days: 14
