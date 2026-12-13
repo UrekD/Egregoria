@@ -305,18 +305,75 @@ impl PreviewJob {
                 .sort_by(|a, b| a.0.distance(center).total_cmp(&b.0.distance(center)));
             self.sorted = true;
         }
+        // The bright perimeter marks the true service radius, so it keeps its
+        // own share of the cap: emit it first, then sample the interior across
+        // the remaining budget, so a capped frame reaches the full radius
+        // instead of stopping at the nearest patches. While the scan is still
+        // running the patches are in raster order and first-fit applies.
         let mut vertices = 0u32;
-        for &(center, height, opacity) in &self.patches {
-            // Charge before emitting, so a failed charge skips the patch rather
-            // than drawing work the meter already refused.
-            if vertices + 4 > vertex_cap || !meter.spend(WorkKind::Vertex, 4) {
-                break;
+        let total = self.patches.len();
+        let edge_from = if self.sorted {
+            // Sorted centre-first: the opaque boundary patches are a suffix.
+            self.patches
+                .iter()
+                .rposition(|&(_, _, opacity)| opacity < 1.0)
+                .map_or(total, |last_inner| last_inner + 1)
+        } else {
+            total
+        };
+        let mut charge = |
+            index: usize,
+            draw: &mut crate::rendering::immediate::ImmediateDraw,
+            meter: &mut WorkMeter,
+            vertices: &mut u32|
+        -> bool {
+            // Charge before emitting, so a failed charge skips the patch
+            // rather than drawing work the meter already refused.
+            if *vertices + 4 > vertex_cap || !meter.spend(WorkKind::Vertex, 4) {
+                return false;
             }
-            vertices += 4;
+            *vertices += 4;
+            let (center, height, opacity) = self.patches[index];
             let mut color = self.disc.color;
             color.a *= opacity;
             draw.obb(OBB::new(center, Vec2::X, Self::PITCH, Self::PITCH), height)
                 .color(color);
+            true
+        };
+        let mut exhausted = false;
+        if edge_from < total && total > (vertex_cap / 4) as usize {
+            // Boundary first, striding only when the ring itself exceeds the
+            // cap; then the interior strided across the full radius into what
+            // is left, so the drawn extent reaches the true radius.
+            let edge_count = total - edge_from;
+            let patch_budget = (vertex_cap / 4) as usize;
+            let edge_take = edge_count.min(patch_budget);
+            let edge_step = if edge_count > edge_take {
+                edge_count.div_ceil(edge_take)
+            } else {
+                1
+            };
+            for k in (0..edge_count).step_by(edge_step) {
+                if !charge(edge_from + k, draw, meter, &mut vertices) {
+                    exhausted = true;
+                    break;
+                }
+            }
+            let rest = patch_budget - edge_take;
+            if !exhausted && edge_from > 0 && rest > 0 {
+                let inner_step = edge_from.div_ceil(rest);
+                for k in (0..edge_from).step_by(inner_step) {
+                    if !charge(k, draw, meter, &mut vertices) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for index in 0..total {
+                if !charge(index, draw, meter, &mut vertices) {
+                    break;
+                }
+            }
         }
     }
 }
@@ -1447,7 +1504,8 @@ mod tests {
 
         use super::super::cache::fixtures::view_ui;
         use crate::gui::{PlacementPreview, Tool};
-        use crate::rendering::immediate::ImmediateDraw;
+        use crate::rendering::immediate::{ImmediateDraw, OrderKind};
+        use crate::uiworld::UiWorld;
 
         let mut ctx = ScenarioCtx::new(SimulationOptions {
             terrain_size: 50,
@@ -1498,78 +1556,137 @@ mod tests {
         let center = vec2(700.0, 700.0);
         let radius = 900.0f32;
         let pitch = super::PreviewJob::PITCH;
-        let mut sorted_frame = None;
-        let mut center_frame = None;
-        let mut perimeter_frame = None;
-        let mut marker_frame = None;
-        let mut preview_drawn = false;
-        for frame in 0..200 {
+        // The patch centres the preview published this frame: PITCH-sized OBB
+        // orders inside the disc; no other layer draws those this fixture.
+        let emitted = |ui: &UiWorld| -> Vec<Vec2> {
+            ui.read::<ImmediateDraw>()
+                .orders
+                .iter()
+                .filter_map(|order| match &order.kind {
+                    OrderKind::OBB { obb, .. } => {
+                        let [x_axis, y_axis] = obb.axis();
+                        ((x_axis.mag() - pitch).abs() < 0.5
+                            && (y_axis.mag() - pitch).abs() < 0.5)
+                            .then(|| obb.center())
+                    }
+                    _ => None,
+                })
+                .filter(|patch| patch.distance(center) <= radius + pitch)
+                .collect()
+        };
+        // One frame of the paused game loop: a fresh meter, cleared transient
+        // orders, then what the frame published.
+        let frame = |ctx: &ScenarioCtx| {
             let mut meter = super::super::cache::reference_frame_meter();
             ui.write::<ImmediateDraw>().orders.clear();
             prepare_ground(&ui, &ctx.sim, 1, &mut meter);
-            preview_drawn |= !ui.read::<ImmediateDraw>().orders.is_empty();
+            let patches = emitted(&ui);
+            let scanned_whole = CACHE.with_borrow(|cache| {
+                cache
+                    .preview
+                    .as_ref()
+                    .is_some_and(|job| job.next[1] >= job.last[1])
+            });
             super::super::draw_frame(&ctx.sim, &ui, &mut meter);
-            if marker_frame.is_none()
-                && !ui.read::<ImmediateDraw>().persistent_orders.is_empty()
-            {
-                marker_frame = Some(frame);
+            (
+                patches,
+                scanned_whole,
+                !ui.read::<ImmediateDraw>().persistent_orders.is_empty(),
+                CACHE.with_borrow(|cache| cache.scalar_image.is_some()),
+            )
+        };
+        // Every frame that draws a whole scan must show the centre and the
+        // true perimeter together in the emitted geometry: the bright
+        // boundary is what marks the service radius, and a capped frame must
+        // never trade it away for nearer patches.
+        let assert_covers = |frame: usize, patches: &[Vec2]| {
+            let has_center = patches.iter().any(|p| p.distance(center) <= pitch);
+            let has_perimeter = patches
+                .iter()
+                .any(|p| radius - p.distance(center) <= pitch);
+            let farthest = patches
+                .iter()
+                .map(|p| p.distance(center))
+                .fold(0.0f32, f32::max);
+            assert!(
+                has_center && has_perimeter,
+                "frame {frame}: the completed preview emitted {} patches, farthest centre {farthest:.1} m of {radius:.0} m, centre {has_center}, perimeter {has_perimeter}",
+                patches.len()
+            );
+        };
+
+        let mut preview_drawn = false;
+        let mut completed_frame = None;
+        let mut marker_frame = None;
+        let mut atlas_frame = None;
+        for frame_no in 0..200 {
+            let (patches, scanned_whole, markers, atlas) = frame(&ctx);
+            preview_drawn |= !patches.is_empty();
+            if scanned_whole {
+                if completed_frame.is_none() {
+                    completed_frame = Some(frame_no);
+                }
+                if !patches.is_empty() {
+                    assert_covers(frame_no, &patches);
+                }
             }
-            if let Some((sorted, has_center, has_perimeter)) = CACHE.with_borrow(|cache| {
-                cache.preview.as_ref().map(|job| {
-                    let has_center = job
-                        .patches
-                        .iter()
-                        .any(|(p, _, _)| p.distance(center) <= radius * 0.2);
-                    let has_perimeter = job
-                        .patches
-                        .iter()
-                        .any(|(p, _, _)| radius - p.distance(center) <= pitch * 1.5);
-                    (job.sorted, has_center, has_perimeter)
-                })
-            }) {
-                if sorted && sorted_frame.is_none() {
-                    sorted_frame = Some(frame);
-                }
-                if has_center && center_frame.is_none() {
-                    center_frame = Some(frame);
-                }
-                if has_perimeter && perimeter_frame.is_none() {
-                    perimeter_frame = Some(frame);
-                }
+            if marker_frame.is_none() && markers {
+                marker_frame = Some(frame_no);
+            }
+            if atlas_frame.is_none() && atlas {
+                atlas_frame = Some(frame_no);
             }
         }
 
         assert!(preview_drawn, "the preview published no patches");
         assert!(
-            sorted_frame.is_some_and(|frame| frame <= 6),
-            "the dry preview never completed by Y: {sorted_frame:?}"
-        );
-        assert!(
-            center_frame.is_some_and(|frame| frame <= 6),
-            "the preview never covered the centre: {center_frame:?}"
-        );
-        assert!(
-            perimeter_frame.is_some_and(|frame| frame <= 6),
-            "the preview never covered the perimeter: {perimeter_frame:?}"
+            completed_frame.is_some_and(|frame| frame <= 6),
+            "the dry preview never completed its scan: {completed_frame:?}"
         );
         assert!(
             marker_frame.is_some_and(|frame| frame <= 200),
             "the fire markers never published: {marker_frame:?}"
         );
+        assert!(
+            atlas_frame.is_some_and(|frame| frame <= 200),
+            "the fire atlas never published: {atlas_frame:?}"
+        );
 
         // Continued frames must keep the completed preview whole rather than
-        // re-driving it from the first row.
-        for _ in 0..5 {
-            let mut meter = super::super::cache::reference_frame_meter();
-            ui.write::<ImmediateDraw>().orders.clear();
-            prepare_ground(&ui, &ctx.sim, 1, &mut meter);
-            super::super::draw_frame(&ctx.sim, &ui, &mut meter);
+        // re-driving it from the first row, and keep showing centre and
+        // perimeter together.
+        for frame_no in 200..205 {
+            let (patches, scanned_whole, _, _) = frame(&ctx);
+            assert!(
+                scanned_whole,
+                "the preview lost completion on a continued frame"
+            );
+            assert_covers(frame_no, &patches);
         }
         assert_eq!(
             CACHE.with_borrow(|cache| cache.preview.as_ref().map(|job| job.sorted)),
             Some(true),
             "the preview lost completion on continued frames"
         );
+
+        // At 1× the world ticks: the atlas and the markers keep publishing and
+        // the completed preview keeps covering centre and perimeter.
+        ctx.run_ticks(4);
+        let mut completed_1x = false;
+        let mut marker_1x = false;
+        let mut atlas_1x = false;
+        for frame_no in 0..60 {
+            let (patches, scanned_whole, markers, atlas) = frame(&ctx);
+            completed_1x |= scanned_whole;
+            marker_1x |= markers;
+            atlas_1x |= atlas;
+            if scanned_whole && !patches.is_empty() {
+                assert_covers(frame_no, &patches);
+            }
+        }
+        assert!(completed_1x, "the preview never completed at 1×");
+        assert!(marker_1x, "the fire markers stopped publishing at 1×");
+        assert!(atlas_1x, "the fire atlas stopped publishing at 1×");
     }
 
     #[test]
