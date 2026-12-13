@@ -1730,6 +1730,9 @@ fn p9b_1c_expiry_keeps_a_scored_leftover_and_charges_once() {
         scored.due_by = now;
         scored.overdue_since = now;
         waste.sites.get_mut(&site).unwrap().request = Some(scored);
+        // Re-index the mutated deadline so the expiry sweep actually reaches
+        // this site (the heap still holds the seed-time deadline otherwise).
+        waste.index_request(site, scored);
         let provider = fleet.depots.keys().copied().next().unwrap();
         let before = fleet.depots.get(&provider).unwrap().outcomes.len();
         expire_requests(fleet, waste, now + 1);
