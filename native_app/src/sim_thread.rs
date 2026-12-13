@@ -912,6 +912,10 @@ struct PendingImport {
     result: Receiver<Result<PreparedImport, ImportFailure>>,
     prepared: Option<PreparedImport>,
     cancelled: Arc<AtomicBool>,
+    /// A preparation failure retained while a frame lease blocks the inline
+    /// fallback: the next poll retries the fallback with this failure
+    /// instead of waiting on an already-consumed channel (HOTFIX-B-f2).
+    rejected: Option<ImportFailure>,
 }
 
 struct PreparedImport {
@@ -1371,6 +1375,7 @@ impl Worker {
             result,
             prepared: None,
             cancelled,
+            rejected: None,
         }
     }
 
@@ -1382,19 +1387,23 @@ impl Worker {
     ) -> WorkerWait {
         let pending = self.import.as_mut().unwrap();
         if pending.prepared.is_none() {
-            let result = match pending.result.try_recv() {
-                Ok(result) => result,
-                Err(mpsc::TryRecvError::Empty) => {
-                    return WorkerWait::Timeout(Duration::from_millis(2));
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Err(ImportFailure::Failed("Map import worker stopped.".into()))
+            let result = if let Some(error) = pending.rejected.take() {
+                Err(error)
+            } else {
+                match pending.result.try_recv() {
+                    Ok(result) => result,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        return WorkerWait::Timeout(Duration::from_millis(2));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Err(ImportFailure::Failed("Map import worker stopped.".into()))
+                    }
                 }
             };
             match result {
                 Ok(prepared) => pending.prepared = Some(prepared),
                 Err(error) => {
-                    let import = self.import.take().unwrap();
+                    let mut import = self.import.take().unwrap();
                     // A live batch is never lost to a preparation failure:
                     // whether admission rejected it or its detached worker
                     // died, fall back to the inline path so construction
@@ -1405,6 +1414,7 @@ impl Worker {
                         let mut lease = match view.try_write() {
                             Ok(lease) => lease,
                             Err(wait) => {
+                                import.rejected = Some(error);
                                 self.import = Some(import);
                                 return wait;
                             }
@@ -1427,26 +1437,37 @@ impl Worker {
                         *status.lock().unwrap() = self.status.clone();
                         return WorkerWait::Yield;
                     }
-                    log::error!("Map import preparation failed: {error:?}");
-                    let reply_id = match import.kind {
-                        ImportKind::Live { id, .. } => Some(id),
-                        ImportKind::Replay(_) => {
-                            let step = self.replay_step.take();
-                            self.end_replay();
+                    // The snapshot's admission check rejected the staged
+                    // copy while a frame lease still blocks writes: retain
+                    // the rejected replay operation, with its failure,
+                    // until the frame releases, then run it inline exactly
+                    // once. Ending the replay here would skip every
+                    // following operation (HOTFIX-B-f2).
+                    log::warn!(
+                        "Map import preparation failed ({error:?}); retaining the replay operation until writable"
+                    );
+                    match view.try_write() {
+                        Ok(mut lease) => {
+                            let reply =
+                                self.advance_replay_operation(&mut lease.guard, Instant::now());
+                            view.completed_step
+                                .store(self.status.boundary.completed_step, Ordering::Relaxed);
+                            if self.live_max() {
+                                view.sample_render(&lease.guard, self.status.boundary);
+                            }
+                            drop(lease);
                             *status.lock().unwrap() = self.status.clone();
-                            step
+                            if let Some(reply) = reply {
+                                self.send_reply(output, reply);
+                            }
+                            return WorkerWait::Yield;
                         }
-                    };
-                    if let Some(id) = reply_id {
-                        self.send_reply(
-                            output,
-                            Reply {
-                                id,
-                                kind: ReplyKind::Rejected("Map import preparation failed."),
-                            },
-                        );
+                        Err(wait) => {
+                            import.rejected = Some(error);
+                            self.import = Some(import);
+                            return wait;
+                        }
                     }
-                    return WorkerWait::Yield;
                 }
             }
         }
@@ -1734,38 +1755,49 @@ impl Worker {
                 kind: ReplyKind::Stepped(self.status.boundary),
             });
         }
-        if let Some(replay) = &mut self.replay {
-            let start = Instant::now();
-            let budget = self
-                .replay_budget
-                .get_or_insert_with(|| ReplayBudget::new(self.replay_speed));
-            let advance = replay.advance_one(sim, &mut self.schedule, budget);
-            match advance {
-                ReplayAdvance::Operation { tick, advanced, .. } => {
-                    self.record_replay_operation(tick.0, advanced, start.elapsed());
-                }
-                ReplayAdvance::Settled { complete } => {
-                    self.replay_budget = None;
-                    self.replay_due = now
-                        + if self.replay_speed >= MAX_WARP as usize {
-                            Duration::ZERO
-                        } else {
-                            debug_up_dt()
-                        };
-                    let step = self.replay_step.take();
-                    if complete {
-                        self.end_replay();
-                    }
-                    return step.map(|id| Reply {
-                        id,
-                        kind: ReplyKind::ReplayStepped(self.status.boundary),
-                    });
-                }
-            }
+        if self.replay.is_some() {
+            return self.advance_replay_operation(sim, now);
         } else {
             self.tick(sim, &WorldCommands::default());
         }
         None
+    }
+
+    /// Applies the next uncommitted replay operations up to the budget, and
+    /// returns the step reply when the step settled or completed.
+    ///
+    /// Extracted from [`Self::advance`] so a rejected staged import can run
+    /// the retained operation inline under a writable frame lease (see
+    /// [`Self::poll_import`]).
+    fn advance_replay_operation(&mut self, sim: &mut Simulation, now: Instant) -> Option<Reply> {
+        let start = Instant::now();
+        let budget = self
+            .replay_budget
+            .get_or_insert_with(|| ReplayBudget::new(self.replay_speed));
+        let advance = self.replay.as_mut()?.advance_one(sim, &mut self.schedule, budget);
+        match advance {
+            ReplayAdvance::Operation { tick, advanced, .. } => {
+                self.record_replay_operation(tick.0, advanced, start.elapsed());
+                None
+            }
+            ReplayAdvance::Settled { complete } => {
+                self.replay_budget = None;
+                self.replay_due = now
+                    + if self.replay_speed >= MAX_WARP as usize {
+                        Duration::ZERO
+                    } else {
+                        debug_up_dt()
+                    };
+                let step = self.replay_step.take();
+                if complete {
+                    self.end_replay();
+                }
+                Some(Reply {
+                    id: step?,
+                    kind: ReplyKind::ReplayStepped(self.status.boundary),
+                })
+            }
+        }
     }
 
     fn record_replay_operation(&mut self, tick: u64, advanced: bool, elapsed: Duration) {
