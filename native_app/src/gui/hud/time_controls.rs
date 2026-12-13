@@ -61,12 +61,15 @@ fn shortfall(warp: u32, actual: Option<f64>) -> Option<f64> {
 /// The achieved speed shown next to the clock.
 fn achieved_readout(warp: u32, actual: Option<f64>) -> Option<String> {
     // The readout rounds to a whole multiple, so report a speed only when that
-    // rounded value differs from the requested one; a shortfall inside the same
-    // whole number (7.9 toward 8) reads as no shortfall at all.
+    // rounded value is a shortfall against the requested one: MAX has no target
+    // and always reports, and a fixed speed reports only when the rounded rate
+    // falls below the request. A rate inside the same whole number (7.9 toward
+    // 8) reads as no shortfall, and neither does an overshoot (8.6 toward 8
+    // would claim ≈9×).
     let shown = shortfall(warp, actual).or_else(|| {
         actual.and_then(|actual| {
             let rounded = actual.round();
-            (warp != MAX_WARP && warp != 0 && rounded as u32 != warp).then_some(rounded)
+            (warp != MAX_WARP && warp != 0 && rounded < f64::from(warp)).then_some(rounded)
         })
     })?;
     Some(format!("≈{shown:.0}×"))
@@ -288,6 +291,13 @@ mod tests {
         assert_eq!(achieved_readout(8, Some(8.2)), None);
         // ... but a rate that differs at that precision is reported.
         assert_eq!(achieved_readout(8, Some(7.4)).as_deref(), Some("≈7×"));
+        // Overshoot is not a shortfall either: 8.6 at 8× rounds up to ≈9× and
+        // would claim a speed the request never asked for.
+        assert_eq!(achieved_readout(8, Some(8.6)), None);
+        assert_eq!(achieved_readout(20, Some(24.9)), None);
+        // A rate that rounds below the target still reports, even inside the
+        // 0.9× shortfall band's rounding shadow (7.3 at 8× rounds to 7).
+        assert_eq!(achieved_readout(8, Some(7.3)).as_deref(), Some("≈7×"));
     }
 
     #[test]
