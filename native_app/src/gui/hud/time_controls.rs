@@ -60,13 +60,13 @@ fn shortfall(warp: u32, actual: Option<f64>) -> Option<f64> {
 
 /// The achieved speed shown next to the clock.
 fn achieved_readout(warp: u32, actual: Option<f64>) -> Option<String> {
-    // The clock shows whole numbers, so a rate that differs from the target at
-    // that precision is a shortfall even when it is within ten percent.
+    // The readout rounds to a whole multiple, so report a speed only when that
+    // rounded value differs from the requested one; a shortfall inside the same
+    // whole number (7.9 toward 8) reads as no shortfall at all.
     let shown = shortfall(warp, actual).or_else(|| {
-        actual.filter(|actual| {
-            warp != MAX_WARP
-                && warp != 0
-                && (*actual * 10.0).round() != f64::from(warp) * 10.0
+        actual.and_then(|actual| {
+            let rounded = actual.round();
+            (warp != MAX_WARP && warp != 0 && rounded as u32 != warp).then_some(rounded)
         })
     })?;
     Some(format!("≈{shown:.0}×"))
@@ -281,6 +281,13 @@ mod tests {
         assert_eq!(achieved_readout(50, Some(48.0)).as_deref(), Some("≈48×"));
         assert_eq!(achieved_readout(MAX_WARP, None), None);
         assert_eq!(achieved_readout(0, Some(0.0)), None);
+        // A rate that rounds to the target at the clock's whole-number precision
+        // is not a visible shortfall: 7.9× at an 8× target would read "≈8×" and
+        // add nothing next to the selected 8× button.
+        assert_eq!(achieved_readout(8, Some(7.9)), None);
+        assert_eq!(achieved_readout(8, Some(8.2)), None);
+        // ... but a rate that differs at that precision is reported.
+        assert_eq!(achieved_readout(8, Some(7.4)).as_deref(), Some("≈7×"));
     }
 
     #[test]
