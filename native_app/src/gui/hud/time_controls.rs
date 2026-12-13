@@ -60,18 +60,20 @@ fn shortfall(warp: u32, actual: Option<f64>) -> Option<f64> {
 
 /// The achieved speed shown next to the clock.
 fn achieved_readout(warp: u32, actual: Option<f64>) -> Option<String> {
-    // The readout rounds to a whole multiple, so report a speed only when that
-    // rounded value is a shortfall against the requested one: MAX has no target
-    // and always reports, and a fixed speed reports only when the rounded rate
-    // falls below the request. A rate inside the same whole number (7.9 toward
-    // 8) reads as no shortfall, and neither does an overshoot (8.6 toward 8
-    // would claim ≈9×).
-    let shown = shortfall(warp, actual).or_else(|| {
-        actual.and_then(|actual| {
-            let rounded = actual.round();
-            (warp != MAX_WARP && warp != 0 && rounded < f64::from(warp)).then_some(rounded)
-        })
-    })?;
+    // The readout rounds to a whole multiple, so a fixed speed reports only
+    // when that rounded rate falls below the request: a rate inside the same
+    // whole number (7.9 toward 8) reads as no shortfall, and neither does an
+    // overshoot (8.6 toward 8 would claim ≈9×). MAX has no target, so it always
+    // reports what it reaches. The raw 0.9× band is only the tooltip's cue and
+    // must not bypass this rounding (0.8 at 1× would otherwise read ≈1×).
+    let actual = actual?;
+    let shown = if warp == MAX_WARP {
+        actual
+    } else if warp != 0 && actual.round() < f64::from(warp) {
+        actual.round()
+    } else {
+        return None;
+    };
     Some(format!("≈{shown:.0}×"))
 }
 
@@ -298,6 +300,15 @@ mod tests {
         // A rate that rounds below the target still reports, even inside the
         // 0.9× shortfall band's rounding shadow (7.3 at 8× rounds to 7).
         assert_eq!(achieved_readout(8, Some(7.3)).as_deref(), Some("≈7×"));
+        // The raw 0.9× shortcut must not bypass the clock's whole-number
+        // rounding: 0.8 at 1× and 2.6 at 3× both round up to the request, so
+        // neither is a visible shortfall (they would read ≈1× / ≈3×).
+        assert_eq!(achieved_readout(1, Some(0.8)), None);
+        assert_eq!(achieved_readout(3, Some(2.6)), None);
+        // ... while a rate that rounds below the target still reports at those
+        // speeds too (0.4 at 1× reads ≈0×, 2.4 at 3× reads ≈2×).
+        assert_eq!(achieved_readout(1, Some(0.4)).as_deref(), Some("≈0×"));
+        assert_eq!(achieved_readout(3, Some(2.4)).as_deref(), Some("≈2×"));
     }
 
     #[test]

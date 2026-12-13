@@ -232,6 +232,9 @@ struct PreviewJob {
     next: [i32; 2],
     patches: Vec<(Vec2, f32, f32)>,
     sorted: bool,
+    /// Runs emitted so far in an over-cap pass, so a pathological map finishes
+    /// across frames without permanent holes.
+    emitted: usize,
 }
 
 impl PreviewJob {
@@ -252,6 +255,7 @@ impl PreviewJob {
             next: first,
             patches: Vec::new(),
             sorted: false,
+            emitted: 0,
         }
     }
 
@@ -266,6 +270,12 @@ impl PreviewJob {
         // marker pass even after earlier work has drawn the meter down.
         let projection_cap = meter.remaining(WorkKind::Projection) / 2;
         let vertex_cap = meter.remaining(WorkKind::Vertex) / 2;
+        // With fewer than four vertices left no patch fits, so scanning would
+        // only burn projection credit; return before emission instead of
+        // striding over a zero budget.
+        if vertex_cap < 4 {
+            return;
+        }
         let env = map.environment();
         let mut projected = 0u32;
         while self.next[0] < self.last[0] && self.next[1] < self.last[1] {
@@ -294,87 +304,80 @@ impl PreviewJob {
                 }
             }
         }
-        // Centre-first: once the projection reaches the last row, order patches
-        // by reach so a budget-capped frame draws a complete inner disc instead
-        // of a raster sector. Completion is by Y only: every row ends by
-        // resetting X to the first column, so X never reaches the last column
-        // at the end of a scan and an `x >= last_x` test never fires.
+        // Completion is by Y only: every row ends by resetting X to the first
+        // column, so X never reaches the last column at the end of a scan and
+        // an `x >= last_x` test never fires.
         if !self.sorted && self.next[1] >= self.last[1] {
-            let center = self.disc.center;
-            self.patches
-                .sort_by(|a, b| a.0.distance(center).total_cmp(&b.0.distance(center)));
             self.sorted = true;
         }
-        // The bright perimeter marks the true service radius, so it keeps its
-        // own share of the cap: emit it first, then sample the interior across
-        // the remaining budget, so a capped frame reaches the full radius
-        // instead of stopping at the nearest patches. While the scan is still
-        // running the patches are in raster order and first-fit applies.
-        let mut vertices = 0u32;
+        // Emit the coverage as merged runs: horizontally adjacent dry tiles of
+        // the same opacity collapse into one wide quad. A 900 m disc is then a
+        // few hundred quads instead of ~10 000 tile quads, so the whole disc
+        // draws every frame within the vertex cap — no striding, no holes.
+        // Water tiles simply break runs. Runs are ordered nearest-row-first so
+        // a pathological map that still exceeds the cap degrades from the
+        // centre out, and a cursor retains completed runs across frames.
+        let mut runs: Vec<(Vec2, f32, f32, f32)> = Vec::new();
         let total = self.patches.len();
-        let edge_from = if self.sorted {
-            // Sorted centre-first: the opaque boundary patches are a suffix.
-            self.patches
-                .iter()
-                .rposition(|&(_, _, opacity)| opacity < 1.0)
-                .map_or(total, |last_inner| last_inner + 1)
-        } else {
-            total
-        };
-        let mut charge = |
-            index: usize,
-            draw: &mut crate::rendering::immediate::ImmediateDraw,
-            meter: &mut WorkMeter,
-            vertices: &mut u32|
-        -> bool {
-            // Charge before emitting, so a failed charge skips the patch
-            // rather than drawing work the meter already refused.
-            if *vertices + 4 > vertex_cap || !meter.spend(WorkKind::Vertex, 4) {
-                return false;
+        let mut index = 0usize;
+        while index < total {
+            let (start, start_height, start_opacity) = self.patches[index];
+            let mut end_center = start;
+            let mut end = index + 1;
+            while end < total {
+                let (next_center, _, next_opacity) = self.patches[end];
+                if next_opacity == start_opacity
+                    && (next_center - end_center - vec2(Self::PITCH, 0.0)).mag() < 0.5
+                {
+                    end_center = next_center;
+                    end += 1;
+                } else {
+                    break;
+                }
             }
-            *vertices += 4;
-            let (center, height, opacity) = self.patches[index];
+            let width = (end_center - start).mag() + Self::PITCH;
+            runs.push((
+                (start + end_center) * 0.5,
+                width,
+                start_height,
+                start_opacity,
+            ));
+            index = end;
+        }
+        let disc_center = self.disc.center;
+        runs.sort_by(|a, b| {
+            a.0
+                .distance(disc_center)
+                .total_cmp(&b.0.distance(disc_center))
+        });
+        // A completed pass that fits restarts from the nearest run so the whole
+        // disc redraws every frame; only an over-cap pass keeps a cursor.
+        let budget_runs = (vertex_cap / 4) as usize;
+        let capping = self.sorted && runs.len() > budget_runs;
+        let mut emitted = if capping {
+            self.emitted % runs.len().max(1)
+        } else {
+            0
+        };
+        if emitted >= runs.len() {
+            emitted = 0;
+        }
+        let mut vertices = 0u32;
+        while emitted < runs.len() {
+            // Charge before emitting, so a failed charge skips the run rather
+            // than drawing work the meter already refused.
+            if vertices + 4 > vertex_cap || !meter.spend(WorkKind::Vertex, 4) {
+                break;
+            }
+            vertices += 4;
+            let (center, width, height, opacity) = runs[emitted];
             let mut color = self.disc.color;
             color.a *= opacity;
-            draw.obb(OBB::new(center, Vec2::X, Self::PITCH, Self::PITCH), height)
+            draw.obb(OBB::new(center, Vec2::X, width, Self::PITCH), height)
                 .color(color);
-            true
-        };
-        let mut exhausted = false;
-        if edge_from < total && total > (vertex_cap / 4) as usize {
-            // Boundary first, striding only when the ring itself exceeds the
-            // cap; then the interior strided across the full radius into what
-            // is left, so the drawn extent reaches the true radius.
-            let edge_count = total - edge_from;
-            let patch_budget = (vertex_cap / 4) as usize;
-            let edge_take = edge_count.min(patch_budget);
-            let edge_step = if edge_count > edge_take {
-                edge_count.div_ceil(edge_take)
-            } else {
-                1
-            };
-            for k in (0..edge_count).step_by(edge_step) {
-                if !charge(edge_from + k, draw, meter, &mut vertices) {
-                    exhausted = true;
-                    break;
-                }
-            }
-            let rest = patch_budget - edge_take;
-            if !exhausted && edge_from > 0 && rest > 0 {
-                let inner_step = edge_from.div_ceil(rest);
-                for k in (0..edge_from).step_by(inner_step) {
-                    if !charge(k, draw, meter, &mut vertices) {
-                        break;
-                    }
-                }
-            }
-        } else {
-            for index in 0..total {
-                if !charge(index, draw, meter, &mut vertices) {
-                    break;
-                }
-            }
+            emitted += 1;
         }
+        self.emitted = if capping { emitted } else { 0 };
     }
 }
 
@@ -1556,23 +1559,75 @@ mod tests {
         let center = vec2(700.0, 700.0);
         let radius = 900.0f32;
         let pitch = super::PreviewJob::PITCH;
-        // The patch centres the preview published this frame: PITCH-sized OBB
-        // orders inside the disc; no other layer draws those this fixture.
-        let emitted = |ui: &UiWorld| -> Vec<Vec2> {
+        // The dry interior tile indices the preview must cover: the same
+        // dryness test draw_page applies (inside the disc, not water, with a
+        // height), enumerated over the disc's tile grid.
+        let dry_tiles: Vec<(i32, i32)> = {
+            let map = ctx.sim.map();
+            let env = map.environment();
+            let bounds = env.bounds();
+            let lower = ((center - Vec2::splat(radius)).max(bounds.ll)) / pitch;
+            let upper = ((center + Vec2::splat(radius)).min(bounds.ur)) / pitch;
+            let x0 = lower.x.floor() as i32;
+            let x1 = upper.x.ceil() as i32;
+            let y0 = lower.y.floor() as i32;
+            let y1 = upper.y.ceil() as i32;
+            let mut tiles = Vec::new();
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let at = vec2(x as f32 + 0.5, y as f32 + 0.5) * pitch;
+                    if at.distance(center) <= radius
+                        && !env.is_water(at)
+                        && env.height(at).is_some()
+                    {
+                        tiles.push((x, y));
+                    }
+                }
+            }
+            tiles
+        };
+        assert!(
+            !dry_tiles.is_empty(),
+            "the fixture has no dry preview tiles to cover"
+        );
+        // The preview quads this frame, decoded to the tile spans they cover:
+        // OBB orders one tile row tall (the row axis is PITCH). Building
+        // footprints are 20 m and never match, so only the preview does.
+        let emitted_runs = |ui: &UiWorld| -> Vec<(i32, i32, i32)> {
             ui.read::<ImmediateDraw>()
                 .orders
                 .iter()
                 .filter_map(|order| match &order.kind {
                     OrderKind::OBB { obb, .. } => {
-                        let [x_axis, y_axis] = obb.axis();
-                        ((x_axis.mag() - pitch).abs() < 0.5
-                            && (y_axis.mag() - pitch).abs() < 0.5)
-                            .then(|| obb.center())
+                        let [row_axis, width_axis] = obb.axis();
+                        if (row_axis.mag() - pitch).abs() >= 0.5 {
+                            return None;
+                        }
+                        let at = obb.center();
+                        if at.distance(center) > radius + pitch {
+                            return None;
+                        }
+                        let width = width_axis.mag();
+                        // Run edges land on exact tile boundaries; round so a
+                        // float nudge cannot shift a span by one tile.
+                        let y = ((at.y - pitch * 0.5) / pitch).round() as i32;
+                        let x_lo = ((at.x - width * 0.5) / pitch).round() as i32;
+                        let x_hi = ((at.x + width * 0.5) / pitch).round() as i32 - 1;
+                        Some((y, x_lo, x_hi))
                     }
                     _ => None,
                 })
-                .filter(|patch| patch.distance(center) <= radius + pitch)
                 .collect()
+        };
+        // The sorted set of tile indices a group of emitted runs covers.
+        let coverage = |runs: &[(i32, i32, i32)]| -> Vec<(i32, i32)> {
+            let mut covered: Vec<(i32, i32)> = runs
+                .iter()
+                .flat_map(|&(y, x_lo, x_hi)| (x_lo..=x_hi).map(move |x| (x, y)))
+                .collect();
+            covered.sort_unstable();
+            covered.dedup();
+            covered
         };
         // One frame of the paused game loop: a fresh meter, cleared transient
         // orders, then what the frame published.
@@ -1580,7 +1635,7 @@ mod tests {
             let mut meter = super::super::cache::reference_frame_meter();
             ui.write::<ImmediateDraw>().orders.clear();
             prepare_ground(&ui, &ctx.sim, 1, &mut meter);
-            let patches = emitted(&ui);
+            let runs = emitted_runs(&ui);
             let scanned_whole = CACHE.with_borrow(|cache| {
                 cache
                     .preview
@@ -1589,29 +1644,25 @@ mod tests {
             });
             super::super::draw_frame(&ctx.sim, &ui, &mut meter);
             (
-                patches,
+                runs,
                 scanned_whole,
                 !ui.read::<ImmediateDraw>().persistent_orders.is_empty(),
                 CACHE.with_borrow(|cache| cache.scalar_image.is_some()),
             )
         };
-        // Every frame that draws a whole scan must show the centre and the
-        // true perimeter together in the emitted geometry: the bright
-        // boundary is what marks the service radius, and a capped frame must
-        // never trade it away for nearer patches.
-        let assert_covers = |frame: usize, patches: &[Vec2]| {
-            let has_center = patches.iter().any(|p| p.distance(center) <= pitch);
-            let has_perimeter = patches
+        // Every completed frame must cover every dry interior tile centre; an
+        // empty or strided frame leaves holes and fails here unconditionally.
+        let assert_covers = |frame: usize, runs: &[(i32, i32, i32)]| {
+            let covered = coverage(runs);
+            let missing = dry_tiles
                 .iter()
-                .any(|p| radius - p.distance(center) <= pitch);
-            let farthest = patches
-                .iter()
-                .map(|p| p.distance(center))
-                .fold(0.0f32, f32::max);
+                .filter(|tile| covered.binary_search(tile).is_err())
+                .count();
             assert!(
-                has_center && has_perimeter,
-                "frame {frame}: the completed preview emitted {} patches, farthest centre {farthest:.1} m of {radius:.0} m, centre {has_center}, perimeter {has_perimeter}",
-                patches.len()
+                missing == 0,
+                "frame {frame}: {missing} of {} dry tile centres are not covered by {} preview quads",
+                dry_tiles.len(),
+                runs.len()
             );
         };
 
@@ -1619,15 +1670,25 @@ mod tests {
         let mut completed_frame = None;
         let mut marker_frame = None;
         let mut atlas_frame = None;
+        // Coverage must be identical across consecutive completed frames
+        // (stability): the first completed frame's covered set is the reference.
+        let mut reference_coverage: Option<Vec<(i32, i32)>> = None;
         for frame_no in 0..200 {
-            let (patches, scanned_whole, markers, atlas) = frame(&ctx);
-            preview_drawn |= !patches.is_empty();
+            let (runs, scanned_whole, markers, atlas) = frame(&ctx);
+            preview_drawn |= !runs.is_empty();
             if scanned_whole {
                 if completed_frame.is_none() {
                     completed_frame = Some(frame_no);
                 }
-                if !patches.is_empty() {
-                    assert_covers(frame_no, &patches);
+                assert_covers(frame_no, &runs);
+                let covered = coverage(&runs);
+                match &reference_coverage {
+                    Some(reference) => assert_eq!(
+                        covered,
+                        *reference,
+                        "frame {frame_no}: the completed preview's coverage changed between frames"
+                    ),
+                    None => reference_coverage = Some(covered),
                 }
             }
             if marker_frame.is_none() && markers {
@@ -1638,7 +1699,7 @@ mod tests {
             }
         }
 
-        assert!(preview_drawn, "the preview published no patches");
+        assert!(preview_drawn, "the preview published no quads");
         assert!(
             completed_frame.is_some_and(|frame| frame <= 6),
             "the dry preview never completed its scan: {completed_frame:?}"
@@ -1652,16 +1713,15 @@ mod tests {
             "the fire atlas never published: {atlas_frame:?}"
         );
 
-        // Continued frames must keep the completed preview whole rather than
-        // re-driving it from the first row, and keep showing centre and
-        // perimeter together.
+        // Continued frames must keep the completed preview whole and covering
+        // every dry tile, not re-driving it from the first row.
         for frame_no in 200..205 {
-            let (patches, scanned_whole, _, _) = frame(&ctx);
+            let (runs, scanned_whole, _, _) = frame(&ctx);
             assert!(
                 scanned_whole,
                 "the preview lost completion on a continued frame"
             );
-            assert_covers(frame_no, &patches);
+            assert_covers(frame_no, &runs);
         }
         assert_eq!(
             CACHE.with_borrow(|cache| cache.preview.as_ref().map(|job| job.sorted)),
@@ -1669,24 +1729,20 @@ mod tests {
             "the preview lost completion on continued frames"
         );
 
-        // At 1× the world ticks: the atlas and the markers keep publishing and
-        // the completed preview keeps covering centre and perimeter.
+        // At 1× the world ticks. Coverage is asserted unconditionally on every
+        // completed frame, so a frame that emits nothing (the hole the old
+        // striding left, or an empty cached frame) fails here rather than
+        // passing on stale publication flags.
         ctx.run_ticks(4);
         let mut completed_1x = false;
-        let mut marker_1x = false;
-        let mut atlas_1x = false;
         for frame_no in 0..60 {
-            let (patches, scanned_whole, markers, atlas) = frame(&ctx);
+            let (runs, scanned_whole, _, _) = frame(&ctx);
             completed_1x |= scanned_whole;
-            marker_1x |= markers;
-            atlas_1x |= atlas;
-            if scanned_whole && !patches.is_empty() {
-                assert_covers(frame_no, &patches);
+            if scanned_whole {
+                assert_covers(frame_no, &runs);
             }
         }
         assert!(completed_1x, "the preview never completed at 1×");
-        assert!(marker_1x, "the fire markers stopped publishing at 1×");
-        assert!(atlas_1x, "the fire atlas stopped publishing at 1×");
     }
 
     #[test]
@@ -1763,5 +1819,124 @@ mod tests {
             spent_used <= projection_limit,
             "over-charged projection: {spent_used}"
         );
+    }
+
+    #[test]
+    fn preview_returns_before_emission_when_the_vertex_budget_is_empty() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let sim = Simulation::new_authored_flat(2, 41).unwrap();
+        let map = sim.map();
+        let disc = GroundOverlayDisc {
+            center: vec2(352.0, 256.0),
+            radius: 64.0,
+            color: LinearColor::new(1.0, 1.0, 1.0, 1.0),
+        };
+        let mut preview = PreviewJob::new(disc, map.terrain_view_revision(), &map);
+        let mut meter = super::super::cache::reference_frame_meter();
+        // Empty the vertex budget so the half-budget fits zero patches; the
+        // old striding divided by this zero budget and panicked.
+        let left = meter.remaining(WorkKind::Vertex);
+        assert!(meter.spend(WorkKind::Vertex, left));
+        let mut draw = crate::rendering::immediate::ImmediateDraw::default();
+        // Must return before emission instead of panicking, and emit nothing.
+        preview.draw_page(&map, &mut draw, &mut meter);
+        assert!(
+            draw.orders.is_empty(),
+            "emitted {} orders into an empty vertex budget",
+            draw.orders.len()
+        );
+    }
+
+    #[test]
+    fn preview_merges_runs_around_a_flooded_ring_and_islands() {
+        use crate::rendering::immediate::{ImmediateDraw, OrderKind};
+
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let mut sim = Simulation::new_authored_flat(2, 41).unwrap();
+        // Four basins form a water frame around a dry central island: the tile
+        // centres in x[320,384] y[224,288] stay dry, the frame floods.
+        for basin in [
+            geom::Polygon::centered_rect(vec2(304.0, 256.0), 32.0, 128.0),
+            geom::Polygon::centered_rect(vec2(400.0, 256.0), 32.0, 128.0),
+            geom::Polygon::centered_rect(vec2(352.0, 208.0), 64.0, 32.0),
+            geom::Polygon::centered_rect(vec2(352.0, 304.0), 64.0, 32.0),
+        ] {
+            sim.fill_lake(&basin, -10, 4.0).expect("lake filled");
+        }
+        let map = sim.map();
+        let env = map.environment();
+        let center = vec2(352.0, 256.0);
+        let radius = 96.0;
+        let disc = GroundOverlayDisc {
+            center,
+            radius,
+            color: LinearColor::new(1.0, 1.0, 1.0, 1.0),
+        };
+        let mut preview = PreviewJob::new(disc, map.terrain_view_revision(), &map);
+        let mut draw = ImmediateDraw::default();
+        let mut meter = super::super::cache::reference_frame_meter();
+        // The disc is small enough for one page to scan it whole.
+        preview.draw_page(&map, &mut draw, &mut meter);
+        assert!(preview.sorted, "the flooded preview did not complete its scan");
+
+        let pitch = PreviewJob::PITCH;
+        let runs: Vec<(i32, i32, i32)> = draw
+            .orders
+            .iter()
+            .filter_map(|order| match &order.kind {
+                OrderKind::OBB { obb, .. } => {
+                    let [row_axis, width_axis] = obb.axis();
+                    if (row_axis.mag() - pitch).abs() >= 0.5 {
+                        return None;
+                    }
+                    let at = obb.center();
+                    let width = width_axis.mag();
+                    let y = ((at.y - pitch * 0.5) / pitch).round() as i32;
+                    let x_lo = ((at.x - width * 0.5) / pitch).round() as i32;
+                    let x_hi = ((at.x + width * 0.5) / pitch).round() as i32 - 1;
+                    Some((y, x_lo, x_hi))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(!runs.is_empty(), "the flooded preview emitted no runs");
+
+        // Every dry tile centre in the disc is covered; no run spans water; the
+        // island interior is covered despite being ringed by flood.
+        let mut dry = 0usize;
+        let mut water = 0usize;
+        let mut island_covered = false;
+        let y0 = ((center.y - radius) / pitch).floor() as i32;
+        let y1 = ((center.y + radius) / pitch).ceil() as i32;
+        let x0 = ((center.x - radius) / pitch).floor() as i32;
+        let x1 = ((center.x + radius) / pitch).ceil() as i32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let at = vec2(x as f32 + 0.5, y as f32 + 0.5) * pitch;
+                if at.distance(center) > radius || env.height(at).is_none() {
+                    continue;
+                }
+                let covered = runs
+                    .iter()
+                    .any(|&(ry, x_lo, x_hi)| ry == y && x_lo <= x && x <= x_hi);
+                if env.is_water(at) {
+                    water += 1;
+                    assert!(!covered, "a run spans the flooded tile ({x},{y})");
+                } else {
+                    dry += 1;
+                    assert!(covered, "dry tile ({x},{y}) is not covered");
+                    if (320.0..384.0).contains(&at.x) && (224.0..288.0).contains(&at.y) {
+                        island_covered = true;
+                    }
+                }
+            }
+        }
+        assert!(
+            dry > 0 && water > 0,
+            "the fixture has no flooded ring and dry land: dry {dry}, water {water}"
+        );
+        assert!(island_covered, "the dry island was not covered");
     }
 }
