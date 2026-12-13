@@ -183,10 +183,19 @@ pub(crate) fn prepare_ground(
             }) {
                 cache.preview = Some(PreviewJob::new(disc, revision, &map));
             }
+            // HOTFIX-I item 2: the preview re-emits its cached patches every
+            // frame, which on a big disc spends the whole vertex budget and
+            // starves the base scan and the marker pass. Cap it at half of the
+            // frame's per-kind budget so every layer keeps progressing each
+            // frame (the full-share rebuild belongs to the caching item).
+            let projection_cap = meter.limit(WorkKind::Projection) / 2;
+            let vertex_cap = meter.limit(WorkKind::Vertex) / 2;
             cache.preview.as_mut().unwrap().draw_page(
                 &map,
                 &mut uiw.write::<crate::rendering::immediate::ImmediateDraw>(),
                 meter,
+                projection_cap,
+                vertex_cap,
             );
         } else {
             cache.preview = None;
@@ -226,6 +235,7 @@ struct PreviewJob {
     last: [i32; 2],
     next: [i32; 2],
     patches: Vec<(Vec2, f32, f32)>,
+    sorted: bool,
 }
 
 impl PreviewJob {
@@ -245,6 +255,7 @@ impl PreviewJob {
             last,
             next: first,
             patches: Vec::new(),
+            sorted: false,
         }
     }
 
@@ -253,10 +264,13 @@ impl PreviewJob {
         map: &Map,
         draw: &mut crate::rendering::immediate::ImmediateDraw,
         meter: &mut WorkMeter,
+        projection_cap: u32,
+        vertex_cap: u32,
     ) {
         let env = map.environment();
+        let mut projected = 0u32;
         while self.next[0] < self.last[0] && self.next[1] < self.last[1] {
-            if !meter.spend(WorkKind::Projection, 1) {
+            if projected >= projection_cap {
                 break;
             }
             let [x, y] = self.next;
@@ -265,6 +279,7 @@ impl PreviewJob {
             } else {
                 [self.first[0], y + 1]
             };
+            projected += 1;
             let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * Self::PITCH;
             let distance = center.distance(self.disc.center);
             if distance <= self.disc.radius && !env.is_water(center) {
@@ -278,15 +293,30 @@ impl PreviewJob {
                 }
             }
         }
+        let mut vertices = 0u32;
+        // Centre-first: once the projection is whole, order the patches by
+        // reach so a budget-capped frame draws a complete inner disc instead
+        // of a raster sector.
+        if !self.sorted && self.next[0] >= self.last[0] && self.next[1] >= self.last[1] {
+            let center = self.disc.center;
+            self.patches
+                .sort_by(|a, b| a.0.distance(center).total_cmp(&b.0.distance(center)));
+            self.sorted = true;
+        }
         for &(center, height, opacity) in &self.patches {
-            if !meter.spend(WorkKind::Vertex, 4) {
+            if vertices + 4 > vertex_cap {
                 break;
             }
+            vertices += 4;
             let mut color = self.disc.color;
             color.a *= opacity;
             draw.obb(OBB::new(center, Vec2::X, Self::PITCH, Self::PITCH), height)
                 .color(color);
         }
+        // The caps came from what was left when the page started, so these
+        // charges cannot fail.
+        let _ = meter.spend(WorkKind::Projection, projected);
+        let _ = meter.spend(WorkKind::Vertex, vertices);
     }
 }
 
@@ -1205,6 +1235,8 @@ mod tests {
             &map,
             &mut crate::rendering::immediate::ImmediateDraw::default(),
             &mut super::super::cache::reference_frame_meter(),
+            u32::MAX,
+            u32::MAX,
         );
         assert!(preview.patches.iter().any(|(point, _, _)| point.x >= 336.0));
         assert!(preview
@@ -1404,5 +1436,116 @@ mod tests {
         grid.cells.insert((2, 2), EnvCell { pollution: 71.0 });
         grid.cells.insert((4, 2), EnvCell { pollution: 30.0 });
         assert_eq!(pollution_field(&atlas.layout, &grid), vec![2.5, 71.0, 0.0]);
+    }
+
+    #[test]
+    fn paused_fire_preview_progress() {
+        use geom::OBB;
+        use prototypes::{BuildingGen, GoodsCompanyID};
+        use simulation::map::BuildingKind;
+        use scenarios::ScenarioCtx;
+        use simulation::SimulationOptions;
+
+        use super::super::cache::fixtures::view_ui;
+        use crate::gui::{PlacementPreview, Tool};
+        use crate::rendering::immediate::ImmediateDraw;
+
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 50,
+            ..SimulationOptions::LEGACY
+        });
+        crate::init::init();
+        ctx.sim
+            .set_regional_modes(&[simulation::info_views::fields::RegionalMode::Fire]);
+        ctx.sim.set_info_observation(true);
+        // One station and two receivers on a small clip around the view centre.
+        let build = |sim: &mut Simulation, at: Vec2, proto: GoodsCompanyID| {
+            sim.write::<Map>().build_special_building(
+                &OBB::new(at, Vec2::X, 20.0, 20.0),
+                BuildingKind::GoodsCompany(proto),
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                None,
+            )
+        };
+        build(&mut ctx.sim, vec2(700.0, 700.0), GoodsCompanyID::new("fire-station"))
+            .expect("the station placed");
+        // A dense block of receivers inside the 900 m disc: the fire view
+        // rescans every company every frame, so the marker layer always has
+        // work while any budget is left.
+        for row in 0..7 {
+            for col in 0..7 {
+                let at = vec2(
+                    700.0 + col as f32 * 90.0 - 270.0,
+                    700.0 + row as f32 * 90.0 - 270.0,
+                );
+                let _ = build(&mut ctx.sim, at, GoodsCompanyID::new("bakery"));
+            }
+        }
+        let ui = view_ui(vec2(700.0, 700.0), 900.0, OverlayMode::Coverage(ServiceKind::Fire));
+        *ui.write::<Tool>() = Tool::SpecialBuilding;
+        *ui.write::<PlacementPreview>() = PlacementPreview {
+            company: Some(GoodsCompanyID::new("fire-station")),
+            ghost: Some((OBB::new(vec2(700.0, 700.0), Vec2::X, 20.0, 20.0), RoadID::default())),
+            pending: None,
+        };
+        reset_world_cache();
+        // Paused: the world never ticks and every frame gets one fresh budget,
+        // shared by ground prep and the marker pass, as in the game loop.
+        let mut first_patch = None;
+        let mut preview_done = None;
+        let mut marker_frames = Vec::new();
+        let mut orders = Vec::new();
+        for frame in 0..300 {
+            let mut meter = super::super::cache::reference_frame_meter();
+            prepare_ground(&ui, &ctx.sim, 1, &mut meter);
+            let vertex_after_ground = meter
+                .work()
+                .count(simulation::info_views::WorkKind::Vertex);
+            super::super::draw_frame(&ctx.sim, &ui, &mut meter);
+            let vertex_after_markers = meter
+                .work()
+                .count(simulation::info_views::WorkKind::Vertex);
+            if vertex_after_markers > vertex_after_ground {
+                marker_frames.push(frame);
+            }
+            if first_patch.is_none() {
+                first_patch = CACHE.with_borrow(|cache| {
+                    cache
+                        .preview
+                        .as_ref()
+                        .and_then(|job| (!job.patches.is_empty()).then_some(frame))
+                });
+            }
+            if preview_done.is_none() {
+                preview_done = CACHE.with_borrow(|cache| {
+                    cache
+                        .preview
+                        .as_ref()
+                        .and_then(|job| (job.next[1] >= job.last[1]).then_some(frame))
+                });
+            }
+            orders.push(ui.read::<ImmediateDraw>().orders.len());
+        }
+        let last = orders.last().copied().unwrap_or(0);
+        let grown = orders.windows(2).any(|pair| pair[1] > pair[0]);
+        assert!(
+            first_patch.is_some_and(|frame| frame <= 1),
+            "the dry preview gave no first feedback on frame 1"
+        );
+        assert!(
+            preview_done.is_some_and(|frame| frame <= 4),
+            "the dry preview did not complete within four frames: {preview_done:?}"
+        );
+        let done = preview_done.expect("the dry preview never completed");
+        assert!(
+            (0..=done).all(|frame| marker_frames.contains(&frame)),
+            "the marker layer stalled while the preview was up: preview done {done}, marker frames {marker_frames:?}"
+        );
+        let last = orders.last().copied().unwrap_or(0);
+        let grown = orders.windows(2).any(|pair| pair[1] > pair[0]);
+        assert!(grown && last > 0, "the draw list never grew: last {last} orders");
     }
 }
