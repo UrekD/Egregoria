@@ -103,6 +103,10 @@ pub struct SessionState {
     /// no save slot of its own yet. It may still create a new save (Save As,
     /// autosave, save-and-exit); it must not overwrite the source slot.
     pub(crate) migrated: bool,
+    /// Autosave slot a migrated city published into. Legacy rotation slots
+    /// (autosave_0..3) may hold originals the simulation gate protects, so
+    /// the migrated series extends past them and keeps reusing this slot.
+    pub(crate) autosave_recovery: Option<SlotId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -345,6 +349,56 @@ fn choose_city_slot(root: &Path, name: &str, mut existing: Vec<SlotId>) -> io::R
         }
         existing.push(slot);
     }
+}
+
+/// First unoccupied autosave stem at or after `from`. Rotation slots belong to
+/// fresh sessions; a migrated city whose rotation slots all hold legacy
+/// originals extends the series instead of touching them.
+fn free_autosave_slot(root: &Path, from: u8) -> io::Result<SlotId> {
+    for n in from..=u8::MAX {
+        let slot = SlotId::autosave(n);
+        match saveload::slot_paths(root, &slot) {
+            Ok(paths) => {
+                let occupied = [paths.zip, paths.bc, paths.meta, paths.replay]
+                    .iter()
+                    .any(|path| path.symlink_metadata().is_ok());
+                if !occupied {
+                    return Ok(slot);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("No free autosave slot"))
+}
+
+/// Autosave target for the current session. Fresh sessions rotate
+/// autosave_0..3. `blocked` lists slots the catalog reports as holding
+/// legacy/unreadable snapshots the simulation gate would reject. A migrated
+/// city must not overwrite those, so it reuses its published recovery slot
+/// when still accepted, otherwise the rotating slot when not blocked,
+/// otherwise the first free stem of the extended series.
+pub(crate) fn autosave_target(
+    session: &SessionState,
+    index: u8,
+    blocked: &[SlotId],
+    root: &Path,
+) -> io::Result<SlotId> {
+    let rotating = SlotId::autosave(index);
+    if !session.migrated {
+        return Ok(rotating);
+    }
+    let is_blocked = |slot: &SlotId| blocked.iter().any(|b| b == slot);
+    if let Some(slot) = &session.autosave_recovery {
+        if !is_blocked(slot) {
+            return Ok(slot.clone());
+        }
+    }
+    if !is_blocked(&rotating) {
+        return Ok(rotating);
+    }
+    free_autosave_slot(root, 3)
 }
 
 pub(crate) fn random_seed() -> u64 {

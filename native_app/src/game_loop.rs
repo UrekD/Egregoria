@@ -2471,8 +2471,30 @@ impl State {
         } else if let Some(request) = &io.pending_save {
             request.clone()
         } else {
-            let slot = SlotId::autosave(io.autosave_index);
             let state = self.uiw.read::<SessionState>();
+            // Slots the catalog reports as legacy/unreadable: the simulation
+            // gate would reject publishing over them (audit: session
+            // autosave_target).
+            let blocked: Vec<SlotId> = state
+                .slots
+                .iter()
+                .filter(|(_, compatibility)| !matches!(compatibility, SlotCompatibility::Compatible))
+                .map(|(entry, _)| entry.id.clone())
+                .collect();
+            let slot =
+                match session::autosave_target(&state, io.autosave_index, &blocked, &saveload::save_dir())
+                {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        io.please_save = false;
+                        drop(io);
+                        session::notify(
+                            &self.uiw,
+                            format!("Could not choose an autosave slot. {error}"),
+                        );
+                        return;
+                    }
+                };
             SaveRequest {
                 slot,
                 name: format!(
@@ -2855,6 +2877,12 @@ fn apply_save_result(
                     // restriction no longer applies (the simulation still
                     // remembers the migration for replay purposes).
                     session.migrated = false;
+                }
+                if matches!(save.request.kind, SaveKind::Autosave) && session.migrated {
+                    // Remember where the migrated series landed so the next
+                    // autosave reuses it instead of probing blocked legacy
+                    // rotation slots (and never overwrites them).
+                    session.autosave_recovery = Some(save.request.slot.clone());
                 }
                 if !matches!(save.request.kind, SaveKind::Autosave) {
                     io.saved_progress = Some(progress);

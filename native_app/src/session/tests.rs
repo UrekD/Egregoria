@@ -167,6 +167,66 @@ fn item1_migrated_city_can_create_new_save_roundtrip() {
 }
 
 #[test]
+fn item4_fully_legacy_autosave_rotation_allocates_fresh_target() {
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let root = std::env::temp_dir().join(format!("egregoria-item4-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+
+    // All three rotation slots hold legacy snapshots: the simulation gate
+    // rejects publishing over them, so autosave must target something else.
+    let blocked: Vec<SlotId> = (0..3u8).map(SlotId::autosave).collect();
+    let mut legacy: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
+    for slot in &blocked {
+        let paths = saveload::slot_paths(&root, slot).unwrap();
+        std::fs::write(&paths.zip, b"legacy-original").unwrap();
+        legacy.push((paths.zip, b"legacy-original".to_vec()));
+    }
+
+    let session = SessionState {
+        migrated: true,
+        ..Default::default()
+    };
+    let target = autosave_target(&session, 0, &blocked, &root).unwrap();
+    assert_eq!(target, SlotId::autosave(3), "fresh target past the legacy series");
+
+    // After the first publish, later autosaves reuse the recovery slot.
+    let session = SessionState {
+        migrated: true,
+        autosave_recovery: Some(SlotId::autosave(3)),
+        ..Default::default()
+    };
+    assert_eq!(
+        autosave_target(&session, 1, &blocked, &root).unwrap(),
+        SlotId::autosave(3)
+    );
+
+    // If the recovery slot itself turns legacy, extend the series past it.
+    let paths = saveload::slot_paths(&root, &SlotId::autosave(3)).unwrap();
+    std::fs::write(&paths.zip, b"legacy-original").unwrap();
+    let mut blocked2 = blocked.clone();
+    blocked2.push(SlotId::autosave(3));
+    assert_eq!(
+        autosave_target(&session, 1, &blocked2, &root).unwrap(),
+        SlotId::autosave(4)
+    );
+
+    // Non-migrated sessions keep rotating through the three slots.
+    let session = SessionState::default();
+    assert_eq!(
+        autosave_target(&session, 2, &blocked, &root).unwrap(),
+        SlotId::autosave(2)
+    );
+
+    // Legacy originals are untouched.
+    for (path, bytes) in legacy {
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn item2_despawned_inspected_resident_cleared_before_dispatch() {
     scenarios::ensure_repo_root_cwd();
     crate::init::init();
