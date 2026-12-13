@@ -5761,8 +5761,10 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
         .get_mut(&house)
         .unwrap()
         .capacity = 4000;
-    // 300 humans parked over the sidewalk arms: the total exceeds the raw
-    // grid cap but no single approach holds more than it.
+    // Exactly MAX_LOCAL_OWNERS (256) humans parked over the sidewalk arms,
+    // plus the car: the 257th grid result. The unfixed raw cap defers the
+    // whole junction on it; the fixed code tolerates it because no single
+    // approach holds more than the cap.
     let sidewalks = {
         let map = ctx.g.map();
         map.lanes()
@@ -5778,18 +5780,17 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
         sidewalks.len() >= 2,
         "the fixture needs several sidewalk arms to spread the queue"
     );
-    let per_arm = (300 + sidewalks.len() - 1) / sidewalks.len();
-    assert!(
-        per_arm * sidewalks.len() > 256,
-        "the fixture must exceed the raw grid cap (MAX_LOCAL_OWNERS) overall"
-    );
-    for sidewalk in &sidewalks {
+    let arms = sidewalks.len();
+    let whole = 256 / arms;
+    let remainder = 256 % arms;
+    for (arm, sidewalk) in sidewalks.iter().enumerate() {
+        let count = whole + usize::from(arm < remainder);
         let pts = sidewalk.clone();
         let near_junction_at_start =
             (pts.first() - center).mag2() <= (pts.last() - center).mag2();
         let base = if near_junction_at_start { 0.0 } else { pts.length() };
         let sign = if near_junction_at_start { 1.0 } else { -1.0 };
-        for i in 0..per_arm {
+        for i in 0..count {
             let off = 2.0 + (i % 13) as f32 * 1.4;
             let position = pts.point_along(base + sign * off);
             // A half-metre stroll: the crowd stays inside the junction query
