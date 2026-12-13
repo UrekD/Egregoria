@@ -27,7 +27,8 @@ use crate::map::{
     MAX_ZONE_AREA,
 };
 use crate::map_dynamic::{
-    active_business, BuildingInfos, Destination, ElectricityFlow, UtilityTotals,
+    active_business, any_mode_reaches, BuildingInfos, Destination, ElectricityFlow, Transit,
+    UtilityTotals,
 };
 use crate::souls::demography::{Demography, EduLevel};
 use crate::souls::desire::WorkKind;
@@ -1733,6 +1734,15 @@ impl TieredMatcher<'_> {
                     .is_none_or(|human| pools.entries.contains_key(&human))
         });
         let mut stale = Vec::new();
+        // PI-HOTFIX-0161-H: hiring follows the shared reachability rule — an
+        // applicant no mode can reach from their own home is skipped, and the
+        // closer-but-isolated applicant loses to a reachable one.
+        let mut walking_reach = self.resources.write::<WalkingComponents>();
+        let transit_reach = self.resources.read::<Transit>();
+        let work_building = self
+            .infos
+            .building_owned_by(SoulID::GoodsCompany(company))
+            .and_then(|id| self.map.get(id));
         let eligible_position = |human| {
             let life = self.demo.lives.get(&human);
             let available = labor::is_workforce(life)
@@ -1745,7 +1755,29 @@ impl TieredMatcher<'_> {
                 stale.push(human);
                 return None;
             }
-            (life.map_or(EduLevel::None, |life| life.edu) >= jobtiers::MIN_EDU[tier as usize])
+            let reachable = work_building.is_some_and(|work| {
+                let Some(state) = self.world.humans.get(human) else {
+                    return false;
+                };
+                let Some(home) = self.map.get(state.home.house) else {
+                    return false;
+                };
+                let car = state
+                    .router
+                    .personal_car
+                    .and_then(|car| self.world.vehicles.get(car))
+                    .map(|car| car.trans.pos);
+                any_mode_reaches(
+                    self.map,
+                    &mut walking_reach,
+                    home.door_pos,
+                    work,
+                    car,
+                    Some(&*transit_reach),
+                )
+            });
+            ((life.map_or(EduLevel::None, |life| life.edu) >= jobtiers::MIN_EDU[tier as usize])
+                && reachable)
                 .then(|| self.market.buy_orders[&SoulID::Human(human)].pos)
         };
         let start = self.work.applicant_inspections;
@@ -2859,6 +2891,10 @@ impl Market {
         let infos = resources.read::<BuildingInfos>();
         let electricity = resources.read::<ElectricityFlow>();
         let residences = resources.read::<Residences>();
+        // PI-HOTFIX-0161-H: reachability of an applicant depends on walking
+        // components (rebuilt on demand) and the live transit network.
+        let mut walking_reach = resources.write::<WalkingComponents>();
+        let transit_reach = resources.read::<Transit>();
         let mut vacancies = Vec::new();
         for (&seller, order) in &market.sell_orders {
             let SoulID::GoodsCompany(id) = seller else {
@@ -2948,6 +2984,34 @@ impl Market {
                 let applicant = market
                     .buy_orders
                     .iter()
+                    // PI-HOTFIX-0161-H: skip applicants no mode can reach from
+                    // their own home; a closer-but-isolated one loses the sale.
+                    .filter(|&(buyer, _)| match *buyer {
+                        SoulID::Human(id) => {
+                            let Some(state) = world.humans.get(id) else {
+                                return false;
+                            };
+                            let Some(home) = map.get(state.home.house) else {
+                                return false;
+                            };
+                            let car = state
+                                .router
+                                .personal_car
+                                .and_then(|car| world.vehicles.get(car))
+                                .map(|car| car.trans.pos);
+                            map.get(workplace).is_some_and(|work| {
+                                any_mode_reaches(
+                                    &map,
+                                    &mut walking_reach,
+                                    home.door_pos,
+                                    work,
+                                    car,
+                                    Some(&*transit_reach),
+                                )
+                            })
+                        }
+                        _ => true,
+                    })
                     .min_by_key(|&(buyer, order)| {
                         let time_or_distance = if priority == HiringPriority::Freight {
                             match *buyer {

@@ -8,7 +8,9 @@ use prototypes::{
 };
 
 use crate::map::{Building, BuildingID, Map, ProjectFilter, ProjectKind};
-use crate::map_dynamic::{walking_route_distance, BuildingInfos, ElectricityFlow, WalkingReach};
+use crate::map_dynamic::{
+    any_mode_reaches, walking_route_distance, BuildingInfos, ElectricityFlow, Transit, WalkingReach,
+};
 use crate::souls::household::{HouseholdClaims, HouseholdStock};
 use crate::transportation::Location;
 use crate::world::CompanyEnt;
@@ -70,6 +72,10 @@ pub(crate) struct ParkChoices<'a> {
     pub(crate) walk_distances: RefCell<BTreeMap<([u32; 3], BuildingID), Option<f32>>>,
 }
 
+/// PI-HOTFIX-0161-H: how much farther a car (or a bus line) reaches than a
+/// one-hour walk when picking a park across an uncrossable road.
+const CAR_PARK_QUERY_FACTOR: f32 = 3.0;
+
 impl ParkChoices<'_> {
     pub(crate) fn walk_fits(
         &self,
@@ -111,6 +117,7 @@ impl ParkChoices<'_> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim(
         &self,
         claims: &HouseholdClaims,
@@ -118,14 +125,23 @@ impl ParkChoices<'_> {
         origin: Vec3,
         speed: f32,
         loc: &Location,
+        car: Option<Vec3>,
+        transit: Option<&Transit>,
     ) -> Option<BuildingID> {
         // The spatial query limits candidates to a viable one-hour walk. Use
         // current staffing and power for each park, as on arrival and at dwell.
         let reach = speed * PARK_TRAVEL_LIMIT as f32 / TICKS_PER_REALTIME_SECOND as f32;
+        // PI-HOTFIX-0161-H: a car or a transit line reaches parks a walk cannot,
+        // so the candidate sweep widens by the same factor when either exists.
+        let sweep = if car.is_some() || transit.is_some() {
+            reach * CAR_PARK_QUERY_FACTOR
+        } else {
+            reach
+        };
         let mut candidates: Vec<_> = self
             .map
             .spatial_map()
-            .query_around(origin.xy(), reach, ProjectFilter::BUILDING)
+            .query_around(origin.xy(), sweep, ProjectFilter::BUILDING)
             .filter_map(|kind| {
                 let ProjectKind::Building(id) = kind else {
                     return None;
@@ -140,7 +156,7 @@ impl ParkChoices<'_> {
                     .parks
                     .get(&id)
                     .is_some_and(|visitors| visitors.len() >= capacity)
-                    || distance > reach.min(park_radius).powi(2)
+                    || distance > sweep.min(park_radius).powi(2)
                 {
                     return None;
                 }
@@ -151,11 +167,14 @@ impl ParkChoices<'_> {
             return None;
         }
         candidates.sort_unstable();
-        let start = walking.component_at(self.map, origin)?;
+        let start = walking.component_at(self.map, origin);
         let (_, id) = candidates.into_iter().find(|&(_, id)| {
             let park = self.map.get(id).unwrap();
-            walking.reaches_building(self.map, start, park)
-                && self.walk_fits(origin, park, speed, PARK_TRAVEL_LIMIT)
+            // Walking stays the preferred mode; any other mode must still
+            // reach the park before giving up (PI-HOTFIX-0161-H).
+            (start.is_some_and(|start| walking.reaches_building(self.map, start, park))
+                && self.walk_fits(origin, park, speed, PARK_TRAVEL_LIMIT))
+                || any_mode_reaches(self.map, walking, origin, park, car, transit)
         })?;
         Some(id)
     }

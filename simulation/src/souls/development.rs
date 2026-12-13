@@ -13,9 +13,9 @@ use crate::map::{
     PreparedGrowableAppearance,
 };
 use crate::map_dynamic::{
-    active_business, connected_site_network, effective_load, projected_site_load, ActiveBusiness,
-    ActiveRetailIndex, BuildingInfos, CoverageGrid, EnvGrid, NetworkLoad, NetworkReservations,
-    SiteLoad, UtilityAdmission, UtilityFlow,
+    active_business, connected_site_network, effective_load, household_car_pos, projected_site_load,
+    ActiveBusiness, ActiveRetailIndex, BuildingInfos, CoverageGrid, EnvGrid, NetworkLoad,
+    NetworkReservations, SiteLoad, UtilityAdmission, UtilityFlow, WalkingReach,
 };
 use crate::{CompanyID, HumanID, Simulation, SoulID, World};
 
@@ -728,7 +728,15 @@ fn update_with_limits(
                     business,
                     next,
                     services,
-                    retail.has_access(building.door_pos.xy()),
+                    if homes.by_building.contains_key(&id) {
+                        // PI-HOTFIX-0161-H: residential upgrade retail credit
+                        // follows the shared reachability rule.
+                        let car = household_car_pos(sim.world(), id);
+                        let mut walking = sim.write::<WalkingReach>();
+                        retail.has_reachable_access(&map, &mut walking, building, car)
+                    } else {
+                        retail.has_access(building.door_pos.xy())
+                    },
                 )
                 .iter()
                 .all(|requirement| requirement.met);

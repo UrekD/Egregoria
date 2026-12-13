@@ -27,6 +27,10 @@ pub(crate) const BASKET_TRAVEL_LIMIT: u64 = 12 * 60 * TICKS_PER_REALTIME_SECOND;
 pub(crate) const HOMEBOUND_TRAVEL_LIMIT: u64 = 18 * 60 * TICKS_PER_REALTIME_SECOND;
 pub(crate) const HOMEBOUND_RETRY: u64 = 2 * TICKS_PER_HOUR;
 
+/// PI-HOTFIX-0161-H: how much farther a household car reaches than a walk
+/// when choosing a shop across an uncrossable road.
+pub(crate) const CAR_BASKET_RADIUS_FACTOR: f32 = 3.0;
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct HouseholdStock {
     pub on_hand: BTreeMap<ItemID, u32>,

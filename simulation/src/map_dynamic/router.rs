@@ -2028,7 +2028,7 @@ thread_local! {
 }
 
 /// Whether a vehicle route can exist between the driving lanes nearest to both positions.
-fn can_drive(map: &Map, from: Vec3, to: Vec3) -> bool {
+pub(crate) fn can_drive(map: &Map, from: Vec3, to: Vec3) -> bool {
     #[cfg(test)]
     CAN_DRIVE_CHECKS.set(CAN_DRIVE_CHECKS.get() + 1);
     let nearest = |pos| PathKind::Vehicle.nearest_lane(map, pos);

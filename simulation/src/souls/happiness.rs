@@ -17,7 +17,8 @@ use crate::economy::{
 };
 use crate::map::{districts::Districts, BuildingID, ZoneKind};
 use crate::map_dynamic::{
-    site_power_status, ActiveRetailIndex, BuildingInfos, CoverageGrid, ElectricityFlow, EnvGrid,
+    household_car_pos, site_power_status, ActiveRetailIndex, BuildingInfos, CoverageGrid,
+    ElectricityFlow, EnvGrid, WalkingReach,
 };
 use crate::{Simulation, SoulID};
 
@@ -160,6 +161,10 @@ pub fn happiness_update(sim: &mut Simulation) {
             ),
         };
         let utility = network_services(sim, &map, home, &mut services);
+        // PI-HOTFIX-0161-H: retail credit follows the shared reachability rule.
+        let car = household_car_pos(sim.world(), id);
+        let mut walking = sim.write::<WalkingReach>();
+        let retail_reaches = stores.has_reachable_access(&map, &mut walking, home, car);
         let score = service_score
             + f32::from(site_power_status(&map, &electricity, home) == PowerStatus::Available)
                 * HAPPINESS_POWER
@@ -168,7 +173,7 @@ pub fn happiness_update(sim: &mut Simulation) {
             + (1.0 - pollution / 100.0).max(0.0) * HAPPINESS_CLEAN_AIR
             + f32::from(land_value) / 100.0 * land_weight
             + tax_score * HAPPINESS_TAX
-            + f32::from(stores.has_access(door)) * HAPPINESS_RETAIL
+            + f32::from(retail_reaches) * HAPPINESS_RETAIL
             + employed as f32 / occupied.max(1) as f32 * employment_weight
             + commute_score / employed.max(1) as f32 * commute_weight
             + affordability;

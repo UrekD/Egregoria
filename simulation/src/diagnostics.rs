@@ -6,9 +6,9 @@ use crate::economy::cargo::CargoBook;
 use crate::economy::{Market, TripPurpose};
 use crate::map::{BuildingID, BuildingKind};
 use crate::map_dynamic::{
-    active_business, effective_load, site_power_status, transit,
+    active_business, effective_load, household_car_pos, site_power_status, transit,
     ActiveRetailIndex, BuildingInfos, BuildingUtilityStatus, Destination, ElectricityFlow,
-    RouterError, SiteLoad, UtilityFlow, UtilityStatus,
+    RouterError, SiteLoad, UtilityFlow, UtilityStatus, WalkingReach,
 };
 use crate::souls::development::{self, UpgradeStatus};
 use crate::souls::events::fire_incident;
@@ -217,11 +217,21 @@ pub fn building_diagnostics(sim: &Simulation, id: BuildingID) -> Option<Building
         }
     }
 
-    let retail = house.then(|| {
+    // PI-HOTFIX-0161-H: the blocker and the legacy store list follow the
+    // shared reachability rule — a shop across an uncrossable road still
+    // counts when the household's car can drive to it.
+    let (retail, retail_access) = if house {
         let index = ActiveRetailIndex::build(&map, &infos, sim.world());
-        index.nearby(building.door_pos.xy()).collect::<Vec<_>>()
-    });
-    let retail_access = retail.as_ref().map(|nearby| !nearby.is_empty());
+        let mut walking = sim.write::<WalkingReach>();
+        let car = household_car_pos(sim.world(), id);
+        let reachable = index.reachable_shops(&map, &mut walking, building, car);
+        (
+            Some(reachable.iter().map(|(door, _)| *door).collect::<Vec<_>>()),
+            Some(!reachable.is_empty()),
+        )
+    } else {
+        (None, None)
+    };
     if retail_access == Some(false) {
         blockers.push(BuildingBlocker::NoRetailAccess);
     }

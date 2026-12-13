@@ -1,12 +1,12 @@
 use std::collections::{btree_map::Entry, BTreeMap};
 
-use geom::Vec2;
+use geom::{Vec2, Vec3};
 use prototypes::MAX_PROFILED_SLOTS;
 
 use crate::economy::balance::RETAIL_ACCESS_RADIUS_M;
 use crate::map::{river_site_summary, Building, BuildingID, ElectricityNetworkID, Map};
 use crate::map_dynamic::{
-    active_business, effective_load, ActiveBusiness, BuildingInfos, BuildingUtilityStatus,
+    active_business, can_drive, effective_load, ActiveBusiness, BuildingInfos, BuildingUtilityStatus,
     BusinessRates, ElectricityFlow, SiteLoad, UtilityFlow, UtilityNetworkReadout, UtilityStatus,
     UtilityTotals,
 };
@@ -527,7 +527,7 @@ impl NetworkReservations {
 /// fresh pass sees first hires and closures without waiting for a map edit.
 #[derive(Default)]
 pub struct ActiveRetailIndex {
-    cells: BTreeMap<(i32, i32), Vec<Vec2>>,
+    cells: BTreeMap<(i32, i32), Vec<(Vec2, BuildingID)>>,
 }
 
 impl ActiveRetailIndex {
@@ -548,7 +548,11 @@ impl ActiveRetailIndex {
                     .is_some_and(|business| business.company == id)
             {
                 let door = building.door_pos.xy();
-                index.cells.entry(Self::cell(door)).or_default().push(door);
+                index
+                    .cells
+                    .entry(Self::cell(door))
+                    .or_default()
+                    .push((door, building.id));
             }
         }
         index
@@ -563,13 +567,66 @@ impl ActiveRetailIndex {
         self.nearby(door).next().is_some()
     }
 
+    /// PI-HOTFIX-0161-H: retail credit follows the shared reachability rule.
+    /// A shop counts when a resident at `home`'s door reaches it on foot, or
+    /// — when the household owns a car standing at `car_pos` — by driving to
+    /// its door. An unreachable shop earns no credit.
+    pub(crate) fn reachable_shops(
+        &self,
+        map: &Map,
+        walking: &mut crate::economy::WalkingComponents,
+        home: &Building,
+        car_pos: Option<Vec3>,
+    ) -> Vec<(Vec2, BuildingID)> {
+        let home_component = walking.door_component(map, home);
+        self.nearby_shops(home.door_pos.xy())
+            .copied()
+            .filter(|(_, shop)| {
+                map.get(*shop).is_some_and(|shop| {
+                    (home_component.is_some()
+                        && walking.door_component(map, shop) == home_component)
+                        || car_pos.is_some_and(|pos| can_drive(map, pos, shop.door_pos))
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn has_reachable_access(
+        &self,
+        map: &Map,
+        walking: &mut crate::economy::WalkingComponents,
+        home: &Building,
+        car_pos: Option<Vec3>,
+    ) -> bool {
+        !self
+            .reachable_shops(map, walking, home, car_pos)
+            .is_empty()
+    }
+
     pub(crate) fn nearby(&self, door: Vec2) -> impl Iterator<Item = Vec2> + '_ {
+        self.nearby_shops(door).map(|(store, _)| *store)
+    }
+
+    pub(crate) fn nearby_shops(&self, door: Vec2) -> impl Iterator<Item = &(Vec2, BuildingID)> + '_ {
         let (x, y) = Self::cell(door);
         (x.saturating_sub(1)..=x.saturating_add(1))
             .flat_map(move |x| (y.saturating_sub(1)..=y.saturating_add(1)).map(move |y| (x, y)))
             .filter_map(|cell| self.cells.get(&cell))
             .flatten()
-            .copied()
-            .filter(move |store| store.distance2(door) <= RETAIL_ACCESS_RADIUS_M.powi(2))
+            .filter(move |(store, _)| store.distance2(door) <= RETAIL_ACCESS_RADIUS_M.powi(2))
     }
+}
+
+/// The household's car for a residence: the standing position of the first
+/// resident's personal car, when the household owns one. Deterministic: the
+/// resident order is the stable storage order.
+pub fn household_car_pos(world: &World, home: BuildingID) -> Option<Vec3> {
+    world
+        .humans
+        .iter()
+        .filter(|(_, human)| human.home.house == home)
+        .filter_map(|(_, human)| human.router.personal_car)
+        .filter_map(|car| world.vehicles.get(car))
+        .map(|car| car.trans.pos)
+        .next()
 }

@@ -3,8 +3,9 @@ use crate::economy::labor;
 use crate::economy::Budget;
 use crate::map::{BuildingID, BuildingKind, Density, Map};
 use crate::map_dynamic::{
-    connected_site_network, ActiveRetailIndex, BuildingInfos, CoverageGrid, ElectricityFlow,
-    EnvGrid, NetworkLoad, SiteUtilityReader, UtilityFlow, UtilityTotals,
+    connected_site_network, household_car_pos, ActiveRetailIndex, BuildingInfos, CoverageGrid,
+    ElectricityFlow, EnvGrid, NetworkLoad, SiteUtilityReader, UtilityFlow, UtilityTotals,
+    WalkingReach,
 };
 use crate::souls::demography::Demography;
 use crate::souls::happiness::Happiness;
@@ -856,7 +857,13 @@ pub fn residence_update(sim: &mut Simulation) {
                     next.level,
                     resident_counts(sim, &demography, &info.residents),
                     residences.by_building[&id].capacity as usize,
-                    retail.has_access(building.door_pos.xy()),
+                    // PI-HOTFIX-0161-H: residence upgrade retail credit
+                    // follows the shared reachability rule.
+                    {
+                        let car = household_car_pos(sim.world(), id);
+                        let mut walking = sim.write::<WalkingReach>();
+                        retail.has_reachable_access(&map, &mut walking, building, car)
+                    },
                     pipes,
                 )
                 .all(|requirement| requirement.met);
