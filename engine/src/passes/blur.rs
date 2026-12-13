@@ -24,36 +24,20 @@ pub fn gen_ui_blur(gfx: &GfxContext, enc: &mut CommandEncoder, frame: &TextureVi
 
     initial_downscale(gfx, enc, frame);
 
-    //do_pass(
-    //    gfx,
-    //    encs,
-    //    UIBlurPipeline::Downscale,
-    //    frame,
-    //    &tex.mip_view(0),
-    //);
-
-    for mip_level in 0..DOWNSCALE_PASSES {
-        do_pass(
-            gfx,
-            enc,
-            UIBlurPipeline::Downscale,
-            &tex.mip_view(mip_level),
-            &tex.mip_view(mip_level + 1),
-        );
-    }
-
-    for mip_level in (0..DOWNSCALE_PASSES).rev() {
-        do_pass(
-            gfx,
-            enc,
-            if mip_level == 0 {
+    // Visit only mip levels the texture actually allocates: tiny surfaces fit
+    // fewer than DOWNSCALE_PASSES levels, and requesting unallocated mips
+    // fails view creation (audit: passes/blur.rs loops).
+    for &(src, dst) in &blur_view_sequence(tex.n_mips()) {
+        let pipeline = if src > dst {
+            if dst == 0 {
                 UIBlurPipeline::UpscaleDeband
             } else {
                 UIBlurPipeline::Upscale
-            },
-            &tex.mip_view(mip_level + 1),
-            &tex.mip_view(mip_level),
-        );
+            }
+        } else {
+            UIBlurPipeline::Downscale
+        };
+        do_pass(gfx, enc, pipeline, &tex.mip_view(src), &tex.mip_view(dst));
     }
 }
 
@@ -205,6 +189,21 @@ fn blur_mip_levels(w: u32, h: u32) -> u32 {
     available.min(1 + DOWNSCALE_PASSES)
 }
 
+/// Mip-view index pairs (src, dst) the downscale-then-upscale loops visit,
+/// given the texture's allocated mip level count. Nothing is ever requested
+/// beyond the allocation; a single-level texture produces no passes at all.
+fn blur_view_sequence(allocated_mips: u32) -> Vec<(u32, u32)> {
+    let passes = DOWNSCALE_PASSES.min(allocated_mips.saturating_sub(1));
+    let mut seq = Vec::new();
+    for i in 0..passes {
+        seq.push((i, i + 1));
+    }
+    for i in (0..passes).rev() {
+        seq.push((i + 1, i));
+    }
+    seq
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +214,28 @@ mod tests {
         assert_eq!(blur_mip_levels(3, 3), 2);
         assert_eq!(blur_mip_levels(0, 0), 1);
         assert_eq!(blur_mip_levels(512, 512), 1 + DOWNSCALE_PASSES);
+    }
+
+    #[test]
+    fn blur_views_stay_within_allocated_mips() {
+        // Mirror gen_blur_texture's extents for a 6x6, a 2x600 and a 512x512
+        // window; every visited mip must exist on the texture.
+        for (win_w, win_h) in [(6, 6), (2, 600), (512, 512)] {
+            let (w, h) = ((win_w / 2).max(1), (win_h / 2).max(1));
+            let mips = blur_mip_levels(w, h);
+            for &(src, dst) in &blur_view_sequence(mips) {
+                assert!(
+                    src < mips && dst < mips,
+                    "{win_w}x{win_h}: mip {src}/{dst} beyond the {mips} allocated"
+                );
+            }
+        }
+        // A 3x3 blur texture fits one pass; a 1x300 texture fits none.
+        assert_eq!(blur_view_sequence(blur_mip_levels(3, 3)), vec![(0, 1), (1, 0)]);
+        assert!(blur_view_sequence(blur_mip_levels(1, 300)).is_empty());
+        assert_eq!(
+            blur_view_sequence(blur_mip_levels(256, 256)),
+            vec![(0, 1), (1, 2), (2, 1), (1, 0)]
+        );
     }
 }
