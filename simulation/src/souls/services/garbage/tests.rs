@@ -1669,17 +1669,19 @@ fn p9b_1c_r3_exhausted_attribution_clears_the_provider() {
         )
         .unwrap();
     town.city.g.write::<BuildingInfos>().insert(unreachable);
-    let map = town.city.g.map();
-    let spec = prototype(map.get(town.depots[0]).unwrap()).unwrap().1;
-    assert!(
-        dwell_anchor(
-            &map,
-            map.get(unreachable).unwrap().door_pos,
-            spec.max_stop_dwell_s
-        )
-        .is_none(),
-        "fixture stop must be unreachable"
-    );
+    {
+        let map = town.city.g.map();
+        let spec = prototype(map.get(town.depots[0]).unwrap()).unwrap().1;
+        assert!(
+            dwell_anchor(
+                &map,
+                map.get(unreachable).unwrap().door_pos,
+                spec.max_stop_dwell_s
+            )
+            .is_none(),
+            "fixture stop must be unreachable"
+        );
+    }
     seed_pickup(&town.city.g, unreachable, 12 * Q8);
     let key = (elapsed_ticks(&town.city.g), unreachable);
     town.city

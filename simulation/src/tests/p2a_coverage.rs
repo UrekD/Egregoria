@@ -371,7 +371,7 @@ fn p2a_coverage_requires_staff_and_power_and_serves_growables() {
 
 #[test]
 fn p2a_garbage_coverage_requires_a_live_truck() {
-    use crate::souls::services::garbage::{commission_new, GarbageFleet};
+    use crate::services::garbage::{commission_new, GarbageFleet};
 
     let mut sim = TestCtx::new_fast().g;
     let road = road(

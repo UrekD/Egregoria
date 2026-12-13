@@ -546,12 +546,19 @@ fn update_with_limits(
         ActiveRetailIndex::build(&sim.map(), &sim.read::<BuildingInfos>(), sim.world())
     };
     let hour = phase / TICKS_PER_HOUR;
+    if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
+        let last = sim.read::<Residences>().last_profile_hour;
+        eprintln!("DIAG profile-gate hour={hour} last={last:?}");
+    }
     let consecutive = {
         let mut residences = sim.write::<Residences>();
         if residences
             .last_profile_hour
             .is_some_and(|previous| previous >= hour)
         {
+            if std::env::var_os("EGREGORIA_GARBAGE_DIAG").is_some() {
+                eprintln!("DIAG profile-skip");
+            }
             drop(residences);
             residence::settle_abandonment(sim, &mut Vec::new(), legacy_abandoned);
             collapse.sort_unstable();

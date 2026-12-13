@@ -1567,7 +1567,7 @@ struct AmbulanceBay {
 }
 
 #[derive(Serialize, Deserialize)]
-struct AmbulanceDepot {
+pub struct AmbulanceDepot {
     #[serde(deserialize_with = "crate::world_command::bounded_command_vec::<_, _, 256>")]
     bays: Vec<AmbulanceBay>,
     next_serial: u64,
@@ -3918,6 +3918,9 @@ mod tests {
             )
             .unwrap();
         assert!(company_soul(sim, plant, proto).is_some(), "power plant company");
+        // A plant produces only while staffed (an active business); give it a
+        // real crew the way hand-staffed fixtures do.
+        hand_staff(sim, plant, 4);
         let (world, resources) = sim.world_res();
         electricity_flow_system(world, resources);
         let map = sim.map();
@@ -3933,33 +3936,50 @@ mod tests {
     /// Staff a clinic business so its `staffed_fraction` is positive: spawn
     /// nearby residents and enroll them as workers.
     fn staff_clinic(sim: &mut Simulation, clinic: BuildingID) {
-        let SoulID::GoodsCompany(clinic_company) = sim.read::<BuildingInfos>().owner(clinic)
+        hand_staff(sim, clinic, 3);
+    }
+
+    /// Hand-staff `workplace`'s company with `count` real residents housed in a
+    /// single capacity-expanded home beside it, then seat the roster in the
+    /// tiered job book: a hand-staffed fixture must survive a load (P10-A), and
+    /// one house keeps the fixture's map-lot use minimal.
+    fn hand_staff(sim: &mut Simulation, workplace: BuildingID, count: usize) {
+        use crate::souls::residence::{Residence, Residences};
+
+        let Some(SoulID::GoodsCompany(company)) = sim.read::<BuildingInfos>().owner(workplace)
         else {
-            panic!("missing clinic company");
+            panic!("missing fixture company");
         };
-        let door = sim.map().get(clinic).unwrap().door_pos.xy();
-        let mut staff = Vec::new();
-        for offset in [-24., 0., 24.] {
-            let lot = sim
-                .map()
-                .lots()
-                .values()
-                .min_by_key(|lot| {
-                    lot.shape
-                        .center()
-                        .distance2(door + Vec2::new(offset, -30.)) as i32
-                })
-                .unwrap()
-                .id;
-            let house = sim.map_mut().build_house(lot).unwrap();
-            sim.write::<BuildingInfos>().insert(house);
-            crate::souls::residence::on_house_built(sim, house);
+        let door = sim.map().get(workplace).unwrap().door_pos.xy();
+        let lot = sim
+            .map()
+            .lots()
+            .values()
+            .min_by_key(|lot| lot.shape.center().distance2(door + Vec2::new(0., -30.)) as i32)
+            .unwrap()
+            .id;
+        let house = sim.map_mut().build_house(lot).unwrap();
+        sim.write::<BuildingInfos>().insert(house);
+        crate::souls::residence::on_house_built(sim, house);
+        let mut residences = sim.write::<Residences>();
+        let home = &residences.by_building[&house];
+        let expanded = Residence {
+            prototype: home.prototype,
+            density: home.density,
+            level: home.level,
+            capacity: count as u32,
+        };
+        residences.insert(house, expanded);
+        drop(residences);
+        let mut crew = Vec::new();
+        for _ in 0..count {
             if let Some(person) = spawn_human(sim, house) {
-                staff.push(person);
+                crew.push(person);
             }
         }
-        assert!(!staff.is_empty(), "clinic staff fixtures spawned");
-        sim.world.companies[clinic_company].workers.0 = staff;
+        assert_eq!(crew.len(), count, "staff fixtures spawned");
+        sim.world.companies[company].workers.0 = crew;
+        crate::tests::reseat(sim);
     }
 
     /// A clinic that is both powered and staffed, so `clinic_operational` holds.
@@ -5119,6 +5139,16 @@ mod tests {
             )
             .unwrap();
         city.g.write::<BuildingInfos>().insert(destination);
+        // The destination must be operational for a dispatch to reserve beds
+        // there: give it a company, a crew, and power from the depot's plant
+        // network (the road loop is one electricity net).
+        assert!(company_soul(
+            &mut city.g,
+            destination,
+            GoodsCompanyID::new("clinic")
+        )
+        .is_some());
+        staff_clinic(&mut city.g, destination);
         let spec = clinic_at(&city.g, depot).unwrap().2;
         let mut holders = Vec::new();
         for slot in 0..spec.beds as u16 {
@@ -5381,7 +5411,7 @@ mod tests {
             .g
             .map_mut()
             .build_special_building(
-                &OBB::new(vec2(320., 147.), Vec2::Y, 20., 20.),
+                &OBB::new(vec2(355., 147.), Vec2::Y, 20., 20.),
                 BuildingKind::GoodsCompany(GoodsCompanyID::new("clinic")),
                 BuildingGen::NoWalkway {
                     door_pos: vec2(0., -9.),
@@ -5391,6 +5421,15 @@ mod tests {
             )
             .unwrap();
         city.g.write::<BuildingInfos>().insert(alternate);
+        // The diversion must find the alternate operational: give it a company
+        // and a crew; power rides the depot's plant network.
+        assert!(company_soul(
+            &mut city.g,
+            alternate,
+            GoodsCompanyID::new("clinic")
+        )
+        .is_some());
+        staff_clinic(&mut city.g, alternate);
         let home = city.g.world.humans[patient].home.house;
         let spec = clinic_at(&city.g, depot).unwrap().2;
         // Transfer the indexed reservation to model a bed lost at handover.
@@ -5523,6 +5562,7 @@ mod tests {
     fn p9b_2a_bed_round_trips_at_assignment_boarding_and_treatment() {
         let (mut city, home, patient) = city();
         let (clinic, _) = company(&mut city.g, 195., "clinic");
+        energize_clinic(&mut city.g, clinic, 255.);
         let bed = BedRef { clinic, slot: 1 };
         let trip = TripId {
             site: clinic,
@@ -5642,6 +5682,7 @@ mod tests {
     fn p9b_2a_walk_in_arrives_uses_one_bed_and_recovers() {
         let (mut city, home, patient) = city();
         let (clinic, _) = company(&mut city.g, 195., "clinic");
+        energize_clinic(&mut city.g, clinic, 255.);
         assert!(Conditions::register_case(
             &city.g,
             patient,
@@ -5677,6 +5718,51 @@ mod tests {
         assert!(sim.read::<Conditions>().case(patient).is_none());
         assert_eq!(sim.read::<Conditions>().ledger().treated, 1);
         reopen(&sim);
+    }
+
+    #[test]
+    fn p9b_2a_inactive_clinic_offers_no_beds_and_admits_after_restoration() {
+        let (mut city, home, patient) = city();
+        let (clinic, _) = company(&mut city.g, 195., "clinic");
+        // Dark and unstaffed: the clinic is inactive and must not offer beds.
+        assert!(!clinic_operational(&city.g, clinic));
+        let origin = route_position(&city.g, patient);
+        assert!(
+            vacant_bed(&city.g, clinic, origin).is_none(),
+            "an inactive clinic must not offer a bed, even a free one"
+        );
+        assert!(Conditions::register_case(
+            &city.g,
+            patient,
+            Severity::Mild,
+            CaseOrigin::Illness { site: home }
+        ));
+        // While the clinic stays dark the patient is never admitted there.
+        for _ in 0..4_000 {
+            city.tick_fast();
+            assert_ne!(
+                city.g.read::<Conditions>().occupied_beds(clinic),
+                1,
+                "an inactive clinic admitted a patient"
+            );
+        }
+        // Restoration: powered and staffed, the waiting patient is admitted.
+        energize_clinic(&mut city.g, clinic, 255.);
+        for _ in 0..15_000 {
+            if city.g.read::<Conditions>().occupied_beds(clinic) == 1 {
+                break;
+            }
+            city.tick_fast();
+        }
+        let CaseStatus::InCare { .. } =
+            city.g.read::<Conditions>().case(patient).unwrap().status
+        else {
+            panic!(
+                "the restored clinic did not admit the patient: {:?}",
+                city.g.read::<Conditions>().case(patient)
+            )
+        };
+        assert_eq!(city.g.read::<Conditions>().occupied_beds(clinic), 1);
     }
 
     #[test]
@@ -6504,6 +6590,8 @@ mod tests {
         let (mut city, home, patient) = city();
         let (full, _) = company(&mut city.g, 195., "clinic");
         let (vacant, _) = company(&mut city.g, 285., "clinic");
+        energize_clinic(&mut city.g, full, 155.);
+        energize_clinic(&mut city.g, vacant, 325.);
         let (_, _, spec) = clinic_spec(city.g.map().get(full).unwrap()).unwrap();
         for slot in 0..spec.beds as u16 {
             let crew_home = city.build_house_near(vec2(110. + f32::from(slot) * 28., 92.));
@@ -6550,6 +6638,8 @@ mod tests {
         let (mut city, home, patient) = city();
         let (first, _) = company(&mut city.g, 195., "clinic");
         let (second, _) = company(&mut city.g, 285., "clinic");
+        energize_clinic(&mut city.g, first, 155.);
+        energize_clinic(&mut city.g, second, 325.);
         assert!(first < second);
         let (_, _, spec) = clinic_at(&city.g, first).unwrap();
         let homes: Vec<_> = (0..spec.beds)
@@ -6777,6 +6867,7 @@ mod tests {
         let (mut city, home, patient) = city();
         let other = spawn_human(&mut city.g, home).unwrap();
         let (clinic, _) = company(&mut city.g, 195., "clinic");
+        energize_clinic(&mut city.g, clinic, 255.);
         let bed = BedRef { clinic, slot: 0 };
         let trip = TripId {
             site: clinic,
