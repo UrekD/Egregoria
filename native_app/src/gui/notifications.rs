@@ -1801,7 +1801,16 @@ mod tests {
         }
 
         let sim = view.try_read().unwrap();
-        assert!(view.take_replaced());
+        if accepted {
+            // An accepted import publishes the worker's prepared copy over
+            // the live world: the view reports the replacement.
+            assert!(view.take_replaced());
+        } else {
+            // A rejected import falls back to the inline path: the batch
+            // ticks and records construction history in place, but no
+            // staged copy is published, so the view is not replaced.
+            assert!(!view.take_replaced());
+        }
         assert_eq!(elapsed_tick(&sim).0, tick.0 + 1);
         let fleet = sim.read::<GarbageFleet>();
         assert_eq!(fleet.depot(depot).unwrap().unload_timeouts, 1);
