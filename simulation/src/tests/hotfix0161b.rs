@@ -368,3 +368,54 @@ fn hotfix0161b_failed_migration_publication_keeps_the_original() {
     );
     assert_eq!(restarted.hashes(), city.hashes());
 }
+
+/// HOTFIX-B-f2 item 4: a sidecar (replay) write failure must not leave the
+/// new snapshot paired with a stale replay while the save claims the
+/// previous save is unchanged. With the sidecar obstructed, the save must
+/// fail before the snapshot publishes and keep the published pair intact.
+#[test]
+fn hotfix0161b_sidecar_failure_keeps_the_previous_pair() {
+    let dir = std::env::temp_dir().join(format!("egr-hotfix0161b-sidecar-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    set_save_dir(dir).ok();
+
+    let test = TestCtx::new_fast();
+    let replay = format!(
+        r#"{{"version":"0.12.0+commands.2","enabled":true,"registry":{},"commands":[[1,{{"UnsupportedOldCommand":[]}}]]}}"#,
+        crate::STOCK_PRE_FIRE_REGISTRY
+    );
+    let snapshot = super::p9_fire::pre_fire_snapshot(&test, &replay);
+    let bytes = Bincode::encode(&SimulationSer {
+        header: snapshot._header,
+        world: &snapshot.world,
+        res: snapshot.res,
+    })
+    .unwrap();
+    let zip = CompressedBincode::filename("sidecarrow");
+    fs::write(&zip, CompressedBincode::compress(&bytes)).unwrap();
+
+    let (city, message) = Simulation::load_or_new("sidecarrow").unwrap();
+    assert!(message.is_none());
+    city.migrate_legacy_save("sidecarrow").unwrap();
+    let published = fs::read(&zip).unwrap();
+    // The legacy replay was disabled during migration; enable it so the
+    // save takes the sidecar path this regression targets.
+    city.write::<Replay>().enabled = true;
+
+    // Block the sidecar publication: a directory at its path makes every
+    // write to it fail.
+    let sidecar = ReplayJson::filename("sidecarrow_replay");
+    fs::remove_file(&sidecar).ok();
+    fs::create_dir(&sidecar).unwrap();
+
+    assert!(
+        !city.save_snapshot_and_replay("sidecarrow"),
+        "a failed sidecar must fail the save"
+    );
+    assert_eq!(
+        fs::read(&zip).unwrap(),
+        published,
+        "the published snapshot must stay intact when the sidecar fails"
+    );
+}

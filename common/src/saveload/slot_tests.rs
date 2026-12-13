@@ -544,3 +544,38 @@ fn slot_atomic_writers_stage_separately() {
     assert!(bytes == first || bytes == second);
     assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
 }
+
+/// HOTFIX-B-f2 item 3: restoring must replace each changed file
+/// independently and atomically. One un-restorable file must not stop the
+/// remaining restores, and the failure must name the blocked original and
+/// the surviving backup path so the operator can recover by hand.
+#[test]
+fn restore_saved_files_restores_each_file_independently_and_reports_failures() {
+    let root = TestRoot::new();
+    let blocked_original = root.0.join("first.bin");
+    fs::create_dir(&blocked_original).unwrap();
+    let blocked_backup = root.0.join("first.bak");
+    fs::write(&blocked_backup, b"one").unwrap();
+    let replaced_original = root.0.join("second.bin");
+    fs::write(&replaced_original, b"new-content").unwrap();
+    let replaced_backup = root.0.join("second.bak");
+    fs::write(&replaced_backup, b"two").unwrap();
+
+    let error = match restore_saved_files(&[
+        (blocked_backup.clone(), blocked_original.clone()),
+        (replaced_backup.clone(), replaced_original.clone()),
+    ]) {
+        Ok(()) => panic!("the obstructed restore must be reported"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        fs::read(&replaced_original).unwrap(),
+        b"two",
+        "the restorable file must be restored even when another fails"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("first.bin") && message.contains("first.bak"),
+        "the failure must name the blocked original and its backup: {message}"
+    );
+}

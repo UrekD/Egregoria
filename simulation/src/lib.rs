@@ -1891,19 +1891,44 @@ impl Simulation {
             None
         };
         let zip = CompressedBincode::filename(save_name);
-        if let Err(error) = saveload::write_atomic(&zip, &encoded.into_snapshot_bytes()) {
-            log::error!("Could not publish save {save_name}: {error}");
-            return false;
-        }
+        let sidecar_path = ReplayJson::filename(&name);
+        // Publish the sidecar before the snapshot: a failed sidecar write
+        // must not leave the new snapshot paired with a stale replay while
+        // claiming the previous save is unchanged. If the snapshot publish
+        // then fails, the previous sidecar goes back so the pair stays
+        // consistent.
         match &sidecar {
             Some(bytes) => {
-                if let Err(error) = saveload::write_atomic(&ReplayJson::filename(&name), bytes) {
-                    log::error!("Could not publish replay {name}: {error}");
+                let previous_sidecar = std::fs::read(&sidecar_path).ok();
+                if let Err(error) = saveload::write_atomic(&sidecar_path, bytes) {
+                    log::error!("Could not publish replay {name}: {error}; the previous save is unchanged");
+                    return false;
+                }
+                if let Err(error) = saveload::write_atomic(&zip, &encoded.into_snapshot_bytes()) {
+                    log::error!("Could not publish save {save_name}: {error}; restoring the previous replay");
+                    match previous_sidecar {
+                        Some(previous) => {
+                            if let Err(restore_error) =
+                                saveload::write_atomic(&sidecar_path, &previous)
+                            {
+                                log::error!("Could not restore the previous replay {name}: {restore_error}");
+                            }
+                        }
+                        None => {
+                            if let Err(error) = remove_replay(&sidecar_path) {
+                                log::error!("Could not remove the unpublished replay {name}: {error}");
+                            }
+                        }
+                    }
                     return false;
                 }
             }
             None => {
-                if let Err(error) = remove_replay(&ReplayJson::filename(&name)) {
+                if let Err(error) = saveload::write_atomic(&zip, &encoded.into_snapshot_bytes()) {
+                    log::error!("Could not publish save {save_name}: {error}");
+                    return false;
+                }
+                if let Err(error) = remove_replay(&sidecar_path) {
                     log::error!("Could not remove replay {name}: {error}");
                 }
             }
@@ -1983,6 +2008,22 @@ impl Simulation {
                 None
             }
         };
+        // Verify the staged bytes before anything touches the startup
+        // path: a capture that does not round-trip to the same city is
+        // refused before publication, not discovered after it
+        // (HOTFIX-B-f2).
+        let snapshot_bytes = encoded.into_snapshot_bytes();
+        let staged = Simulation::load_compressed_snapshot(&snapshot_bytes, MAX_SNAPSHOT_BYTES)
+            .map_err(|error| {
+            format!(
+                "Could not verify the staged save {save_name}: {error}; the original is unchanged"
+            )
+        })?;
+        if staged.hashes() != self.hashes() {
+            return Err(format!(
+                "The staged save {save_name} failed verification: the city hash changed; the original is unchanged"
+            ));
+        }
         // Preserve the original by copying; it stays on the startup path
         // until the verified working copy replaces it atomically.
         let backups = saveload::backup_save_files_copy(save_name, Some(VERSION))
@@ -1995,7 +2036,7 @@ impl Simulation {
         // original on any failure so the next start loads the legacy world
         // instead of silently creating a fresh city.
         let publish = self
-            .publish_migrated_working_copy(save_name, encoded, sidecar.as_ref())
+            .publish_migrated_working_copy(save_name, &snapshot_bytes, sidecar.as_ref())
             .and_then(|_| {
                 let reopened = Self::load_from_disk(save_name)
                     .map_err(|error| format!("The migrated save {save_name} failed verification: {error}"))?;
@@ -2006,9 +2047,21 @@ impl Simulation {
                 }
                 Ok(())
             });
-        if let Err(error) = publish {
+        if let Err(publish_error) = publish {
+            let mut error = publish_error;
             if let Err(restore_error) = saveload::restore_saved_files(&backups) {
-                log::error!("Could not restore the original save {save_name}: {restore_error}");
+                log::error!(
+                    "Could not restore the original save {save_name}: {restore_error}; \
+                     the preserved backups are at: {}",
+                    backups
+                        .iter()
+                        .map(|(backup, _)| backup.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                error = format!(
+                    "{error}; restoring the original save failed: {restore_error}"
+                );
             }
             // Restore overwrites what was preserved; remove published files
             // that did not exist before so the startup path is exactly the
@@ -2031,11 +2084,11 @@ impl Simulation {
     fn publish_migrated_working_copy(
         &self,
         save_name: &str,
-        encoded: EncodedSlot,
+        bytes: &[u8],
         sidecar: Option<&Vec<u8>>,
     ) -> Result<(), String> {
         let zip = CompressedBincode::filename(save_name);
-        saveload::write_atomic(&zip, &encoded.into_snapshot_bytes())
+        saveload::write_atomic(&zip, bytes)
             .map_err(|error| format!("Could not publish save {save_name}: {error}"))?;
         let name = format!("{save_name}_replay");
         match sidecar {

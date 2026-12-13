@@ -172,12 +172,49 @@ fn backup_save_files_copy_in(
 }
 
 /// Restore saved files from the `(backup, original)` pairs produced by
-/// [backup_save_files_copy], overwriting whatever replaced them.
+/// [backup_save_files_copy], overwriting whatever replaced them. Each file
+/// is restored independently and atomically (staged beside the original,
+/// then renamed over it): one un-restorable file must not stop the
+/// remaining restores, and every failure is reported with the blocked
+/// original and the surviving backup path so the operator can recover by
+/// hand.
 pub fn restore_saved_files(pairs: &[(PathBuf, PathBuf)]) -> Result<()> {
-    for (backup, original) in pairs {
-        std::fs::copy(backup, original)?;
+    let mut failures: Vec<String> = Vec::new();
+    for (index, (backup, original)) in pairs.iter().enumerate() {
+        let staged = original.with_file_name(format!(
+            "{}.restore-{}",
+            original
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("save-{index}")),
+            std::process::id()
+        ));
+        let outcome = (|| -> std::result::Result<(), String> {
+            std::fs::copy(backup, &staged).map_err(|error| {
+                format!(
+                    "could not stage {} from {}: {error}",
+                    original.display(),
+                    backup.display()
+                )
+            })?;
+            std::fs::rename(&staged, original).map_err(|error| {
+                let _ = std::fs::remove_file(&staged);
+                format!(
+                    "could not restore {} from {}: {error}",
+                    original.display(),
+                    backup.display()
+                )
+            })
+        })();
+        if let Err(error) = outcome {
+            failures.push(error);
+        }
     }
-    Ok(())
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::new(ErrorKind::Other, failures.join("; ")))
+    }
 }
 
 pub fn walkdir(dir: &Path) -> impl Iterator<Item = PathBuf> {
