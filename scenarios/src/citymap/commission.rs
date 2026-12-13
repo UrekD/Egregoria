@@ -646,10 +646,13 @@ fn prepare_opening(
         sites.insert("south/east-fire-station".into(), station);
     }
     if profiled_wet {
+        // Anchored on the Rožna dolina south-east reach: the old anchor (2390, 1125)
+        // lost its frontage to the reserved school apron and dense housing, and the
+        // preview-gated siting rejected every remaining candidate in the district.
         let depot = place_company_around_parcels(
             sim,
             "garbage-depot",
-            at(2390.0, 1125.0),
+            at(2623.0, 655.0),
             Some("south"),
         )?;
         sites.insert("south/east-garbage-depot".into(), depot);
@@ -4720,9 +4723,14 @@ mod tests {
                 assert!(door.distance(anchor) <= 125.0,
                     "{name} should serve its nearby housing and work frontage, door at {door:?}");
             }
-            let south = super::super::layout::design_point(vec2(2390.0, 1125.0), plan.config);
+            let south = super::super::layout::design_point(vec2(2623.0, 655.0), plan.config);
             let depot = &map.buildings()[opening.sites["south/east-garbage-depot"]];
-            assert!(depot.door_pos.xy().distance(south) <= 150.0);
+            assert!(
+                depot.door_pos.xy().distance(south) <= 150.0,
+                "the South waste depot should serve the eastern frontage, door at {:?} is {:.1} m from the anchor",
+                depot.door_pos.xy(),
+                depot.door_pos.xy().distance(south),
+            );
             for name in ["animal-farm", "slaughterhouse", "meat-facility", "vegetable-farm"] {
                 let door = map.buildings()[opening.sites[name]].door_pos.xy();
                 assert!(opening.parcels.iter().any(|parcel| {
