@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::task::Poll;
 
+#[cfg(test)]
+use crate::rendering::immediate::{ImmediateDraw, OrderKind};
 use engine::heightmap::{GroundOverlayDisc, GroundOverlayImage};
 use engine::{GfxContext, WaterOverviewAtlas};
 use geom::{vec2, LinearColor, Vec2, OBB};
@@ -311,37 +313,44 @@ impl PreviewJob {
             self.sorted = true;
         }
         // Emit the coverage as merged runs: horizontally adjacent dry tiles of
-        // the same opacity collapse into one wide quad. A 900 m disc is then a
-        // few hundred quads instead of ~10 000 tile quads, so the whole disc
-        // draws every frame within the vertex cap — no striding, no holes.
-        // Water tiles simply break runs. Runs are ordered nearest-row-first so
-        // a pathological map that still exceeds the cap degrades from the
-        // centre out, and a cursor retains completed runs across frames.
+        // the same opacity whose heights stay within ±0.25 m of the run's first
+        // tile collapse into one wide quad, drawn at the run's maximum height.
+        // A 900 m flat disc is then a few hundred quads instead of ~10 000 tile
+        // quads, so the whole disc draws every frame within the vertex cap — no
+        // striding, no holes; a slope splits into short stepped quads that each
+        // stay above the ground they cover. Water tiles simply break runs. Runs
+        // are ordered nearest-row-first so a pathological map that still exceeds
+        // the cap degrades from the centre out, and a cursor retains completed
+        // runs across frames.
         let mut runs: Vec<(Vec2, f32, f32, f32)> = Vec::new();
         let total = self.patches.len();
         let mut index = 0usize;
         while index < total {
             let (start, start_height, start_opacity) = self.patches[index];
             let mut end_center = start;
+            // The run's draw height climbs with its tiles: a quad drawn at
+            // the run's maximum stays above every tile it spans.
+            let mut run_height = start_height;
             let mut end = index + 1;
             while end < total {
-                let (next_center, _, next_opacity) = self.patches[end];
+                let (next_center, next_height, next_opacity) = self.patches[end];
+                // A run may only extend while the next tile stays within
+                // ±0.25 m of the run's first tile and the opacity matches;
+                // a steeper step starts a new run, so a slope draws as short
+                // stepped quads instead of one slab buried under the climb.
                 if next_opacity == start_opacity
+                    && (next_height - start_height).abs() <= 0.25
                     && (next_center - end_center - vec2(Self::PITCH, 0.0)).mag() < 0.5
                 {
                     end_center = next_center;
+                    run_height = run_height.max(next_height);
                     end += 1;
                 } else {
                     break;
                 }
             }
             let width = (end_center - start).mag() + Self::PITCH;
-            runs.push((
-                (start + end_center) * 0.5,
-                width,
-                start_height,
-                start_opacity,
-            ));
+            runs.push(((start + end_center) * 0.5, width, run_height, start_opacity));
             index = end;
         }
         let disc_center = self.disc.center;
@@ -1938,5 +1947,179 @@ mod tests {
             "the fixture has no flooded ring and dry land: dry {dry}, water {water}"
         );
         assert!(island_covered, "the dry island was not covered");
+    }
+
+    /// The emitted preview quads decoded to `(row, x_lo, x_hi, z)`. Building
+    /// footprints never match the PITCH row axis, so only the preview does.
+    fn preview_quads(draw: &ImmediateDraw) -> Vec<(i32, i32, i32, f32)> {
+        let pitch = PreviewJob::PITCH;
+        draw.orders
+            .iter()
+            .filter_map(|order| match &order.kind {
+                OrderKind::OBB { obb, z } => {
+                    let [row_axis, width_axis] = obb.axis();
+                    if (row_axis.mag() - pitch).abs() >= 0.5 {
+                        return None;
+                    }
+                    let at = obb.center();
+                    let width = width_axis.mag();
+                    // Run edges land on exact tile boundaries; round so a
+                    // float nudge cannot shift a span by one tile.
+                    let y = ((at.y - pitch * 0.5) / pitch).round() as i32;
+                    let x_lo = ((at.x - width * 0.5) / pitch).round() as i32;
+                    let x_hi = ((at.x + width * 0.5) / pitch).round() as i32 - 1;
+                    Some((y, x_lo, x_hi, *z))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Paused-preview frames: a fresh meter and draw list per frame, as the
+    /// game loop hands `draw_page` its budget. Returns `(completed, quads)`.
+    fn preview_frames(
+        map: &Map,
+        disc: GroundOverlayDisc,
+        frames: usize,
+    ) -> Vec<(bool, Vec<(i32, i32, i32, f32)>)> {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let mut preview = PreviewJob::new(disc, map.terrain_view_revision(), map);
+        (0..frames)
+            .map(|_| {
+                let mut draw = ImmediateDraw::default();
+                let mut meter = super::super::cache::reference_frame_meter();
+                preview.draw_page(map, &mut draw, &mut meter);
+                (preview.sorted, preview_quads(&draw))
+            })
+            .collect()
+    }
+
+    /// The dry tile centres the preview must cover: the same dryness test
+    /// `draw_page` applies (inside the disc, not water, with a height).
+    fn dry_tile_centres(map: &Map, center: Vec2, radius: f32) -> Vec<(i32, i32, f32)> {
+        let env = map.environment();
+        let bounds = env.bounds();
+        let pitch = PreviewJob::PITCH;
+        let lower = ((center - Vec2::splat(radius)).max(bounds.ll)) / pitch;
+        let upper = ((center + Vec2::splat(radius)).min(bounds.ur)) / pitch;
+        let x0 = lower.x.floor() as i32;
+        let x1 = upper.x.ceil() as i32;
+        let y0 = lower.y.floor() as i32;
+        let y1 = upper.y.ceil() as i32;
+        let mut tiles = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let at = vec2(x as f32 + 0.5, y as f32 + 0.5) * pitch;
+                if let Some(height) = env.height(at) {
+                    if at.distance(center) <= radius && !env.is_water(at) {
+                        tiles.push((x, y, height));
+                    }
+                }
+            }
+        }
+        tiles
+    }
+
+    /// Tile centre -> quad height of the run covering it, for one frame.
+    fn covered_heights(quads: &[(i32, i32, i32, f32)]) -> BTreeMap<(i32, i32), f32> {
+        let mut covered = BTreeMap::new();
+        for &(y, x_lo, x_hi, z) in quads {
+            for x in x_lo..=x_hi {
+                covered.insert((x, y), z);
+            }
+        }
+        covered
+    }
+
+    #[test]
+    fn preview_rising_strip_draws_every_run_above_the_terrain() {
+        use crate::rendering::immediate::ImmediateDraw;
+        use simulation::map::Environment;
+
+        // A dry map whose ground rises from a 10 m plain through a steep ramp
+        // (1.25 m per tile) to a 15 m plateau: runs may not hide the climb.
+        let mut env = Environment::new(4, 4);
+        env.terrain_apply(env.bounds(), |pos| {
+            let x = pos.xy().x;
+            if x < 896.0 {
+                10.0
+            } else if x < 960.0 {
+                10.0 + 5.0 * (x - 896.0) / 64.0
+            } else {
+                15.0
+            }
+        });
+        let mut map = Map::empty();
+        assert!(map.install_environment(env));
+        let center = vec2(1024.0, 1024.0);
+        let radius = 900.0;
+        let disc = GroundOverlayDisc {
+            center,
+            radius,
+            color: LinearColor::new(1.0, 1.0, 1.0, 1.0),
+        };
+        let dry = dry_tile_centres(&map, center, radius);
+        assert!(
+            !dry.is_empty(),
+            "the fixture has no dry preview tiles to cover"
+        );
+        let mut completed = 0usize;
+        for (frame, (sorted, quads)) in preview_frames(&map, disc, 8).into_iter().enumerate() {
+            if !sorted {
+                continue;
+            }
+            completed += 1;
+            assert!(
+                !quads.is_empty(),
+                "frame {frame}: the completed preview emitted no quads"
+            );
+            let covered = covered_heights(&quads);
+            for &(x, y, terrain) in &dry {
+                let z = covered.get(&(x, y)).unwrap_or_else(|| {
+                    panic!("frame {frame}: dry tile ({x},{y}) at {terrain} m is not covered")
+                });
+                assert!(
+                    *z >= terrain,
+                    "frame {frame}: tile ({x},{y}) terrain {terrain} m is buried under quad z {z}"
+                );
+            }
+        }
+        assert!(
+            completed > 0,
+            "the rising preview never completed its scan in 8 frames"
+        );
+    }
+
+    #[test]
+    fn preview_flat_disc_fits_the_vertex_cap_in_one_frame() {
+        use crate::rendering::immediate::ImmediateDraw;
+        use simulation::map::Environment;
+
+        // The same 900 m disc on flat ground: the merged runs must still fit
+        // the vertex cap in the first completed frame, with no cursor.
+        let mut env = Environment::new(4, 4);
+        env.terrain_apply(env.bounds(), |_| 12.0);
+        let mut map = Map::empty();
+        assert!(map.install_environment(env));
+        let center = vec2(1024.0, 1024.0);
+        let radius = 900.0;
+        let disc = GroundOverlayDisc {
+            center,
+            radius,
+            color: LinearColor::new(1.0, 1.0, 1.0, 1.0),
+        };
+        let dry = dry_tile_centres(&map, center, radius);
+        let (_, quads) = preview_frames(&map, disc, 8)
+            .into_iter()
+            .find(|(sorted, _)| *sorted)
+            .expect("the flat disc never completed its scan in 8 frames");
+        let covered = covered_heights(&quads);
+        for &(x, y, terrain) in &dry {
+            assert!(
+                covered.contains_key(&(x, y)),
+                "the first completed frame leaves dry tile ({x},{y}) at {terrain} m uncovered"
+            );
+        }
     }
 }
