@@ -2723,7 +2723,10 @@ fn shift(seat: usize, spec: &FireServiceSpec, daytime: &prototypes::DayTime) -> 
     if seat < shift_seats {
         let per_shift = shift_seats / usize::from(spec.shift_count);
         let start = (seat / per_shift) as i32 * 8;
-        return RecTimeInterval::new((start, 0), ((start + 8) % 24, 0));
+        // Hold-over: the window reaches 45 min past the turnover so the
+        // outgoing crew stays on duty (and indoors) until the incoming pair
+        // has arrived; without it a call in the gap finds nobody on shift.
+        return RecTimeInterval::new((start, 0), ((start + 8) % 24, 45));
     }
     // The relief seats cover staggered windows at the next turnover.
     let relief = seat - shift_seats;
@@ -7447,6 +7450,68 @@ mod tests {
     }
 
     #[test]
+    /// HOTFIX-J root cause 2: at the turnover the overnight crew is still
+    /// indoors and the incoming pair is still commuting; a call in that window
+    /// must not go unanswered. The hold-over keeps the outgoing pair on duty
+    /// until the incoming pair has arrived.
+    #[test]
+    fn p9_hotfix_161j_holdover_covers_the_turnover_gap() {
+        use crate::souls::desire::{Work, WorkKind};
+        use crate::souls::human::spawn_human;
+        use crate::transportation::Location;
+        use prototypes::GameTime;
+
+        let (mut test, station, target, crew) = staffed_fire_at_alarm();
+        // Stage the turnover: the fixture crew holds the overnight seats
+        // (shift [0,8)) and is still inside; an incoming pair holds the
+        // morning seats (shift [8,16)) but is still at home, commuting.
+        let mut incoming = Vec::new();
+        for x in [185.0, 255.0] {
+            let home = test.build_house_near(vec2(x, 435.0));
+            let worker = spawn_human(&mut test.g, home).unwrap();
+            test.g.world.edit_human(worker, |human| {
+                human.work = Some(Work::new(station, WorkKind::Worker, 0.0));
+                human.location = Location::Building(home);
+                human.decision.wait = 100;
+            });
+            incoming.push(worker);
+        }
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            let roster = &mut fleet.stations.get_mut(&station).unwrap().roster;
+            roster[0] = Some(crew[0]);
+            roster[1] = Some(crew[1]);
+            roster[2] = Some(incoming[0]);
+            roster[3] = Some(incoming[1]);
+        }
+        // Wall clock carries the +8 h calendar offset, so tick 5 min reads
+        // 08:05 — five minutes past the overnight turnover.
+        test.g.apply_commands([&crate::world_command::WorldCommand::SetGameTime(
+            GameTime::new(Tick(5 * prototypes::TICKS_PER_HOUR / 12)),
+        )]);
+        test.tick_fast();
+        let t0 = test.g.get_tick();
+        let mut assigned = false;
+        for _ in t0..t0 + 3000 {
+            test.tick_fast();
+            let phase = crate::souls::service_dispatch::service_station(&test.g, station)
+                .unwrap()
+                .phase;
+            if matches!(
+                phase,
+                Some(ServiceTripPhase::Boarding | ServiceTripPhase::Outbound)
+            ) {
+                assigned = true;
+                break;
+            }
+        }
+        assert!(
+            assigned,
+            "the turnover gap left the station unstaffed: {:?}",
+            crate::souls::service_dispatch::fire_response_blocker(&test.g, target)
+        );
+    }
+
     fn p9b_staff_a_roster_from_a_larger_prototype_is_off_duty_then_resized() {
         let (mut test, station) = fire_station_on_parking_loop();
         let company = power_and_hire(&mut test, station);
