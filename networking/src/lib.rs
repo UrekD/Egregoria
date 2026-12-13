@@ -19,8 +19,7 @@ mod ring;
 mod server;
 mod worldsend;
 
-use crate::client::FrameInputs;
-pub use client::{Client, ConnectConf, PollResult, ServerInput};
+pub use client::{Client, ConnectConf, FrameInputs, PollResult, ServerInput};
 pub use server::{Server, ServerConfiguration, ServerPollResult, VirtualClientConf};
 
 pub(crate) const MAX_WORLDSEND_PACKET_SIZE: usize = 262144; //32 ko at least 1.3Mo per s at 50FPS
