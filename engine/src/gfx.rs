@@ -45,6 +45,13 @@ pub(crate) fn clamp_extents(size: (u32, u32)) -> (u32, u32) {
     (size.0.max(1), size.1.max(1))
 }
 
+/// Whether the window is minimized: a zero-sized raw window cannot configure
+/// a surface, so suspension derives from the raw size, not the clamped one
+/// (audit: gfx.rs constructor, framework.rs resize path).
+pub(crate) fn window_suspended(raw: (u32, u32)) -> bool {
+    raw.0 == 0 || raw.1 == 0
+}
+
 /// Presentation-surface usage mask. GLES advertises `COLOR_TARGET` alone for
 /// presentable surfaces; asking for `TEXTURE_BINDING` it does not advertise
 /// fails `configure_surface` later (audit: engine/src/gfx.rs:337-376). Ask only
@@ -384,8 +391,9 @@ impl GfxContext {
             .find(|x| x.is_srgb())
             .unwrap_or_else(|| &capabilities.formats[0]);
 
-        let win_width = window.inner_size().width.max(1);
-        let win_height = window.inner_size().height.max(1);
+        let win_raw = (window.inner_size().width, window.inner_size().height);
+        let win_width = win_raw.0.max(1);
+        let win_height = win_raw.1.max(1);
         let win_scale_factor = window.scale_factor();
 
         let sc_desc = SurfaceConfiguration {
@@ -490,7 +498,7 @@ impl GfxContext {
             size: (win_width, win_height, win_scale_factor),
             sc_desc,
             update_sc: false,
-            suspended: false,
+            suspended: window_suspended((win_raw.0, win_raw.1)),
             adapter,
             fbos,
             surface,
@@ -1295,6 +1303,12 @@ impl GfxContext {
 
     pub fn resize(&mut self, size: (u32, u32, f64)) {
         self.size = size;
+        if self.suspended {
+            // Minimized window: defer surface configuration and framebuffer
+            // recreation until a restore resize arrives (audit:
+            // framework.rs ScaleFactorChanged path).
+            return;
+        }
         let (w, h) = clamp_extents((self.size.0, self.size.1));
         self.sc_desc.width = w;
         self.sc_desc.height = h;
@@ -1455,6 +1469,17 @@ mod tests {
         // Zero-area extents abort surface configuration and texture creation.
         assert_eq!(clamp_extents((0, 0)), (1, 1));
         assert_eq!(clamp_extents((2, 600)), (2, 600));
+    }
+
+    #[test]
+    fn zero_sized_window_starts_suspended() {
+        // Suspension derives from the raw window size: a minimized window
+        // (0×0, or zero on one axis) must not present or reconfigure, even
+        // though extents clamp to 1×1.
+        assert!(window_suspended((0, 0)));
+        assert!(window_suspended((2, 0)));
+        assert!(window_suspended((0, 600)));
+        assert!(!window_suspended((2, 600)));
     }
 
     #[test]
