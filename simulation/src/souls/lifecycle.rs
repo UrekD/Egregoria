@@ -3569,21 +3569,8 @@ mod p10_retirement_tests {
     use crate::souls::desire::Work;
     use crate::souls::{goods_company, human::spawn_human};
     use crate::tests::TestCtx;
-    use crate::transportation::{spawn_parked_vehicle, VehicleKind};
     use geom::{vec2, vec3, Vec2, OBB};
     use prototypes::BuildingGen;
-
-    // PI-HOTFIX-0161-H: hiring now requires home-to-work access. A resident
-    // spawned without a car cannot commute to a worksite that is not
-    // walk-connected, so give it a car parked on the fixture street (the only
-    // driving road, y = 100) — the same access the staffed resident already had.
-    fn drive_access(sim: &mut Simulation, human: HumanID, pos: Vec3) {
-        if sim.get(human).unwrap().router.personal_car.is_some() {
-            return;
-        }
-        let car = spawn_parked_vehicle(sim, VehicleKind::Car, pos).unwrap();
-        sim.world.humans[human].router.personal_car = Some(car);
-    }
 
     fn staffed_city() -> (TestCtx, HumanID, CompanyID, BuildingID) {
         staffed_city_with_company("coal-power-plant")
@@ -3595,7 +3582,6 @@ mod p10_retirement_tests {
         let home = ctx.build_house_near(vec2(150.0, 130.0));
         ctx.g.write::<Demography>().start_at(0);
         let human = spawn_human(&mut ctx.g, home).unwrap();
-        drive_access(&mut ctx.g, human, vec3(150.0, 100.0, 0.0));
         let proto = GoodsCompanyID::new(name);
         let company_site = {
             let mut map = ctx.g.map_mut();
@@ -3685,7 +3671,6 @@ mod p10_retirement_tests {
 
         let other_home = ctx.build_house_near(vec2(220.0, 130.0));
         let replacement = spawn_human(&mut ctx.g, other_home).unwrap();
-        drive_access(&mut ctx.g, replacement, vec3(220.0, 100.0, 0.0));
         hire(&mut ctx.g);
         assert_eq!(ctx.g.world.companies[company].workers.0, [replacement]);
         assert_eq!(job_capital(&ctx.g, company_soul), before);
@@ -3710,7 +3695,6 @@ mod p10_retirement_tests {
 
         let home = ctx.build_house_near(vec2(225.0, 130.0));
         let replacement = spawn_human(&mut ctx.g, home).unwrap();
-        drive_access(&mut ctx.g, replacement, vec3(225.0, 100.0, 0.0));
         hire(&mut ctx.g);
         assert_eq!(ctx.g.world.companies[clinic].workers.0, [replacement]);
         let tiers = ctx.g.read::<JobTiers>();

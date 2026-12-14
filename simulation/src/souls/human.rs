@@ -5,8 +5,8 @@ use crate::economy::{BasketFailure, Bought, DailyEconomyMetrics, Market, TripPur
 use crate::map::BuildingID;
 use crate::map_dynamic::transit::elapsed_ticks;
 use crate::map_dynamic::{
-    any_mode_reaches, BuildingInfos, Destination, ElectricityFlow, Itinerary, ParkingManagement,
-    Router, Transit, WalkingReach, NEAR_PARKING_RADIUS,
+    BuildingInfos, Destination, ElectricityFlow, Itinerary, ParkingManagement, Router,
+    WalkingReach, NEAR_PARKING_RADIUS,
 };
 use crate::souls::demography::{self, AdultSpec, Demography, COME_OF_AGE_YEARS};
 use crate::souls::desire::{
@@ -15,7 +15,7 @@ use crate::souls::desire::{
 };
 use crate::souls::household::{
     cancel_visit, household_items, BasketId, HouseholdClaims, BASKET_TRAVEL_LIMIT, HOMEBOUND_RETRY,
-    HOMEBOUND_TRAVEL_LIMIT, CAR_BASKET_RADIUS_FACTOR,
+    HOMEBOUND_TRAVEL_LIMIT,
 };
 use crate::souls::residence::Residences;
 use crate::transportation::Speed;
@@ -374,14 +374,11 @@ impl HumanEnt {
         map: &Map,
         destination: BuildingID,
         purpose: TripPurpose,
-        walk_only: bool,
         resources: &Resources,
     ) {
         // At the end of a commute there may still be a finished building-entry step.
         self.stop_route(resources);
-        // PI-HOTFIX-0161-H: an errand whose walking leg is impossible replans
-        // with the household's car or a transit line instead of failing.
-        self.router.walk_only_pickup = walk_only;
+        self.router.walk_only_pickup = true;
         // Callers choose an open site; a site closed since then is refused at the router.
         let _ = self
             .router
@@ -542,7 +539,7 @@ impl HumanEnt {
                 });
                 self.household.homebound_until = Some(now + HOMEBOUND_TRAVEL_LIMIT);
                 if walk_home {
-                    self.start_walk(map, home, TripPurpose::Home, true, resources);
+                    self.start_walk(map, home, TripPurpose::Home, resources);
                 } else {
                     self.stop_route(resources);
                     self.router.walk_only_pickup = false;
@@ -888,11 +885,6 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
                 origin,
                 h.pedestrian.walking_speed,
                 &h.location,
-                h.router
-                    .personal_car
-                    .and_then(|car| vehicles.get(car))
-                    .map(|car| car.trans.pos),
-                Some(&*resources.read::<Transit>()),
             );
             if let Some(park) = park {
                 h.household.leisure_visit = Some(park);
@@ -900,19 +892,7 @@ pub fn update_decision_system(world: &mut World, resources: &mut Resources) {
                 resources
                     .write::<HouseholdClaims>()
                     .add_park_claim(park, id, &h.household);
-                // PI-HOTFIX-0161-H: ride or drive when the park is not walkable.
-                let walk_only = parks.map.get(park).is_some_and(|park| {
-                    walking
-                        .component_at(parks.map, origin)
-                        .is_some_and(|start| walking.reaches_building(parks.map, start, park))
-                        && parks.walk_fits(
-                            origin,
-                            park,
-                            h.pedestrian.walking_speed,
-                            PARK_TRAVEL_LIMIT,
-                        )
-                });
-                h.start_walk(parks.map, park, TripPurpose::Leisure, walk_only, resources);
+                h.start_walk(parks.map, park, TripPurpose::Leisure, resources);
                 h.decision.kind = HumanDecisionKind::VisitLeisure(park);
                 return;
             }
@@ -982,18 +962,7 @@ fn start_basket(
     } else {
         walk_radius
     };
-    // PI-HOTFIX-0161-H: a household car widens the shopping search; the
-    // market matcher still prefers walkable candidates inside that range.
-    let car_pos = h
-        .router
-        .personal_car
-        .and_then(|car| vehicles.get(car))
-        .map(|car| car.trans.pos);
-    let radius = if car_pos.is_some() {
-        radius * CAR_BASKET_RADIUS_FACTOR
-    } else {
-        radius
-    };
+    let mut component = None;
     let map = parks.map;
     let preferred = map
         .get(h.home.house)
@@ -1007,62 +976,42 @@ fn start_basket(
         })
         .and_then(|home| parks.infos.owner(home.id));
     let mut market = resources.write::<Market>();
-    let transit = resources.read::<Transit>();
-    let at_home = h.location == Location::Building(h.home.house);
-    // PI-HOTFIX-0161-H: walking stays preferred. A shop across an uncrossable
-    // road is only a fallback once no walkable shop can serve the basket, so
-    // the search runs walk-only first and widens to car/transit on failure.
-    let mut basket = None;
-    for any_mode in [false, true] {
-        let mut component = None;
-        let reachable = |seller| {
-            let store = map.get(parks.infos.building_owned_by(seller)?)?;
-            if !map.is_open_site(store.id)
-                || store.is_orphaned()
-                || store.development().is_some_and(|site| {
-                    site.business != Some(crate::map::GrowableBusinessState::Open)
-                        || store.is_abandoned_growable()
-                })
+    let reachable = |seller| {
+        let store = map.get(parks.infos.building_owned_by(seller)?)?;
+        if !map.is_open_site(store.id)
+            || store.is_orphaned()
+            || store.development().is_some_and(|site| {
+                site.business != Some(crate::map::GrowableBusinessState::Open)
+                    || store.is_abandoned_growable()
+            })
+        {
+            return None;
+        }
+        if h.location != Location::Building(store.id) {
+            let start = *component.get_or_insert_with(|| walking.component_at(map, origin));
+            if !start.is_some_and(|start| walking.reaches_building(map, start, store))
+                || !parks.walk_fits(origin, store, h.pedestrian.walking_speed, travel_budget)
             {
                 return None;
             }
-            if h.location != Location::Building(store.id) {
-                let start = *component.get_or_insert_with(|| walking.component_at(map, origin));
-                let walks = start.is_some_and(|start| walking.reaches_building(map, start, store))
-                    && parks.walk_fits(origin, store, h.pedestrian.walking_speed, travel_budget);
-                let ok = walks
-                    || (any_mode
-                        && any_mode_reaches(map, walking, origin, store, car_pos, Some(&*transit)));
-                if !ok {
-                    return None;
-                }
-            }
-            Some(store.id)
-        };
-        let selection = if preferred.is_some() {
-            market.reserve_basket_preferred(
-                shopper,
-                origin.xy(),
-                radius,
-                request,
-                now,
-                preferred,
-                at_home,
-                reachable,
-            )
-        } else {
-            market.reserve_basket(shopper, origin.xy(), radius, request, now, reachable)
-        };
-        match selection {
-            Ok(selection) => {
-                basket = Some(Ok(selection));
-                break;
-            }
-            Err(reason) => basket = Some(Err(reason)),
         }
-    }
+        Some(store.id)
+    };
+    let basket = if preferred.is_some() {
+        market.reserve_basket_preferred(
+            shopper,
+            origin.xy(),
+            radius,
+            request,
+            now,
+            preferred,
+            h.location == Location::Building(h.home.house),
+            reachable,
+        )
+    } else {
+        market.reserve_basket(shopper, origin.xy(), radius, request, now, reachable)
+    };
     drop(market);
-    let basket = basket.unwrap_or_else(|| Err(BasketFailure::NoWalkingRoute));
     let (basket, missing) = match basket {
         Ok(selection) => selection,
         Err(reason) => {
@@ -1080,14 +1029,7 @@ fn start_basket(
     }
     h.household.note_shelf_shortfall(now, missing);
     if h.location != Location::Building(store) {
-        // PI-HOTFIX-0161-H: drive or ride when the shop is not walkable.
-        let walk_only = map.get(store).is_some_and(|store| {
-            walking
-                .component_at(map, origin)
-                .is_some_and(|start| walking.reaches_building(map, start, store))
-                && parks.walk_fits(origin, store, h.pedestrian.walking_speed, travel_budget)
-        });
-        h.start_walk(parks.map, store, TripPurpose::Shopping, walk_only, resources);
+        h.start_walk(parks.map, store, TripPurpose::Shopping, resources);
     }
     h.decision.kind = HumanDecisionKind::PickupBasket(id);
     // A resident may already be inside the selected store.

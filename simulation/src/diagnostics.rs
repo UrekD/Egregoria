@@ -6,9 +6,9 @@ use crate::economy::cargo::CargoBook;
 use crate::economy::{Market, TripPurpose};
 use crate::map::{BuildingID, BuildingKind};
 use crate::map_dynamic::{
-    active_business, effective_load, household_car_pos, site_power_status, transit,
+    active_business, effective_load, site_power_status, transit,
     ActiveRetailIndex, BuildingInfos, BuildingUtilityStatus, Destination, ElectricityFlow,
-    RouterError, SiteLoad, UtilityFlow, UtilityStatus, WalkingReach,
+    RouterError, SiteLoad, UtilityFlow, UtilityStatus,
 };
 use crate::souls::development::{self, UpgradeStatus};
 use crate::souls::events::fire_incident;
@@ -217,22 +217,11 @@ pub fn building_diagnostics(sim: &Simulation, id: BuildingID) -> Option<Building
         }
     }
 
-    // PI-HOTFIX-0161-H: the blocker and the legacy store list follow the
-    // shared reachability rule — a shop across an uncrossable road still
-    // counts when the household's car can drive to it.
-    let (retail, retail_access) = if house {
+    let retail = house.then(|| {
         let index = ActiveRetailIndex::build(&map, &infos, sim.world());
-        let car = household_car_pos(sim.world(), &infos, id);
-        let transit = sim.read::<crate::map_dynamic::Transit>();
-        let mut walking = sim.write::<WalkingReach>();
-        let reachable = index.reachable_shops(&map, &mut walking, building, car, Some(&*transit));
-        (
-            Some(reachable.iter().map(|(door, _)| *door).collect::<Vec<_>>()),
-            Some(!reachable.is_empty()),
-        )
-    } else {
-        (None, None)
-    };
+        index.nearby(building.door_pos.xy()).collect::<Vec<_>>()
+    });
+    let retail_access = retail.as_ref().map(|nearby| !nearby.is_empty());
     if retail_access == Some(false) {
         blockers.push(BuildingBlocker::NoRetailAccess);
     }
@@ -424,15 +413,12 @@ mod tests {
         let home_door = test.g.map().get(house).unwrap().door_pos.xy();
         let store = GoodsCompanyID::new("commercial-high-l1");
         let footprint = OBB::new(home_door + Vec2::x(1540.0), Vec2::Y, 50.0, 50.0);
-        let old_roads = test.g.map().roads().keys().collect::<Vec<_>>();
-        // One road from the city road's east end through the store footprint
-        // (PI-HOTFIX-0161-H-f2): it is connected to the home's walkable network
-        // while still fronting the store, so the door-offset (retail-radius)
-        // behaviour below is what this test measures rather than an isolated road.
-        test.build_roads(&[
-            vec3(400.0, 150.0, 0.0),
+        let store_endpoints = [
+            (footprint.center() - Vec2::x(100.0)).z(0.0),
             (footprint.center() + Vec2::x(100.0)).z(0.0),
-        ]);
+        ];
+        let old_roads = test.g.map().roads().keys().collect::<Vec<_>>();
+        test.build_roads(&store_endpoints);
         let road = test
             .g
             .map()
@@ -478,51 +464,6 @@ mod tests {
             test.g.map_mut().remove_building(building);
             assert!(building_diagnostics(&test.g, building).is_none());
         }
-    }
-
-    #[test]
-    fn p4g_retail_credit_requires_a_reachable_route_not_just_proximity() {
-        // PI-HOTFIX-0161-H-f2: a shop well inside the retail radius but on a road
-        // cut off from home gets no credit — proximity alone is not access.
-        let (mut test, house) = city();
-        let home_door = test.g.map().get(house).unwrap().door_pos.xy();
-        let store = GoodsCompanyID::new("commercial-high-l1");
-        let footprint = OBB::new(home_door + Vec2::x(1000.0), Vec2::Y, 50.0, 50.0);
-        let endpoints = [
-            (footprint.center() - Vec2::x(100.0)).z(0.0),
-            (footprint.center() + Vec2::x(100.0)).z(0.0),
-        ];
-        let old_roads = test.g.map().roads().keys().collect::<Vec<_>>();
-        test.build_roads(&endpoints);
-        let road = test
-            .g
-            .map()
-            .roads()
-            .keys()
-            .find(|id| !old_roads.contains(id))
-            .unwrap();
-        let worker = spawn_human(&mut test.g, house).unwrap();
-        let building = test
-            .g
-            .map_mut()
-            .build_special_building(
-                &footprint,
-                BuildingKind::GoodsCompany(store),
-                BuildingGen::NoWalkway {
-                    door_pos: Vec2::x(0.0),
-                },
-                None,
-                Some(road),
-            )
-            .unwrap();
-        test.g.write::<BuildingInfos>().insert(building);
-        let Some(SoulID::GoodsCompany(company)) = company_soul(&mut test.g, building, store) else {
-            panic!("expected a retail company");
-        };
-        crate::tests::staff(&mut test.g, company, worker);
-        let diagnostics = building_diagnostics(&test.g, house).unwrap();
-        assert_eq!(diagnostics.retail_access, Some(false));
-        assert!(diagnostics.blockers.contains(&BuildingBlocker::NoRetailAccess));
     }
 
     #[test]

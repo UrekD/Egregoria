@@ -4,6 +4,15 @@
 //! mode still reaches the destination: walking, the household's own car (a
 //! driving route from where it stands), or a transit line connecting the two
 //! sides. Destination choice, retail credit and hiring all ask this one rule.
+//!
+//! PI-HOTFIX-0161-H-fallback: the walk||car||transit rule at the hiring,
+//! retail-credit and destination-choice call sites is reverted to master
+//! behaviour for v0.16.1 (the open-High review parts move to v0.17,
+//! streams/POST-V016-PLAN.md V017-FOLLOWUPS). The helpers stay — including
+//! the running-transit rule (a line counts only with running service) — and
+//! are exercised directly by tests/hotfix0161.rs until the v0.17 work wires
+//! them back in.
+#![allow(dead_code)]
 
 use geom::Vec3;
 

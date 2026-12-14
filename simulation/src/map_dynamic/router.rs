@@ -1637,27 +1637,15 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             PathKind::Pedestrian,
                         );
                         if route.is_none() {
-                            // PI-HOTFIX-0161-H review: a walk that cannot
-                            // complete replans the trip from here with every
-                            // mode before any cancellation; the routing pass
-                            // picks the reset destination up next tick and
-                            // validates the walk again.
-                            h.router.reset_dest();
+                            h.router
+                                .cancel_route(&mut resources.write::<ParkingManagement>());
                             h.it = Itinerary::NONE;
                             h.decision.wait = 0;
                             return;
                         }
                     }
-                    if let Some(route) = route {
-                        h.it = route;
-                    } else {
-                        // Normal WalkTo activation (not a transit rebuild, not
-                        // a walk-only errand): keep the original self-healing
-                        // retry so a transient miss re-routes instead of
-                        // stranding the resident.
-                        h.it =
-                            Itinerary::wait_for_reroute(PathKind::Pedestrian, obj);
-                    }
+                    h.it = route
+                        .unwrap_or_else(|| Itinerary::wait_for_reroute(PathKind::Pedestrian, obj));
                 }
                 RoutingStep::WalkProperty(target, ref mut plan) => {
                     h.it = std::mem::take(plan.as_mut());
