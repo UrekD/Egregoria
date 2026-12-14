@@ -325,8 +325,19 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
             let waste = test.g.read::<WasteBook>();
             let depot_ref = fleet.depot(depot);
             let map = test.g.map();
+            let crew_status: Vec<String> = crew_ids
+                .iter()
+                .map(|&id| match test.g.get(id) {
+                    None => "dead".to_string(),
+                    Some(h) => format!(
+                        "{}{}",
+                        if h.location == Location::Building(depot) { "loc@depot " } else { "loc-off " },
+                        if h.work.as_ref().is_some_and(|w| w.workplace == depot) { "work@depot" } else { "work-off" }
+                    ),
+                })
+                .collect();
             diag.push(format!(
-                "hour={hour} house_alive={} units={:?} req={:?} stored={:?} pickups={} unserved={} nets={:?}/{:?} blocker={:?} roster={:?} attempts={:?} bays={:?} staffing={:?} crew={:?}",
+                "hour={hour} house_alive={} units={:?} req={:?} stored={:?} pickups={} unserved={} nets={:?}/{:?} blocker={:?} roster={:?} attempts={:?} bays={:?} staffing={:?} crew_ids={:?} crew={:?}",
                 test.g.map().get(house).is_some(),
                 waste.dbg_site(house).map(|site| site.units_q8),
                 waste
@@ -343,6 +354,7 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
                 fleet.dbg_attempts(),
                 depot_ref.map(|depot| depot.dbg_bays()),
                 dbg_staffing(&test.g, depot),
+                crew_status,
                 depot_ref.map(|d| dbg_crew_state(&test.g, depot, d)),
             ));
         }
