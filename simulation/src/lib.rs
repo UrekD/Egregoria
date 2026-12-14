@@ -3033,6 +3033,8 @@ impl SimulationDeser {
         if matches!(schema, SnapshotSchema::PreTram | SnapshotSchema::PrePassenger) {
             services::fire::migrate_legacy_staffing(&mut sim)
                 .map_err(|reason| corrupt(reason.into()))?;
+            services::garbage::migrate_legacy_fleets(&mut sim);
+            services::health::migrate_legacy_ambulances(&mut sim);
         }
         services::restore_services(&sim)
             .map_err(|reason| corrupt(reason.into()))?;
