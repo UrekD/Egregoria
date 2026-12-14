@@ -479,6 +479,13 @@ impl RenderMap {
         self.map.lots()
     }
 
+    /// The lot origin of a built growable: its frontage road and parcel OBB.
+    /// Vacant lots come from [`RenderMap::lots`]; built parcels consume their
+    /// lot record, so their footprint is only reachable through this origin.
+    pub fn lot_origin(&self, building: BuildingID) -> Option<&LotOrigin> {
+        self.map.lot_origin(building)
+    }
+
     pub fn canonical_position(&self, object: ProjectKind) -> Vec2 {
         object.canonical_position(&self.map)
     }
