@@ -521,7 +521,7 @@ pub fn clinic_estimates(
         let admits = |clinic: BuildingID| {
             cares
                 .get(&clinic)
-                .is_some_and(|spec| cases.available_bed(clinic, *spec))
+                .is_some_and(|spec| cases.available_bed(clinic, *spec).is_some())
         };
         let Some(clinic) =
             crate::services::health::receiving_clinic(origin, &points, &admits)

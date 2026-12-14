@@ -460,7 +460,7 @@ fn occupy_all_beds(
     clinic: crate::map::BuildingID,
     home: crate::map::BuildingID,
 ) {
-    use crate::souls::services::health::{
+    use crate::services::health::{
         clinic_spec, occupy_fixture_bed, BedRef, CaseOrigin, Conditions, Severity,
     };
     let spec = clinic_spec(test.g.map().get(clinic).unwrap()).unwrap().2;
@@ -481,7 +481,7 @@ fn occupy_all_beds(
 /// vacant bed — never merely the nearest clinic when it is full.
 #[test]
 fn s0_clinic_estimates_charge_the_receiving_clinic() {
-    use crate::souls::services::health::{clinic_spec, Conditions};
+    use crate::services::health::{clinic_spec, Conditions};
     let (mut test, near, far, home, _road) = two_clinic_city();
     occupy_all_beds(&mut test, near, home);
 
@@ -513,7 +513,7 @@ fn s0_clinic_estimates_charge_the_receiving_clinic() {
 /// a request.
 #[test]
 fn s0_severe_request_counts_until_a_transport_completes() {
-    use crate::souls::services::health::{
+    use crate::services::health::{
         occupy_fixture_bed, BedRef, CaseOrigin, Conditions, Severity,
     };
     let (mut test, _near, far, home, _road) = two_clinic_city();
