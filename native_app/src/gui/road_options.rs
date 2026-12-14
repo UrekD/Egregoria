@@ -3,7 +3,7 @@ use crate::rendering::immediate::ImmediateDraw;
 use geom::{Color, PolyLine3, Vec3};
 use goryak::{minrow, on_secondary_container, selectable_label_primary, textc};
 use simulation::map::{
-    LaneID, LaneKind, LanePattern, LanePatternBuilder, Map, RoadSides, TramPreviewGraph,
+    Lane, LaneID, LaneKind, LanePattern, LanePatternBuilder, Map, RoadSides, TramPreviewGraph,
     TramPreviewSearch, TramRouteError, Traversable, TraverseDirection, TraverseKind, TurnID,
 };
 use simulation::map_dynamic::{StopID, Transit};
@@ -403,13 +403,21 @@ pub(crate) fn sides_picker(
     picked.filter(|&sides| sides != current)
 }
 
-/// The parking and sidewalk summary of a pattern, for quotes.
-pub(crate) fn curb_summary(pattern: &LanePattern) -> String {
-    let (parking, sidewalks) = pattern.curb_sides();
+/// Names the proposed curb masks and which masks the edit retains.
+pub(crate) fn curb_change_summary(current: &LanePattern, proposed: &LanePattern) -> String {
+    let (parking_before, sidewalks_before) = current.curb_sides();
+    let (parking, sidewalks) = proposed.curb_sides();
+    let describe = |label, before, after| {
+        if before == after {
+            format!("{label} {} retained", side_label(after))
+        } else {
+            format!("{label} {} (was {})", side_label(after), side_label(before))
+        }
+    };
     format!(
-        "Parking {} · Sidewalks {}",
-        side_label(parking),
-        side_label(sidewalks)
+        "{} · {}",
+        describe("Parking", parking_before, parking),
+        describe("Sidewalks", sidewalks_before, sidewalks),
     )
 }
 
@@ -431,46 +439,59 @@ pub(crate) struct LaneStripe {
     pub(crate) points: Vec<Vec3>,
 }
 
-/// Each lane of `pattern` along `deck`, on the side of the deck the road puts it on: offsets come
-/// from `LanePattern::lane_offsets`, which is what builds the lanes, and are laid out along the
-/// left of the direction of travel, `-perp_up()`.
+/// The built lane centres sampled for drawing, in source-to-destination order.
 pub(crate) fn lane_stripes(pattern: &LanePattern, deck: &PolyLine3) -> Vec<LaneStripe> {
-    // At most 128 vertices per stripe, including both endpoints.
-    let stride = deck.len().div_ceil(127).max(1);
-    let mut spine: Vec<Vec3> = deck.iter().step_by(stride).copied().collect();
-    if spine.last().copied() != Some(deck.last()) {
-        spine.push(deck.last());
-    }
-    if spine.len() < 2 {
+    if deck.len() < 2 {
         return Vec::new();
     }
-    let lefts: Vec<Vec3> = (0..spine.len())
-        .map(|i| {
-            let before = spine[i.saturating_sub(1)];
-            let after = spine[(i + 1).min(spine.len() - 1)];
-            (after - before)
-                .try_normalize()
-                .map_or(Vec3::ZERO, |dir| -dir.perp_up())
-        })
-        .collect();
     pattern
         .lane_offsets()
         .map(|(kind, offset)| LaneStripe {
             kind,
             width: kind.width(),
-            points: spine
-                .iter()
-                .zip(&lefts)
-                .map(|(&point, &left)| (point + left * offset).up(0.14))
+            points: sampled_indices(deck)
+                .filter_map(|index| Lane::centre_point(deck, index, offset))
+                .map(|point| point.up(0.14))
                 .collect(),
         })
         .collect()
+}
+
+fn sampled_indices(deck: &PolyLine3) -> impl Iterator<Item = usize> {
+    // At most 128 vertices, including both endpoints.
+    let last = deck.len() - 1;
+    let stride = last.div_ceil(127).max(1);
+    (0..last).step_by(stride).chain(std::iter::once(last))
+}
+
+/// Draws the projected deck with the lane stripes at their physical offsets.
+pub(crate) fn draw_curb_preview(
+    draw: &mut ImmediateDraw,
+    pattern: &LanePattern,
+    deck: &PolyLine3,
+    color: Color,
+) {
+    if deck.len() < 2 {
+        return;
+    }
+    draw.polyline(
+        sampled_indices(deck)
+            .map(|index| deck[index].up(0.12))
+            .collect::<Vec<_>>(),
+        pattern.width(),
+        false,
+    )
+    .color(color.a(0.35));
+    draw_lane_stripes(draw, pattern, deck);
 }
 
 /// Draws each lane of `pattern` along `deck`, so a preview shows the sidewalks and parking
 /// bays a road would have, on the side they would be.
 pub(crate) fn draw_lane_stripes(draw: &mut ImmediateDraw, pattern: &LanePattern, deck: &PolyLine3) {
     for stripe in lane_stripes(pattern, deck) {
+        if stripe.points.len() < 2 {
+            continue;
+        }
         let Some(color) = stripe_color(stripe.kind) else {
             continue;
         };
@@ -654,6 +675,72 @@ mod tests {
             match simulation::map_dynamic::transit::tram_enabled() {
                 true => assert!(command.preview(&sim).unwrap().road.is_some()),
                 false => assert!(matches!(command.preview(&sim), Err(Rejection::TransitNotImplemented))),
+            }
+        }
+    }
+
+    #[test]
+    fn roadtools_p11_curved_curb_quote_stripes_match_the_committed_lanes() {
+        use geom::{vec2, vec3};
+        use simulation::map::road_edit::{
+            preview_road_edit, road_edit_stamp, RoadEditPreview, RoadEditRequest, RoadUpgrade,
+        };
+        use simulation::map::MapProject;
+        use simulation::world_command::{CommandOutcomes, PrepareBudget, WorldCommand};
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut sim = Simulation::new_authored_flat(1, 6042).unwrap();
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(100.0, 110.0, 0.0)),
+            to: MapProject::ground(vec3(140.0, 110.0, 0.0)),
+            inter: Some(vec2(120.0, 150.0)),
+            pat: LanePatternBuilder::new().build(),
+        }]);
+        let road = sim.map().roads().keys().next().unwrap();
+        let pattern = LanePatternBuilder::new()
+            .parking_sides(RoadSides::Left)
+            .sidewalk_sides(RoadSides::Right)
+            .build();
+        let expected =
+            road_edit_stamp(&sim, road, &mut PrepareBudget::for_preview(65_536)).unwrap();
+        let change = RoadUpgrade::Replace(pattern.clone());
+        let request = RoadEditRequest::Upgrade {
+            road,
+            expected,
+            change: change.clone(),
+        };
+        let RoadEditPreview::Upgrade(preview) =
+            preview_road_edit(&sim, &request, &mut PrepareBudget::for_preview(65_536)).unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(preview.pattern, pattern);
+        let stripes = lane_stripes(&preview.pattern, &preview.deck);
+        sim.apply_commands([&WorldCommand::MapUpgradeRoad {
+            road,
+            expected,
+            change,
+            quote: preview.quote,
+        }]);
+        assert!(sim.read::<CommandOutcomes>().road_edit(0).unwrap().is_ok());
+        let map = sim.map();
+        let built = map.get(road).unwrap();
+        assert_eq!(
+            preview.deck.as_slice(),
+            built.interfaced_points().as_slice()
+        );
+        assert_eq!(preview.pattern, built.pattern(map.lanes()));
+        assert_eq!(stripes.len(), built.lanes_iter().count());
+        for (stripe, (id, kind)) in stripes.iter().zip(built.lanes_iter()) {
+            assert_eq!(stripe.kind, kind);
+            let drawn = PolyLine3::new(stripe.points.iter().map(|p| p.up(-0.14)).collect());
+            for &point in map.lanes()[id].points.iter() {
+                let error = drawn.project(point).distance(point);
+                assert!(
+                    error < 0.05,
+                    "{kind:?} stripe misses the lane by {error:.3} m"
+                );
             }
         }
     }

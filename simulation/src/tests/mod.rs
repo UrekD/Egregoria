@@ -18,6 +18,7 @@ mod hotfix_0161_f;
 mod lifecycle;
 mod ms_kernel;
 mod p1_fix2;
+mod p11_wide_patterns;
 mod p2_services;
 mod p2abc_fix;
 mod p3a_transit;
