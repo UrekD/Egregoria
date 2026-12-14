@@ -2300,6 +2300,37 @@ fn grid_city(ctx: &TestCtx, n: usize, curb_parking: bool) -> crate::map::RoadID 
     link(at(1, 1), at(2, 2), &pattern)
 }
 
+/// INFILL-1 (H3): on a realistic grid_city fixture, the journal-driven incremental refresh must
+/// converge to exactly the block graph a full rebuild produces after a road deletion. This is the
+/// grid_city half of the task-1 "incremental == rebuild" comparison; the zones2 half lives in the
+/// zones2 acceptance suite, which is gated on the staged LFS prototypes (see notes).
+#[test]
+fn grid_city_block_index_incremental_matches_rebuild() {
+    use crate::map::blocks::BlockIndex;
+    use crate::map::RoadID;
+    use std::collections::BTreeSet;
+
+    let ctx = TestCtx::new();
+    let road = grid_city(&ctx, 8, true);
+    let mut index = {
+        let m = ctx.g.map();
+        BlockIndex::rebuild(&m)
+    };
+    assert!(index.len() > 1, "the grid composes several blocks");
+
+    // Remove one street incrementally, then compare against a full rebuild.
+    let touched: BTreeSet<RoadID> = [road].into_iter().collect();
+    ctx.g.map_mut().remove_road(road);
+    {
+        let m = ctx.g.map();
+        index.refresh(&m, &touched);
+    }
+    {
+        let m = ctx.g.map();
+        assert_eq!(index, BlockIndex::rebuild(&m));
+    }
+}
+
 /// Sites for 20 m buildings on both sides of the grid's east-west streets,
 /// away from the one-way road across the first block.
 fn grid_building_sites(n: usize) -> Vec<geom::Vec2> {
