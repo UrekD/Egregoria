@@ -527,6 +527,48 @@ fn p7_snapshot_loads_p6_slot_with_recorded_replay() {
 }
 
 #[test]
+fn p01_ordinary_publish_refuses_existing_legacy_snapshot() {
+    let options = options();
+    let root = TestRoot::new();
+    let id = SlotId::autosave(0);
+    let paths = slot_paths(&root.0, &id).unwrap();
+    let original = include_bytes!("fixtures/v0151-recorded-slot.zip");
+    fs::write(&paths.zip, original).unwrap();
+    let city = Simulation::new_game_with_replay(&options).unwrap();
+
+    // Ordinary cities get the same source-preservation check as migrated
+    // cities: a load-compatible old snapshot is not an eligible overwrite.
+    assert!(matches!(
+        city.save_to_slot(&root.0, &id, SnapshotRevision::new(2)),
+        Err(SaveLoadError::SnapshotWrite(AtomicWriteError::PreCommit(_)))
+    ));
+    assert_eq!(fs::read(&paths.zip).unwrap(), original);
+}
+
+#[test]
+fn p01_ordinary_publish_rechecks_target_after_selection() {
+    let options = options();
+    let root = TestRoot::new();
+    let id = SlotId::autosave(0);
+    let paths = slot_paths(&root.0, &id).unwrap();
+    let city = Simulation::new_game_with_replay(&options).unwrap();
+    let encoded = city.encode_slot(SnapshotRevision::new(2)).unwrap();
+
+    // A source can appear after the caller selected this (previously free)
+    // target. The publication permit must inspect it before writing.
+    fs::write(
+        &paths.zip,
+        include_bytes!("fixtures/v0151-recorded-slot.zip"),
+    )
+    .unwrap();
+    assert!(matches!(
+        encoded.publish(&root.0, &id),
+        Err(SaveLoadError::SnapshotWrite(AtomicWriteError::PreCommit(_)))
+    ));
+    assert!(Simulation::load_from_slot(&root.0, &id).is_ok());
+}
+
+#[test]
 fn p4a_slot_round_trip_tracks_revision_and_removes_an_old_replay() {
     let options = options();
     let root = TestRoot::new();
