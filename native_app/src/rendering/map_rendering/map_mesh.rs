@@ -41,6 +41,7 @@ use simulation::souls::growth::{check_growable_lot, GrowableLotError};
 use slotmapd::Key;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::{Mul, Neg, Range};
 use std::path::Path;

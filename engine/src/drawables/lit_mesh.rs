@@ -236,7 +236,7 @@ impl Mesh {
 
         let simplelit_bg = Texture::multi_bindgroup(
             &[
-                &gfx.read_texture(common::resource_root().join("assets/sprites/blue_noise_512.png"))
+                &gfx.read_texture(crate::asset_root().join("assets/sprites/blue_noise_512.png"))
                     .expect("blue noise not initialized"),
                 &smap,
                 &gfx.pbr.diffuse_irradiance_cube,

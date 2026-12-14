@@ -20,6 +20,7 @@ use winit::window::{Fullscreen, Window};
 use common::FastMap;
 use geom::{vec2, Camera, InfiniteFrustrum, LinearColor, Matrix4, Plane, Vec2, Vec3};
 
+use crate::asset_root;
 use crate::frame_profile::{timestamp_features, CpuPhase, FrameProfile, GpuPass, ProfileMode};
 use crate::meshload::{load_mesh, LoadMeshError};
 use crate::passes::{BackgroundPipeline, Pbr};
@@ -547,9 +548,7 @@ impl GfxContext {
 
         let mipmap_gen = MipmapGenerator::new(&device);
 
-        let blue_noise = TextureBuilder::from_path(
-            common::resource_root().join("assets/sprites/blue_noise_512.png"),
-        )
+        let blue_noise = TextureBuilder::from_path(asset_root().join("assets/sprites/blue_noise_512.png"))
         .with_label("blue noise")
         .with_srgb(false)
         .with_sampler(Texture::nearest_sampler())
@@ -560,7 +559,7 @@ impl GfxContext {
 
         let mut textures = FastMap::default();
         textures.insert(
-            common::resource_root().join("assets/sprites/blue_noise_512.png"),
+            asset_root().join("assets/sprites/blue_noise_512.png"),
             Arc::new(blue_noise),
         );
 
@@ -615,16 +614,17 @@ impl GfxContext {
 
         let frame_profile =
             profile_mode.map(|mode| Box::new(FrameProfile::new(mode, &device, &queue)));
+        // Headless contexts have no window and are never suspended.
+        let suspended = window
+            .as_ref()
+            .map(|w| window_suspended((w.inner_size().width, w.inner_size().height)))
+            .unwrap_or(false);
         let mut me = Self {
             window,
             size: (sc_desc.width, sc_desc.height, win_scale_factor),
             sc_desc,
             update_sc: false,
-            // Headless contexts have no window and are never suspended.
-            suspended: window
-                .as_ref()
-                .map(|w| window_suspended((w.inner_size().width, w.inner_size().height)))
-                .unwrap_or(false),
+            suspended,
             adapter,
             fbos,
             surface,
@@ -664,7 +664,7 @@ impl GfxContext {
 
         me.update_simplelit_bg();
 
-        let palette = TextureBuilder::from_path(common::resource_path("assets/sprites/palette.png"))
+        let palette = TextureBuilder::from_path(asset_root().join("assets/sprites/palette.png"))
             .with_label("palette")
             .with_sampler(Texture::nearest_sampler())
             .with_mipmaps(&me.mipmap_gen)
@@ -778,7 +778,7 @@ impl GfxContext {
     }
 
     pub fn set_texture(&mut self, path: impl Into<PathBuf>, tex: Texture) {
-        let p = common::resource_path(path.into());
+        let p = asset_root().join(path.into());
         self.texture_cache_paths.insert(p, Arc::new(tex));
     }
 
@@ -800,10 +800,11 @@ impl GfxContext {
         p: PathBuf,
         label: &'static str,
     ) -> Result<Arc<Texture>, TextureBuildError> {
-        // Resolve relative resource paths against the resource root so a
-        // packaged binary started from an empty cwd still loads assets
-        // (audit: gfx.rs texture accessors; common/src/resource_root.rs).
-        let p = common::resource_path(p);
+        // Resolve relative resource paths against the asset root (test
+        // override when pinned, else resource root) so a packaged binary
+        // started from an empty cwd still loads assets (audit: gfx.rs
+        // texture accessors; common/src/resource_root.rs).
+        let p = asset_root().join(p);
         if let Some(tex) = self.texture_cache_paths.get(&p) {
             return Ok(tex.clone());
         }
@@ -820,7 +821,7 @@ impl GfxContext {
 
     pub fn read_texture(&self, path: impl Into<PathBuf>) -> Option<&Arc<Texture>> {
         self.texture_cache_paths
-            .get(&common::resource_path(path.into()))
+            .get(&asset_root().join(path.into()))
     }
 
     pub fn mesh(&mut self, path: &Path) -> Result<Arc<Mesh>, LoadMeshError> {
@@ -845,14 +846,14 @@ impl GfxContext {
 
     pub fn palette(&self) -> Arc<Texture> {
         self.texture_cache_paths
-            .get(&common::resource_path("assets/sprites/palette.png"))
+            .get(&asset_root().join("assets/sprites/palette.png"))
             .expect("palette not loaded")
             .clone()
     }
 
     pub fn palette_ref(&self) -> &Texture {
         self.texture_cache_paths
-            .get(&common::resource_path("assets/sprites/palette.png"))
+            .get(&asset_root().join("assets/sprites/palette.png"))
             .expect("palette not loaded")
     }
 
@@ -1458,7 +1459,7 @@ impl GfxContext {
         self.simplelit_bg = Texture::multi_bindgroup(
             &[
                 &self
-                    .read_texture(common::resource_root().join("assets/sprites/blue_noise_512.png"))
+                    .read_texture(asset_root().join("assets/sprites/blue_noise_512.png"))
                     .expect("blue noise not initialized"),
                 &self.sun_shadowmap,
                 &self.pbr.diffuse_irradiance_cube,

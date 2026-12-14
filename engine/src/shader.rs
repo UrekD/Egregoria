@@ -53,6 +53,16 @@ pub(crate) fn resolve_asset(p: impl AsRef<Path>) -> PathBuf {
     }
 }
 
+/// Root for engine asset lookups: the test override (`set_asset_root`) when
+/// pinned, else the packaged/dev resource root. Merge fix-forward (a×f): a's
+/// `resource_root()` returns an absolute path (cwd fallback during tests),
+/// which silently defeated f's `set_asset_root` pin via `resolve_asset`'s
+/// join pass-through, breaking headless asset loading (blue noise, shaders).
+/// Every blue-noise load/read site must use this so map keys stay consistent.
+pub(crate) fn asset_root() -> PathBuf {
+    ASSET_ROOT.get().cloned().unwrap_or_else(common::resource_root)
+}
+
 pub fn compile_shader(
     device: &Device,
     name: &str,
@@ -64,10 +74,9 @@ pub fn compile_shader(
         name,
         t.elapsed()
     ));
-    let mut p = common::resource_root();
+    let mut p = asset_root();
     p.push("assets/shaders");
     p.push(format!("{name}.wgsl"));
-    let p = resolve_asset(p);
 
     let mut source = std::fs::read_to_string(&p)
         .map_err(|e| {

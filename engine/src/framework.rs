@@ -147,7 +147,9 @@ async fn run<S: State>(el: EventLoop<()>, window: Arc<Window>) {
                             state.resized(&mut ctx, size);
                             // The loop may be waiting on a suspended-window skip;
                             // restore drives the next frame explicitly.
-                            ctx.gfx.window.request_redraw();
+                            if let Some(window) = &ctx.gfx.window {
+                                window.request_redraw();
+                            }
                         }
                     }
                     WindowEvent::ScaleFactorChanged {
