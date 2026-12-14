@@ -1153,4 +1153,110 @@ mod tests {
             "lot layout repaints the yard"
         );
     }
+
+    #[test]
+    fn yard_plates_cut_around_production_exclusions() {
+        // A developed building carries production exclusion geometry: its
+        // foundation + walk hull (GROUND_COLOR shell faces) and any parking
+        // pavement. The plate must keep the remaining area and never overlap an
+        // exclusion. (The sim-only harness above uses place_growable, whose
+        // legacy shells carry no ground faces, so chunk_exclusions finds
+        // nothing there; this test builds a real zoned growable instead.)
+        use simulation::economy::progression::ProgressionMode;
+        use simulation::map::{LotLayout, MapProject, ZoneCell};
+        use simulation::{MapPreset, NewGameOptions};
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let mut sim = Simulation::new_game_with_replay(&NewGameOptions {
+            preset: MapPreset::Flat,
+            terrain_chunks: NewGameOptions::MIN_TERRAIN_CHUNKS,
+            lot_layout: LotLayout::Uniform,
+            progression: ProgressionMode::FreeBuild,
+            ..NewGameOptions::default()
+        })
+        .expect("flat world");
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: MapProject::ground(vec3(100.0, 260.0, 0.0)),
+            to: MapProject::ground(vec3(680.0, 260.0, 0.0)),
+            inter: None,
+            pat: LanePatternBuilder::new().build(),
+        }]);
+        let zone = ZoneCell {
+            kind: ZoneKind::Residential,
+            density: Density::Low,
+        };
+        let lots: Vec<_> = sim.map().lots().keys().collect();
+        let mut bid = None;
+        for &lot in &lots {
+            if let Ok(placed) = sim.place_zoned_growable(lot, zone) {
+                bid = Some(placed.building);
+                break;
+            }
+        }
+        let bid = bid.expect("a zoned building could be placed");
+        let obb = sim.map().buildings()[bid].obb;
+        // Plate over the building's parcel: its footprint grown into the lot.
+        let region = obb.bbox().expand(14.0);
+        let plate = YardPlate {
+            shape: OBB::new_corners(region.points()),
+            color: geom::LinearColor::gray(0.5),
+        };
+        // A parking pavement strip through the parcel: a third exclusion source.
+        let y = obb.bbox().center().y;
+        let parking = vec![[vec3(region.ll.x, y, 0.0), vec3(region.ur.x, y, 0.0)]];
+        let snap = sim
+            .map()
+            .render_snapshot()
+            .with_yard(vec![plate.clone()])
+            .with_parking_pavement(std::collections::BTreeMap::from([(bid, parking)]));
+        let exclusions = chunk_exclusions(&snap, region);
+        assert!(
+            !exclusions.is_empty(),
+            "a developed parcel carries production exclusions"
+        );
+        let bounds = snap.environment().bounds();
+        let sample = |p: Vec2| {
+            snap.environment()
+                .true_height(p.min(bounds.ur - Vec2::splat(0.01)))
+        };
+        let roads = ProjectFilter::ROAD | ProjectFilter::INTER;
+        let road_hit = |cell: AABB| snap.spatial_map().query(cell, roads).next().is_some();
+        let mut tris = Vec::new();
+        emit_plate_geometry(&plate, &exclusions, &road_hit, &sample, region, &mut tris);
+        assert!(!tris.is_empty(), "the parcel keeps its non-excluded ground");
+        // No emitted triangle overlaps a production exclusion.
+        for tri in &tris {
+            let t = [tri.a.xy(), tri.b.xy(), tri.c.xy()];
+            for e in &exclusions {
+                assert!(
+                    !convex_overlap(&t[..], e),
+                    "a plate triangle overlaps a production exclusion"
+                );
+            }
+        }
+        // Remaining area: an exclusion interior stays open, the open ground is plated.
+        let excl = &exclusions[0];
+        let excl_pt = centroid(excl);
+        assert!(
+            !any_tri(&tris, |t| point_in_tri_xy(t, excl_pt)),
+            "an exclusion interior stays open"
+        );
+        let mut plated = false;
+        let mut y = region.ll.y + 0.5;
+        while y < region.ur.y && !plated {
+            let mut x = region.ll.x + 0.5;
+            while x < region.ur.x {
+                let p = vec2(x, y);
+                let open = !exclusions.iter().any(|e| convex_contains(e, p))
+                    && !road_hit(AABB::new_ll_ur(p - Vec2::splat(0.1), p + Vec2::splat(0.1)));
+                if open && any_tri(&tris, |t| point_in_tri_xy(t, p)) {
+                    plated = true;
+                    break;
+                }
+                x += 0.5;
+            }
+            y += 0.5;
+        }
+        assert!(plated, "the remaining (non-excluded) area is plated");
+    }
 }
