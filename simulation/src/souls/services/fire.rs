@@ -8176,10 +8176,8 @@ mod tests {
             .roads()
             .values()
             .find(|r| r.points.first().x == 200.0)
-            .copied()
-            .expect("roomy road");
-        eprintln!("DEBUG wide road: {:?} -> {:?} len={}", roomy.points.first(), roomy.points.last(), roomy.points.length());
-        let roomy = roomy.id;
+            .expect("roomy road")
+            .id;
         let roomy_target = test
             .g
             .map_mut()
