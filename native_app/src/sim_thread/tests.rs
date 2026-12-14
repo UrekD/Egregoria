@@ -197,6 +197,65 @@ fn client_max_worker_publishes_owned_views_without_waiting_for_redraw() {
 }
 
 #[test]
+fn fixed_busy_frames_publish() {
+    // A busy city keeps the worker mid-step, so every fixed-speed frame read
+    // would miss. Snapshots must still advance from worker sampling, pause
+    // must respond, and the worker must never buy a redraw turn for a miss.
+    for warp in [8, 20, 50] {
+        let (sim, mut schedule) = world();
+        schedule.add_system(Box::new(simulation::utils::scheduler::RunnableFn {
+            name: "slow tick",
+            f: move |_: &mut Simulation| {
+                thread::sleep(Duration::from_millis(4));
+            },
+        }));
+        let mut driver = SimThread::start(sim, schedule, 21, None);
+        let view = driver.view();
+        view.enable_wait_profile();
+        assert!(driver.submit(Request::SetWarp(warp)).is_ok());
+        assert!(matches!(receive(&mut driver).kind, ReplyKind::WarpSet));
+
+        // The frame never takes a read lease while the worker steps.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut last_step = 0;
+        let mut published = 0;
+        let mut request = Some(ViewRequest { camera: None });
+        while published < 3 {
+            if let Some(update) = view.poll_render(request.take()) {
+                let step = update.view.stamp.completed_step;
+                assert!(step > last_step, "a {warp}× snapshot did not advance");
+                last_step = step;
+                published += 1;
+            }
+            // A poll can miss while the worker is publishing. Requests coalesce.
+            request = Some(ViewRequest { camera: None });
+            assert!(
+                Instant::now() < deadline,
+                "{warp}× starved the snapshot publication"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(last_step >= 3, "{warp}× published too few steps");
+
+        // Pause responds while the worker is busy.
+        assert!(driver.submit(Request::SetWarp(0)).is_ok());
+        assert!(matches!(receive(&mut driver).kind, ReplyKind::WarpSet));
+        driver
+            .submit(Request::PauseFence { through_batch: None })
+            .ok()
+            .unwrap();
+        let ReplyKind::Paused(boundary) = receive(&mut driver).kind else {
+            panic!("{warp}× did not pause")
+        };
+        assert!(boundary.completed_step >= last_step);
+
+        // No ordinary redraw waits: the worker never parked for a redraw turn.
+        assert_eq!(view.work_totals().redraw_turn_ns, 0);
+        assert!(driver.submit(Request::Stop).is_ok());
+    }
+}
+
+#[test]
 fn winperf_writer_release_wakes_a_waiting_redraw_once() {
     let admission = Admission::default();
     let (wake, redraw) = mpsc::channel();
@@ -259,6 +318,98 @@ fn winperf_cancellation_during_a_read_wakes_on_reader_release() {
         .expect("reader release after cancellation must wake the redraw");
     assert!(redraw.try_recv().is_err());
     assert!(admission.read().is_some());
+}
+
+#[test]
+fn early_sample_request_is_retained_until_the_view_interval_elapses() {
+    let (sim, _schedule) = world();
+    let view = WorldView::new(Arc::new(RwLock::new(sim)));
+    let lease = view.world.try_read().expect("smoke sim read");
+    let base = Boundary {
+        generation: 0,
+        completed_step: 0,
+        last_batch: None,
+        tick: 0,
+    };
+    let captured = || view.snapshots.lock().unwrap().source.captures();
+    let pending = || view.snapshots.lock().unwrap().request.is_some();
+
+    // The first request publishes a view and stamps the capture time.
+    view.poll_render(Some(ViewRequest { camera: None }));
+    view.sample_render(&lease, base);
+    assert_eq!(captured(), 1);
+    assert!(!pending());
+
+    // A request that lands inside the 16 ms view interval is throttled even
+    // though the boundary moved; sampling must retain it instead of consuming
+    // it, so one early poll is not dropped for a whole redraw interval.
+    let next = Boundary {
+        completed_step: base.completed_step + 1,
+        tick: base.tick + 1,
+        ..base
+    };
+    view.poll_render(Some(ViewRequest { camera: None }));
+    view.sample_render(&lease, next);
+    assert_eq!(captured(), 1, "the throttled capture must not publish");
+    assert!(
+        pending(),
+        "the early request was consumed by a throttled capture"
+    );
+
+    // Once the interval elapses the retained request is served with no new poll.
+    thread::sleep(Duration::from_millis(30));
+    view.sample_render(&lease, next);
+    assert_eq!(captured(), 2);
+    assert!(!pending());
+}
+
+#[test]
+fn client_capture_keeps_a_pending_request_until_the_view_is_published() {
+    let (sim, _schedule) = world();
+    let view = WorldView::new(Arc::new(RwLock::new(sim)));
+    let lease = view.world.try_read().expect("smoke sim read");
+    let base = Boundary {
+        generation: 0,
+        completed_step: 0,
+        last_batch: None,
+        tick: 0,
+    };
+    let captured = || view.snapshots.lock().unwrap().source.captures();
+    let pending = || view.snapshots.lock().unwrap().request.is_some();
+
+    // The game loop captures the map before every client render capture.
+    view.capture_map(&lease, base.generation);
+
+    // The first client capture publishes a view and stamps the capture time.
+    assert!(view
+        .capture_render(&lease, base, ViewRequest { camera: None }, false, true)
+        .is_some());
+    assert_eq!(captured(), 1);
+    assert!(!pending());
+
+    // A fast-forward poll queues a request; the client capture that follows
+    // inside the 16 ms view interval is throttled and must leave the queued
+    // request pending instead of clearing it before the capture.
+    view.poll_render(Some(ViewRequest { camera: None }));
+    assert!(pending());
+    let throttled = view.capture_render(&lease, base, ViewRequest { camera: None }, false, false);
+    assert!(throttled.is_none(), "the second capture published unexpectedly");
+    assert_eq!(captured(), 1, "the throttled capture must not publish");
+    assert!(
+        pending(),
+        "the throttled client capture dropped the queued request"
+    );
+
+    // Worker sampling with no extra poll serves the retained request.
+    thread::sleep(Duration::from_millis(30));
+    let next = Boundary {
+        completed_step: base.completed_step + 1,
+        tick: base.tick + 1,
+        ..base
+    };
+    view.sample_render(&lease, next);
+    assert_eq!(captured(), 2);
+    assert!(!pending());
 }
 
 fn sim_tick(driver: &SimThread) -> u64 {

@@ -520,12 +520,18 @@ impl WorldView {
         force: bool,
     ) -> Option<WorldUpdate> {
         let mut mailbox = self.snapshots.lock().unwrap();
-        mailbox.request = None;
-        self.sample_requested.store(false, Ordering::Relaxed);
+        // Clear the coalesced request only once a view is really published: a
+        // capture throttled by the view interval must leave it pending for the
+        // worker to sample, exactly like the worker path below.
+        let before = mailbox.source.captures();
         let start = self.snapshot_timer();
         let work = mailbox
             .source
             .capture_view(sim, boundary, request, paused, force);
+        if mailbox.source.captures() != before {
+            mailbox.request = None;
+            self.sample_requested.store(false, Ordering::Relaxed);
+        }
         self.record_capture(start, &self.client_snapshot_ns, work);
         mailbox.source.take()
     }
@@ -537,18 +543,24 @@ impl WorldView {
         let Ok(mut mailbox) = self.snapshots.try_lock() else {
             return;
         };
-        let Some(request) = mailbox.request.take() else {
+        // Peek the coalesced request; a capture that the view interval throttles
+        // away must leave it pending, so only consume it once a view is published.
+        let Some(request) = mailbox.request else {
             return;
         };
-        self.sample_requested.store(false, Ordering::Relaxed);
         let replaced = self.render_replaced.swap(false, Ordering::Relaxed);
         let start = self.snapshot_timer();
         mailbox
             .source
             .capture_map(sim, boundary.generation, replaced);
+        let before = mailbox.source.captures();
         let work = mailbox
             .source
             .capture_view(sim, boundary, request, false, false);
+        if mailbox.source.captures() != before {
+            mailbox.request = None;
+            self.sample_requested.store(false, Ordering::Relaxed);
+        }
         self.record_capture(start, &self.worker_snapshot_ns, work);
     }
 
@@ -1063,6 +1075,12 @@ impl Worker {
         !self.paused && self.replay.is_none() && self.clock.warp == MAX_WARP
     }
 
+    /// Fixed speeds sample too: their frames are mid-step far more often than
+    /// MAX's, so a reserved read would miss every capture while the worker steps.
+    fn live_sampling(&self) -> bool {
+        !self.paused && self.replay.is_none() && self.clock.warp != 0
+    }
+
     fn run_one(
         &mut self,
         view: &WorldView,
@@ -1187,7 +1205,7 @@ impl Worker {
             };
             view.completed_step
                 .store(self.status.boundary.completed_step, Ordering::Relaxed);
-            if self.live_max() {
+            if self.live_sampling() {
                 view.sample_render(&lease.guard, self.status.boundary);
             }
             reply
