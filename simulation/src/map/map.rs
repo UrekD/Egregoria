@@ -1,6 +1,6 @@
 use super::height_override::{ConstructionCut, CutHeights};
 use super::terrain::TERRAIN_CHUNK_RESOLUTION;
-use crate::map::blocks::Block;
+use crate::map::blocks::{Block, RoadEdge};
 use crate::map::electricity_cache::ElectricityCache;
 use crate::map::infill::voids::{Cell, ExistingTree, Raster, RASTER_MAX_CELLS};
 use crate::map::junction_deck::junction_deck;
@@ -19,7 +19,7 @@ use crate::map::{
 use crate::map_dynamic::{home_search_cell, HomeChanges};
 use crate::services::garbage::AccessDependency;
 use geom::OBB;
-use geom::{Circle, Intersect, PolyLine3, Shape, Vec2, Vec3, AABB};
+use geom::{Circle, Intersect, Polygon, PolyLine3, Shape, Vec2, Vec3, AABB};
 use ordered_float::OrderedFloat;
 use prototypes::{BuildingGen, GrowableCompanyID, Tick};
 use serde::{Deserialize, Serialize};
@@ -435,6 +435,7 @@ pub struct RenderMap {
 /// with every obstruction marked, the curb runs as consecutive point pairs, and the existing
 /// trees inside the face's AABB. Pure void composition (INFILL-2) consumes this plus a zone
 /// sampler; nothing here reads zones or writes simulation state.
+#[derive(Clone, Debug, PartialEq)]
 pub struct BlockRaster {
     pub raster: Raster,
     pub curb_runs: Vec<(Vec2, Vec2)>,
@@ -442,6 +443,24 @@ pub struct BlockRaster {
 }
 
 impl RenderMap {
+    /// The graph edge of every ground-level road, as the block index sees it (INFILL-2):
+    /// water decks, flyovers over dry land and degenerate roads are absent. The full diff unit
+    /// for the renderer's invalidation source — endpoints and water-dependent eligibility
+    /// included, since [`RoadEdge::from_road`] folds them in.
+    pub fn road_edges(&self) -> BTreeMap<RoadID, RoadEdge> {
+        self.map
+            .roads()
+            .iter()
+            .filter_map(|(id, road)| RoadEdge::from_road(&self.map, road).map(|edge| (id, edge)))
+            .collect()
+    }
+
+    /// The junction deck polygon of one intersection (INFILL-2): the footprint a road's stroke
+    /// and deck mark onto faces, whatever the face graph says.
+    pub fn junction_deck(&self, inter: IntersectionID) -> Polygon {
+        junction_deck(&self.map, inter)
+    }
+
     /// The infill raster of one block face: exterior, holes, lots, buildings, service aprons,
     /// non-own road boldlines, junction decks and wet cells inside the curb, all marked on a
     /// world-axis 1 m raster covering the face's AABB.
