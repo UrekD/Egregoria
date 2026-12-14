@@ -202,7 +202,7 @@ fn p9b_1c_migration_reports_blocked_depots_without_placing_vehicles() {
 #[test]
 fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
     crate::tests::init_test_simulation();
-    let (mut test, road, far) = fixture_city();
+    let (mut test, road, _far) = fixture_city();
     // Demand must be enabled before the houses and residents appear: its site
     // observer only records buildings inserted after the demand clock starts.
     crate::services::demand::ServiceDemand::enable(&test.g);
@@ -215,9 +215,19 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
     assert!(test.g.read::<GarbageFleet>().depot(depot).is_none());
     assert!(!test.g.read::<HealthFleet>().is_commissioned(clinic));
 
-    // A home with a resident on the far road: its waste drives the
-    // collection. The house must connect to a road, or its pickup request
-    // has no reachable stop and never dispatches.
+    // A home with a resident: its waste drives the collection. The house must
+    // connect to a road within reach of its door, or its pickup stop is
+    // unreachable and the truck never routes. The north-south "far" road is
+    // ~190 m from this lot, so it gets the nearby top (y = 410) road instead —
+    // exactly the frontage the unit tests give the same pickup.
+    let top = test
+        .g
+        .map()
+        .roads()
+        .values()
+        .find(|road| road.points().first().y == 410. && road.points().last().y == 410.)
+        .expect("top road")
+        .id;
     let house = test
         .g
         .map_mut()
@@ -228,9 +238,9 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
                 door_pos: vec2(0., 9.),
             },
             None,
-            Some(far),
+            Some(top),
         )
-        .expect("home on the far road");
+        .expect("home on the top road");
     test.g
         .write::<crate::map_dynamic::BuildingInfos>()
         .insert(house);
@@ -254,7 +264,8 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
         });
         crew.push(human);
     }
-    test.g.world.companies[company].workers.0 = crew;
+    test.g.world.companies[company].workers.0 = crew.clone();
+    let crew_ids = crew;
     crate::tests::reseat(&test.g);
     // Isolate the collection window from city-demolition dynamics: the hourly
     // development profile would mark these waterless homes unserved and
@@ -284,13 +295,26 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
     // physically drive between the depot apron and the stop, which a
     // services-only step can never do. The calendar rides along, rotating
     // service deadlines and depot shifts on its own.
-    *test.g.write::<GameTime>() = GameTime::new(Tick(8 * prototypes::TICKS_PER_HOUR));
+    //
+    // Start mid-shift-0 (04:00): the two hand-staffed crew seat into the
+    // depot's shift-0 roster slots, so shift 0 must be the active shift for
+    // them to count as the bay crew. Off-shift they walk home and the depot
+    // reports a staffing blocker instead of dispatching.
+    *test.g.write::<GameTime>() = GameTime::new(Tick(4 * prototypes::TICKS_PER_HOUR));
     // Seed the house past the pickup threshold with a dispatchable request.
     // Resident-driven accrual alone cannot cross the ten-unit threshold within
     // the window (and the resident may leave the fixture), so the collection
     // trigger is seeded explicitly; dispatch, driving and pickup stay real.
     garbage_service::tests::seed_pickup(&test.g, house, 12 * 256);
     for _step in 0..48 * 60 * prototypes::TICKS_PER_MINUTE {
+        // Keep the hand-staffed legacy crew physically at the depot so the bay
+        // crew check sees them on every dispatch attempt; a real on-shift crew
+        // would already be there, and the fixture must not race their commute.
+        for &person in &crew_ids {
+            test.g.world.edit_human(person, |human| {
+                human.location = Location::Building(depot);
+            });
+        }
         test.tick_fast();
     }
     let fleet = test.g.read::<GarbageFleet>();
