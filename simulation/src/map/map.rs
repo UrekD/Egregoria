@@ -668,6 +668,7 @@ impl Map {
                 intersections: self.intersections.clone(),
                 buildings: self.buildings.clone(),
                 lots: self.lots.clone(),
+                lot_origins: self.lot_origins.clone(),
                 spatial_map: self.spatial_map.clone(),
                 environment: self.environment.clone(),
                 ruins: self.ruins.clone(),
