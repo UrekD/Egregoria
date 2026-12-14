@@ -51,7 +51,12 @@ pub fn committed_yard(
     parent: RoadID,
     shape: &OBB,
 ) -> Option<YardParcel> {
-    None
+    // The committed vote over the parcel's cells: unzoned land (no majority
+    // of zoned cells under the OBB) stays bare. Rotated lots vote through the
+    // same cell-centre containment as painted parcels.
+    let zone = zones.lot_zone(shape)?;
+    let fill = FillCharacter::of_road(roads.get(parent));
+    Some(YardParcel { zone, fill })
 }
 
 #[cfg(test)]
