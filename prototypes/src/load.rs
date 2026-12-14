@@ -1,7 +1,7 @@
 use crate::validation::ValidationError;
 use crate::{
-    validation, GoodsCompanyID, GrowableCompanyID, GrowableParking, Prototypes,
-    ResidencePrototypeID, ServiceID, PROTOTYPES,
+    validation, FireServiceSpec, GoodsCompanyID, GrowableCompanyID, GrowableParking, Prototypes,
+    ResidencePrototypeID, ServiceID, ServicePrototype, PROTOTYPES,
 };
 use common::error::MultiError;
 use mlua::{Lua, Table};
@@ -73,40 +73,34 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
 }
 
 impl Prototypes {
+    /// The v0.16 stock fire station eligible for the legacy staffing conversion.
+    pub fn expanded_stock_fire_station(&self) -> Option<(&ServicePrototype, FireServiceSpec)> {
+        let station = self.service.get(&ServiceID::new("fire-station"))?;
+        let fleet = station.fire.filter(|fleet| {
+            station.n_workers == 14 && fleet.bays == 2 && fleet.crews_per_shift == 2 && !fleet.patrol
+        })?;
+        Some((station, fleet))
+    }
+
     fn compute_legacy_fingerprints(&mut self) -> io::Result<()> {
-        let station = ServiceID::new("fire-station");
+        // Other differences in the old fields remain visible in the legacy digest.
+        let Some((stock, fleet)) = self.expanded_stock_fire_station() else {
+            return self.project_legacy_fingerprints();
+        };
+        let station = stock.id;
+        let workers = stock.n_workers;
         let company = GoodsCompanyID::from(station);
-        // Only project the v0.16 stock recipe to the old one. Any other
-        // differences in the old fields remain visible in the legacy digest.
-        let stock_recipe = self.service.get(&station).is_some_and(|service| {
-            service.n_workers == 14
-                && service.fire.is_some_and(|fleet| {
-                    fleet.bays == 2 && fleet.crews_per_shift == 2 && !fleet.patrol
-                })
-        });
-        if stock_recipe {
-            self.service.get_mut(&station).unwrap().base.n_workers = 8;
-            self.service
-                .get_mut(&station)
-                .unwrap()
-                .fire
-                .as_mut()
-                .unwrap()
-                .bays = 1;
-            self.goods_company.get_mut(&company).unwrap().n_workers = 8;
-        }
+        let service = self.service.get_mut(&station).unwrap();
+        service.base.n_workers = 8;
+        service.fire.as_mut().unwrap().bays = 1;
+        self.goods_company.get_mut(&company).unwrap().n_workers = 8;
+
         let projected = self.project_legacy_fingerprints();
-        if stock_recipe {
-            self.service.get_mut(&station).unwrap().base.n_workers = 14;
-            self.service
-                .get_mut(&station)
-                .unwrap()
-                .fire
-                .as_mut()
-                .unwrap()
-                .bays = 2;
-            self.goods_company.get_mut(&company).unwrap().n_workers = 14;
-        }
+
+        let service = self.service.get_mut(&station).unwrap();
+        service.base.n_workers = workers;
+        service.fire.as_mut().unwrap().bays = fleet.bays;
+        self.goods_company.get_mut(&company).unwrap().n_workers = workers;
         projected
     }
 

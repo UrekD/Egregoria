@@ -2647,8 +2647,25 @@ impl Market {
     }
 
     pub(crate) fn sync_job_openings(&mut self, company: CompanyID, door: Vec2, offered: u32) {
-        self.m(ItemID::new("job-opening"))
+        self.try_sync_job_openings(company, door, offered).unwrap();
+    }
+
+    pub(crate) fn try_sync_job_openings(
+        &mut self,
+        company: CompanyID,
+        door: Vec2,
+        offered: u32,
+    ) -> Result<(), &'static str> {
+        self.markets
+            .get_mut(&ItemID::new("job-opening"))
+            .ok_or("Missing job-opening market")?
             .reconcile_openings(company, door, offered);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_job_openings_for_test(&mut self) {
+        assert!(self.markets.remove(&ItemID::new("job-opening")).is_some());
     }
 
     pub(super) fn rebuild_job_applicants(&mut self, demo: &Demography) {

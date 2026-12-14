@@ -3031,7 +3031,8 @@ impl SimulationDeser {
         crate::souls::events::restore_incidents(&sim, !has_incidents)
             .map_err(|reason| corrupt(reason.into()))?;
         if matches!(schema, SnapshotSchema::PreTram | SnapshotSchema::PrePassenger) {
-            services::fire::migrate_legacy_staffing(&mut sim);
+            services::fire::migrate_legacy_staffing(&mut sim)
+                .map_err(|reason| corrupt(reason.into()))?;
         }
         services::restore_services(&sim)
             .map_err(|reason| corrupt(reason.into()))?;
