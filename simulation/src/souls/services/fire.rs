@@ -1984,7 +1984,7 @@ pub(crate) fn reconcile_idle_aprons(sim: &mut Simulation) {
         let mut kept = 0;
         for apron in &mut aprons {
             if !reanchor_idle_apron(&sim.map(), site, apron)
-                || validate_apron(&sim.map(), apron, false).is_err()
+                || validate_apron(&sim.map(), apron, false, false).is_err()
             {
                 break;
             }
@@ -2807,6 +2807,15 @@ fn holding_over(
     })
 }
 
+/// True when a crew member is out on a call, so their hold-over minutes are
+/// already accounted for by the trip's own overtime.
+fn on_a_call(station: &Station, id: HumanID) -> bool {
+    station
+        .units
+        .iter()
+        .any(|unit| unit.trip.as_ref().is_some_and(|trip| trip.crew.iter().any(|seat| seat.as_ref() == Some(&id))))
+}
+
 /// Expand the old stock station's job cap and keep one crew in each of its
 /// original shifts. The open seats are filled by the usual hiring and roster passes.
 pub(crate) fn migrate_legacy_staffing(sim: &mut Simulation) {
@@ -2959,6 +2968,7 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
                 *seat = None;
             }
         }
+        let mut standby_hold = false;
         for index in 0..station.roster.len() {
             if station.roster[index].is_none() {
                 station.roster[index] = hired.pop_first();
@@ -2968,6 +2978,12 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
                 // replacement pair arrives.
                 let hold =
                     holding_over(index, &spec, &station.roster, sim, site, &daytime);
+                // Standby overtime: a held-over seat whose crew is idle (not
+                // out on a call) keeps earning the minutes past its official
+                // turnover while it waits for the replacement pair.
+                if hold && !on_a_call(station, id) {
+                    standby_hold = true;
+                }
                 sim.world.edit_human(id, |human| {
                     if let Some(work) = &mut human.work {
                         work.work_inter = if hold {
@@ -2978,6 +2994,9 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
                     }
                 });
             }
+        }
+        if standby_hold {
+            station.overtime_ticks += TICKS_PER_MINUTE;
         }
         if previous != station.roster {
             fleet.request_alarm_wakes();
@@ -4622,6 +4641,7 @@ pub(super) fn validate_apron(
     map: &Map,
     apron: &FireApronPreview,
     pending_edit: bool,
+    roadside: bool,
 ) -> Result<(), &'static str> {
     let bad_anchor = |anchor: DirectedLaneAnchor, endpoint: Vec3| {
         map.get(anchor.lane).is_none_or(|lane| {
@@ -4691,13 +4711,43 @@ pub(super) fn validate_apron(
         if !path[bay_end].is_close(apron.bay.pos, 0.05)
             || path.iter().any(|point| {
                 !point.is_finite()
-                    || !(bounds.expand(1.0).contains(point.xy()) || in_lane_corridor(point))
+                    // The along-lane corridor exception belongs to roadside stops, whose
+                    // sweeps run down the lane; a station bay must stay inside its envelope.
+                    || !(bounds.expand(1.0).contains(point.xy())
+                        || (roadside && in_lane_corridor(point)))
                     || (point.z - apron.bay.pos.z).abs() > 1.25
             })
             || !valid_claim_bounds(SweepClaim::new(path, pocket).bounds)
         {
             return Err("invalid persisted fire sweep");
         }
+    }
+    Ok(())
+}
+
+/// A released scene belongs to a truck that has already left the stop; its
+/// road or building may have been removed since. Validate only the invariants
+/// the saved scene itself carries, never the live map geometry, so a returning
+/// truck cannot keep a city from reopening on a load.
+fn validate_released_scene(apron: &FireApronPreview) -> Result<(), &'static str> {
+    let [envelope, corridor] = apron.protected_footprints();
+    if !(0.99..=1.01).contains(&apron.bay.dir.mag2())
+        || !apron.bay.pos.is_finite()
+        || !apron.pocket.is_finite()
+        || !apron.door.is_finite()
+        || apron.pocket.distance2(apron.bay.pos) > 36.0
+        || apron.door.distance2(apron.pocket) > 2500.1
+        || apron.arrival.offset_cm >= apron.departure.offset_cm
+        || envelope.corners.iter().any(|corner| !corner.is_finite())
+        || apron
+            .arrival_sweep
+            .iter()
+            .chain(apron.departure_sweep.iter())
+            .any(|point| !point.is_finite())
+        || !valid_claim_bounds(envelope.bbox())
+        || !valid_claim_bounds(corridor.bbox())
+    {
+        return Err("invalid persisted fire scene");
     }
     Ok(())
 }
@@ -4712,7 +4762,7 @@ fn collect_apron(
     active: bool,
     pending_edit: bool,
 ) -> Result<(), &'static str> {
-    validate_apron(map, apron, pending_edit)?;
+    validate_apron(map, apron, pending_edit, true)?;
     for &spot in &apron.parking_displacements {
         claims
             .curb(spot, owner, wire_owner)
@@ -4853,8 +4903,10 @@ impl FireFleet {
                     return Err("invalid persisted fire response");
                 }
                 if !trip.scene_reserved {
-                    // A returning truck may outlive the scene's road or building.
-                    validate_apron(&map, &trip.scene, true)?;
+                    // A returning truck may outlive the scene's road or building:
+                    // a released scene is never re-validated against the live map,
+                    // only against the geometry the scene itself carries.
+                    validate_released_scene(&trip.scene)?;
                 }
                 let owner = response_owner(site, bay, trip.incident);
                 claims
@@ -5021,7 +5073,7 @@ impl FireFleet {
             {
                 return false;
             }
-            validate_apron(&map, &search.scene, false).is_err()
+            validate_apron(&map, &search.scene, false, true).is_err()
                 || search.stations.iter().any(invalid_candidate)
                 || search
                     .search
@@ -8128,6 +8180,40 @@ mod tests {
             5 * prototypes::TICKS_PER_MINUTE,
         );
         assert_eq!(inside, 0, "on-window minutes are not overtime");
+    }
+
+    /// HOTFIX-J-f3: an idle late handoff accrues standby overtime. The
+    /// overnight crew holds past its 08:00 turnover while no replacement pair
+    /// has arrived; with no call to answer, those hold-over minutes must still
+    /// account as overtime.
+    #[test]
+    fn p9_hotfix_161j_f3_idle_late_handoff_accrues_standby_overtime() {
+        use crate::souls::events::remove_incident;
+        use crate::world_command::WorldCommand;
+
+        let (mut test, station, target, crew) = staffed_fire_at_alarm();
+        // No call to answer: the crew stays idle at the station.
+        remove_incident(&test.g, target);
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            let roster = &mut fleet.stations.get_mut(&station).unwrap().roster;
+            roster[0] = Some(crew[0]);
+            roster[1] = Some(crew[1]);
+        }
+        // 08:05 — five minutes past the overnight turnover; no replacement
+        // pair has arrived, so the seat holds over while idle.
+        test.g.apply_commands([&WorldCommand::SetGameTime(prototypes::GameTime::new(
+            Tick(5 * prototypes::TICKS_PER_MINUTE),
+        ))]);
+        let baseline = test.g.read::<FireFleet>().stations[&station].overtime_ticks;
+        for _ in 0..3 * prototypes::TICKS_PER_MINUTE {
+            test.tick_fast();
+        }
+        let after = test.g.read::<FireFleet>().stations[&station].overtime_ticks;
+        assert!(
+            after > baseline,
+            "idle hold-over must accrue standby overtime ({baseline} -> {after})"
+        );
     }
 
     #[test]

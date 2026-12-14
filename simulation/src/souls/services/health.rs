@@ -3496,10 +3496,10 @@ pub(crate) fn reconcile_ambulances(sim: &mut Simulation) {
                 .bays
                 .iter_mut()
                 .all(|bay| {
-                    super::fire::validate_apron(&map, &bay.apron, false).is_ok()
+                    super::fire::validate_apron(&map, &bay.apron, false, false).is_ok()
                         || bay.trip.is_none()
                             && super::fire::reanchor_idle_apron(&map, site, &mut bay.apron)
-                            && super::fire::validate_apron(&map, &bay.apron, false).is_ok()
+                            && super::fire::validate_apron(&map, &bay.apron, false, false).is_ok()
                 })
         };
         if !valid {
@@ -3571,7 +3571,7 @@ impl HealthFleet {
                 let key = (site, index as u8);
                 let idle = ambulance_owner(key, None);
                 let apron = &bay.apron;
-                super::fire::validate_apron(&map, apron, false)?;
+                super::fire::validate_apron(&map, apron, false, false)?;
                 if Some(apron.road) != building.connected_road || apron.door != building.door_pos {
                     return Err("invalid ambulance frontage");
                 }

@@ -955,7 +955,7 @@ pub(crate) fn prepare_access(
             if !super::fire::reanchor_idle_apron(&map, site, &mut apron)
                 || !super::fire::anchor_matches(&apron.arrival, &bay.apron.arrival)
                 || !super::fire::anchor_matches(&apron.departure, &bay.apron.departure)
-                || super::fire::validate_apron(&map, &apron, false).is_err()
+                || super::fire::validate_apron(&map, &apron, false, false).is_err()
             {
                 return Err(AccessError::MissingFrontage);
             }
@@ -2734,7 +2734,7 @@ impl GarbageFleet {
                 let pending = self
                     .access_changes
                     .pending(AccessDependency::Frontage(bay.apron.road), site);
-                super::fire::validate_apron(&map, &bay.apron, pending)?;
+                super::fire::validate_apron(&map, &bay.apron, pending, false)?;
                 let apron = &bay.apron;
                 if !pending {
                     let mut reanchored = apron.clone();

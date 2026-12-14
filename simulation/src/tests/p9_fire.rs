@@ -968,6 +968,88 @@ fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
     }
 }
 
+/// HOTFIX-J-f3: a released scene must not keep a city from reopening. The
+/// truck works the fire and returns home, releasing the scene into history;
+/// its road is then removed and the world saved. The historical scene is
+/// validated against the geometry it carries, never against the live map.
+#[test]
+fn p9_hotfix_161j_f3_released_scene_survives_road_removal_and_reload() {
+    use crate::souls::service_dispatch::{
+        fire_response_blocker, service_station, FireResponseEventKind, ServiceTripPhase,
+    };
+    use crate::world_command::WorldCommand;
+
+    let (mut test, station, target) = dense_street_fire();
+    let road = test
+        .g
+        .map()
+        .get(target)
+        .unwrap()
+        .connected_road
+        .expect("the burning house fronts a road");
+
+    // Run until the truck has worked the fire and returned home; the scene is
+    // released into history and the road frees up. Record every phase seen so a
+    // failure reports the actual lifecycle.
+    test.tick_fast();
+    let mut phases: Vec<ServiceTripPhase> = Vec::new();
+    let mut returned_home = false;
+    let mut seen_some = false;
+    let mut assigned = false;
+    let mut max_returned = 0u64;
+    for _ in 0..28_000 {
+        test.tick_fast();
+        if !assigned
+            && test
+                .g
+                .read::<crate::souls::service_dispatch::FireFleet>()
+                .events()
+                .any(|event| event.site == target && event.kind == FireResponseEventKind::Assigned)
+        {
+            assigned = true;
+        }
+        if let Some(state) = service_station(&test.g, station) {
+            seen_some = true;
+            max_returned = max_returned.max(state.returned);
+            if let Some(phase) = state.phase {
+                if !phases.contains(&phase) {
+                    phases.push(phase);
+                }
+            }
+            if max_returned >= 1 && state.phase.is_none() {
+                returned_home = true;
+                break;
+            }
+        }
+    }
+    let blocker = crate::souls::service_dispatch::fire_response_blocker(&test.g, target);
+    assert!(
+        returned_home,
+        "the truck never returned home; phases={phases:?} seen_some={seen_some} \
+         assigned={assigned} max_returned={max_returned} blocker={blocker:?}"
+    );
+
+    // The scene is released history and its road is free. Remove it, then save:
+    // the historical scene must reload from the geometry it carries. (The exact
+    // corridor-failure repro of the f2 bug needs a door-directly-alongside
+    // fixture whose sweep leans on the lane corridor; this guards the
+    // released-scene load path end to end against any live-map re-check.)
+    test.g
+        .apply_commands([&WorldCommand::MapRemoveRoad(road)]);
+    assert!(
+        test.g.map().roads().values().all(|r| r.id != road),
+        "the scene road was not removed; blocker={blocker:?}"
+    );
+    let mut restored: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap())
+        .expect("a released scene must not be re-validated against the live map");
+
+    // The reopened world keeps running without panicking on the removed road.
+    let mut schedule = Simulation::schedule();
+    for _ in 0..600 {
+        restored.tick(&mut schedule, []);
+    }
+}
+
 #[test]
 fn p9_wet_clearance_keeps_the_paid_site_across_reload() {
     use crate::souls::demolition::{
