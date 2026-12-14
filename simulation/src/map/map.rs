@@ -334,7 +334,7 @@ impl ServiceFrontageIndex {
 pub struct Map {
     pub(crate) service_frontages: BTreeMap<RoadID, Vec<(BuildingID, OBB)>>,
     pub(crate) active_service_frontages: BTreeSet<ServiceFrontage>,
-    pub(super) service_frontage_index: ServiceFrontageIndex,
+    pub(super) service_frontage_index: Arc<ServiceFrontageIndex>,
     pub(super) changed_service_roads: BTreeSet<RoadID>,
     pub(crate) changed_garbage_access: BTreeSet<AccessDependency>,
     pub(crate) garbage_access_tracking: bool,
@@ -582,6 +582,8 @@ impl RenderMap {
                 .x
                 .total_cmp(&b.pos.x)
                 .then(a.pos.y.total_cmp(&b.pos.y))
+                // Equal positions must still order deterministically by size.
+                .then(a.size.total_cmp(&b.size))
         });
         Some(BlockRaster {
             raster,
@@ -776,7 +778,7 @@ impl Map {
             walking_watchers: Mutex::default(),
             disconnected_homes: None,
             service_frontages: BTreeMap::new(),
-            service_frontage_index: Default::default(),
+            service_frontage_index: Arc::new(ServiceFrontageIndex::default()),
             changed_service_roads: BTreeSet::new(),
             changed_garbage_access: BTreeSet::new(),
             garbage_access_tracking: false,
@@ -5810,7 +5812,7 @@ impl Map {
 
     pub(crate) fn guard_service_frontage(&mut self, key: ServiceFrontage, shapes: [OBB; 2]) {
         let (road, site, _) = key;
-        self.service_frontage_index.insert(key, shapes);
+        Arc::make_mut(&mut self.service_frontage_index).insert(key, shapes);
         self.service_frontages
             .entry(road)
             .or_default()
@@ -5826,7 +5828,7 @@ impl Map {
         let Some(shapes) = self.service_frontage_index.shapes.get(&key).copied() else {
             return;
         };
-        self.service_frontage_index.remove(key);
+        Arc::make_mut(&mut self.service_frontage_index).remove(key);
         let (road, site, _) = key;
         if let Some(frontages) = self.service_frontages.get_mut(&road) {
             frontages.retain(|(id, shape)| {

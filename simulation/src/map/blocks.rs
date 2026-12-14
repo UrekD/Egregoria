@@ -683,6 +683,13 @@ impl BlockIndex {
         // hosts included — before the loop below consumes it. Accumulates across refreshes until
         // `take_dirty_faces` drains it.
         self.exported_affected.extend(affected.iter().copied());
+        // Bound the journal: a key is kept only while it is still a live face or part of this
+        // refresh's affected set (which already carries this cycle's deletions). Keys left over
+        // from an earlier undrained refresh whose face has since been deleted are dropped, so the
+        // journal stays O(live faces + current affected) instead of growing with history. The
+        // render path drains via take_dirty_faces after every refresh, so this is a no-op there.
+        self.exported_affected
+            .retain(|key| self.faces.contains_key(key) || affected.contains(key));
         for key in affected {
             let Some(block) = self.faces.get_mut(&key) else {
                 continue;
@@ -1723,6 +1730,47 @@ mod tests {
             assert!(dirty.contains(key), "new face {key:?} is reported");
         }
         assert!(index.take_dirty_faces().is_empty());
+    }
+
+    #[test]
+    fn dirty_face_journal_prunes_historical_deletions_across_undrained_refreshes() {
+        let (mut map, nodes) = grid_map(3, 120.0);
+        let mut index = BlockIndex::rebuild(&map);
+        index.take_dirty_faces(); // start from a drained journal
+        let road_between = |map: &Map, a: IntersectionID, b: IntersectionID| {
+            map.roads()
+                .iter()
+                .find(|(_, r)| (r.src == a && r.dst == b) || (r.src == b && r.dst == a))
+                .map(|(id, _)| id)
+                .unwrap()
+        };
+
+        // First refresh deletes a face; remember one deleted key. It is journalled (this cycle's
+        // deletion) and survives the prune.
+        let before1 = snapshot(&map);
+        let faces1: BTreeSet<BlockKey> = index.blocks().map(|(k, _)| k).collect();
+        let r1 = road_between(&map, nodes[1][0], nodes[1][1]);
+        map.remove_road(r1);
+        index.refresh(&map, &touched(&before1, &map));
+        let after1: BTreeSet<BlockKey> = index.blocks().map(|(k, _)| k).collect();
+        let gone = *faces1
+            .difference(&after1)
+            .next()
+            .expect("a deleted face");
+
+        // Second refresh, still undrained, touching a different road. The first deletion's face
+        // is gone and is not re-affected, so the prune must drop its key from the journal.
+        let before2 = snapshot(&map);
+        let r2 = road_between(&map, nodes[0][0], nodes[0][1]);
+        map.remove_road(r2);
+        index.refresh(&map, &touched(&before2, &map));
+
+        let journal = index.take_dirty_faces();
+        assert!(
+            !journal.contains(&gone),
+            "historical deleted key {gone:?} must be pruned once its face is gone"
+        );
+        assert!(!journal.is_empty(), "the latest refresh is still reported");
     }
 
     #[test]
