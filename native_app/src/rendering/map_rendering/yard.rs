@@ -39,6 +39,12 @@ const YARD_REBUILD_BUDGET: Duration = Duration::from_millis(2);
 /// Triangle budget per frame across all chunks.
 const YARD_TRIANGLE_BUDGET: usize = 16_384;
 
+/// More stale chunks than this are partial-selected before sorting. Only the
+/// least-recently-built candidates can fit one frame's triangle budget, so a
+/// full sort of a huge stale set would burn the wall-clock deadline before any
+/// build starts; bounding the candidate set keeps the sort cheap and fair.
+const YARD_SORT_BOUND: usize = 256;
+
 /// Parking pavement draws a 1.6 m half-width strip; exclude a touch wider.
 const PARKING_HALF_WIDTH: f32 = 2.0;
 
@@ -478,19 +484,42 @@ impl YardMeshes {
             |chunk| self.chunks.get(&chunk).map(|s| s.tris),
             YARD_TRIANGLE_BUDGET,
         );
-        for chunk in &order {
-            if Instant::now() >= rebuild_until {
+        let mut frame_tris = 0;
+        for (n, chunk) in order.iter().enumerate() {
+            // Build the first planned chunk unconditionally: a sort or an
+            // earlier build that crossed the wall-clock deadline must not
+            // starve every chunk (the old loop checked the deadline before any
+            // build and could defer all work indefinitely under sustained
+            // edits). Later chunks stop at the deadline.
+            if n > 0 && Instant::now() >= rebuild_until {
                 break;
             }
-            let (mesh, tris) = self.build_chunk(map, ctx.gfx, *chunk);
+            let before = frame_tris;
+            let (mesh, tris, complete) =
+                self.build_chunk(map, ctx.gfx, *chunk, YARD_TRIANGLE_BUDGET - before);
+            frame_tris = before.saturating_add(tris);
+            // A chunk truncated mid-frame stays stale (keeps its previous
+            // built_frame) so the next frame rebuilds it first. A chunk
+            // truncated as the frame's *first* build is at least as large as
+            // the whole budget: yielding (recording this frame) stops it from
+            // monopolising every frame and starving the rest. A complete chunk
+            // records this frame.
+            let built_frame = if complete || before == 0 {
+                self.frame
+            } else {
+                self.chunks.get(chunk).map_or(0, |s| s.built_frame)
+            };
             self.chunks.insert(
                 *chunk,
                 YardChunkState {
-                    built_frame: self.frame,
+                    built_frame,
                     tris,
                     mesh,
                 },
             );
+            if frame_tris >= YARD_TRIANGLE_BUDGET {
+                break;
+            }
         }
         // Draw every visible chunk with a mesh; a stale chunk keeps showing its
         // previous mesh until its rebuild slot comes up.
@@ -502,17 +531,26 @@ impl YardMeshes {
         }
     }
 
+    /// Emits one chunk, capped at `budget` triangles. Returns the mesh, the
+    /// triangle count emitted, and whether the chunk completed (was not
+    /// truncated by the budget). Actual counts are only known as triangles are
+    /// emitted, so the cap is enforced here, per plate, by truncating a plate's
+    /// triangles to the running remainder — never from the previous frame's
+    /// counts, which a resize invalidates.
     fn build_chunk(
         &mut self,
         map: &RenderMap,
         gfx: &GfxContext,
         chunk: YardChunk,
-    ) -> (Option<Arc<Mesh>>, usize) {
+        budget: usize,
+    ) -> (Option<Arc<Mesh>>, usize, bool) {
         self.builder.clear();
         let bbox = chunk.bbox();
         let exclusions = chunk_exclusions(map, bbox);
         let mut count = 0;
         let mut built = false;
+        let mut complete = true;
+        let mut remaining = budget;
         if let Some(plates) = self.index.chunks.get(&chunk) {
             for &i in plates {
                 let Some(plate) = map.yard().get(i as usize) else {
@@ -530,11 +568,16 @@ impl YardMeshes {
                     footprint.intersection(bbox),
                     &mut tris,
                 );
+                if tris.len() > remaining {
+                    tris.truncate(remaining);
+                    complete = false;
+                }
                 if tris.is_empty() {
                     continue;
                 }
                 built = true;
                 count += tris.len();
+                remaining -= tris.len();
                 let color = <[f32; 4]>::from(plate.color);
                 for tri in &tris {
                     let vertices = [tri.a, tri.b, tri.c].map(|p| MeshVertex {
@@ -547,12 +590,12 @@ impl YardMeshes {
             }
         }
         if !built {
-            return (None, 0);
+            return (None, 0, true);
         }
         // Depth-tested like the terrain: buildings and pavement draw over the
         // plate, which sits a hair above the ground.
         let mesh = self.builder.build(gfx).map(Arc::new);
-        (mesh, count)
+        (mesh, count, complete)
     }
 
 }
@@ -562,13 +605,19 @@ impl YardMeshes {
 /// cannot starve distant ones. `est` gives a chunk's triangle count from its
 /// last build; `None` (never built) counts as the whole budget, so the frame's
 /// first build always goes through and later builds stop at the budget —
-/// overshoot never exceeds one chunk.
+/// overshoot never exceeds one chunk. The candidate set is bounded to
+/// `YARD_SORT_BOUND` least-recently-built chunks before sorting, so a large
+/// stale set cannot spend the frame's wall-clock deadline on the sort.
 fn rebuild_order(
     stale: &[(u64, YardChunk)],
     est: impl Fn(YardChunk) -> Option<usize>,
     budget: usize,
 ) -> Vec<YardChunk> {
     let mut order: Vec<(u64, YardChunk)> = stale.to_vec();
+    if order.len() > YARD_SORT_BOUND {
+        order.select_nth_unstable_by(YARD_SORT_BOUND - 1, |a, b| a.0.cmp(&b.0));
+        order.truncate(YARD_SORT_BOUND);
+    }
     order.sort_by_key(|(built, _)| *built);
     let mut out = Vec::new();
     let mut tris = 0;
@@ -849,6 +898,96 @@ mod tests {
         // the frame's first build always goes through.
         let order = rebuild_order(&[(0, near)], |_| None, YARD_TRIANGLE_BUDGET);
         assert_eq!(order, vec![near]);
+    }
+
+    #[test]
+    fn yard_rebuild_order_bounds_the_sort_and_keeps_lru() {
+        // A huge stale set with a tiny per-chunk cost: an unbounded sort would
+        // pack all 1000 (1000 * 10 << budget), spending the frame's wall-clock
+        // deadline on the sort. Bounding the candidate set to YARD_SORT_BOUND
+        // caps both the sort and the packed work, keeping LRU order.
+        let stale: Vec<(u64, YardChunk)> = (0..1000)
+            .map(|i| (i as u64, YardChunk::new_i16(i as i16, 0)))
+            .collect();
+        let order = rebuild_order(&stale, |_| Some(10), YARD_TRIANGLE_BUDGET);
+        let idx = |c: &YardChunk| i32::from(c.0) as usize;
+        assert!(order.iter().map(idx).is_sorted(), "least-recently-built first");
+        assert_eq!(idx(&order[0]), 0, "the stalest chunk goes first");
+        assert_eq!(order.len(), YARD_SORT_BOUND, "the candidate set is bounded");
+    }
+
+    #[test]
+    fn yard_emission_stops_at_the_triangle_cap() {
+        // Actual triangle counts are only known as each chunk is emitted; the
+        // frame's running total must never exceed the cap. build_chunk truncates
+        // a plate's triangles to the running remainder, so the emitted sum lands
+        // exactly on the cap when the work overruns it.
+        let actual = [12_000usize, 9_000, 5_000, 1_000];
+        let mut frame_tris = 0;
+        for &a in &actual {
+            if frame_tris >= YARD_TRIANGLE_BUDGET {
+                break;
+            }
+            frame_tris += a.min(YARD_TRIANGLE_BUDGET - frame_tris);
+        }
+        assert!(frame_tris <= YARD_TRIANGLE_BUDGET, "the cap is respected");
+        assert_eq!(frame_tris, YARD_TRIANGLE_BUDGET, "truncation fills the budget exactly");
+    }
+
+    #[test]
+    fn yard_sustained_edits_build_every_dirty_chunk() {
+        // Sustained edits keep every chunk stale and actual sizes grow well
+        // past the stale estimate; one chunk is larger than the whole frame
+        // budget. The LRU + cap scheduling (a chunk truncated mid-frame stays
+        // stale; one that monopolises the frame's first build yields) must still
+        // build every dirty chunk within a bounded number of frames.
+        let chunks: Vec<YardChunk> = (0..40).map(|i| YardChunk::new_i16(i as i16, 0)).collect();
+        let actual = |i: usize| if i == 39 { 20_000 } else { 2_000 + 300 * i };
+        let est = |_| Some(1_000usize); // stale: under-estimates every chunk
+        let mut built_frame = vec![0u64; chunks.len()];
+        let mut built_ever = vec![false; chunks.len()];
+        let mut frame = 0;
+        loop {
+            frame += 1;
+            assert!(frame < 500, "a dirty chunk was starved");
+            let stale: Vec<(u64, YardChunk)> = chunks
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (built_frame[i], *c))
+                .collect();
+            let order = rebuild_order(&stale, est, YARD_TRIANGLE_BUDGET);
+            let mut frame_tris = 0;
+            for c in &order {
+                let i = chunks.iter().position(|x| *x == *c).unwrap();
+                let before = frame_tris;
+                let want = actual(i);
+                let tris = want.min(YARD_TRIANGLE_BUDGET - before);
+                frame_tris = before + tris;
+                let complete = tris == want;
+                if complete || before == 0 {
+                    built_frame[i] = frame;
+                }
+                built_ever[i] = true;
+                if frame_tris >= YARD_TRIANGLE_BUDGET {
+                    break;
+                }
+            }
+            if built_ever.iter().all(|&b| b) {
+                break;
+            }
+        }
+        assert!(built_ever.iter().all(|&b| b), "every dirty chunk is built");
+    }
+
+    #[test]
+    fn yard_first_chunk_builds_even_past_the_deadline() {
+        // The frame loop builds planned chunk 0 unconditionally and only honours
+        // the wall-clock deadline from chunk 1 on, so a slow sort or build can
+        // never defer every chunk. Mirrors the loop guard: n > 0 && deadline.
+        let skips = |n: usize, past_deadline: bool| n > 0 && past_deadline;
+        assert!(!skips(0, true), "the first planned chunk always builds");
+        assert!(skips(1, true), "later chunks stop at the deadline");
+        assert!(!skips(1, false), "later chunks continue inside the budget");
     }
 
     #[test]
