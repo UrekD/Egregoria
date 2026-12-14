@@ -450,6 +450,173 @@ mod tests {
         assert_eq!(sim.map().road_preview_revision(), revision);
     }
 
+    /// Item 4 fixture: an ordinary four-arm junction on flat ground with the
+    /// ring radius the tool offers for four roads.
+    fn ring_fixture() -> (Simulation, IntersectionComponent) {
+        use geom::{vec2, Vec2};
+        use simulation::map::RoundaboutPolicy;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let mut sim = Simulation::new_authored_flat(4, 0).unwrap();
+        let selection = {
+            let mut map = sim.write::<simulation::map::Map>();
+            let ground = |point: Vec2, map: &simulation::map::Map| {
+                MapProject::ground(point.z(map.environment().height(point).unwrap()))
+            };
+            let center = vec2(1500.0, 1500.0);
+            let pattern = LanePatternBuilder::default().build();
+            let east = ground(center + Vec2::X * 150.0, &map);
+            let center_ground = ground(center, &map);
+            let (id, _) = map
+                .make_connection(east, center_ground, None, &pattern)
+                .unwrap();
+            let center_project = MapProject {
+                pos: map.get(id).unwrap().pos,
+                kind: ProjectKind::Intersection(id),
+            };
+            for dir in [Vec2::Y, -Vec2::X, -Vec2::Y] {
+                let end = ground(center + dir * 150.0, &map);
+                map.make_connection(center_project, end, None, &pattern)
+                    .unwrap();
+            }
+            let joint = map.get(id).unwrap();
+            let mut turn_policy = joint.turn_policy;
+            turn_policy.roundabout = Some(RoundaboutPolicy {
+                radius: RoundaboutPolicy::min_radius(4).unwrap(),
+            });
+            IntersectionComponent {
+                id,
+                turn_policy,
+                light_policy: joint.light_policy,
+            }
+        };
+        (sim, selection)
+    }
+
+    /// Item 4: a zoned house near a corner of the ring no longer blocks the
+    /// conversion. Without force the tool classifies the ring, offers the
+    /// staged batch, and Apply stages demolish + convert together.
+    #[test]
+    fn roundabout_stages_the_ring_zoned_house_demolition_with_the_conversion() {
+        use geom::vec2;
+        use simulation::map::BuildingKind;
+        use simulation::world_command::CommandOutcomes;
+
+        let (mut sim, selection) = ring_fixture();
+        let house = {
+            let mut map = sim.write::<simulation::map::Map>();
+            let near = vec2(1512.0, 1512.0);
+            let lot = *map
+                .lots()
+                .values()
+                .min_by_key(|lot| lot.shape.center().distance2(near) as i32)
+                .expect("the junction roads carry lots");
+            map.place_growable(lot.id, BuildingKind::House)
+                .expect("the lot closest to the ring grows a zoned house")
+        };
+        assert!(sim.map().get(house).unwrap().development().is_some());
+
+        let uiw = UiWorld::with_defaults();
+        *uiw.write::<Tool>() = Tool::RoadEditor;
+        {
+            let mut state = uiw.write::<RoadEditorResource>();
+            state.inspect = Some(selection);
+            state.dirty = true;
+        }
+        // No PrecisionRoad held: the tool must offer the staged replacement
+        // instead of a bare refusal.
+        roadeditor(&sim, &uiw);
+        assert!(
+            matches!(
+                uiw.read::<RoadEditorResource>().placement,
+                Some(Ok(_))
+            ),
+            "the zoned house in the ring is cleared by the staged batch: {:?}",
+            uiw.read::<RoadEditorResource>().placement
+        );
+        uiw.write::<RoadEditorResource>().confirm_placement = true;
+        roadeditor(&sim, &uiw);
+        let commands = std::mem::take(&mut *uiw.commands());
+        let [
+            WorldCommand::MapStartDemolition { site, .. },
+            WorldCommand::MapConvertRoundabout {
+                inter, force, quote, ..
+            },
+        ] = commands.as_ref()
+        else {
+            panic!(
+                "confirm stages demolish + convert as one batch, got {:?}",
+                commands.as_ref()
+            )
+        };
+        assert_eq!(*site, house);
+        assert_eq!(*inter, selection.id);
+        assert!(!force);
+        assert!(quote.is_none());
+
+        sim.apply_commands(commands.iter());
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert!(
+            outcomes.rejections_for(0).is_empty(),
+            "{:?}",
+            outcomes.rejections_for(0)
+        );
+        assert!(sim.map().get(selection.id).unwrap().is_roundabout());
+        assert!(matches!(
+            sim.map().get(house).unwrap().kind,
+            BuildingKind::SiteRemnant
+        ));
+    }
+
+    /// Item 4: a service building inside the ring keeps blocking the
+    /// conversion, surfaces its specific reason, and is never auto-demolished.
+    #[test]
+    fn roundabout_refuses_a_service_building_in_the_ring_with_its_specific_reason() {
+        use geom::{vec2, Vec2, OBB};
+        use prototypes::BuildingGen;
+        use simulation::map::BuildingKind;
+
+        let (mut sim, selection) = ring_fixture();
+        let site = {
+            let mut map = sim.write::<simulation::map::Map>();
+            map.build_special_building(
+                &OBB::new(vec2(1512.0, 1512.0), Vec2::X, 4.0, 4.0),
+                BuildingKind::ExternalTrading,
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let uiw = UiWorld::with_defaults();
+        *uiw.write::<Tool>() = Tool::RoadEditor;
+        {
+            let mut state = uiw.write::<RoadEditorResource>();
+            state.inspect = Some(selection);
+            state.dirty = true;
+        }
+        roadeditor(&sim, &uiw);
+        assert!(
+            matches!(
+                uiw.read::<RoadEditorResource>().placement,
+                Some(Err(Rejection::ProtectedPlacementBuilding))
+            ),
+            "the service building blocks the ring with its specific reason: {:?}",
+            uiw.read::<RoadEditorResource>().placement
+        );
+        uiw.write::<RoadEditorResource>().confirm_placement = true;
+        roadeditor(&sim, &uiw);
+        assert!(
+            uiw.commands().as_ref().is_empty(),
+            "the service building is never staged for demolition"
+        );
+        assert!(sim.map().get(site).is_some());
+    }
+
     #[test]
     fn roadtools_preview_retries_a_transient_or_unacknowledged_roundabout_placement() {
         let mut state = RoadEditorResource {
