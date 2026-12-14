@@ -38,7 +38,7 @@ use crate::gui::{render_newgui, GuiState, TimeAlways, Tool};
 use crate::inputmap::{Bindings, InputAction, InputMap, WorldInput};
 #[cfg(feature = "multiplayer")]
 use crate::network::NetworkState;
-use crate::rendering::{InstancedRender, MapRenderOptions, MapRenderer, OrbitCamera};
+use crate::rendering::{InstancedRender, MapRenderOptions, MapRenderer, OrbitCamera, ZoningStamp};
 use crate::session::save_coordinator::{SaveCoordinator, SavePermit};
 use crate::session::{
     self, CityProgress, Departure, DeparturePhase, DiscoveredSlots, FailedSnapshots, PreparedWorld,
@@ -676,6 +676,17 @@ fn can_present_owned(available: bool, live_widgets: bool) -> bool {
     available && !live_widgets
 }
 
+/// The blocked-frame zoning hook of the input dispatch: a command batch is in
+/// flight, so input is deferred elsewhere and the zoning display must keep
+/// drawing the retained frame. Shared by the production dispatch and the
+/// state-level regression test; disabling it makes the drag-survival coverage
+/// assertion fail.
+pub(crate) fn blocked_frame_zoning_reuse(uiw: &UiWorld, world_draw: bool) {
+    if uiw.zoning_display_reuse(world_draw) {
+        MapRenderer::reuse_zoning_overlay();
+    }
+}
+
 impl State {
     fn view_request(&self) -> ViewRequest {
         ViewRequest {
@@ -1171,6 +1182,11 @@ impl State {
             self.invalidate_hand_click(&sample);
             if !self.uiw.can_author() {
                 self.defer_world_input(sample);
+                // The zoning display must not depend on permission to issue the
+                // next command. While a batch is in flight keep drawing the last
+                // frame so painted areas do not blink; never redispatch input,
+                // advance the brush or preview unsubmitted motion.
+                blocked_frame_zoning_reuse(&self.uiw, world_draw);
             } else {
                 let deferred = self.deferred_input.pop_front();
                 if self
@@ -1429,6 +1445,10 @@ impl State {
             self.rendered_batch = view.applied_batch;
         }
         let tool = *self.uiw.read::<Tool>();
+        // A blocked frame queued a reuse before the HUD ran; a toolbar click
+        // can close zoning after that. Drop the stale request so the departed
+        // tool does not draw the retained frame for one extra frame.
+        MapRenderer::discard_stale_zoning_request(&self.uiw);
         map_renderer.render(
             &prepared.map,
             view.hud.time.seconds,
@@ -1436,6 +1456,10 @@ impl State {
             MapRenderOptions {
                 show_arrows: tool.show_arrows(),
                 show_lots: tool.show_lots(),
+                zoning_stamp: Some(ZoningStamp {
+                    generation: view.stamp.generation,
+                    map_epoch: view.stamp.map_epoch,
+                }),
             },
             &mut self.uiw.write::<ImmediateDraw>(),
             ctx,

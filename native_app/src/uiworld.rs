@@ -1,4 +1,4 @@
-use crate::gui::TimeAlways;
+use crate::gui::{TimeAlways, Tool};
 use crate::init::{INIT_FUNCS, SAVELOAD_FUNCS};
 use crate::session::{CityProgress, SaveInFlight, SaveRequest, WorldJob, WorldReplacement};
 pub use crate::sim_thread::TilePurchaseReceipt;
@@ -82,6 +82,14 @@ impl UiWorld {
 
     pub(crate) fn can_author(&self) -> bool {
         !self.read::<SaveLoadState>().authoring_blocked
+    }
+
+    /// True while the zoning display must keep drawing the retained frame:
+    /// authoring is blocked (a command batch is in flight), the prepared world
+    /// is drawable, and the zoning tool is active. The display must not depend
+    /// on permission to issue the next command; input stays deferred.
+    pub(crate) fn zoning_display_reuse(&self, world_draw: bool) -> bool {
+        world_draw && !self.can_author() && *self.read::<Tool>() == Tool::Zoning
     }
 
     pub fn commands(&self) -> RefMutSingle<WorldCommands> {
