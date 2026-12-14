@@ -724,6 +724,57 @@ mod tests {
         );
     }
 
+    /// Owner 12-12 (PI-UX-ROADS-ZONES-3 item 3): while a road tool places roads, the zone
+    /// overlay must be drawn so the player sees which zones the road will cut/create.
+    fn overlay_frame(tool: Tool) -> bool {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let ctx = scenarios::ScenarioCtx::new(simulation::SimulationOptions {
+            terrain_size: 4,
+            save_replay: false,
+            ..simulation::SimulationOptions::LEGACY
+        });
+        let mut uiw = UiWorld::with_defaults();
+        uiw.insert(crate::rendering::OrbitCamera::from_camera(
+            geom::Camera::new(geom::Vec3::ZERO, 1280.0, 720.0),
+        ));
+        *uiw.write::<Tool>() = tool;
+        MapRenderer::discard_zoning_preview();
+        zoning_frame(&uiw, &ctx.sim, false, false, Vec2::splat(1500.0));
+        MapRenderer::zoning_overlay_queued()
+    }
+
+    #[test]
+    fn uxr3_road_tools_request_the_zone_overlay_while_placing() {
+        for (tool, name) in [
+            (Tool::RoadbuildStraight, "RoadbuildStraight"),
+            (Tool::RoadbuildCurved, "RoadbuildCurved"),
+            (Tool::LocalOneWay, "LocalOneWay"),
+        ] {
+            assert!(
+                overlay_frame(tool),
+                "{name} must show the zone overlay while placing roads"
+            );
+        }
+    }
+
+    #[test]
+    fn uxr3_tools_that_are_not_road_tools_do_not_request_the_zone_overlay() {
+        // Tool::Zoning queues its own overlay (pre-existing) and is not covered here.
+        for (tool, name) in [
+            (Tool::Hand, "Hand"),
+            (Tool::RoadEditor, "RoadEditor"),
+            (Tool::Bulldozer, "Bulldozer"),
+            (Tool::LotBrush, "LotBrush"),
+            (Tool::Terraforming, "Terraforming"),
+        ] {
+            assert!(
+                !overlay_frame(tool),
+                "{name} must not request the zone overlay"
+            );
+        }
+    }
+
     #[test]
     fn u1_zoning_palette_separates_densities_kinds_and_grass() {
         let oklab = |LinearColor { r, g, b, .. }| {

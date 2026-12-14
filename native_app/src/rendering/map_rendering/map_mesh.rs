@@ -742,6 +742,12 @@ impl super::MapRenderer {
         ZONING_FRAME.take();
     }
 
+    /// PI-UX-ROADS-ZONES-3 test hook (render-only): whether a zoning overlay frame is
+    /// queued for the renderer this frame.
+    pub(crate) fn zoning_overlay_queued() -> bool {
+        ZONING_FRAME.with(|frame| frame.borrow().is_some())
+    }
+
     pub(crate) fn queue_zoning_overlay(
         map: &Map,
         grid: Arc<ZoneGrid>,
