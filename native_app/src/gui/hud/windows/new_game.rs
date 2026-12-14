@@ -13,15 +13,10 @@ use crate::uiworld::UiWorld;
 /// The picker's map-size bound: the GPU-derived native cap (granted
 /// `max_texture_dimension_2d` / 128 texels per chunk), clamped into the
 /// simulation's constructible range.
-/// v0.16.0's native client rejects maps above 50 chunks per side, and v0.16.1 saves must stay
-/// loadable there (patch releases keep save compatibility). Larger maps return in v0.17.
-const V016_COMPATIBLE_CHUNK_CAP: u16 = 50;
-
 fn picker_chunk_cap() -> u16 {
     u16::try_from(native_chunk_cap())
         .unwrap_or(u16::MAX)
         .min(NewGameOptions::MAX_TERRAIN_CHUNKS)
-        .min(V016_COMPATIBLE_CHUNK_CAP)
 }
 
 #[derive(Default)]

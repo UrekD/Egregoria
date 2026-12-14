@@ -25,12 +25,12 @@ Changes since v0.16.0.
 - Transit trip planning keeps an impossible walk impossible instead of treating an unreachable stop as walkable; the marker for this never reaches saved cities, so v0.16.0 cities load unchanged.
 - Ground coverage previews draw at the run's full height; the speed readout shows a rounded shortfall.
 - The game starts and stays usable on tiny or minimized windows, finds its assets no matter where it was launched from, and migrated cities can create saves again.
-- Lamp lighting resets correctly between cities. The Large map preset no longer offers sizes the game cannot open: new maps stay at 50 chunks per side, which v0.16.0 can also open.
+- Lamp lighting resets correctly between cities. The Large map preset offers the largest map your GPU can draw (64 chunks per side on most machines, up to 80 where the GPU allows) instead of offering 80 and then refusing it.
 - The zoning preview keeps drawing retained strokes while a command batch is in flight, and never drops an over-budget stroke fill.
 
 ### Saves and replays
 
-City saves from v0.12.0 through v0.16.0 remain loadable. v0.16.1 does not change the save format, the command protocol or the building registry, so cities and recordings from v0.16.0 load unchanged. Multiplayer peers should all run the same version: simulation fixes can make a mixed v0.16.0/v0.16.1 session diverge.
+City saves from v0.12.0 through v0.16.0 load in v0.16.1. The save format version and the command protocol are unchanged, but cities saved by v0.16.1 may not open in v0.16.0 (for example maps larger than 50 chunks, or a save taken while a fire engine is parked at a roadside stop). Multiplayer peers should all run the same version: simulation fixes can make a mixed v0.16.0/v0.16.1 session diverge.
 
 ## v0.16.0
 
