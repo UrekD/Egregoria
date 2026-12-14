@@ -774,6 +774,16 @@ pub struct PrepareBudget {
 }
 
 impl PrepareBudget {
+    /// Demolition preparation slots every batch starts with; a MapStartDemolition
+    /// applied earlier in the same batch consumes one.
+    const DEMOLITION_PREPARATIONS: u8 = 32;
+
+    /// True when a command earlier in this batch already consumed a demolition
+    /// preparation slot, i.e. the batch stages demolitions of its own accord.
+    pub(crate) fn stages_demolitions(&self) -> bool {
+        self.demolition_preparations < Self::DEMOLITION_PREPARATIONS
+    }
+
     pub fn for_preview(work_units: usize) -> Self {
         Self {
             guard_terraform: false,
@@ -782,7 +792,7 @@ impl PrepareBudget {
             preview_topology: false,
             preview_siting: None,
             authored_connections: false,
-            demolition_preparations: 32,
+            demolition_preparations: Self::DEMOLITION_PREPARATIONS,
             remaining: work_units.min(MAX_WATER_BATCH_WORK),
             district: DistrictMeter::default(),
         }
@@ -818,7 +828,7 @@ impl PrepareBudget {
             preview_topology: false,
             preview_siting: None,
             authored_connections: false,
-            demolition_preparations: 32,
+            demolition_preparations: Self::DEMOLITION_PREPARATIONS,
             remaining: MAX_WATER_BATCH_WORK,
             district: DistrictMeter::default(),
         };
@@ -4658,6 +4668,14 @@ impl WorldCommand {
         };
         let (polygon, mut clearance) =
             map.stage_roundabout_clearance(id, &preview, &mut budget.remaining)?;
+        // A site whose demolition an earlier command in this batch already
+        // started is cleared by its own quoted MapStartDemolition: keep it out
+        // of the ring clearance so a staged demolish+convert batch applies and
+        // undoes as one step instead of colliding with itself.
+        clearance.buildings.retain(|&site| {
+            !crate::souls::demolition::demolition_status(sim, site)
+                .is_some_and(|view| view.phase.is_some())
+        });
         let traffic = sim.read::<crate::transportation::DrivewayTraffic>();
         budget.spend_road_work(traffic.site_count())?;
         if traffic.overlaps_proof_pad(&geom::Shape::bbox(&polygon)) {
@@ -4723,7 +4741,10 @@ impl WorldCommand {
         .map_err(|_| Rejection::InvalidConnection)?;
         let quote = common::hash_u64(material);
         if submitted.is_some_and(|submitted| submitted != quote)
-            || (!legacy && !budget.preview_topology && submitted.is_none())
+            || (!legacy
+                && !budget.preview_topology
+                && submitted.is_none()
+                && !budget.stages_demolitions())
         {
             return Err(Rejection::StaleRoadQuote);
         }
