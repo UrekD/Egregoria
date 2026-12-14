@@ -4,8 +4,32 @@
 
 Changes since v0.16.0.
 
+### Added
+- **Corner and terrace buildings.** A lot that faces two streets draws a corner building, turned so its frontages face both streets. A medium-density residential lot whose frontage fits exactly by the row-house widths draws a terrace of houses with the open sides outward, on about every third such lot. Neighbouring buildings in a block prefer the same architectural style. The update adds 184 building models: corner pieces for commercial and residential lots, and row-house middles and ends for terraces. Gameplay and saves are unchanged.
+- **Night window lights.** Buildings light up after dark. Window panes glow with warm interior light, more panes light up as the night deepens, and the same building lights the same way in every session.
+
 ### Changed
+- **Pedestrian streets.** The pedestrian street road type now builds a wide walking street: a walking lane in each direction so foot traffic flows both ways, with no vehicle or parking lanes. The curb quote in the repair window names the proposed parking and sidewalk sides and which sides the edit keeps, the lane preview stripes follow the road's bends at the lanes' real offsets, and the parking picker only offers sides that have a driving lane.
 - Trip planning measures the cost of walking, driving and transit and can resume alternative curb-parking searches, but the router does not yet rank a single trip across all three modes by those measured costs. The v0.16.0 note described that ranking as shipped; the mode-choice kernel measures only and no routing decision reads it yet.
+- v0.16.0 included block detection and infill recipes, but automatic gap decoration (fences etc.) was not drawn in any city, including generated ones. Decoration is planned for v0.17.
+
+### Fixed
+- Fire stations in cities saved before v0.16 are fully staffed when the city loads: existing hires keep their old shifts, available hires fill the new crew seats at once, and the station is ready for calls without waiting for the next roster pass.
+- The curb quote refreshes when buildings or lots beside the road change, before you compare or confirm it.
+- A road batch with some invalid links replays the partial build it made: the invalid links are refused and the rest are built and charged.
+- In multiplayer, a rejected map import no longer stalls the replay; peer calendar edits stay local; clean disconnects on connection close.
+- Cities saved before v0.16.1 reconcile legacy garbage fleets and ambulances on load.
+- Staff hiring drops only candidates whose building is still orphaned.
+- Trains scan the lane right after a switch for occupancy even when the switch sits at the edge of the braking distance; before, that lane could go unchecked.
+- A walking route to a transit stop is only accepted when a running line serves it, so unreachable stops are not treated as walkable; the marker for this never reaches saved cities, so v0.16.0 cities load unchanged.
+- Ground coverage previews draw at the run's full height; the speed readout shows a rounded shortfall.
+- The game starts and stays usable on tiny or minimized windows, finds its assets no matter where it was launched from, and migrated cities can create saves again.
+- Lamp lighting resets correctly between cities; the Large map preset stays within GPU texture limits on more machines.
+- The zoning preview keeps drawing retained strokes while a command batch is in flight, and never drops an over-budget stroke fill.
+
+### Saves and replays
+
+City saves from v0.12.0 through v0.16.0 remain loadable. v0.16.1 does not change the save format, the command protocol or the building registry, so cities, recordings and multiplayer peers from v0.16.0 work unchanged.
 
 ## v0.16.0
 
