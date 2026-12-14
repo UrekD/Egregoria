@@ -467,14 +467,20 @@ impl RenderMap {
         for hole in &block.holes {
             raster.mark_inside(hole);
         }
-        // Lots and buildings: exact cell-OBB intersection, never centre-only (H2).
-        let bounds = OBB::from(&block.aabb);
+        // Lots and buildings: exact cell-OBB intersection, never centre-only (H2). Query the
+        // rounded raster extent (floor(ll)..ceil(ur)) rather than the exact block bounds: the
+        // raster covers that span, so an obstacle whose bbox lies just beyond a fractional curb
+        // bound but reaches into a covered edge cell is still found. Buildings go through
+        // `construction_candidates`, which chains the primary-shape (zone polygon) and occupancy
+        // (OBB) grids — a zoned building's spatial shape is its zone, so a plain query misses it
+        // when the zone is outside the block while the physical OBB is inside.
+        let bounds = AABB::new_ll_ur(block.aabb.ll.floor(), block.aabb.ur.ceil());
         let mut lot_ids: BTreeSet<LotID> = BTreeSet::new();
         let mut building_ids: BTreeSet<BuildingID> = BTreeSet::new();
         for kind in self
             .map
             .spatial_map
-            .query(bounds, ProjectFilter::LOT | ProjectFilter::BUILDING)
+            .construction_candidates(bounds, ProjectFilter::LOT | ProjectFilter::BUILDING)
         {
             match kind {
                 ProjectKind::Lot(id) => {
@@ -497,12 +503,12 @@ impl RenderMap {
             }
         }
         // Service aprons: indexed separately, so an apron whose building lies outside the
-        // query above is still found (H1/H6).
+        // query above is still found (H1/H6). Queried over the same rounded raster extent.
         let mut budget = usize::MAX;
         let _ = self
             .map
             .service_frontage_index
-            .visit(block.aabb, &mut budget, |_, aprons| {
+            .visit(bounds, &mut budget, |_, aprons| {
                 for apron in aprons {
                     raster.mark_obb(apron);
                 }
@@ -6474,5 +6480,81 @@ mod tests {
         }
         // Trees: the existing tree inside the face, sorted out of grid scan order.
         assert_eq!(rendered.trees, vec![ExistingTree { pos, size: 1.0 }]);
+    }
+
+    #[test]
+    fn block_raster_marks_a_building_whose_zone_lies_outside_the_block() {
+        // BLOCKER: a zoned building's spatial shape is its zone polygon, so a plain primary-shape
+        // query misses it when the zone is outside the block while the physical OBB is inside.
+        // construction_candidates chains the occupancy grid (the OBB), so its cells are marked.
+        let (mut map, _, _) = square_block(120.0, true);
+        let obb = OBB::new(vec2(100.0, 100.0), Vec2::X, 8.0, 8.0);
+        let zone = Zone::new(
+            geom::Polygon(vec![
+                vec2(5000.0, 5000.0),
+                vec2(5010.0, 5000.0),
+                vec2(5010.0, 5010.0),
+                vec2(5000.0, 5010.0),
+            ]),
+            Vec2::X,
+        );
+        let id = map.buildings.insert_with_key(|id| Building {
+            id,
+            door_pos: vec3(100.0, 100.0, 0.0),
+            kind: BuildingKind::House,
+            mesh: crate::map::procgen::ColoredMesh::default(),
+            obb,
+            height: 10.0,
+            zone: Some(zone),
+            connected_road: None,
+            development: None,
+        });
+        map.spatial_map.insert(&map.buildings[id].clone());
+        let block = sole_face(&map);
+        let rendered = map.render_snapshot().render_block_raster(&block).unwrap();
+        assert_eq!(
+            rendered.raster.get_at(vec2(100.0, 100.0)),
+            Cell::Occupied,
+            "a zoned building whose zone is outside the block must still mark its OBB cells"
+        );
+    }
+
+    #[test]
+    fn block_raster_queries_the_rounded_raster_extent() {
+        // The raster covers floor(ll)..ceil(ur); an obstacle whose bbox lies just beyond a
+        // fractional block bound but reaches into a covered edge cell must still be marked.
+        let (mut map, _, _) = square_block(120.3, true);
+        let block = sole_face(&map);
+        let ur = block.aabb.ur;
+        assert!(
+            ur.x.fract() > 0.02 && ur.x.fract() < 0.9,
+            "fixture must give a fractional curb bound, got {}",
+            ur.x
+        );
+        // An unzoned building whose bbox sits strictly between ur.x and ceil(ur.x): beyond the
+        // exact bound, inside the last covered cell.
+        let cell_hi = ur.x.ceil();
+        let centre = vec2((ur.x + cell_hi) * 0.5, 100.0);
+        let half = (cell_hi - ur.x) * 0.25;
+        let obb = OBB::new(centre, Vec2::X, half, half);
+        let id = map.buildings.insert_with_key(|id| Building {
+            id,
+            door_pos: vec3(centre.x, centre.y, 0.0),
+            kind: BuildingKind::House,
+            mesh: crate::map::procgen::ColoredMesh::default(),
+            obb,
+            height: 10.0,
+            zone: None,
+            connected_road: None,
+            development: None,
+        });
+        map.spatial_map.insert(&map.buildings[id].clone());
+        let block = sole_face(&map);
+        let rendered = map.render_snapshot().render_block_raster(&block).unwrap();
+        assert_eq!(
+            rendered.raster.get_at(centre),
+            Cell::Occupied,
+            "an obstacle just beyond a fractional curb bound must mark the overlapping edge cell"
+        );
     }
 }
