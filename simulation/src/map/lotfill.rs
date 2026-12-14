@@ -24,14 +24,35 @@ pub enum FillCharacter {
 
 impl FillCharacter {
     /// Derive the character from the persisted road, falling back when the
-    /// frontage road is gone.
+    /// frontage road is gone. The discriminator is the persisted driving-lane
+    /// count (the persisted width follows it): a road with no driving lanes
+    /// or a single one stays a narrow lane, two or three make an ordinary
+    /// street, four or more an arterial.
     pub fn of_road(road: Option<&Road>) -> Self {
-        Self::Fallback
+        let Some(road) = road else {
+            return Self::Fallback;
+        };
+        let driving = road
+            .lanes_iter()
+            .filter(|(_, kind)| *kind == LaneKind::Driving)
+            .count();
+        match driving {
+            0..=1 => Self::Lane,
+            2..=3 => Self::Street,
+            _ => Self::Arterial,
+        }
     }
 
-    /// Flat yard tint for the character. Cosmetic only.
+    /// Flat yard tint for the character. Cosmetic only: desaturated
+    /// green-grey for lanes and streets, cement for arterials, neutral for
+    /// the missing-road fallback.
     pub fn tint(self) -> LinearColor {
-        LinearColor::gray(0.5)
+        match self {
+            Self::Fallback => LinearColor { r: 0.50, g: 0.50, b: 0.50, a: 1.0 },
+            Self::Lane => LinearColor { r: 0.44, g: 0.50, b: 0.42, a: 1.0 },
+            Self::Street => LinearColor { r: 0.52, g: 0.55, b: 0.47, a: 1.0 },
+            Self::Arterial => LinearColor { r: 0.58, g: 0.57, b: 0.54, a: 1.0 },
+        }
     }
 }
 
