@@ -179,8 +179,11 @@ impl Raster {
         }
         let (i0, j0) = (lo.x.floor() as i32, lo.y.floor() as i32);
         let (i1, j1) = (hi.x.ceil() as i32, hi.y.ceil() as i32);
-        let w = (i1 - i0).max(1);
-        let h = (j1 - j0).max(1);
+        // Widen to i64 before subtracting: an extreme span saturates the i32 casts to
+        // i32::MIN/MAX, and the i32 difference would overflow (panic in debug, wrap in release).
+        // The i64 difference always fits; the cell-count check below then rejects huge spans.
+        let w = ((i1 as i64) - (i0 as i64)).max(1);
+        let h = ((j1 as i64) - (j0 as i64)).max(1);
         if (w as usize).checked_mul(h as usize)? > max_cells {
             return None;
         }
@@ -284,7 +287,7 @@ impl Raster {
         );
         for j in j0..=j1 {
             for i in i0..=i1 {
-                if self.get(i, j).is_void() && square_intersects_obb(self.center(i, j), obb) {
+                if self.get(i, j).is_void() && square_intersects_obb(self.center(i, j), obb, &self.frame) {
                     self.set(i, j, Cell::Occupied);
                 }
             }
@@ -314,7 +317,7 @@ impl Raster {
                     }
                     let c = self.center(i, j);
                     if point_seg_distance(c, a, b) <= radius + 0.75
-                        && square_seg_distance(c, a, b) <= radius
+                        && square_seg_distance(c, a, b, &self.frame) <= radius
                     {
                         self.set(i, j, Cell::Occupied);
                     }
@@ -674,21 +677,28 @@ fn inside(poly: &[Vec2], p: Vec2) -> bool {
 
 /// The four corners of the unit cell square centred on `c`.
 #[inline]
-fn cell_square(c: Vec2) -> [Vec2; 4] {
-    [
-        c + vec2(-0.5, -0.5),
-        c + vec2(0.5, -0.5),
-        c + vec2(0.5, 0.5),
-        c + vec2(-0.5, 0.5),
-    ]
+/// The unit cell square centred on world point `c`, aligned with the raster frame (not the
+/// world axes). For [`Frame::WORLD`] this is the world-aligned square; for a rotated/offset
+/// frame the square turns with it, so marking honours the configured frame.
+fn cell_square(c: Vec2, frame: &Frame) -> [Vec2; 4] {
+    let ax = frame.ax * 0.5;
+    let ay = frame.ay() * 0.5;
+    [c - ax - ay, c + ax - ay, c + ax + ay, c - ax + ay]
+}
+
+/// True when world point `p` lies inside the unit cell square centred on `c` (frame-aligned).
+fn point_in_cell_square(p: Vec2, c: Vec2, frame: &Frame) -> bool {
+    let d = p - c;
+    d.dot(frame.ax).abs() <= 0.5 && d.dot(frame.ay()).abs() <= 0.5
 }
 
 /// Exact rectangle-rectangle intersection test (separating axis theorem): the cell square and
 /// the OBB intersect unless they are separable on one of the four candidate axes. Touching
-/// counts as intersecting, matching the conservative rule of the render path.
-fn square_intersects_obb(c: Vec2, obb: &OBB) -> bool {
-    let square = cell_square(c);
-    let axes = [obb.axis()[0], obb.axis()[1], Vec2::X, Vec2::Y];
+/// counts as intersecting, matching the conservative rule of the render path. The cell square's
+/// axes follow the raster frame, so a rotated frame is honoured.
+fn square_intersects_obb(c: Vec2, obb: &OBB, frame: &Frame) -> bool {
+    let square = cell_square(c, frame);
+    let axes = [obb.axis()[0], obb.axis()[1], frame.ax, frame.ay()];
     axes.iter().all(|&a| {
         let (mut clo, mut chi) = (f32::MAX, f32::MIN);
         for &p in &square {
@@ -759,9 +769,14 @@ fn seg_seg_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f32 {
         .min(point_seg_distance(d, a, b))
 }
 
-/// Distance from the unit cell square centred on `c` to segment `a..b`.
-fn square_seg_distance(c: Vec2, a: Vec2, b: Vec2) -> f32 {
-    let square = cell_square(c);
+/// Distance from the unit cell square centred on `c` to segment `a..b`. A segment wholly inside
+/// the cell never meets the square's edges, so endpoint containment is checked first: an endpoint
+/// inside the square means the stroke reaches the cell interior and the distance is zero.
+fn square_seg_distance(c: Vec2, a: Vec2, b: Vec2, frame: &Frame) -> f32 {
+    if point_in_cell_square(a, c, frame) || point_in_cell_square(b, c, frame) {
+        return 0.0;
+    }
+    let square = cell_square(c, frame);
     (0..4)
         .map(|k| seg_seg_distance(square[k], square[(k + 1) % 4], a, b))
         .fold(f32::MAX, f32::min)
@@ -1851,5 +1866,72 @@ mod tests {
         assert_eq!(raster.get(4, 3), Cell::Free);
         assert_eq!(raster.get(5, 3), Cell::Occupied);
         assert_eq!(raster.get(6, 3), Cell::Free);
+    }
+
+    #[test]
+    fn covering_bounded_widens_to_i64_before_subtracting() {
+        // An extreme span saturates the i32 floor/ceil casts to i32::MIN/MAX; the width must be
+        // formed in i64 so the subtraction cannot overflow (panic in debug, wrap in release).
+        // The cell cap then rejects the span instead of allocating.
+        assert!(
+            Raster::covering_bounded(
+                Vec2::X,
+                vec2(-1e30, -1e30),
+                vec2(1e30, 1e30),
+                Cell::Free,
+                RASTER_MAX_CELLS
+            )
+            .is_none(),
+            "an extreme span must be rejected, not panicked on"
+        );
+        // A span whose i32 difference would overflow (2e9 - (-2e9) = 4e9 > i32::MAX) is also
+        // rejected cleanly; the y extent stays a single cell so only x overflows.
+        assert!(
+            Raster::covering_bounded(
+                Vec2::X,
+                vec2(-2e9, 0.0),
+                vec2(2e9, 1.0),
+                Cell::Free,
+                RASTER_MAX_CELLS
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn mark_stroke_marks_a_short_segment_wholly_inside_one_cell() {
+        // A stroke shorter than a cell, wholly inside one cell, never meets that cell's edges;
+        // the endpoint-containment check must still mark it.
+        let mut raster = rect_raster((0, 0), 6, 6);
+        // Cell (2,2) spans [2,3]x[2,3]; the segment (2.4,2.5)-(2.6,2.5) lies wholly inside.
+        raster.mark_stroke(&[vec2(2.4, 2.5), vec2(2.6, 2.5)], 0.1);
+        assert_eq!(raster.get(2, 2), Cell::Occupied);
+        // Neighbours stay free: their centres are further than the corner reach from the stroke.
+        assert_eq!(raster.get(1, 2), Cell::Free);
+        assert_eq!(raster.get(3, 2), Cell::Free);
+    }
+
+    #[test]
+    fn mark_obb_honours_a_rotated_frame() {
+        // An OBB that is axis-aligned in the raster's LOCAL frame must mark the cells its local
+        // footprint covers, not a world-axis-aligned reading of the same world OBB.
+        let frame = Frame::new(vec2(1.0, 1.0)); // 45 degrees
+        let mut raster = Raster::new(frame, (0, 0), 8, 8, Cell::Free);
+        // Local footprint [1.9, 3.1] x [1.9, 3.1] -> cells (1..=3, 1..=3). OBB::new takes the
+        // FULL width/height, so 1.2 gives a 0.6 half-extent about the local centre (2.5, 2.5).
+        let side = 1.2;
+        let world_center = frame.to_world(vec2(2.5, 2.5));
+        let obb = OBB::new(world_center, frame.ax, side, side);
+        raster.mark_obb(&obb);
+        for j in 0..8 {
+            for i in 0..8 {
+                let expected = (1..=3).contains(&i) && (1..=3).contains(&j);
+                assert_eq!(
+                    raster.get(i, j) == Cell::Occupied,
+                    expected,
+                    "cell ({i},{j})"
+                );
+            }
+        }
     }
 }
