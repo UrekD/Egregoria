@@ -6,7 +6,9 @@ use engine::MeshInstance;
 use geom::{Camera, LinearColor, Transform, Vec3};
 use prototypes::{GameDuration, GameTime, Money, RollingStockID};
 use simulation::economy::Government;
-use simulation::map::{Map, MapSubscriber, RemovedProps, RenderMap, SubscriberChunkID, UpdateType};
+use simulation::map::{
+    lotfill, Map, MapSubscriber, RemovedProps, RenderMap, SubscriberChunkID, UpdateType, ZoneGrid,
+};
 use simulation::map_dynamic::{Itinerary, Transit};
 use simulation::multiplayer::chat::Message;
 use simulation::multiplayer::MultiplayerState;
@@ -244,7 +246,11 @@ impl SnapshotSource {
             self.fire_trucks.reset();
         }
         if let Some(input) = capture.capture(&map, |map| {
-            map.render_snapshot().with_parking_pavement(sim.parking_pavement_snapshot())
+            // Render-only yard plates: the zone grid is read alongside the snapshot.
+            let zones = sim.read::<ZoneGrid>();
+            map.render_snapshot()
+                .with_parking_pavement(sim.parking_pavement_snapshot())
+                .with_yard(lotfill::yard_plates(map, &zones))
         }) {
             if let Some(pending) = &mut self.pending_map {
                 pending.merge(input);

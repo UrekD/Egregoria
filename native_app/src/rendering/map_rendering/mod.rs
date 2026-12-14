@@ -17,6 +17,7 @@ use terrain::TerrainRender;
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::lamps::LampsRender;
 use crate::rendering::map_rendering::trees::TreesRender;
+use crate::rendering::map_rendering::yard::YardMeshes;
 
 mod lamps;
 mod map_mesh;
@@ -24,6 +25,7 @@ mod placeholder_color;
 mod terrain;
 mod trees;
 mod water;
+mod yard;
 
 pub(crate) use map_mesh::intersection_mesh;
 use water::WaterRender;
@@ -68,6 +70,7 @@ pub struct MapRenderer {
     pub trees: TreesRender,
     water: WaterRender,
     pub lamps: LampsRender,
+    yard: YardMeshes,
     changes: MapSubscribers,
     debug_preview: Option<GroundOverlayDisc>,
 }
@@ -87,6 +90,7 @@ impl MapRenderer {
             terrain: TerrainRender::new(gfx, map),
             water: WaterRender::new(&changes),
             lamps: LampsRender::new(),
+            yard: YardMeshes::new(&changes, gfx),
             changes,
             debug_preview: None,
         };
@@ -247,6 +251,7 @@ impl MapRenderer {
 
         let map_start = ctx.gfx.profile_timer();
         self.meshb.draw(map, cam, options, ctx);
+        self.yard.draw(map, cam, ctx);
 
         Self::signals_render(map, time, cam, &ctx.gfx.frustrum, draw);
         ctx.gfx.profile_elapsed(CpuPhase::MapMesh, map_start);

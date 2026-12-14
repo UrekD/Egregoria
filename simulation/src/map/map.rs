@@ -422,6 +422,8 @@ pub enum UtilityProofStatus {
 pub struct RenderMap {
     map: Map,
     parking_pavement: BTreeMap<BuildingID, Vec<[Vec3; 2]>>,
+    /// Render-only committed yard plates (PI-LOTFILL-R2), ordered by centre.
+    yard: Vec<super::lotfill::YardPlate>,
 }
 
 impl RenderMap {
@@ -441,6 +443,16 @@ impl RenderMap {
         self
     }
 
+    /// Attaches the committed yard plates computed from the live zone grid.
+    pub fn with_yard(mut self, yard: Vec<super::lotfill::YardPlate>) -> Self {
+        self.yard = yard;
+        self
+    }
+
+    pub fn yard(&self) -> &[super::lotfill::YardPlate] {
+        &self.yard
+    }
+
     pub fn parking_pavement(&self, building: BuildingID) -> &[[Vec3; 2]] {
         self.parking_pavement
             .get(&building)
@@ -449,6 +461,12 @@ impl RenderMap {
 
     pub fn is_ruined(&self, id: BuildingID) -> bool {
         self.map.is_ruined(id)
+    }
+
+    /// The source map's identity: a new world gets a new one, so render caches
+    /// can tell a world switch from a mere snapshot refresh.
+    pub fn identity(&self) -> u64 {
+        self.map.identity()
     }
 
     pub fn environment(&self) -> &Environment {
@@ -678,6 +696,7 @@ impl Map {
                 ..Self::empty()
             },
             parking_pavement: BTreeMap::new(),
+            yard: Vec::new(),
         }
     }
 
@@ -4137,11 +4156,19 @@ impl Map {
         frontage.retain(|&road| self.roads.contains_key(road) && !self.no_frontage.contains(&road));
 
         let empty = self.lots.keys().map(ProjectKind::Lot).collect();
+        let before: Vec<AABB> = self.lots.values().map(|lot| lot.shape.bbox()).collect();
         self.clean_lots_inner(empty);
         for road in frontage {
             Lot::generate_along_road(self, road);
         }
         self.check_invariants();
+
+        // Render-only: the replaced lots' plates must be rebuilt. The union of
+        // the old and new lot footprints covers every changed parcel.
+        let after: Vec<AABB> = self.lots.values().map(|lot| lot.shape.bbox()).collect();
+        let chunks = super::change_detection::chunks_covering(before.into_iter().chain(after));
+        self.subscribers
+            .dispatch_chunks(UpdateType::Yard, chunks.into_iter());
     }
 
     pub fn set_lot_kind(&mut self, lot: LotID, kind: LotKind) {

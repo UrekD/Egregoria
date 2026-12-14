@@ -16,7 +16,7 @@ use common::saveload::{Bincode, Encoder};
 use prototypes::{try_prototype, Money, RollingStockID, Tick};
 use serde::{Deserialize, Serialize};
 
-use geom::{vec3, Polygon, Vec2, Vec3, OBB};
+use geom::{vec3, AABB, Polygon, Vec2, Vec3, OBB};
 use prototypes::BuildingGen;
 use prototypes::GameTime;
 use WorldCommand::*;
@@ -54,7 +54,7 @@ use crate::map::{
     LanePatternBuilder, LightPolicy, LotID, LotLayout, Map, MapProject, PathEndpoint,
     PreparedEffects, ProjectKind, RoadID, TerraformKind, TilePurchased, TurnPolicy, WaterEdit,
     WaterEditError, WaterEditOutcome, WaterTopologyWork, Zone, ZoneGrid, ZoneKind, ZonePaintError,
-    MAX_WATER_BATCH_WORK,
+    UpdateType, MAX_WATER_BATCH_WORK,
 };
 use crate::map_dynamic::{transit, BuildingInfos, LineID, ParkingManagement, StopID};
 use crate::multiplayer::chat::Message;
@@ -1134,7 +1134,19 @@ impl PreparedAction<'_> {
                 WorldCommand::charge_construction(sim, purchase.paid, BudgetCategory::LandPurchase);
                 sim.map_mut().commit_land_frontage(frontage);
             }
-            Self::Paint(cells) => sim.zone_grid_mut().paint_prepared(cells),
+            Self::Paint(cells) => {
+                // Render-only: invalidate the yard plates under the painted cells.
+                let chunks = crate::map::chunks_covering(cells.cells().iter().map(|&key| {
+                    AABB::centered(
+                        crate::map::zonegrid::cell_center(key),
+                        Vec2::splat(crate::map::ZONE_CELL_SIZE),
+                    )
+                }));
+                sim.zone_grid_mut().paint_prepared(cells);
+                sim.map_mut()
+                    .subscribers
+                    .dispatch_chunks(UpdateType::Yard, chunks.into_iter());
+            }
             Self::DistrictEdit(edit) => {
                 WorldCommand::charge_construction(sim, edit.cost(), construction);
                 edit.commit(&mut sim.write::<Districts>());
