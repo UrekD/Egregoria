@@ -174,16 +174,6 @@ fn convex_hull(points: &[Vec2]) -> Poly {
     hull
 }
 
-fn aabb_poly(cell: AABB) -> Poly {
-    let c = cell.center();
-    vec![
-        cell.ll,
-        Vec2::new(c.x, cell.ll.y),
-        cell.ur,
-        Vec2::new(cell.ll.x, c.y),
-    ]
-}
-
 fn quadrants(cell: AABB) -> [AABB; 4] {
     let c = cell.center();
     [
@@ -237,11 +227,14 @@ pub(crate) fn emit_plate_geometry(
             }
             return;
         }
-        let clipped = clip_to_convex(&aabb_poly(cell), &plate.shape.corners);
-        if clipped.len() < 3 {
-            return;
-        }
-        if exclusions.iter().any(|e| convex_overlap(&clipped, e)) {
+        let (ll, ur) = (cell.ll, cell.ur);
+        let cell_quad = [
+            ll,
+            Vec2::new(ur.x, ll.y),
+            ur,
+            Vec2::new(ll.x, ur.y),
+        ];
+        if exclusions.iter().any(|e| convex_overlap(&cell_quad, e)) {
             if depth >= YARD_MAX_SUBDIV {
                 return;
             }
@@ -250,20 +243,32 @@ pub(crate) fn emit_plate_geometry(
             }
             return;
         }
-        let Some(hc) = sample(centroid(&clipped)) else {
-            return;
-        };
-        let c = centroid(&clipped);
-        for i in 0..clipped.len() {
-            let (p, q) = (clipped[i], clipped[(i + 1) % clipped.len()]);
-            let (Some(hp), Some(hq)) = (sample(p), sample(q)) else {
-                continue;
-            };
-            out.push(YardTri {
-                a: c.z(hc + YARD_LIFT),
-                b: p.z(hp + YARD_LIFT),
-                c: q.z(hq + YARD_LIFT),
-            });
+        // Clip the cell's two terrain triangles (split on the ll→ur diagonal)
+        // to the parcel and emit them directly: the plate follows the terrain's
+        // own diagonals instead of fanning from a centroid that cuts across
+        // uneven ground, and the four cell corners leave no triangular holes
+        // (the R1 midpoint "quad" covered half of every cell).
+        let (lr, ul) = (Vec2::new(ur.x, ll.y), Vec2::new(ll.x, ur.y));
+        for tri in [[ll, lr, ur], [ll, ur, ul]] {
+            // Split on the midpoints so a plate triangle spans at most 4 m:
+            // on uneven ground the surface follows the terrain instead of
+            // cutting across it between the cell corners.
+            let [a, b, c] = tri;
+            let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
+            for sub in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+                let clipped = clip_to_convex(&sub, &plate.shape.corners);
+                for i in 1..clipped.len().saturating_sub(1) {
+                    let (p, q, r) = (clipped[0], clipped[i], clipped[i + 1]);
+                    let (Some(hp), Some(hq), Some(hr)) = (sample(p), sample(q), sample(r)) else {
+                        continue;
+                    };
+                    out.push(YardTri {
+                        a: p.z(hp + YARD_LIFT),
+                        b: q.z(hq + YARD_LIFT),
+                        c: r.z(hr + YARD_LIFT),
+                    });
+                }
+            }
         }
     }
     walk_cells(region, |cell| {
@@ -551,6 +556,20 @@ mod tests {
         tris.iter().any(f)
     }
 
+    fn tri_xy_area(t: &YardTri) -> f32 {
+        0.5 * cross2(t.b.xy() - t.a.xy(), t.c.xy() - t.a.xy()).abs()
+    }
+
+    fn point_in_tri_xy(t: &YardTri, p: Vec2) -> bool {
+        let (a, b, c) = (t.a.xy(), t.b.xy(), t.c.xy());
+        let (s1, s2, s3) = (
+            cross2(b - a, p - a),
+            cross2(c - b, p - b),
+            cross2(a - c, p - c),
+        );
+        (s1 >= -1e-4 && s2 >= -1e-4 && s3 >= -1e-4) || (s1 <= 1e-4 && s2 <= 1e-4 && s3 <= 1e-4)
+    }
+
     #[test]
     fn yard_triangles_stay_inside_rotated_parcels() {
         // A 45° parcel: the old axis-aligned spill must not appear.
@@ -592,6 +611,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Plate area equals the parcel's and no interior point is left bare:
+    /// the old midpoint "quad" covered only half of every cell.
+    #[test]
+    fn yard_plate_tessellation_covers_its_parcel() {
+        let p = plate(vec2(64.0, 64.0), vec2(20.0, 16.0), 0.0); // OBB halves w/h → 20×16 m.
+        let region = p.shape.bbox();
+        let mut tris = Vec::new();
+        emit_plate_geometry(&p, &[], &no_road, &flat, region, &mut tris);
+        assert!(!tris.is_empty());
+        let area: f32 = tris.iter().map(tri_xy_area).sum();
+        let want = 20.0 * 16.0;
+        assert!(
+            (area - want).abs() < 0.02 * want,
+            "plate area {area} vs parcel {want}"
+        );
+        let mut holes = 0;
+        let mut y = region.ll.y + 0.5;
+        while y < region.ur.y {
+            let mut x = region.ll.x + 0.5;
+            while x < region.ur.x {
+                if !any_tri(&tris, |t| point_in_tri_xy(t, vec2(x, y))) {
+                    holes += 1;
+                }
+                x += 1.0;
+            }
+            y += 1.0;
+        }
+        assert_eq!(holes, 0, "{holes} uncovered sample points (triangular holes)");
+    }
+
+    /// On curved terrain the plate stays within the lift band: a whole-cell
+    /// centroid fan cuts through relief that clipped terrain-triangle pieces
+    /// follow.
+    #[test]
+    fn yard_plate_follows_curved_terrain_within_lift_band() {
+        let terrain = |q: Vec2| {
+            Some(
+                0.5
+                    + 0.5
+                        * (q.x / 16.0 * std::f32::consts::PI).sin()
+                        * (q.y / 16.0 * std::f32::consts::PI).sin(),
+            )
+        };
+        let p = plate(vec2(64.0, 64.0), vec2(20.0, 16.0), 0.0);
+        let region = p.shape.bbox();
+        let mut tris = Vec::new();
+        emit_plate_geometry(&p, &[], &no_road, &terrain, region, &mut tris);
+        let mut worst = 0.0f32;
+        for t in &tris {
+            let c = (t.a.xy() + t.b.xy() + t.c.xy()) / 3.0;
+            let plane = (t.a.z + t.b.z + t.c.z) / 3.0 - LIFT;
+            worst = worst.max((plane - terrain(c).unwrap()).abs());
+        }
+        assert!(worst < 0.08, "worst terrain deviation {worst} m");
     }
 
     #[test]
@@ -725,9 +800,44 @@ mod tests {
                     .true_height(p.min(bounds.ur - Vec2::splat(0.01)))
             };
             let road_hit = |cell: AABB| snap.spatial_map().query(cell, roads).next().is_some();
+            // Synthetic fixtures on this real parcel: a foundation box in the
+            // middle and a walk strip across one edge — the shapes
+            // chunk_exclusions builds for a developed building (this sim-only
+            // harness has no developed meshes to query). A plate vertex
+            // strictly inside one means the plate overlaps a fixture.
+            let c = plate.shape.bbox().center();
+            let foundation: Poly = OBB::new(c, Vec2::X, 6.0, 6.0).corners.to_vec();
+            let (e0, e1) = (plate.shape.corners[0], plate.shape.corners[1]);
+            let dir = (e1 - e0).try_normalize().unwrap_or(Vec2::X);
+            let perp = dir.perpendicular();
+            let m = (e0 + e1) * 0.5;
+            let walk: Poly = vec![
+                m - dir * 3.0 + perp,
+                m + dir * 3.0 + perp,
+                m + dir * 3.0 - perp,
+                m - dir * 3.0 - perp,
+            ];
+            let exclusions = [foundation, walk];
+            let shrunk: Vec<Poly> = exclusions
+                .iter()
+                .map(|e| {
+                    let c = centroid(e);
+                    e.iter()
+                        .map(|v| {
+                            let d = c - *v;
+                            let m = d.mag();
+                            if m > 1e-6 {
+                                *v + d * (0.01 / m)
+                            } else {
+                                *v
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
             emit_plate_geometry(
                 plate,
-                &[],
+                &shrunk,
                 &road_hit,
                 &sample,
                 plate.shape.bbox(),
@@ -747,6 +857,12 @@ mod tests {
                             .any(|corners| convex_contains(corners, point.xy())),
                         "vertex {point:?} left every zoned parcel"
                     );
+                    for e in &shrunk {
+                        assert!(
+                            !convex_contains(e, point.xy()),
+                            "vertex {point:?} overlaps a fixture"
+                        );
+                    }
                 }
             }
         }
