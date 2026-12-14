@@ -170,13 +170,36 @@ pub struct ScanFrontier {
     pub visited: Vec<(crate::map::IntersectionID, u32)>,
 }
 
+/// Identity of the map state a scan result belongs to (round-3 item 3): the
+/// directed route revision. Any geometry change invalidates both [`ScanState`]
+/// variants; an occupancy-only refresh leaves it intact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScanEpoch {
+    /// Map-geometry epoch (round-3 item 2): the route-topology generation.
+    /// Address/power re-stamps are not geometry and never invalidate.
+    pub topology: (u64, u64),
+}
+
+/// Per-provider scan state (round-3 item 3): a provider whose search finished
+/// within the work cap stays `Complete` — untouched on later refreshes until
+/// its epoch is invalidated; a budget-exhausted provider keeps its interrupted
+/// frontier as `Partial`, and only Partial providers advance on a refresh.
+#[derive(Clone, Debug)]
+pub enum ScanState {
+    Complete { epoch: ScanEpoch },
+    Partial {
+        frontier: ScanFrontier,
+        epoch: ScanEpoch,
+    },
+}
+
 /// Telemetry for one service kind, rebuilt by its coverage pass. Never
 /// serialized (`#[serde(skip)]` on [`crate::map_dynamic::CoverageGrid`]).
 #[derive(Clone, Debug, Default)]
 pub struct KindTelemetry {
-    /// Per-provider interrupted-search state (empty unless a pass ran
-    /// partial); cleared on topology/address changes.
-    pub frontier: BTreeMap<BuildingID, ScanFrontier>,
+    /// Per-provider scan state (round-3 item 3): Complete providers are
+    /// untouched until their epoch is invalidated; Partial ones resume.
+    pub scan: BTreeMap<BuildingID, ScanState>,
     /// (provider, site) → network distance in decimetres within the pass radius.
     pub response: BTreeMap<(BuildingID, BuildingID), u32>,
     /// Per-provider eligibility and crew-complete capacity.
@@ -189,13 +212,20 @@ pub struct KindTelemetry {
     pub distance_passes: u32,
     /// Coverage passes run for this kind since load.
     pub capacity_passes: u32,
-    /// The last measuring pass exhausted its visit budget: the cached
-    /// distances are incomplete and the next pass resumes where it stopped
-    /// instead of freezing the partial cache (S0 fix round).
-    pub partial: bool,
     /// Split-demand plan computed from the cache on the last pass (S0 §6
     /// planner output; the inspector reads the summed calls/hour from it).
     pub plan: DemandPlan,
+}
+
+impl KindTelemetry {
+    /// True when at least one provider's search is still interrupted (a
+    /// budget-exhausted [`ScanState::Partial`]); a fully Complete cache is
+    /// never re-measured until its epoch is invalidated.
+    pub fn partial(&self) -> bool {
+        self.scan
+            .values()
+            .any(|state| matches!(state, ScanState::Partial { .. }))
+    }
 }
 
 /// A site's pre-prevention demand split over eligible providers.
