@@ -421,7 +421,16 @@ fn rebuild_telemetry(
         entry
             .frontier
             .retain(|provider, _| providers.iter().any(|p| p.building == *provider));
-        entry.response.extend(measured);
+        // Merge with min, not overwrite: a resumed pass discovers a site
+        // from whichever endpoint pops first, which may be the longer side;
+        // the opposite direction's discovery lands in a later pass.
+        for (key, distance) in measured {
+            entry
+                .response
+                .entry(key)
+                .and_modify(|value| *value = (*value).min(distance))
+                .or_insert(distance);
+        }
         entry.partial = partial;
         entry.topology = topology;
         entry.addresses = addresses;
