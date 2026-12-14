@@ -13,7 +13,7 @@ use engine::{FrameContext, GfxContext, Mesh, MeshBuilder, MeshVertex};
 use geom::{Camera, Intersect, Shape, Vec2, AABB, OBB};
 use simulation::map::{
     lotfill::YardPlate, MapSubscriber, MapSubscribers, ProjectFilter, ProjectKind, RenderMap,
-    UpdateType,
+    SubscriberChunkID, UpdateType,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -338,17 +338,26 @@ fn parking_strip(seg: &[geom::Vec3; 2]) -> Option<Poly> {
 }
 
 struct YardChunkState {
-    revision: u64,
+    /// Frame the mesh was last built on; staleness compares against the
+    /// frame its dirty 1024-chunk was marked on.
+    built_frame: u64,
+    /// Triangle count of the built mesh; the budget estimate for the next rebuild.
+    tris: usize,
     mesh: Option<Arc<Mesh>>,
 }
 
 pub(crate) struct YardMeshes {
     updates: MapSubscriber,
     world: Option<u64>,
-    epoch: u64,
+    frame: u64,
+    /// Latest frame each dispatched 1024-chunk was marked dirty on; a yard
+    /// chunk is stale when its parent's mark postdates its last build.
+    dirty_at: FastMap<SubscriberChunkID, u64>,
     chunks: FastMap<YardChunk, YardChunkState>,
     plate_index: FastMap<YardChunk, Vec<u32>>,
-    indexed_epoch: u64,
+    /// `map.yard().len()` at index time; the index is rebuilt only when the
+    /// plate list changes size (in-place edits keep it valid).
+    plate_count: usize,
     visible: Vec<YardChunk>,
     view: Option<(YardChunk, i32)>,
     builder: MeshBuilder<false>,
@@ -365,10 +374,11 @@ impl YardMeshes {
                     | UpdateType::RoadSupport,
             ),
             world: None,
-            epoch: 0,
+            frame: 0,
+            dirty_at: FastMap::default(),
             chunks: FastMap::default(),
             plate_index: FastMap::default(),
-            indexed_epoch: u64::MAX,
+            plate_count: usize::MAX,
             visible: Vec::new(),
             view: None,
             builder: MeshBuilder::new(gfx.tess_material),
@@ -378,23 +388,25 @@ impl YardMeshes {
     pub(crate) fn draw(&mut self, map: &RenderMap, cam: &Camera, ctx: &mut FrameContext<'_>) {
         profiling::scope!("yard plates");
         let cleared = self.updates.take_cleared();
-        let updated = self.updates.take_updated_chunks().next().is_some();
         if self.world != Some(map.identity()) || cleared {
             self.world = Some(map.identity());
             self.chunks.clear();
+            self.dirty_at.clear();
             self.plate_index.clear();
-            self.indexed_epoch = u64::MAX;
+            self.plate_count = usize::MAX;
             self.view = None;
         }
-        if updated {
-            self.epoch = self.epoch.wrapping_add(1);
-            self.view = None;
+        self.frame = self.frame.wrapping_add(1);
+        for parent in self.updates.take_updated_chunks() {
+            self.dirty_at.insert(parent, self.frame);
         }
         if map.yard().is_empty() {
             return;
         }
-        if self.indexed_epoch != self.epoch {
+        if map.yard().len() != self.plate_count {
             self.reindex_plates(map);
+            self.plate_count = map.yard().len();
+            self.view = None;
         }
         let center = YardChunk::new(cam.pos.xy());
         let radius = ((cam.dist * 1.5) / YardChunk::SIZE_F32).ceil() as i32;
@@ -402,34 +414,46 @@ impl YardMeshes {
             self.visible = visible_chunks(&self.plate_index, center, radius);
             self.view = Some((center, radius));
         }
+        // Stale visible chunks, ordered least-recently-built first so distant
+        // chunks cannot starve under continuous nearby edits.
+        let stale: Vec<(u64, YardChunk)> = self
+            .visible
+            .iter()
+            .copied()
+            .filter_map(|chunk| {
+                let mark = *self.dirty_at.get(&chunk.convert_up::<6>())?;
+                let built = self.chunks.get(&chunk).map_or(0, |s| s.built_frame);
+                (built < mark).then_some((built, chunk))
+            })
+            .collect();
         let rebuild_until = Instant::now() + YARD_REBUILD_BUDGET;
-        let mut tris_built = 0;
-        let visible = std::mem::take(&mut self.visible);
-        for &chunk in &visible {
-            let fresh = self
-                .chunks
-                .get(&chunk)
-                .is_some_and(|state| state.revision == self.epoch);
-            if !fresh {
-                if Instant::now() >= rebuild_until || tris_built >= YARD_TRIANGLE_BUDGET {
-                    continue;
-                }
-                let (mesh, tris) = self.build_chunk(map, ctx.gfx, chunk);
-                tris_built += tris;
-                self.chunks.insert(
-                    chunk,
-                    YardChunkState {
-                        revision: self.epoch,
-                        mesh,
-                    },
-                );
+        let order = rebuild_order(
+            &stale,
+            |chunk| self.chunks.get(&chunk).map(|s| s.tris),
+            YARD_TRIANGLE_BUDGET,
+        );
+        for chunk in &order {
+            if Instant::now() >= rebuild_until {
+                break;
             }
+            let (mesh, tris) = self.build_chunk(map, ctx.gfx, *chunk);
+            self.chunks.insert(
+                *chunk,
+                YardChunkState {
+                    built_frame: self.frame,
+                    tris,
+                    mesh,
+                },
+            );
+        }
+        // Draw every visible chunk with a mesh; a stale chunk keeps showing its
+        // previous mesh until its rebuild slot comes up.
+        for &chunk in &self.visible {
             let mesh = self.chunks.get(&chunk).and_then(|state| state.mesh.clone());
             if let Some(mesh) = mesh {
                 ctx.draw(mesh);
             }
         }
-        self.visible = visible;
     }
 
     fn build_chunk(
@@ -492,8 +516,33 @@ impl YardMeshes {
                 self.plate_index.entry(chunk).or_default().push(i as u32);
             }
         }
-        self.indexed_epoch = self.epoch;
     }
+}
+
+/// Orders stale visible chunks for rebuilding: least-recently-built first
+/// (stable, so ties keep input order), so continuously edited near chunks
+/// cannot starve distant ones. `est` gives a chunk's triangle count from its
+/// last build; `None` (never built) counts as the whole budget, so the frame's
+/// first build always goes through and later builds stop at the budget —
+/// overshoot never exceeds one chunk.
+fn rebuild_order(
+    stale: &[(u64, YardChunk)],
+    est: impl Fn(YardChunk) -> Option<usize>,
+    budget: usize,
+) -> Vec<YardChunk> {
+    let mut order: Vec<(u64, YardChunk)> = stale.to_vec();
+    order.sort_by_key(|(built, _)| *built);
+    let mut out = Vec::new();
+    let mut tris = 0;
+    for (_, chunk) in order {
+        let cost = est(chunk).unwrap_or(budget);
+        if tris > 0 && tris + cost > budget {
+            continue;
+        }
+        tris += cost;
+        out.push(chunk);
+    }
+    out
 }
 
 fn chunks_in_bbox(bb: AABB) -> impl Iterator<Item = YardChunk> {
@@ -739,6 +788,29 @@ mod tests {
         assert!(!visible.contains(&YardChunk::new_i16(-3, 1)));
         assert!(!visible.contains(&YardChunk::new_i16(2, 2)));
         assert!(!visible.contains(&YardChunk::new_i16(5, 0)));
+    }
+
+    #[test]
+    fn yard_rebuild_work_order_is_lru_and_budgeted() {
+        // LRU: a chunk rebuilt this epoch yields to one stale for many epochs,
+        // so continuous edits near the camera cannot starve distant chunks.
+        let near = YardChunk::new_i16(0, 0);
+        let far = YardChunk::new_i16(9, 9);
+        let stale = [(500, near), (3, far)];
+        let order = rebuild_order(&stale, |_| Some(100), YARD_TRIANGLE_BUDGET);
+        assert_eq!(order, vec![far, near], "least-recently-built first");
+
+        // Budget packs by last-built size; a never-built chunk (None) counts
+        // as the whole budget, so a frame never overshoots by more than one chunk.
+        let sizes = [(near, 12_000usize), (far, 12_000)];
+        let est = |c: YardChunk| sizes.iter().find(|(k, _)| *k == c).map(|&(_, v)| v);
+        let order = rebuild_order(&[(0, near), (0, far)], est, YARD_TRIANGLE_BUDGET);
+        assert_eq!(order, vec![near], "12k + 12k exceeds the 16 384 budget");
+
+        // A chunk whose estimate exceeds the budget alone is not blocked forever:
+        // the frame's first build always goes through.
+        let order = rebuild_order(&[(0, near)], |_| None, YARD_TRIANGLE_BUDGET);
+        assert_eq!(order, vec![near]);
     }
 
     #[test]
