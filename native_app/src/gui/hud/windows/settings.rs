@@ -34,6 +34,10 @@ pub struct Settings {
     pub gui_scale: f32,
     pub bulldozer_drag: bool,
     pub confirm_before_bulldozing: bool,
+    /// Sweep abandoned growables and issue ordinary demolition commands on the
+    /// player's behalf. Client-side only: every demolition is still a recorded
+    /// MapStartDemolition command, so saves and replays are unaffected.
+    pub auto_bulldoze_abandoned: bool,
 
     pub master_volume_percent: f32,
     pub music_volume_percent: f32,
@@ -61,6 +65,7 @@ impl Default for Settings {
             gui_scale: 1.0,
             bulldozer_drag: false,
             confirm_before_bulldozing: true,
+            auto_bulldoze_abandoned: false,
             gfx: GfxSettings::default(),
         }
     }
@@ -169,6 +174,11 @@ pub fn settings(uiw: &UiWorld, opened: &mut bool) {
                     &mut settings.confirm_before_bulldozing,
                     on_secondary_container(),
                     "Confirm before bulldozing",
+                );
+                checkbox_value(
+                    &mut settings.auto_bulldoze_abandoned,
+                    on_secondary_container(),
+                    "Auto-bulldoze abandoned buildings",
                 );
 
                 divider(outline(), 10.0, 1.0);
@@ -446,27 +456,27 @@ mod tests {
             .contains(r#""confirm_before_bulldozing": true"#));
         assert!(settings == JSON::decode::<Settings>(&saved).unwrap());
     }
-}
 
-#[test]
-fn auto_bulldoze_abandoned_defaults_off_and_round_trips() {
-    let settings: Settings = JSON::decode(br#"{}"#).unwrap();
-    assert!(
-        !settings.auto_bulldoze_abandoned,
-        "the sweep must default to off"
-    );
-    let legacy: Settings = JSON::decode(br#"{"bulldozer_drag":true}"#).unwrap();
-    assert!(
-        !legacy.auto_bulldoze_abandoned,
-        "legacy settings files keep the sweep off"
-    );
-    for enabled in [true, false] {
-        let input = format!(r#"{{"auto_bulldoze_abandoned":{enabled}}}"#);
-        let settings: Settings = JSON::decode(input.as_bytes()).unwrap();
-        assert_eq!(settings.auto_bulldoze_abandoned, enabled);
-        let saved = JSONPretty::encode(&settings).unwrap();
-        let key = format!(r#""auto_bulldoze_abandoned": {enabled}"#);
-        assert!(std::str::from_utf8(&saved).unwrap().contains(&key));
-        assert!(settings == JSON::decode::<Settings>(&saved).unwrap());
+    #[test]
+    fn auto_bulldoze_abandoned_defaults_off_and_round_trips() {
+        let settings: Settings = JSON::decode(br#"{}"#).unwrap();
+        assert!(
+            !settings.auto_bulldoze_abandoned,
+            "the sweep must default to off"
+        );
+        let legacy: Settings = JSON::decode(br#"{"bulldozer_drag":true}"#).unwrap();
+        assert!(
+            !legacy.auto_bulldoze_abandoned,
+            "legacy settings files keep the sweep off"
+        );
+        for enabled in [true, false] {
+            let input = format!(r#"{{"auto_bulldoze_abandoned":{enabled}}}"#);
+            let settings: Settings = JSON::decode(input.as_bytes()).unwrap();
+            assert_eq!(settings.auto_bulldoze_abandoned, enabled);
+            let saved = JSONPretty::encode(&settings).unwrap();
+            let key = format!(r#""auto_bulldoze_abandoned": {enabled}"#);
+            assert!(std::str::from_utf8(&saved).unwrap().contains(&key));
+            assert!(settings == JSON::decode::<Settings>(&saved).unwrap());
+        }
     }
 }

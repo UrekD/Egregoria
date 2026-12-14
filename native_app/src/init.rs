@@ -1,7 +1,7 @@
 use crate::debug_gui::debug_window::{DebugObjs, DebugState, TestFieldProperties};
 use crate::game_loop::Timings;
 use crate::gui::addtrain::TrainSpawnResource;
-use crate::gui::bulldozer::BulldozerState;
+use crate::gui::bulldozer::{AutoBulldozeState, BulldozerState};
 use crate::gui::chat::GUIChatState;
 use crate::gui::follow::FollowEntity;
 use crate::gui::keybinds::{load_bindings, KeybindState};
@@ -79,6 +79,7 @@ fn register_ui_resources() {
     register_resource_noserialize::<GuiState>();
     register_world_resource::<TerraformingResource>();
     register_world_resource::<BulldozerState>();
+    register_world_resource::<AutoBulldozeState>();
     register_world_resource::<crate::gui::move_building::MoveBuildingTool>();
     register_resource_noserialize::<DebugObjs>();
     register_resource_noserialize::<DebugState>();

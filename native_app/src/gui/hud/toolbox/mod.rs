@@ -112,8 +112,8 @@ pub(super) fn render(
     });
 }
 
-/// The bulldozer's own switches. "Confirm before bulldozing" is the Settings window's
-/// field, so the two always agree.
+/// The bulldozer's own switches. "Confirm before bulldozing" and "Auto-bulldoze
+/// abandoned buildings" are Settings-window fields, so the two always agree.
 fn bulldozer_options(settings: &mut Settings) {
     padxy(10.0, 5.0, || {
         minrow(16.0, || {
@@ -129,6 +129,13 @@ fn bulldozer_options(settings: &mut Settings) {
                     &mut settings.confirm_before_bulldozing,
                     on_secondary_container(),
                     "Confirm before bulldozing",
+                );
+            });
+            tooltip("Automatically demolish abandoned buildings; also in Settings", || {
+                checkbox_value(
+                    &mut settings.auto_bulldoze_abandoned,
+                    on_secondary_container(),
+                    "Auto-bulldoze abandoned buildings",
                 );
             });
         });
@@ -887,6 +894,7 @@ mod toolbar1_tests {
 
         let mut settings = Settings::default();
         assert!(settings.confirm_before_bulldozing);
+        assert!(!settings.auto_bulldoze_abandoned, "the sweep defaults to off");
         let mut ui = Yakui::new();
         let viewport = Vec2::new(1280.0, 720.0);
         ui.set_surface_size(viewport);
@@ -913,7 +921,7 @@ mod toolbar1_tests {
         };
 
         let boxes = frame(&mut ui, &mut settings);
-        assert_eq!(boxes.len(), 2, "drag and confirm checkboxes");
+        assert_eq!(boxes.len(), 3, "drag, confirm and auto-bulldoze checkboxes");
         let confirm = boxes[1].pos() + boxes[1].size() * 0.5;
         click(&mut ui, &mut settings, confirm);
         assert!(!settings.confirm_before_bulldozing);
@@ -921,6 +929,14 @@ mod toolbar1_tests {
         let saved = JSONPretty::encode(&settings).unwrap();
         let loaded: Settings = JSON::decode(&saved).unwrap();
         assert!(!loaded.confirm_before_bulldozing);
+
+        // The new toggle round-trips too, and the panel's third box drives it.
+        let auto = boxes[2].pos() + boxes[2].size() * 0.5;
+        click(&mut ui, &mut settings, auto);
+        assert!(settings.auto_bulldoze_abandoned);
+        let saved = JSONPretty::encode(&settings).unwrap();
+        let loaded: Settings = JSON::decode(&saved).unwrap();
+        assert!(loaded.auto_bulldoze_abandoned);
 
         // The Settings window writes the same field, and the panel shows it.
         settings.confirm_before_bulldozing = true;

@@ -1187,6 +1187,16 @@ impl State {
             }
         }
 
+        // Client-side opt-in policy: stage ordinary recorded demolitions for
+        // abandoned growables. Gated exactly like tool authoring.
+        if world_draw
+            && session::playing(&self.uiw)
+            && !self.uiw.read::<SaveLoadState>().is_replaying()
+            && self.uiw.can_author()
+        {
+            gui::bulldozer::auto_bulldoze_sweep(sim, &self.uiw);
+        }
+
         if !scripted && view_input {
             self.manage_io(ctx, Some(sim));
         }

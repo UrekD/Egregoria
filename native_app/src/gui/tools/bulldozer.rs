@@ -34,6 +34,92 @@ pub struct BulldozerState {
     props: Vec<Arc<ChunkProps>>,
 }
 
+/// Throttle stamp for the auto-bulldoze sweep; lives in world resources so a
+/// world reset clears it along with everything else.
+#[derive(Debug, Default)]
+pub(crate) struct AutoBulldozeState {
+    last_pass: Option<u64>,
+}
+
+/// One sweep pass per game minute of sim time (~2 s at 1x speed).
+const AUTO_BULLDOZE_PASS_TICKS: u64 = prototypes::TICKS_PER_MINUTE;
+/// Demolitions one pass may stage; caps how fast the toggle clears a city.
+const AUTO_BULLDOZE_MAX_PER_PASS: usize = 8;
+
+/// Player opt-in (`Settings::auto_bulldoze_abandoned`, default off): scan for
+/// abandoned growables and stage ordinary `MapStartDemolition` commands for
+/// them, keeping the recorded command stream the single source of truth.
+/// Client-side only - no sim state and no saved setting is involved. Called
+/// from the frame loop behind the same authoring gates as every other tool;
+/// sites with an active demolition job, sitting in the bulldozer's
+/// unconfirmed stack, or already queued in this frame's commands are left
+/// alone.
+pub(crate) fn auto_bulldoze_sweep(sim: &Simulation, uiworld: &UiWorld) {
+    if !uiworld.read::<Settings>().auto_bulldoze_abandoned {
+        return;
+    }
+    let now = sim.get_tick();
+    if uiworld
+        .read::<AutoBulldozeState>()
+        .last_pass
+        .is_some_and(|last| now.saturating_sub(last) < AUTO_BULLDOZE_PASS_TICKS)
+    {
+        return;
+    }
+    let staged_sites = |commands: &[WorldCommand]| -> BTreeSet<BuildingID> {
+        commands
+            .iter()
+            .filter_map(|command| match command {
+                WorldCommand::MapStartDemolition { site, .. } => Some(*site),
+                _ => None,
+            })
+            .collect()
+    };
+    let pending = staged_sites(uiworld.read::<BulldozerState>().pending_demolitions.as_slice());
+    let queued = staged_sites(uiworld.commands().as_ref());
+    // Sorted target set: deterministic pass order regardless of slot-map order.
+    let map = sim.map();
+    let mut targets = BTreeSet::new();
+    for id in map.buildings().keys() {
+        let Some(building) = map.buildings().get(id) else {
+            continue;
+        };
+        if !building.is_abandoned_growable() {
+            continue;
+        }
+        if matches!(
+            building.kind,
+            BuildingKind::ParkingGarage(_)
+                | BuildingKind::ParkingLot { .. }
+                | BuildingKind::ExternalTrading
+        ) {
+            // Demolition cannot touch these; leave them for the player.
+            continue;
+        }
+        if pending.contains(&id) || queued.contains(&id) {
+            continue;
+        }
+        targets.insert(id);
+        if targets.len() >= AUTO_BULLDOZE_MAX_PER_PASS {
+            break;
+        }
+    }
+    let mut staged = Vec::new();
+    for site in targets {
+        if demolition_status(sim, site).is_some_and(|status| status.quote.is_some()) {
+            continue;
+        }
+        if let Ok(preview) = demolition_quote(sim, site) {
+            staged.push(WorldCommand::MapStartDemolition {
+                site,
+                quote: preview.quote,
+            });
+        }
+    }
+    uiworld.write::<AutoBulldozeState>().last_pass = Some(now);
+    uiworld.commands().extend(staged);
+}
+
 #[derive(Default)]
 enum Gesture {
     #[default]
@@ -1500,8 +1586,7 @@ mod tests {
     fn abandon_a_house(city: &mut ScenarioCtx) -> BuildingID {
         use common::saveload::Bincode;
         use simulation::map::{
-            Density, GrowableBusinessState, GrowableDevelopment, GrowableSiteState, ZoneCell,
-            ZoneKind,
+            Density, GrowableDevelopment, GrowableSiteState, ZoneCell, ZoneKind,
         };
         let house = fill_houses(city, 1)[0];
         let profile = GrowableDevelopment {
@@ -1559,15 +1644,20 @@ mod tests {
             "the sweep must issue one ordinary recorded demolition"
         );
 
-        // The recorded command is the whole mechanism: applying it clears the site.
+        // The recorded command is the whole mechanism: applying it starts the
+        // paid demolition job, and the souls update clears the site once its
+        // minutes have elapsed (same pattern as the sim-side demolition test).
         city.sim.apply_commands(ui.commands().as_ref());
         assert!(
-            city.sim.map().get(house).is_none(),
-            "the abandoned growable is demolished"
+            demolition_status(&city.sim, house).is_some(),
+            "the recorded command started the demolition job"
         );
+        city.sim.write::<prototypes::GameTime>().tick.0 +=
+            (u64::from(quote.minutes) + 1) * prototypes::TICKS_PER_MINUTE;
+        city.sim.tick(&mut Simulation::schedule(), []);
         assert!(
-            demolition_status(&city.sim, house).is_some_and(|status| status.quote.is_some()),
-            "the demolition job is running"
+            city.sim.map().get(house).is_none(),
+            "the abandoned growable is demolished once its job has run"
         );
     }
 
@@ -1636,7 +1726,7 @@ mod tests {
     #[test]
     fn auto_bulldoze_passes_are_throttled_by_sim_time() {
         let mut city = city();
-        let house = abandon_a_house(&mut city);
+        abandon_a_house(&mut city);
         crate::init::init();
         let ui = UiWorld::with_defaults();
         *ui.write::<Settings>() = JSON::decode(br#"{"auto_bulldoze_abandoned":true}"#).unwrap();
