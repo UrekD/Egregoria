@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 
-use geom::{Intersect, PolyLine3, Segment3, Shape, Spline3, Transform, Vec3, OBB};
+use geom::{Intersect, PolyLine3, Segment3, Shape, Spline3, Transform, Vec3, AABB, OBB};
 use ordered_float::OrderedFloat;
 use serde::{Deserialize, Serialize};
 
@@ -151,6 +151,246 @@ pub(crate) fn check_scene_apron(
     work: &mut AccessBudget,
 ) -> Result<FireApronPreview, AccessError> {
     check_apron_with_return(sim, road, door, None, work, false, None, false)
+}
+
+/// HOTFIX-J: a temporary roadside stop for a fire scene. A dense street has
+/// no station-sized pull-off beside the door, so the truck claims exclusive
+/// stopping space on the frontage lane instead: buildings may stand beside
+/// the stop and the crew walks from the lane to the door. Candidates follow
+/// the fixed lane order of the frontage; `skip` physically eligible lanes
+/// were tried first and failed their round trip, so the caller can walk the
+/// stable lane order until a lane yields a dispatchable stop.
+pub(crate) fn check_scene_roadside_stop(
+    sim: &Simulation,
+    road: Option<RoadID>,
+    door: Vec3,
+    work: &mut AccessBudget,
+    skip: usize,
+) -> Result<FireApronPreview, AccessError> {
+    let map = sim.map();
+    let road = road.and_then(|road| map.get(road)).ok_or(AccessError::MissingFrontage)?;
+    let (_, road_offset) = project_offset(road.points(), door, work)?;
+    let (road_pos, road_direction) = road.points().point_dir_along(road_offset);
+    let outward = road_direction.xy().perpendicular();
+    let outward = outward * (door.xy() - road_pos.xy()).dot(outward).signum();
+    if outward.mag2() == 0.0 {
+        return Err(AccessError::NoTruckFit);
+    }
+    let accessed_site = match map.project(door, 0.0, ProjectFilter::BUILDING).kind {
+        crate::map::ProjectKind::Building(site)
+            if map.get(site).is_some_and(|site| site.door_pos == door) =>
+        {
+            Some(site)
+        }
+        // The door sits on the building's wall, so the zero-tolerance point
+        // projection can miss the building by a rounding error. Find the
+        // building whose door this is instead; its own walking corridors
+        // must not be blocked by its wall.
+        _ => map
+            .spatial_map()
+            .query_around(door.xy(), 0.5, ProjectFilter::BUILDING)
+            .filter_map(|object| match object {
+                crate::map::ProjectKind::Building(id) => Some(id),
+                _ => None,
+            })
+            .find(|&site| map.get(site).is_some_and(|site| site.door_pos == door)),
+    };
+    let parking = sim.read::<ParkingManagement>();
+    let traffic = sim.read::<TransportGrid>();
+    let radius = VehicleKind::Truck.width() * 0.5 + CLEARANCE;
+    // Junction clearance identical to the ambulance kerb check: the stop and
+    // both approach anchors stay a truck width plus 8 m from the lane ends,
+    // and the approach is that short too — 28 m of stopping space end to
+    // end — so short blocks remain dispatchable.
+    let margin = VehicleKind::Truck.width() + 8.0;
+    let transition = margin;
+    let mut failure = AccessError::NoTruckFit;
+    let mut eligible = 0;
+    for (id, kind) in road.lanes_iter() {
+        work.charge(1)?;
+        if kind != LaneKind::Driving {
+            continue;
+        }
+        let lane = map.get(id).ok_or(AccessError::MissingFrontage)?;
+        if lane.points.length() < 2.0 * margin {
+            continue;
+        }
+        let (_, offset) = project_offset(&lane.points, door, work)?;
+        let offset = offset.clamp(margin, lane.points.length() - margin);
+        let (stop, bay_dir) = lane.points.point_dir_along(offset);
+        if door.distance2(stop) > 40.0 * 40.0 {
+            continue;
+        }
+        // Approach anchors never enter the junction zone; on a very short
+        // lane the approach shrinks instead of crossing the lane ends.
+        let entry_offset = (offset - transition).clamp(margin, lane.points.length() - margin);
+        let exit_offset = (offset + transition).clamp(margin, lane.points.length() - margin);
+        if entry_offset >= exit_offset {
+            failure = AccessError::NoTruckFit;
+            continue;
+        }
+        let (enter_pos, enter_dir) = lane.points.point_dir_along(entry_offset);
+        let (leave_pos, leave_dir) = lane.points.point_dir_along(exit_offset);
+        if enter_dir.dot(bay_dir) < 0.995
+            || leave_dir.dot(bay_dir) < 0.995
+            || (enter_pos.z - leave_pos.z).abs() > MAX_LOCAL_GRADE
+        {
+            failure = AccessError::NoTruckFit;
+            continue;
+        }
+        let bay = Transform::new_dir(stop, bay_dir);
+        let pocket = stop + (outward * (radius + 1.0)).z0();
+        if (door.z - pocket.z).abs() > 1.25 || door.distance2(pocket) > 2500.0 {
+            failure = AccessError::MissingSidewalk;
+            continue;
+        }
+        // Exclusive stopping space on the lane; neighbours may stand beside it.
+        let envelope = OBB::new(stop.xy(), bay_dir.xy(), 2.0 * (radius + 2.0), 2.0 * radius);
+        match check_truck_envelope(&map, road.id, envelope, work) {
+            Ok(()) => {}
+            Err(AccessError::WorkLimit) => return Err(AccessError::WorkLimit),
+            Err(_) => {
+                failure = AccessError::NoTruckFit;
+                continue;
+            }
+        }
+        if map
+            .service_apron_overlaps_metered(&envelope, &mut work.0)
+            .map_err(|_| AccessError::WorkLimit)?
+        {
+            failure = AccessError::OccupiedCurb;
+            continue;
+        }
+        let arrival_sweep = sweep(Transform::new_dir(enter_pos, enter_dir), bay);
+        let departure_sweep = sweep(bay, Transform::new_dir(leave_pos, leave_dir));
+        let environment = map.environment();
+        let dry = |point: Vec3| {
+            !environment.is_water(point.xy())
+                && environment
+                    .height(point.xy())
+                    .is_some_and(|z| (z + ROAD_Z_OFFSET - point.z).abs() <= MAX_LOCAL_GRADE)
+        };
+        let mut bad = false;
+        for point in arrival_sweep
+            .iter()
+            .chain(departure_sweep.iter())
+            .chain([&pocket])
+        {
+            work.charge(1)?;
+            if !dry(*point) || (point.z - stop.z).abs() > 1.25 {
+                bad = true;
+                break;
+            }
+        }
+        for index in 0..=STEPS {
+            work.charge(1)?;
+            if !dry(pocket.lerp(door, index as f32 / STEPS as f32)) {
+                bad = true;
+                break;
+            }
+        }
+        if bad {
+            failure = AccessError::NoTruckFit;
+            continue;
+        }
+        let corridor = walking_corridor(bay, pocket, door);
+        map.spatial_map()
+            .reserve_apron_query(corridor.bbox(), &mut work.0)
+            .map_err(|_| AccessError::WorkLimit)?;
+        if corridor_clear(&map, accessed_site, corridor)
+            && !map
+                .service_apron_overlaps_metered(&corridor, &mut work.0)
+                .map_err(|_| AccessError::WorkLimit)?
+            && map
+                .authorize_land_effects(PreparedEffects::Footprint(&corridor.corners))
+                .is_ok()
+        {
+            let intersects_sweep = |pos: Vec3, clearance: f32| {
+                [&arrival_sweep, &departure_sweep].into_iter().any(|sweep| {
+                    sweep.windows(2).any(|pair| {
+                        let nearest = Segment3::new(pair[0], pair[1]).project(pos);
+                        nearest.distance2(pos) < clearance * clearance
+                    })
+                })
+            };
+            let mut bounds = AABB::new_ll_ur(arrival_sweep[0].xy(), arrival_sweep[0].xy());
+            for point in arrival_sweep
+                .iter()
+                .chain(departure_sweep.iter())
+                .chain([&pocket])
+            {
+                bounds = bounds.union(AABB::new_ll_ur(point.xy(), point.xy()));
+            }
+            let bounds = bounds.expand(4.5);
+            let mut occupied = false;
+            for (id, pos) in traffic.query_aabb(bounds.ll, bounds.ur) {
+                work.charge(STEPS * 2)?;
+                if let Some((_, actor)) = traffic.get(id) {
+                    if (actor.height - stop.z).abs() <= 1.25
+                        && intersects_sweep(pos.z(actor.height), radius + actor.radius)
+                    {
+                        occupied = true;
+                        break;
+                    }
+                }
+            }
+            let mut parking_displacements = Vec::new();
+            if !occupied {
+                if let Some(curb) = road.parking_next_to(lane) {
+                    'spots: for spot in map.apron_spots(curb) {
+                        work.charge(1)?;
+                        let Some(geometry) = map.parking.get(spot) else {
+                            continue;
+                        };
+                        if !bounds.contains(geometry.trans.pos.xy()) {
+                            continue;
+                        }
+                        work.charge(STEPS * 2)?;
+                        if intersects_sweep(
+                            geometry.trans.pos,
+                            radius + VehicleKind::Car.width() * 0.5,
+                        ) {
+                            if !parking.is_spot_free(spot) {
+                                occupied = true;
+                                break 'spots;
+                            }
+                            parking_displacements.push(spot);
+                        }
+                    }
+                }
+            }
+            if occupied {
+                failure = AccessError::OccupiedCurb;
+                continue;
+            }
+            if eligible < skip {
+                // This lane physically fits, but its round trip failed and
+                // the caller is retrying the next eligible lane in order.
+                eligible += 1;
+                failure = AccessError::NoReturnLoop;
+                continue;
+            }
+            let anchor = |position: f32| DirectedLaneAnchor {
+                lane: lane.id,
+                offset_cm: (position * 100.0).round() as u32,
+            };
+            return Ok(FireApronPreview {
+                road: road.id,
+                arrival: anchor(entry_offset),
+                departure: anchor(exit_offset),
+                bay,
+                pocket,
+                door,
+                envelope,
+                parking_displacements,
+                return_drive_ms: 0,
+                arrival_sweep,
+                departure_sweep,
+            });
+        }
+        failure = AccessError::MissingSidewalk;
+    }
+    Err(failure)
 }
 
 pub(super) fn check_garbage_apron(

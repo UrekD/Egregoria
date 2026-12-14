@@ -785,6 +785,271 @@ fn p9_staffed_truck_suppresses_and_returns_after_saved_boarding() {
     );
 }
 
+/// HOTFIX-J root cause 1 fixture: a fire on a fully built street that must
+/// still be dispatched. The neighbours' fronts (y=110) sit inside the 55 m
+/// bay envelope a roadside pull-off sweeps along the y=95 street (it reaches
+/// y≈116 at every shift), so no station-sized apron fits anywhere along the
+/// block; a temporary roadside stop the neighbours merely sit beside must
+/// carry the dispatch. The target sits at x=121 on the y=95 circuit.
+pub(crate) fn dense_street_fire() -> (TestCtx, crate::map::BuildingID, crate::map::BuildingID) {
+    use crate::BuildingKind;
+    use geom::{OBB, Vec2};
+    use prototypes::BuildingGen;
+
+    let (mut test, station, target, _crew) = staffed_fire_at_alarm();
+    // Line the target's street with houses whose fronts reach into the bay
+    // envelope, so the burning property has no station-sized pull-off
+    // anywhere along its road — the shipped-Lesce failure mode.
+    let road = test.g.map().get(station).unwrap().connected_road.unwrap();
+    for x in [77.0, 99.0, 143.0, 165.0] {
+        test.g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(x, 120.0), Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, -9.0),
+                },
+                None,
+                Some(road),
+            )
+            .unwrap_or_else(|| panic!("could not place a neighbour at x={x}"));
+        // ...and on the far side, so the pull-off across the street is boxed
+        // in too: a roadside stop has to fit between two built-up kerbs.
+        test.g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(x, 77.0), Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, 9.0),
+                },
+                None,
+                Some(road),
+            )
+            .unwrap_or_else(|| panic!("could not place a far-side neighbour at x={x}"));
+    }
+    (test, station, target)
+}
+
+/// HOTFIX-J root cause 1: a fire on a fully built street must still be
+/// dispatched. The neighbours' fronts (y=110) sit inside the 55 m bay
+/// envelope a roadside pull-off sweeps along the y=95 street (it reaches
+/// y≈116 at every shift), so no station-sized apron fits anywhere along the
+/// block; a temporary roadside stop the neighbours merely sit beside must
+/// carry the dispatch.
+#[test]
+fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
+    use crate::souls::events::ServiceIncidents;
+    use crate::souls::service_dispatch::{
+        fire_response_blocker, service_station, FireFleet, FireResponseEventKind, ServiceTripPhase,
+    };
+
+    let (mut test, station, target) = dense_street_fire();
+
+    // One active call on the first tick.
+    test.tick_fast();
+    let t0 = test.g.get_tick();
+    assert!(
+        test.g.read::<ServiceIncidents>().incident(target).is_some(),
+        "the ignited house is not an active call"
+    );
+
+    let mut assigned = None;
+    let mut outbound = None;
+    let mut arrived = None;
+    let mut returned = false;
+    let mut reload: Option<Simulation> = None;
+    for _ in 0..28_000 {
+        test.tick_fast();
+        let now = test.g.get_tick();
+        if assigned.is_none()
+            && test
+                .g
+                .read::<FireFleet>()
+                .events()
+                .any(|event| event.site == target && event.kind == FireResponseEventKind::Assigned)
+        {
+            assigned = Some(now);
+        }
+        if outbound.is_none()
+            && service_station(&test.g, station)
+                .is_some_and(|state| matches!(state.phase, Some(ServiceTripPhase::Outbound)))
+        {
+            outbound = Some(now);
+            // A save during the response must reopen and run on identically.
+            reload = Some(Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap());
+        }
+        if arrived.is_none()
+            && test
+                .g
+                .read::<FireFleet>()
+                .events()
+                .any(|event| event.site == target && event.kind == FireResponseEventKind::Arrived)
+        {
+            arrived = Some(now);
+        }
+        if service_station(&test.g, station).is_some_and(|state| state.returned == 1) {
+            returned = true;
+            break;
+        }
+    }
+
+    let blocker = fire_response_blocker(&test.g, target);
+    let events: Vec<_> = test
+        .g
+        .read::<FireFleet>()
+        .events()
+        .filter(|event| event.site == target)
+        .map(|event| (event.kind, event.tick.0))
+        .collect();
+    assert!(
+        assigned.is_some(),
+        "no assignment on a dense street; blocker={blocker:?}, events={events:?}"
+    );
+    assert!(
+        assigned.unwrap() <= t0 + 3000,
+        "assignment slower than +3000 ticks; t0={t0}, events={events:?}"
+    );
+    assert!(
+        outbound.is_some_and(|tick| tick <= t0 + 4000),
+        "truck not on the road by +4000 ticks; t0={t0}, events={events:?}"
+    );
+    assert!(arrived.is_some(), "truck never arrived; events={events:?}");
+    assert!(returned, "trip never returned; blocker={blocker:?}, events={events:?}");
+    assert!(
+        test.g.map().get(target).is_some(),
+        "the burning house was lost before the truck arrived"
+    );
+
+    // The reopen during the response runs on to the same hashes.
+    let expected = test.g.hashes();
+    let mut restored = reload.expect("the response never reached the road");
+    let mut schedule = Simulation::schedule();
+    let mut steps = 0;
+    while service_station(&restored, station).map(|state| state.returned) != Some(1) {
+        restored.tick(&mut schedule, []);
+        steps += 1;
+        assert!(steps < 28_000, "the reopened response never returned");
+    }
+    assert_eq!(restored.hashes(), expected, "the reopened response diverged");
+
+    // Suppression: the truck extinguished the fire.
+    use crate::souls::events::FireEventKind;
+    assert!(
+        events
+            .iter()
+            .any(|(kind, _)| *kind == FireResponseEventKind::Suppressed),
+        "no suppression event; events={events:?}"
+    );
+    assert!(
+        test
+            .g
+            .read::<Fires>()
+            .events_since(0)
+            .any(|event| event.building == target && event.kind == FireEventKind::Extinguished),
+        "the truck never suppressed the fire; events={events:?}"
+    );
+
+    // Reservation release: the returned trip leaves no deployed claim.
+    let roster = test
+        .g
+        .read::<FireFleet>()
+        .station_roster(station)
+        .expect("the dense fixture stations its fleet")
+        .to_vec();
+    let registry = test.g.read::<crate::services::claims::ClaimRegistry>();
+    let claims = registry.read().unwrap();
+    for &worker in roster.iter().flatten() {
+        assert!(
+            !claims.deployed(worker),
+            "a crew claim outlived the trip; events={events:?}"
+        );
+    }
+}
+
+/// HOTFIX-J-f3: a released scene must not keep a city from reopening. The
+/// truck works the fire and returns home, releasing the scene into history;
+/// its road is then removed and the world saved. The historical scene is
+/// validated against the geometry it carries, never against the live map.
+#[test]
+fn p9_hotfix_161j_f3_released_scene_survives_road_removal_and_reload() {
+    use crate::souls::service_dispatch::{
+        fire_response_blocker, service_station, FireResponseEventKind, ServiceTripPhase,
+    };
+    use crate::world_command::WorldCommand;
+
+    let (mut test, station, target) = dense_street_fire();
+    let road = test
+        .g
+        .map()
+        .get(target)
+        .unwrap()
+        .connected_road
+        .expect("the burning house fronts a road");
+
+    // Run until the truck has worked the fire and returned home; the scene is
+    // released into history and the road frees up. Record every phase seen so a
+    // failure reports the actual lifecycle.
+    test.tick_fast();
+    let mut phases: Vec<ServiceTripPhase> = Vec::new();
+    let mut returned_home = false;
+    let mut seen_some = false;
+    let mut assigned = false;
+    let mut max_returned = 0u64;
+    for _ in 0..28_000 {
+        test.tick_fast();
+        if !assigned
+            && test
+                .g
+                .read::<crate::souls::service_dispatch::FireFleet>()
+                .events()
+                .any(|event| event.site == target && event.kind == FireResponseEventKind::Assigned)
+        {
+            assigned = true;
+        }
+        if let Some(state) = service_station(&test.g, station) {
+            seen_some = true;
+            max_returned = max_returned.max(state.returned);
+            if let Some(phase) = state.phase {
+                if !phases.contains(&phase) {
+                    phases.push(phase);
+                }
+            }
+            if max_returned >= 1 && state.phase.is_none() {
+                returned_home = true;
+                break;
+            }
+        }
+    }
+    let blocker = crate::souls::service_dispatch::fire_response_blocker(&test.g, target);
+    assert!(
+        returned_home,
+        "the truck never returned home; phases={phases:?} seen_some={seen_some} \
+         assigned={assigned} max_returned={max_returned} blocker={blocker:?}"
+    );
+
+    // The scene is released history and its road is free. Remove it, then save:
+    // the historical scene must reload from the geometry it carries. (The exact
+    // corridor-failure repro of the f2 bug needs a door-directly-alongside
+    // fixture whose sweep leans on the lane corridor; this guards the
+    // released-scene load path end to end against any live-map re-check.)
+    test.g
+        .apply_commands([&WorldCommand::MapRemoveRoad(road)]);
+    assert!(
+        test.g.map().roads().values().all(|r| r.id != road),
+        "the scene road was not removed; blocker={blocker:?}"
+    );
+    let mut restored: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap())
+        .expect("a released scene must not be re-validated against the live map");
+
+    // The reopened world keeps running without panicking on the removed road.
+    let mut schedule = Simulation::schedule();
+    for _ in 0..600 {
+        restored.tick(&mut schedule, []);
+    }
+}
+
 #[test]
 fn p9_wet_clearance_keeps_the_paid_site_across_reload() {
     use crate::souls::demolition::{
