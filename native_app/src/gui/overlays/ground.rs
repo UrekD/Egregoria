@@ -1110,6 +1110,8 @@ mod tests {
 
         use super::super::cache::fixtures::{view_ui, FarGrowth};
 
+        // Must pass alone (nextest): set the cwd and init the registries.
+        crate::init::ensure_test_env();
         let mut ctx = ScenarioCtx::new(SimulationOptions {
             terrain_size: 4,
             ..SimulationOptions::LEGACY
@@ -1150,6 +1152,8 @@ mod tests {
 
         use super::super::cache::fixtures::view_ui;
 
+        // Must pass alone (nextest): set the cwd and init the registries.
+        crate::init::ensure_test_env();
         let mut ctx = ScenarioCtx::new(SimulationOptions {
             terrain_size: 4,
             ..SimulationOptions::LEGACY

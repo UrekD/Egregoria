@@ -44,6 +44,17 @@ pub fn init() {
     INIT.call_once(register_ui_resources);
 }
 
+/// One-shot setup for a test that may run alone in its process (nextest runs
+/// one test per process). A serial run gets cwd + registries from earlier
+/// tests; a lone test must ask for it: repo-root cwd first, then the
+/// simulation registry and the UI resources. Everything is Once-guarded, so
+/// this is safe from any test, in any order, any number of times.
+#[cfg(test)]
+pub(crate) fn ensure_test_env() {
+    scenarios::ensure_repo_root_cwd();
+    init();
+}
+
 fn register_ui_resources() {
     register_resource::<Settings>("settings");
     #[cfg(feature = "multiplayer")]

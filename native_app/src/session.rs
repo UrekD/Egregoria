@@ -1228,7 +1228,7 @@ fn p4_departure_detects_paused_edits_since_the_snapshot() {
     use simulation::world_command::WorldCommand;
     use simulation::SimulationOptions;
 
-    crate::init::init();
+    crate::init::ensure_test_env();
     let mut sim = Simulation::new_with_options(SimulationOptions {
         terrain_size: 0,
         save_replay: false,
@@ -1601,6 +1601,11 @@ mod p4_fix_ac_tests {
 
     #[test]
     fn p4_fix_final_open_distinguishes_a_replacement_from_a_listed_snapshot_failure() {
+        // Same cwd+registry setup as the neighbouring catalog tests: without
+        // init the prototype registry (FireFleet et al.) is unregistered and
+        // the snapshot decode fails for the wrong reason.
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
         let root = std::env::temp_dir().join(format!("p4-fix-final-open-{}", random_seed()));
         std::fs::create_dir(&root).unwrap();
         let slot = SlotId::new("city").unwrap();
