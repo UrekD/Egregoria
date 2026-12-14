@@ -8,8 +8,8 @@
 
 #![cfg(test)]
 
-use crate::map::{BuildingKind, LanePatternBuilder, ProjectFilter};
-use crate::services::garbage::{self as garbage_service, GarbageFleet, WasteBook};
+use crate::map::{BuildingID, BuildingKind, LanePatternBuilder, ProjectFilter};
+use crate::services::garbage::{self as garbage_service, dbg_crew_state, GarbageDepot, GarbageFleet, WasteBook};
 use crate::services::health::{self as health_service, HealthFleet};
 use crate::souls::desire::{Work, WorkKind};
 use crate::souls::goods_company::company_soul;
@@ -211,7 +211,7 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
     // v0.15.x saves exclude fleet resources.
     let depot = place_service(&mut test, road, 220.0, "garbage-depot");
     let clinic = place_service(&mut test, road, 300.0, "clinic");
-    place_service(&mut test, road, 380.0, "solar-panel");
+    let generator = place_service(&mut test, road, 380.0, "solar-panel");
     assert!(test.g.read::<GarbageFleet>().depot(depot).is_none());
     assert!(!test.g.read::<HealthFleet>().is_commissioned(clinic));
 
@@ -306,7 +306,9 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
     // the window (and the resident may leave the fixture), so the collection
     // trigger is seeded explicitly; dispatch, driving and pickup stay real.
     garbage_service::tests::seed_pickup(&test.g, house, 12 * 256);
-    for _step in 0..48 * 60 * prototypes::TICKS_PER_MINUTE {
+    let mut diag: Vec<String> = Vec::new();
+    let mut last_hour = u64::MAX;
+    for step in 0..48 * 60 * prototypes::TICKS_PER_MINUTE {
         // Keep the hand-staffed legacy crew physically at the depot so the bay
         // crew check sees them on every dispatch attempt; a real on-shift crew
         // would already be there, and the fixture must not race their commute.
@@ -316,11 +318,38 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
             });
         }
         test.tick_fast();
+        let hour = step / prototypes::TICKS_PER_HOUR;
+        if hour != last_hour {
+            last_hour = hour;
+            let fleet = test.g.read::<GarbageFleet>();
+            let waste = test.g.read::<WasteBook>();
+            let depot_ref = fleet.depot(depot);
+            let map = test.g.map();
+            diag.push(format!(
+                "hour={hour} units={:?} req={:?} stored={:?} pickups={} unserved={} nets={:?}/{:?} blocker={:?} roster={:?} attempts={:?} bays={:?} crew={:?}",
+                waste.dbg_site(house).map(|site| site.units_q8),
+                waste
+                    .dbg_site(house)
+                    .and_then(|site| site.request)
+                    .map(|req| (req.overdue_since, req.due_by, req.provider, req.outcome_booked)),
+                depot_ref.map(|depot| depot.stored_q8()),
+                waste.counters.pickups,
+                waste.counters.unserved_unreachable,
+                map.electricity.net_id(depot),
+                map.electricity.net_id(generator),
+                depot_ref.map(|depot| depot.blocker),
+                depot_ref.map(|depot| depot.dbg_roster()),
+                fleet.dbg_attempts(),
+                depot_ref.map(|depot| depot.dbg_bays()),
+                depot_ref.map(|d| dbg_crew_state(&test.g, depot, d)),
+            ));
+        }
     }
+    let tail = diag.iter().rev().take(6).rev().cloned().collect::<Vec<_>>().join(" | ");
     let fleet = test.g.read::<GarbageFleet>();
     assert!(
         fleet.depot(depot).is_some_and(|depot| depot.stored_q8() > 0),
-        "the commissioned depot must have collected waste within 48 hours"
+        "the commissioned depot must have collected waste within 48 hours; recent: {tail}"
     );
     let waste = test.g.read::<WasteBook>();
     assert!(waste.ledger(&fleet).is_balanced(), "waste ledger drifted");

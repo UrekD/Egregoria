@@ -3088,3 +3088,57 @@ pub(crate) fn migrate_legacy_fleets(sim: &mut Simulation) {
         }
     }
 }
+
+#[cfg(test)]
+impl WasteBook {
+    /// Temporary diagnostic accessor (HC48 debug).
+    pub(crate) fn dbg_site(&self, site: BuildingID) -> Option<&SiteWaste> {
+        self.sites.get(&site)
+    }
+}
+
+#[cfg(test)]
+impl GarbageDepot {
+    /// Temporary diagnostic (HC48 debug): roster seat occupancy.
+    pub(crate) fn dbg_roster(&self) -> Vec<bool> {
+        self.roster.iter().map(|seat| seat.is_some()).collect()
+    }
+    /// Temporary diagnostic (HC48 debug): per-bay truck presence + trip.
+    pub(crate) fn dbg_bays(&self) -> Vec<(bool, bool)> {
+        self.bays.iter().map(|b| (b.truck.is_some(), b.trip.is_some())).collect()
+    }
+}
+
+#[cfg(test)]
+impl GarbageFleet {
+    /// Temporary diagnostic (HC48 debug): scheduled depot attempts.
+    pub(crate) fn dbg_attempts(&self) -> Vec<(u64, BuildingID)> {
+        self.attempts.iter().copied().collect()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn dbg_crew_state(sim: &Simulation, site: BuildingID, depot: &GarbageDepot) -> Vec<(u32, bool, bool, u32, String)> {
+    let claims = sim.read::<ClaimRegistry>();
+    let claims = claims.read().unwrap();
+    depot
+        .roster
+        .iter()
+        .enumerate()
+        .map(|(index, seat)| {
+            seat.map(|person| {
+                let human = sim.get(person);
+                let loc = human.map_or(false, |h| h.location == Location::Building(site));
+                let workplace = human
+                    .and_then(|h| h.work.as_ref())
+                    .map_or(u32::MAX, |w| w.workplace.0);
+                let owner = claims
+                    .owner(ClaimKey::Person(person))
+                    .map(|o| format!("{:?}@{}", o.fleet, o.site.0))
+                    .unwrap_or_else(|| "none".to_string());
+                (index as u32, true, loc, workplace, owner)
+            })
+            .unwrap_or((index as u32, false, false, u32::MAX, "empty".to_string()))
+        })
+        .collect()
+}
