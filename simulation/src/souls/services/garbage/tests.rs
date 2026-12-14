@@ -1715,15 +1715,16 @@ fn p9b_1c_r3_exhausted_attribution_clears_the_provider() {
 }
 
 #[test]
-fn p9b_1c_expiry_keeps_a_scored_leftover_and_charges_once() {
+fn p9b_1c_expiry_removes_a_scored_leftover_and_charges_once() {
     let mut town = town(&[220.0]);
     let site = town.pickup;
     seed_pickup(&town.city.g, site, 12 * Q8);
     let now = elapsed_ticks(&town.city.g);
     with_state(&mut town.city.g, |sim, fleet, waste| {
-        // A partial pickup after an earlier expiry left a scored, dispatchable
-        // leftover. Mark it scored and put its deadline in the past so expiry
-        // fires; it must be charged once, not removed or charged again.
+        // A partial pickup after an earlier expiry can leave a scored leftover.
+        // Mark it scored and put its deadline in the past so expiry fires; the
+        // v0.16.0 fallback removes the request (hourly accrual recreates one,
+        // so service continues) and never charges it a second time.
         let request = *waste.sites.get(&site).unwrap().request.as_ref().unwrap();
         let mut scored = request;
         scored.outcome_booked = true;
@@ -1736,11 +1737,11 @@ fn p9b_1c_expiry_keeps_a_scored_leftover_and_charges_once() {
         let provider = fleet.depots.keys().copied().next().unwrap();
         let before = fleet.depots.get(&provider).unwrap().outcomes.len();
         expire_requests(fleet, waste, now + 1);
-        // The leftover keeps its request (still dispatchable) and gains no second
+        // The leftover is removed (accrual recreates it) and gains no second
         // outcome: the prior expiry already scored it.
         assert!(
-            waste.sites.get(&site).unwrap().request.is_some(),
-            "expiry removed a scored leftover"
+            waste.sites.get(&site).unwrap().request.is_none(),
+            "expiry must remove the expired leftover"
         );
         assert_eq!(
             fleet.depots.get(&provider).unwrap().outcomes.len(),

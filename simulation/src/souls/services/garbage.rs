@@ -1479,14 +1479,7 @@ fn expire_requests(fleet: &mut GarbageFleet, waste: &mut WasteBook, now: u64) {
             let previous = *request;
             request.outcome_booked = true;
             book_outcome(fleet, waste, previous, due, Outcome::Late);
-        } else if let Some(request) = waste.sites.get(&site).and_then(|s| s.request) {
-            if request.outcome_booked {
-                // Already scored (a partial pickup after an earlier expiry left a
-                // dispatchable leftover). Keep the request and its flag; do not
-                // remove it or charge it a second time.
-                continue;
-            }
-            waste.remove_request(site);
+        } else if let Some(request) = waste.remove_request(site) {
             book_outcome(fleet, waste, request, due, Outcome::Late);
         }
     }
