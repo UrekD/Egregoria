@@ -5698,8 +5698,8 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
     // Audit HOTFIX-D item 4: the raw grid-result cap cancels all new grants
     // before relevance filtering. 300 humans scattered over the sidewalk
     // arms -- no approach holding more than the cap, nobody crossing the junction --
-    // must not shut a configured junction down: the car on the stop approach
-    // still earns its grant.
+    // must not shut a configured junction down: the car on the priority
+    // approach still earns its grant.
     let mut ctx = TestCtx::new();
     let center = vec3(260.0, 260.0, 0.0);
     ctx.build_roads(&[
@@ -5722,7 +5722,7 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
             })
             .id
     };
-    // Configure the junction: the west approach carries a stop sign.
+    // Configure the junction: the west approach carries a priority rule.
     let (west_road, from, to) = {
         let map = ctx.g.map();
         let west = map
@@ -5746,7 +5746,7 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
         (west.parent, west.id, east.id)
     };
     let rules =
-        JunctionRules::new(vec![(west_road, ApproachRole::Stop)], Vec::new()).unwrap();
+        JunctionRules::new(vec![(west_road, ApproachRole::Priority)], Vec::new()).unwrap();
     // Pin the policy BEFORE installing the rules: `check_junction_edit`
     // rejects every intersection update with `ConnectionError::Stale` once a
     // rule set exists, and `update_intersection` swallows that error, so a
