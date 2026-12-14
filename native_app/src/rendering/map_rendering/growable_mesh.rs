@@ -22,6 +22,7 @@ pub(super) fn append(
                 uv: [0.0; 2],
                 color: color.into(),
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             }));
             for triangle in face_fan(face.len()) {
                 for index in triangle {
@@ -47,6 +48,7 @@ pub(super) fn append_ground(builder: &mut MeshBuilder<false>, shell: &PreparedSh
                 uv: [0.0; 2],
                 color: color.into(),
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             }));
             for triangle in face_fan(face.len()) {
                 for index in triangle {

@@ -921,6 +921,7 @@ dependencies = [
  "lazy_static",
  "lewton",
  "log",
+ "naga",
  "oddio",
  "ordered-float",
  "profiling",

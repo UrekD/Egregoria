@@ -168,7 +168,10 @@ impl PipelineKey for WaterOverviewPipeline {
     }
 }
 
-fn build_water_pipeline(gfx: &GfxContext, vert: &CompiledModule, overview: bool) -> RenderPipeline {
+/// The water surface fragment shader source, exactly as the water pipelines feed it
+/// to wgpu. Split out of `build_water_pipeline` so the pipeline-interface test can
+/// reflect over the same source without a GPU.
+pub(crate) fn water_frag_source(overview: bool) -> String {
     let overview_shader = if overview {
         r#"
 @group(2) @binding(0) var coverage: texture_2d<f32>;
@@ -182,13 +185,10 @@ fn apply_overview(color: vec3<f32>, texel: vec2<f32>) -> vec3<f32> {
     } else {
         "fn apply_overview(color: vec3<f32>, _texel: vec2<f32>) -> vec3<f32> { return color; }"
     };
-    let frag = gfx.device.create_shader_module(ShaderModuleDescriptor {
-        label: Some("water surface"),
-        source: ShaderSource::Wgsl(
-            [
-                include_str!("../../../assets/shaders/render_params.wgsl"),
-                overview_shader,
-                r#"
+    [
+        include_str!("../../../assets/shaders/render_params.wgsl"),
+        overview_shader,
+        r#"
 @group(0) @binding(0) var<uniform> params: RenderParams;
 
 @fragment
@@ -198,6 +198,10 @@ fn frag(
     @location(2) _tangent: vec4<f32>,
     @location(3) world: vec3<f32>,
     @location(4) texel: vec2<f32>,
+    // The shared mesh vertex shaders export the NIGHT-1 emissive at location 5; the
+    // fragment stage must declare it so wgpu 0.21 does not reject the pipeline for an
+    // unconsumed vertex output. Water has no emissive, so it stays unused.
+    @location(5) _in_emissive: vec3<f32>,
 ) -> @location(0) vec4<f32> {
     let time = params.time_always;
     let a = sin(dot(world.xy, vec2(0.08, 0.12)) + time * 1.3);
@@ -210,10 +214,14 @@ fn frag(
     return vec4(apply_overview(color, texel), tint.a);
 }
 "#,
-            ]
-            .concat()
-            .into(),
-        ),
+    ]
+    .concat()
+}
+
+fn build_water_pipeline(gfx: &GfxContext, vert: &CompiledModule, overview: bool) -> RenderPipeline {
+    let frag = gfx.device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("water surface"),
+        source: ShaderSource::Wgsl(water_frag_source(overview).into()),
     });
 
     // GfxContext rebuilds the fog bind group from slot 3 when its framebuffers change.

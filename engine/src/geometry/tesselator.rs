@@ -80,6 +80,7 @@ impl<'a> Tesselator<'a> {
                 normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             });
 
             for i in 0..n_pointsu32 {
@@ -91,6 +92,7 @@ impl<'a> Tesselator<'a> {
                     normal,
                     uv: [0.0; 2],
                     tangent: [0.0; 4],
+                    attrs: [0.0; 4],
                 });
                 index_push(0);
                 index_push(i + 1);
@@ -122,6 +124,7 @@ impl<'a> Tesselator<'a> {
                 normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             }));
 
             earcut(points, &[], |x, y, z| {
@@ -156,6 +159,7 @@ impl<'a> Tesselator<'a> {
                 normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             });
             vertices.push(MeshVertex {
                 position: (p + Vec3::x(r - halfthick)).into(),
@@ -163,6 +167,7 @@ impl<'a> Tesselator<'a> {
                 normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             });
 
             for i in 0..n_pointsu32 {
@@ -176,6 +181,7 @@ impl<'a> Tesselator<'a> {
                     normal,
                     uv: [0.0; 2],
                     tangent: [0.0; 4],
+                    attrs: [0.0; 4],
                 });
                 vertices.push(MeshVertex {
                     position: p2.into(),
@@ -183,6 +189,7 @@ impl<'a> Tesselator<'a> {
                     normal,
                     uv: [0.0; 2],
                     tangent: [0.0; 4],
+                    attrs: [0.0; 4],
                 });
                 index_push(i * 2 + 2);
                 index_push(i * 2 + 1);
@@ -232,6 +239,7 @@ impl<'a> Tesselator<'a> {
                 normal: self.normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             },
             MeshVertex {
                 position: points[1].into(),
@@ -239,6 +247,7 @@ impl<'a> Tesselator<'a> {
                 normal: self.normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             },
             MeshVertex {
                 position: points[2].into(),
@@ -246,6 +255,7 @@ impl<'a> Tesselator<'a> {
                 normal: self.normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             },
             MeshVertex {
                 position: points[3].into(),
@@ -253,6 +263,7 @@ impl<'a> Tesselator<'a> {
                 normal: self.normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             },
         ];
         self.extend_with(|v, add_i| {
@@ -298,6 +309,7 @@ impl<'a> Tesselator<'a> {
                 normal: self.normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             },
             MeshVertex {
                 position: points[1].into(),
@@ -305,6 +317,7 @@ impl<'a> Tesselator<'a> {
                 normal: self.normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             },
             MeshVertex {
                 position: points[2].into(),
@@ -312,6 +325,7 @@ impl<'a> Tesselator<'a> {
                 normal: self.normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             },
             MeshVertex {
                 position: points[3].into(),
@@ -319,6 +333,7 @@ impl<'a> Tesselator<'a> {
                 normal: self.normal,
                 uv: [0.0; 2],
                 tangent: [0.0; 4],
+                attrs: [0.0; 4],
             },
         ];
 
@@ -414,6 +429,7 @@ impl<'a> Tesselator<'a> {
                     normal,
                     uv: [0.0; 2],
                     tangent: [0.0; 4],
+                    attrs: [0.0; 4],
                 });
             };
 
