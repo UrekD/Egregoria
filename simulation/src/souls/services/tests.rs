@@ -203,6 +203,10 @@ fn p9b_1c_migration_reports_blocked_depots_without_placing_vehicles() {
 fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
     crate::tests::init_test_simulation();
     let (mut test, road, _far) = fixture_city();
+    // A legacy town has no live job book and no household life-course: the
+    // hand-staffed crew must not be culled by the tiered matcher or depart via
+    // demography over a 48-hour run (new_legacy() does exactly this).
+    test.g.deactivate_households();
     // Demand must be enabled before the houses and residents appear: its site
     // observer only records buildings inserted after the demand clock starts.
     crate::services::demand::ServiceDemand::enable(&test.g);
