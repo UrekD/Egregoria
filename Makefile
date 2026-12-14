@@ -10,6 +10,9 @@ check-sim:
 
 check:
 	cargo check --locked --workspace --tests --examples --features multiplayer
+	@# The default (singleplayer) native configuration must compile too: an
+	@# ungated helper once broke it while every gate above enabled multiplayer.
+	cargo check --locked -p native_app --tests
 
 test:
 	cargo test --locked --workspace --features multiplayer -- --test-threads=1

@@ -1338,6 +1338,7 @@ dependencies = [
  "common",
  "log",
  "networking",
+ "prototypes",
  "simulation",
  "structopt",
 ]

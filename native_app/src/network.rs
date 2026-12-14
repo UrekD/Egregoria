@@ -216,7 +216,10 @@ mod inner {
             return false;
         };
 
-        let commands = std::mem::take(&mut *state.uiw.write::<WorldCommands>());
+        let mut commands = std::mem::take(&mut *state.uiw.write::<WorldCommands>());
+        // Calendar edits are local-only: the clock is not replicated, so a
+        // networked session strips them instead of asserting on the server.
+        super::strip_local_calendar_edits(&mut commands);
         *state.uiw.write::<ReceivedCommands>() = ReceivedCommands::default();
 
         let mut net_state = state.uiw.write::<NetworkState>();
@@ -271,8 +274,14 @@ mod inner {
             let mut traffic_edits = Vec::new();
             let mut lot_placements = Vec::new();
             let generation = state.uiw.read::<crate::session::SessionState>().generation;
-            for frame_commands in inputs {
+            for mut frame_commands in inputs {
                 assert_eq!(frame_commands.frame.0, sim.get_tick() + 1);
+                // A peer cannot move this host's clock: calendar edits are
+                // stripped from received frames before they are ticked or
+                // indexed, on both hosts.
+                for input in &mut frame_commands.inputs {
+                    super::strip_local_calendar_edits(&mut input.inp);
+                }
                 let inputs = &frame_commands.inputs;
                 let t = sim.tick(
                     &mut state.game_schedule,
@@ -696,4 +705,84 @@ fn pathpark_tools_lot_receipts_keep_rejected_original_input_indices() {
         receipts[1].result,
         Err(simulation::world_command::Rejection::StaleRoadQuote)
     );
+}
+
+/// Calendar edits are local-only: the clock is not replicated, so a
+/// networked session strips them from the command queue instead of
+/// asserting on the server. The helper exists only for the networked
+/// builds: the default singleplayer binary has neither the command
+/// imports nor a call site.
+#[cfg(feature = "multiplayer")]
+pub(crate) fn strip_local_calendar_edits(commands: &mut WorldCommands) {
+    commands.retain(|command| !matches!(command, WorldCommand::SetGameTime(_)));
+}
+
+#[cfg(all(test, feature = "multiplayer"))]
+mod calendar_strip_tests {
+    use super::strip_local_calendar_edits;
+    use networking::{Frame, FrameInputs, ServerInput};
+    use simulation::world_command::{WorldCommand, WorldCommands};
+
+    /// Two consecutive peer frames, applied exactly as the poll loop does:
+    /// a calendar edit in the first frame must not jump the clock the
+    /// second frame's index is checked against.
+    #[test]
+    fn peer_calendar_edits_do_not_jump_the_clock_between_frames() {
+        use simulation::{MapPreset, NewGameOptions, Simulation, SimulationOptions};
+
+        // Building a Simulation needs the resource registry registered, and
+        // prototype loading resolves relative to the repository root.
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+
+        let mut sim = Simulation::new_with_options(SimulationOptions {
+            terrain_size: NewGameOptions::MIN_TERRAIN_CHUNKS,
+            preset: MapPreset::Flat,
+            ..SimulationOptions::LEGACY
+        });
+        let mut schedule = Simulation::schedule();
+        let start = sim.get_tick();
+        let jump =
+            WorldCommand::SetGameTime(prototypes::GameTime::new(prototypes::Tick(start + 500)));
+        let mut frames = vec![
+            FrameInputs {
+                frame: Frame(start + 1),
+                inputs: vec![ServerInput {
+                    sender: 1,
+                    sent_by_me: false,
+                    inp: WorldCommands::from(vec![jump]),
+                }],
+            },
+            FrameInputs {
+                frame: Frame(start + 2),
+                inputs: vec![ServerInput {
+                    sender: 1,
+                    sent_by_me: false,
+                    inp: WorldCommands::default(),
+                }],
+            },
+        ];
+        for frame in &mut frames {
+            assert_eq!(frame.frame.0, sim.get_tick() + 1);
+            for input in &mut frame.inputs {
+                strip_local_calendar_edits(&mut input.inp);
+            }
+            sim.tick(
+                &mut schedule,
+                frame.inputs.iter().flat_map(|input| input.inp.iter()),
+            );
+        }
+        assert_eq!(sim.get_tick(), start + 2);
+    }
+
+    #[test]
+    fn networked_session_strips_local_calendar_edits() {
+        let mut commands = WorldCommands::from(vec![
+            WorldCommand::SetGameTime(prototypes::GameTime::new(prototypes::Tick(1))),
+            WorldCommand::UndoConstruction,
+        ]);
+        strip_local_calendar_edits(&mut commands);
+        assert_eq!(commands.as_ref().len(), 1);
+        assert!(matches!(commands.as_ref(), [WorldCommand::UndoConstruction]));
+    }
 }

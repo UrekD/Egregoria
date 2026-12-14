@@ -796,20 +796,38 @@ fn assert_live_import_parity(water_configured: bool) {
     assert!(!view.take_replaced());
     drop(frame);
 
-    let ReplyKind::Applied(applied) = receive(&mut driver).kind else {
-        panic!("expected the detached import acknowledgement");
+    let reply = receive(&mut driver);
+    let described = match &reply.kind {
+        ReplyKind::Rejected(reason) => format!("Rejected({reason})"),
+        ReplyKind::Interrupted(_) => "Interrupted".to_string(),
+        _ => String::new(),
+    };
+    let ReplyKind::Applied(applied) = reply.kind else {
+        panic!(
+            "expected the detached import acknowledgement{}",
+            if described.is_empty() {
+                String::new()
+            } else {
+                format!(", got {described}")
+            }
+        );
     };
     assert_eq!(applied.id, id);
     if water_configured {
+        // The worker's admission rejected the import against the snapshot
+        // map, so the batch fell back to the inline path: construction
+        // history is recorded and the reply carries the rejection, but no
+        // staged copy was published over the live world.
         assert_eq!(
             applied.rejections,
             vec![(0, "MapLoadTestField", Rejection::WaterConfigured)]
         );
+        assert!(!view.take_replaced());
     } else {
         assert_eq!(applied.accepted_indices, vec![0]);
+        assert!(view.take_replaced());
     }
     let frame = view.try_read().unwrap();
-    assert!(view.take_replaced());
     assert_eq!(frame.hashes(), inline.hashes());
     assert!(frame.map().get(road).is_some());
     let expected = inline.read::<RoadThroughput>().current_window(road);
@@ -938,6 +956,120 @@ fn scale_t1_fix2_replay_import_prepares_while_readable_and_publishes_the_group()
     ));
     let frame = view.try_read().unwrap();
     assert_eq!(frame.hashes(), inline.hashes());
+}
+
+/// Item 2 (HOTFIX-B-f2): with a frame lease held, the replay stages a
+/// size-30 Waters import; the worker's admission rejects it against the
+/// snapshot map. Ending the replay there skipped every following operation
+/// (the review's Undo). The rejected operation must be retained until the
+/// frame becomes writable, then run inline exactly once so the replay
+/// continues through the Undo and the tax edit behind it.
+#[test]
+fn fix_b_f2_rejected_replay_import_keeps_the_following_operations_running() {
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let mut recorded = Simulation::new_with_options(simulation::SimulationOptions {
+        terrain_size: simulation::NewGameOptions::MIN_TERRAIN_CHUNKS,
+        preset: simulation::MapPreset::Waters,
+        ..simulation::SimulationOptions::LEGACY
+    });
+    let start_tick = recorded.get_tick();
+    let import = WorldCommand::MapLoadTestField {
+        pos: geom::vec2(800.0, 800.0),
+        size: 30,
+        spacing: 30.0,
+    };
+    let undo = WorldCommand::UndoConstruction;
+    let tax = WorldCommand::SetTaxRate {
+        zone: simulation::map::ZoneKind::Residential,
+        rate_permille: 65,
+    };
+    // Three replay operations: the import (rejected on this water-configured
+    // map), the review's Undo, and an observable tax edit behind them.
+    recorded.tick(&mut Simulation::schedule(), [&import]);
+    recorded.tick(&mut Simulation::schedule(), [&undo]);
+    recorded.tick(&mut Simulation::schedule(), [&tax]);
+    let replay = recorded.read::<simulation::utils::replay::Replay>().clone();
+    let (sim, cursor) = Simulation::try_from_replay(replay).unwrap();
+
+    let view = WorldView::new(Arc::new(RwLock::new(sim)));
+    let mut worker = Worker::new(Simulation::schedule(), 7, start_tick, Some(cursor));
+    let status = Mutex::new(worker.status.clone());
+    let (submit, input) = mpsc::sync_channel(CREDITS);
+    let (output, receive) = mpsc::sync_channel(CREDITS);
+    let control = |sequence, control| {
+        submit
+            .send(Envelope {
+                id: BatchId {
+                    generation: 7,
+                    sequence,
+                },
+                request: Request::ReplayControl(control),
+            })
+            .ok()
+            .unwrap();
+    };
+    // A frame lease is held for the whole contention window: the staging
+    // decision cannot read the map, so the import is staged blindly and the
+    // worker rejects it against the snapshot.
+    let frame = view.try_read().unwrap();
+    control(1, ReplayControl::Step(1));
+    worker.run_one(&view, &status, &input, &output);
+    worker.run_one(&view, &status, &input, &output);
+    assert!(
+        worker.import.is_some(),
+        "replay did not start preparing with a frame lease held"
+    );
+
+    // Let the worker finish and the rejection be processed while the frame
+    // is still held.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        worker.run_one(&view, &status, &input, &output);
+        if worker.import.is_none() || Instant::now() > deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    // The rejection must not end the replay: the rejected operation stays
+    // pending until the frame becomes writable.
+    assert!(
+        worker.replay.is_some(),
+        "worker rejection ended the replay instead of retaining the operation"
+    );
+    assert!(
+        worker.import.is_some(),
+        "the rejected replay operation was dropped before the frame released"
+    );
+
+    // Release the frame: the retained operation runs inline exactly once and
+    // the replay continues through the Undo and the tax edit. Tick-gated
+    // operations each consume a budget unit, so the step budget must cover
+    // the time advances between them as well.
+    drop(frame);
+    control(2, ReplayControl::Step(8));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while worker.replay.is_some() {
+        worker.run_one(&view, &status, &input, &output);
+        assert!(
+            Instant::now() < deadline,
+            "the replay did not finish after the rejected import ran inline"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    while receive.try_recv().is_ok() {}
+    let frame = view.try_read().unwrap();
+    assert!(
+        frame
+            .read::<simulation::economy::Budget>()
+            .tax_rate(simulation::map::ZoneKind::Residential)
+            == 65,
+        "operations after the rejected import were skipped"
+    );
+    assert!(
+        frame.get_tick() > start_tick,
+        "the rejected import never ran inline"
+    );
 }
 
 #[test]
