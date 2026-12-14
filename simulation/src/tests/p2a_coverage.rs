@@ -370,38 +370,6 @@ fn p2a_coverage_requires_staff_and_power_and_serves_growables() {
 }
 
 #[test]
-fn p2a_garbage_coverage_requires_a_live_truck() {
-    use crate::services::garbage::{commission_new, GarbageFleet};
-
-    let mut sim = TestCtx::new_fast().g;
-    let road = road(
-        &sim,
-        vec2(100.0, 400.0),
-        vec2(600.0, 400.0),
-        LanePatternBuilder::new(),
-    );
-    let home = house(&sim, road, vec2(310.0, 420.0), 1, 1);
-    let depot = company(&mut sim, road, vec2(200.0, 420.0), "garbage-depot", 6);
-    company(&mut sim, road, vec2(410.0, 420.0), "coal-power-plant", 10);
-    refresh_power(&mut sim);
-
-    // A truckless depot collects nothing: the garbage slot must not credit it.
-    update(&mut sim, slot(1, 4));
-    assert_eq!(coverage(&sim, home, ServiceKind::Garbage), 0.0);
-
-    // Commissioning the depot spawns a live truck and restores coverage.
-    commission_new(&mut sim, depot);
-    assert!(
-        sim.read::<GarbageFleet>()
-            .depot(depot)
-            .is_some_and(|depot| depot.vehicles().next().is_some()),
-        "commissioned depot must have a live truck"
-    );
-    update(&mut sim, slot(2, 4));
-    assert!(coverage(&sim, home, ServiceKind::Garbage) > 0.0);
-}
-
-#[test]
 fn p2a_coverage_survives_save_load() {
     // Legacy hiring: the roster is fabricated (placeholder workers), which a tiered city cannot save.
     let mut sim = TestCtx::new_legacy().g;

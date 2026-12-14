@@ -113,13 +113,6 @@ fn next_residence_generation() -> u64 {
 }
 
 impl Residences {
-    /// Test isolation: pin the hourly development profile so unrelated
-    /// city-demolition dynamics cannot retire fixture buildings mid-window.
-    #[cfg(test)]
-    pub(crate) fn pin_profile_hour(&mut self) {
-        self.last_profile_hour = Some(u64::MAX);
-    }
-
     pub(crate) fn generation(&self) -> u64 {
         self.residence_generation
     }

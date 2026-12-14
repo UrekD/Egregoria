@@ -5,7 +5,7 @@ use access_changes::{AccessChanges, AccessIndex};
 use routing::{attribute_requests, DepartureSearch, RoundTrip, RouteWork, SearchCleanup};
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
@@ -482,11 +482,6 @@ impl GarbageDepot {
         self.outcomes.entry(now).or_default()[outcome as usize] += 1;
     }
     pub fn performance_permille(&self, now: u64) -> u16 {
-        // A depot without commissioned frontage or a live truck performs nothing;
-        // reporting full performance for it would credit collection that never runs.
-        if !self.has_access() || self.vehicles().next().is_none() {
-            return 0;
-        }
         let first = now.saturating_sub(PERFORMANCE_WINDOW - 1);
         let (on_time, count) = self.outcomes.range(first..=now).fold(
             (0u128, 0u128),
@@ -1661,20 +1656,15 @@ fn stop_anchor(
     if building.door_pos.xy().distance2(depot.door_pos.xy()) > radius * radius {
         return None;
     }
-    let Some(to) = dwell_anchor(map, building.door_pos, spec.max_stop_dwell_s) else {
-        return None;
-    };
-    if !(waste.anchor_clear(to)
+    let to = dwell_anchor(map, building.door_pos, spec.max_stop_dwell_s)?;
+    (waste.anchor_clear(to)
         && !stops.iter().any(|stop| {
             let previous = stop.claim.anchor;
             previous.lane == to.lane
                 && previous.offset_cm.abs_diff(to.offset_cm)
                     <= (VehicleKind::Truck.width() * 100.0) as u32
         }))
-    {
-        return None;
-    }
-    Some(to)
+    .then_some(to)
 }
 
 struct Assignment {
@@ -2038,22 +2028,14 @@ fn pickup(
                 waste.update_pile(building, false);
             }
         }
-        // Remaining waste keeps its request, original deadline and booking flag;
-        // release reindexes it as dispatchable, and expiry will not score it twice.
-        let remaining = waste.units(claim.site);
-        if remaining < PICKUP_THRESHOLD_Q8 {
-            // Waste cleared or below threshold: book the outcome.
-            waste.remove_request(claim.site).map(|request| {
-                let outcome = if now <= request.due_by {
-                    Outcome::OnTime
-                } else {
-                    Outcome::Late
-                };
-                (request, outcome)
-            })
-        } else {
-            None
-        }
+        waste.remove_request(claim.site).map(|request| {
+            let outcome = if now <= request.due_by {
+                Outcome::OnTime
+            } else {
+                Outcome::Late
+            };
+            (request, outcome)
+        })
     };
     release_stop(sim, waste, claim, owner);
     trip.next_stop += 1;
@@ -3050,34 +3032,4 @@ pub fn seed_fixture_storage(
     sim.write::<WasteBook>().produced += u128::from(stored_q8 - depot.storage.stored);
     depot.storage.stored = stored_q8;
     Ok(())
-}
-
-/// Commission garbage fleets for legacy depots that lack trucks. Legacy saves
-/// carry no fleet data, so the eligible sites come from the map itself, in a
-/// stable ID order; sites whose aprons cannot be placed are reported and left
-/// for the depot blocker to surface as `NoAccess`/`NoTruck`.
-pub(crate) fn migrate_legacy_fleets(sim: &mut Simulation) {
-    let mut sites: Vec<BuildingID> = sim
-        .map()
-        .buildings()
-        .iter()
-        .filter(|(_, building)| {
-            building.connected_road.is_some()
-                && prototype(building).is_some()
-                && !sim
-                    .read::<GarbageFleet>()
-                    .depot(building.id)
-                    .is_some_and(|depot| depot.bays.iter().any(|bay| bay.truck.is_some()))
-        })
-        .map(|(site, _)| site)
-        .collect();
-    sites.sort_unstable();
-    for site in sites {
-        match prepare_access(sim, site, &mut AccessBudget(APRON_WORK)) {
-            Ok(aprons) => commission(sim, site, aprons),
-            Err(error) => {
-                log::warn!("legacy garbage depot {site:?} was not commissioned: {error:?}");
-            }
-        }
-    }
 }
