@@ -3118,7 +3118,7 @@ impl GarbageFleet {
 }
 
 #[cfg(test)]
-pub(crate) fn dbg_crew_state(sim: &Simulation, site: BuildingID, depot: &GarbageDepot) -> Vec<(u32, bool, bool, u32, String)> {
+pub(crate) fn dbg_crew_state(sim: &Simulation, site: BuildingID, depot: &GarbageDepot) -> Vec<(u32, bool, bool, bool, String)> {
     let claims = sim.read::<ClaimRegistry>();
     let claims = claims.read().unwrap();
     depot
@@ -3129,16 +3129,16 @@ pub(crate) fn dbg_crew_state(sim: &Simulation, site: BuildingID, depot: &Garbage
             seat.map(|person| {
                 let human = sim.get(person);
                 let loc = human.map_or(false, |h| h.location == Location::Building(site));
-                let workplace = human
+                let works_here = human
                     .and_then(|h| h.work.as_ref())
-                    .map_or(u32::MAX, |w| w.workplace.0);
+                    .map_or(false, |w| w.workplace == site);
                 let owner = claims
                     .owner(ClaimKey::Person(person))
-                    .map(|o| format!("{:?}@{}", o.fleet, o.site.0))
+                    .map(|o| format!("{:?}@{:?}", o.fleet, o.site))
                     .unwrap_or_else(|| "none".to_string());
-                (index as u32, true, loc, workplace, owner)
+                (index as u32, true, loc, works_here, owner)
             })
-            .unwrap_or((index as u32, false, false, u32::MAX, "empty".to_string()))
+            .unwrap_or((index as u32, false, false, false, "empty".to_string()))
         })
         .collect()
 }
