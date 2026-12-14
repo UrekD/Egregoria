@@ -2485,7 +2485,7 @@ impl DispatchSearch {
                     if let Some(spec) = in_catchment(sim, site, origin) {
                         let sweep = SweepClaim::new(bay.apron.departure_sweep, None);
                         if available_crew(sim, &depot.roster, site, spec, index, work)?.is_some()
-                            && kernel::sweep_clear(sim, vehicle, &sweep, [None; 0], false)
+                            && kernel::sweep_clear(sim, vehicle, &sweep, [None; 0])
                             && depot.next_serial < u64::MAX
                         {
                             self.pickup = Some(PickupSearch {
@@ -2547,7 +2547,7 @@ impl DispatchSearch {
             return Ok(None);
         };
         Ok(
-            kernel::sweep_clear(sim, vehicle, &sweep, [None; 0], false).then_some(DispatchPlan {
+            kernel::sweep_clear(sim, vehicle, &sweep, [None; 0]).then_some(DispatchPlan {
                 key,
                 vehicle,
                 crew,
@@ -3232,7 +3232,7 @@ fn step_ambulance(
         Returning => {
             if kernel::arrived(sim, vehicle, apron.arrival) {
                 let sweep = SweepClaim::new(apron.arrival_sweep, None);
-                if kernel::sweep_clear(sim, vehicle, &sweep, [None; 0], false)
+                if kernel::sweep_clear(sim, vehicle, &sweep, [None; 0])
                     && sim
                         .read::<ClaimRegistry>()
                         .write()
@@ -3340,7 +3340,7 @@ fn advance_ambulances(sim: &mut Simulation, budget: usize, slice: usize, work: &
             }
             AmbulanceStep::Docked => {
                 sim.write::<HealthFleet>().searches.retired.journey(search);
-                kernel::park_at(sim, vehicle, apron.bay, false);
+                kernel::park_at(sim, vehicle, apron.bay);
                 finish_ambulance(sim, key, &apron, vehicle, &mut trip, apron.door, true);
             }
             AmbulanceStep::Lost => {
@@ -3542,10 +3542,10 @@ pub(crate) fn reconcile_ambulances(sim: &mut Simulation) {
                 .bays
                 .iter_mut()
                 .all(|bay| {
-                    super::fire::validate_apron(&map, &bay.apron, false, false).is_ok()
+                    super::fire::validate_apron(&map, &bay.apron, false).is_ok()
                         || bay.trip.is_none()
                             && super::fire::reanchor_idle_apron(&map, site, &mut bay.apron)
-                            && super::fire::validate_apron(&map, &bay.apron, false, false).is_ok()
+                            && super::fire::validate_apron(&map, &bay.apron, false).is_ok()
                 })
         };
         if !valid {
@@ -3617,7 +3617,7 @@ impl HealthFleet {
                 let key = (site, index as u8);
                 let idle = ambulance_owner(key, None);
                 let apron = &bay.apron;
-                super::fire::validate_apron(&map, apron, false, false)?;
+                super::fire::validate_apron(&map, apron, false)?;
                 if Some(apron.road) != building.connected_road || apron.door != building.door_pos {
                     return Err("invalid ambulance frontage");
                 }
