@@ -346,6 +346,59 @@ struct YardChunkState {
     mesh: Option<Arc<Mesh>>,
 }
 
+/// The chunk → plate-index membership. Rebuilt only when the yard's footprints
+/// change, keyed on a fingerprint of the plate footprints in order so an
+/// undo-to-zero followed by a same-count repaint elsewhere reindexes (the old
+/// count-only cache kept the stale chunk membership and dropped the new plates).
+struct PlateIndex {
+    fingerprint: u64,
+    chunks: FastMap<YardChunk, Vec<u32>>,
+}
+
+impl PlateIndex {
+    fn new() -> Self {
+        Self {
+            fingerprint: u64::MAX,
+            chunks: FastMap::default(),
+        }
+    }
+
+    /// Reindexes when `yard`'s footprints differ from the last indexed set;
+    /// returns true when the membership changed. An empty yard clears the
+    /// index so no stale chunk keeps drawing a mesh.
+    fn sync(&mut self, yard: &[YardPlate]) -> bool {
+        let fingerprint = yard_fingerprint(yard);
+        if fingerprint == self.fingerprint {
+            return false;
+        }
+        self.fingerprint = fingerprint;
+        self.rebuild(yard);
+        true
+    }
+
+    fn rebuild(&mut self, yard: &[YardPlate]) {
+        self.chunks.clear();
+        for (i, plate) in yard.iter().enumerate() {
+            for chunk in chunks_in_bbox(plate.shape.bbox()) {
+                self.chunks.entry(chunk).or_default().push(i as u32);
+            }
+        }
+    }
+}
+
+/// Order-sensitive FNV-1a over every plate footprint's corners, so any change
+/// to the set, the order or a position invalidates the cached chunk index.
+fn yard_fingerprint(yard: &[YardPlate]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for plate in yard {
+        for corner in plate.shape.corners {
+            h = (h ^ u64::from(corner.x.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
+            h = (h ^ u64::from(corner.y.to_bits())).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
 pub(crate) struct YardMeshes {
     updates: MapSubscriber,
     world: Option<u64>,
@@ -354,10 +407,7 @@ pub(crate) struct YardMeshes {
     /// chunk is stale when its parent's mark postdates its last build.
     dirty_at: FastMap<SubscriberChunkID, u64>,
     chunks: FastMap<YardChunk, YardChunkState>,
-    plate_index: FastMap<YardChunk, Vec<u32>>,
-    /// `map.yard().len()` at index time; the index is rebuilt only when the
-    /// plate list changes size (in-place edits keep it valid).
-    plate_count: usize,
+    index: PlateIndex,
     visible: Vec<YardChunk>,
     view: Option<(YardChunk, i32)>,
     builder: MeshBuilder<false>,
@@ -377,8 +427,7 @@ impl YardMeshes {
             frame: 0,
             dirty_at: FastMap::default(),
             chunks: FastMap::default(),
-            plate_index: FastMap::default(),
-            plate_count: usize::MAX,
+            index: PlateIndex::new(),
             visible: Vec::new(),
             view: None,
             builder: MeshBuilder::new(gfx.tess_material),
@@ -392,26 +441,23 @@ impl YardMeshes {
             self.world = Some(map.identity());
             self.chunks.clear();
             self.dirty_at.clear();
-            self.plate_index.clear();
-            self.plate_count = usize::MAX;
+            self.index = PlateIndex::new();
             self.view = None;
         }
         self.frame = self.frame.wrapping_add(1);
         for parent in self.updates.take_updated_chunks() {
             self.dirty_at.insert(parent, self.frame);
         }
+        if self.index.sync(map.yard()) {
+            self.view = None;
+        }
         if map.yard().is_empty() {
             return;
-        }
-        if map.yard().len() != self.plate_count {
-            self.reindex_plates(map);
-            self.plate_count = map.yard().len();
-            self.view = None;
         }
         let center = YardChunk::new(cam.pos.xy());
         let radius = ((cam.dist * 1.5) / YardChunk::SIZE_F32).ceil() as i32;
         if self.view != Some((center, radius)) {
-            self.visible = visible_chunks(&self.plate_index, center, radius);
+            self.visible = visible_chunks(&self.index.chunks, center, radius);
             self.view = Some((center, radius));
         }
         // Stale visible chunks, ordered least-recently-built first so distant
@@ -467,7 +513,7 @@ impl YardMeshes {
         let exclusions = chunk_exclusions(map, bbox);
         let mut count = 0;
         let mut built = false;
-        if let Some(plates) = self.plate_index.get(&chunk) {
+        if let Some(plates) = self.index.chunks.get(&chunk) {
             for &i in plates {
                 let Some(plate) = map.yard().get(i as usize) else {
                     continue;
@@ -509,14 +555,6 @@ impl YardMeshes {
         (mesh, count)
     }
 
-    fn reindex_plates(&mut self, map: &RenderMap) {
-        self.plate_index.clear();
-        for (i, plate) in map.yard().iter().enumerate() {
-            for chunk in chunks_in_bbox(plate.shape.bbox()) {
-                self.plate_index.entry(chunk).or_default().push(i as u32);
-            }
-        }
-    }
 }
 
 /// Orders stale visible chunks for rebuilding: least-recently-built first
@@ -811,6 +849,36 @@ mod tests {
         // the frame's first build always goes through.
         let order = rebuild_order(&[(0, near)], |_| None, YARD_TRIANGLE_BUDGET);
         assert_eq!(order, vec![near]);
+    }
+
+    #[test]
+    fn yard_plate_index_follows_footprints_not_counts() {
+        // Paint A in one chunk, undo to zero, paint B (same count) in another:
+        // B's chunk must be indexed and A's stale membership dropped. The old
+        // count-only cache kept A's index (the empty snapshot was never cleared)
+        // and never built B's chunk because the plate count was unchanged.
+        let a = [
+            plate(vec2(16.0, 16.0), vec2(4.0, 4.0), 0.0),
+            plate(vec2(24.0, 16.0), vec2(4.0, 4.0), 0.0),
+        ];
+        let b = [
+            plate(vec2(80.0, 16.0), vec2(4.0, 4.0), 0.0),
+            plate(vec2(88.0, 16.0), vec2(4.0, 4.0), 0.0),
+        ];
+        let a_chunk = YardChunk::new(vec2(16.0, 16.0));
+        let b_chunk = YardChunk::new(vec2(80.0, 16.0));
+        let mut index = PlateIndex::new();
+        assert!(index.sync(&a), "painting A indexes its chunk");
+        index.sync(&[]); // undo to zero
+        index.sync(&b); // repaint B: same count, a different chunk
+        assert!(
+            index.chunks.contains_key(&b_chunk),
+            "B's chunk must be indexed after the repaint"
+        );
+        assert!(
+            !index.chunks.contains_key(&a_chunk),
+            "A's stale chunk membership must be cleared"
+        );
     }
 
     #[test]
