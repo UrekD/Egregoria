@@ -49,6 +49,18 @@ pub struct ServiceAllocation {
     pub distance_m: f32,
 }
 
+/// Plain-data S0 telemetry summary for the inspector (SERVICE-COVERAGE r3
+/// §13 item 2). Crate-private telemetry types never cross the API boundary.
+#[derive(Clone, Copy, Default)]
+pub struct TelemetrySummary {
+    /// Eligible providers with complete on-shift crews (summed).
+    pub crews_complete: u32,
+    /// Providers tracked for this kind in the last coverage pass.
+    pub providers: u32,
+    /// True when the capacity count is a stand-in (police cars until S3).
+    pub proxy: bool,
+}
+
 impl CoverageGrid {
     pub fn coverage(&self, building: BuildingID, kind: ServiceKind) -> f32 {
         self.by_kind
@@ -64,6 +76,20 @@ impl CoverageGrid {
         kind: ServiceKind,
     ) -> Option<&super::coverage_telemetry::KindTelemetry> {
         self.telemetry.get(&kind)
+    }
+
+    /// Inspector-facing summary of one kind's S0 telemetry (plain data only).
+    pub fn telemetry_summary(&self, kind: ServiceKind) -> Option<TelemetrySummary> {
+        let entry = self.telemetry.get(&kind)?;
+        let mut summary = TelemetrySummary::default();
+        for capacity in entry.capacity.values() {
+            summary.providers += 1;
+            summary.proxy |= capacity.proxy;
+            if capacity.eligible() {
+                summary.crews_complete += u32::from(capacity.crews_complete);
+            }
+        }
+        Some(summary)
     }
 
     /// Farthest network distance at which this provider allocated any service in the last pass.
