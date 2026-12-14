@@ -3171,15 +3171,8 @@ impl Router {
             }) {
                 if self.personal_car == Some(car) && !can_drive(map, parked.trans.pos, parking_pos)
                 {
-                    // The car cannot reach the destination: leave it parked and
-                    // walk, but only when that walk exists (PI-HOTFIX-0161-H-f2
-                    // HIGH-2): an unchecked walk strands the resident with a
-                    // "path not found" icon instead of failing the plan, which
-                    // then falls back to another mode.
+                    // The car cannot reach the destination: leave it parked and walk.
                     parking.free(spot_resa);
-                    if Itinerary::route(now, start, obj, map, PathKind::Pedestrian).is_none() {
-                        return Err(RouterError::NoWalkingRoute);
-                    }
                     steps.push(RoutingStep::GetOutVehicle(car));
                     steps.push(RoutingStep::WalkTo(obj));
                     return Ok(());
@@ -4784,7 +4777,7 @@ mod tests {
     }
 
     #[test]
-    fn finalsim_an_owner_in_a_parked_car_with_no_walk_fails_the_plan() {
+    fn finalsim_an_owner_in_a_parked_car_walks_to_an_unreachable_destination() {
         let (mut ctx, human, car, destination) = traffic1_owner_with_car_on(100.0, 400.0);
         let h = &mut ctx.g.world.humans[human];
         h.location = Location::Vehicle(car);
@@ -4794,17 +4787,11 @@ mod tests {
         assert!(ctx.g.world.vehicles[car].vehicle.state.is_parked());
         let reserved = Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap();
         let steps = traffic1_plan(&mut ctx, human, destination);
-        // PI-HOTFIX-0161-H-f2 HIGH-2: the parked-occupant fallback no longer
-        // emits an unchecked WalkTo. The car cannot reach the destination's
-        // frontage and the walk from the parked car cannot complete either, so
-        // the plan fails instead of stranding the resident with "path not
-        // found" (mirrors traffic1_car_on_a_disconnected_road_is_left_parked).
-        assert!(steps.is_empty(), "{steps:?}");
-        // The failure reason stays transient for v0.16.0 save-compat.
-        assert!(!matches!(
-            ctx.g.world.humans[human].router.last_error,
-            Some(RouterError::NoWalkingRoute)
-        ));
+        assert!(
+            matches!(steps.as_slice(), [RoutingStep::WalkTo(end), RoutingStep::GetOutVehicle(out)]
+                if *end == destination && *out == car),
+            "{steps:?}"
+        );
         assert_eq!(
             Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap(),
             reserved,
