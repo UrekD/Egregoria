@@ -15,7 +15,6 @@ Changes since v0.16.0.
 
 ### Fixed
 - Fire stations in cities saved before v0.16 are fully staffed when the city loads: existing hires keep their old shifts, available hires fill the new crew seats at once, and the station is ready for calls without waiting for the next roster pass.
-- Fire engines no longer need a station-sized bay at the burning property: they stop at the roadside on the fire's street, so fires along fully built streets get a truck; crews hold coverage past the morning shift change until the replacement pair arrives.
 - The curb quote refreshes when buildings or lots beside the road change, before you compare or confirm it.
 - A road batch with some invalid links replays the partial build it made: the invalid links are refused and the rest are built and charged.
 - In multiplayer, a rejected map import no longer stalls the replay; peer calendar edits stay local; clean disconnects on connection close.
