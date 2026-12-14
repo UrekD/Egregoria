@@ -8116,6 +8116,108 @@ mod tests {
         );
     }
 
+    /// RC fix: a block barely longer than the 28 m minimum rounds both
+    /// approach anchors to the same centimetre. Dispatching such a scene
+    /// made the city impossible to reopen (restore rejects an arrival
+    /// anchor that is not strictly before the departure anchor). The
+    /// collapsed 28.004 m pair must be skipped at acceptance, and the
+    /// 28.006 m pair must stay dispatchable and pass the persisted-scene
+    /// validation every saved scene faces on reload.
+    #[test]
+    fn p9_rc_roadside_collapsed_anchor_pair_is_never_dispatched() {
+        use crate::tests::TestCtx;
+        use crate::BuildingKind;
+
+        let mut test = TestCtx::new();
+        // A 28.004 m block: the two 14 m margins leave a 4 mm stop window
+        // whose anchors both round to 1400 cm.
+        test.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(128.004, 100.0, 0.0)]);
+        let tight = test
+            .g
+            .map()
+            .roads()
+            .values()
+            .find(|r| r.points.first().x == 100.0)
+            .unwrap()
+            .id;
+        let tight_target = test
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(114.0, 127.0), Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, -9.0),
+                },
+                None,
+                Some(tight),
+            )
+            .unwrap();
+        let tight_door = test.g.map().get(tight_target).unwrap().door_pos;
+        assert!(
+            matches!(
+                check_scene_roadside_stop(
+                    &test.g,
+                    Some(tight),
+                    tight_door,
+                    &mut AccessBudget(APRON_WORK),
+                    0
+                ),
+                Err(AccessError::NoTruckFit)
+            ),
+            "a collapsed anchor pair must not be dispatched"
+        );
+
+        // A 28.006 m block: the anchors stay distinct (1400 < 1401 cm).
+        test.build_roads(&[vec3(200.0, 100.0, 0.0), vec3(228.006, 100.0, 0.0)]);
+        let roomy = test
+            .g
+            .map()
+            .roads()
+            .values()
+            .find(|r| r.points.first().x == 200.0)
+            .copied()
+            .expect("roomy road");
+        eprintln!("DEBUG wide road: {:?} -> {:?} len={}", roomy.points.first(), roomy.points.last(), roomy.points.length());
+        let roomy = roomy.id;
+        let roomy_target = test
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(214.0, 127.0), Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(0.0, -9.0),
+                },
+                None,
+                Some(roomy),
+            )
+            .unwrap();
+        let roomy_door = test.g.map().get(roomy_target).unwrap().door_pos;
+        let scene = check_scene_roadside_stop(
+            &test.g,
+            Some(roomy),
+            roomy_door,
+            &mut AccessBudget(APRON_WORK),
+            0,
+        )
+        .expect("a 28.006 m block must remain dispatchable");
+        assert!(
+            scene.departure.offset_cm > scene.arrival.offset_cm,
+            "the dispatched anchors must stay strictly ordered"
+        );
+        validate_released_scene(&scene)
+            .expect("the dispatched scene must survive save/reload");
+        // The rule that aborted city loads must still reject the collapsed
+        // pair the acceptance check now skips.
+        let mut collapsed = scene;
+        collapsed.departure.offset_cm = collapsed.arrival.offset_cm;
+        assert!(
+            validate_released_scene(&collapsed).is_err(),
+            "a collapsed anchor pair must be rejected on reload"
+        );
+    }
+
     /// HOTFIX-J review: an early arrival needs no hold-over. The morning pair,
     /// already indoors at the turnover, keeps its official window; the
     /// overnight crew is not extended and the call is answered on time.

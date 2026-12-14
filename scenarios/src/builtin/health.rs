@@ -187,6 +187,24 @@ fn prepare(ctx: &mut ScenarioCtx, longer: bool) -> Result<Town, String> {
         BuildingKind::GoodsCompany(clinic_proto),
         -9.0,
     )?;
+    // A clinic only treats patients while its power network is live: a net
+    // that consumes more than it produces blacks out and the clinic stops
+    // being operational. Every real clinic has generation, so the fixture
+    // road gets a staffed coal plant the way the health unit tests do.
+    let plant_proto = GoodsCompanyID::new("coal-power-plant");
+    let plant = site(
+        sim,
+        249.0,
+        147.0,
+        roads[0],
+        BuildingKind::GoodsCompany(plant_proto),
+        -9.0,
+    )?;
+    let plant_company = operator(sim, plant, plant_proto)?;
+    let plant_house = home(sim, 299.0, back + 25.0, roads[2], -9.0)?;
+    let plant_worker =
+        spawn_human(sim, plant_house).ok_or("could not spawn plant employee")?;
+    hire(sim, plant, plant_company, &[plant_worker]);
     let mut crew = Vec::new();
     for x in [157.0, 181.0, 205.0, 229.0, 253.0, 277.0] {
         let house = home(sim, x, back + 25.0, roads[2], -9.0)?;

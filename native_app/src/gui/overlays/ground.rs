@@ -1770,6 +1770,10 @@ mod tests {
         use super::super::cache::fixtures::view_ui;
         use crate::gui::{PlacementPreview, Tool};
 
+        // Lone-test setup: nextest runs one test per process, so this test must
+        // pin the repo-root cwd itself before the prototype registry loads
+        // (serial runs inherit it from earlier tests).
+        scenarios::ensure_repo_root_cwd();
         crate::init::init();
         let fixture = |spend_projection: bool| {
             let mut ctx = ScenarioCtx::new(SimulationOptions {

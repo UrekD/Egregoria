@@ -205,6 +205,9 @@ pub(crate) fn check_scene_roadside_stop(
     let margin = VehicleKind::Truck.width() + 8.0;
     let transition = margin;
     let mut failure = AccessError::NoTruckFit;
+    // Anchors are stored as whole centimetres; keep one rounding for both the
+    // acceptance check and the returned preview so they can never disagree.
+    let anchor_cm = |position: f32| (position * 100.0).round() as u32;
     let mut eligible = 0;
     for (id, kind) in road.lanes_iter() {
         work.charge(1)?;
@@ -225,7 +228,13 @@ pub(crate) fn check_scene_roadside_stop(
         // lane the approach shrinks instead of crossing the lane ends.
         let entry_offset = (offset - transition).clamp(margin, lane.points.length() - margin);
         let exit_offset = (offset + transition).clamp(margin, lane.points.length() - margin);
-        if entry_offset >= exit_offset {
+        // Compare the anchors as they will be stored: on a block barely longer
+        // than the 28 m minimum the two offsets can round to the same
+        // centimetre, and restore rejects a scene whose arrival anchor is not
+        // strictly before its departure anchor. Skip such a collapsing pair
+        // instead of dispatching it.
+        let (entry_cm, exit_cm) = (anchor_cm(entry_offset), anchor_cm(exit_offset));
+        if entry_cm >= exit_cm {
             failure = AccessError::NoTruckFit;
             continue;
         }
@@ -370,14 +379,16 @@ pub(crate) fn check_scene_roadside_stop(
                 failure = AccessError::NoReturnLoop;
                 continue;
             }
-            let anchor = |position: f32| DirectedLaneAnchor {
-                lane: lane.id,
-                offset_cm: (position * 100.0).round() as u32,
-            };
             return Ok(FireApronPreview {
                 road: road.id,
-                arrival: anchor(entry_offset),
-                departure: anchor(exit_offset),
+                arrival: DirectedLaneAnchor {
+                    lane: lane.id,
+                    offset_cm: entry_cm,
+                },
+                departure: DirectedLaneAnchor {
+                    lane: lane.id,
+                    offset_cm: exit_cm,
+                },
                 bay,
                 pocket,
                 door,
