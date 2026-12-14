@@ -80,17 +80,20 @@ fn bid(n: u64) -> BuildingID {
 fn two_road_city() -> (TestCtx, crate::map::BuildingID, BuildingID) {
     use geom::vec3;
     let (mut test, station, _site, _crew) = staffed_fire_at_alarm();
-    let map = test.g.map();
-    let station_road = map.get(station).unwrap().connected_road.expect("station road");
-    let door = map.get(station).unwrap().door_pos.xy();
     // Build on the nearest free lot of a *different* loop road: reachable
     // only through the route graph, never the same-road direct path.
-    let mut lots: Vec<_> = map
-        .lots()
-        .values()
-        .filter(|lot| lot.parent != station_road)
-        .map(|lot| (lot.shape.center().distance2(door), lot.id))
-        .collect();
+    let mut lots: Vec<_> = {
+        let map = test.g.map();
+        let station_road = map.get(station).unwrap().connected_road.expect("station road");
+        let door = map.get(station).unwrap().door_pos.xy();
+        let lots: Vec<_> = map
+            .lots()
+            .values()
+            .filter(|lot| lot.parent != station_road)
+            .map(|lot| (lot.shape.center().distance2(door), lot.id))
+            .collect();
+        lots
+    };
     lots.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut house = None;
     for (_distance, lot) in lots {
@@ -667,7 +670,7 @@ fn s0_forced_exhaustion_reloads_on_identical_publication_ticks() {
     use prototypes::{GameTime, Tick, TICKS_PER_MINUTE};
 
     // Control: an identical city measured with an unbounded budget.
-    let (control, _station, _house) = two_road_city();
+    let (mut control, _station, _house) = two_road_city();
     set_telemetry_scan_budget(None);
     let full = first_fire_pass(&mut control);
     assert!(!full.partial);
@@ -698,10 +701,12 @@ fn s0_forced_exhaustion_reloads_on_identical_publication_ticks() {
     let next_slot = exhausted_tick + REFRESH_INTERVAL;
     *reloaded.write::<GameTime>() = GameTime::new(Tick(next_slot));
     coverage_update(&mut reloaded);
-    let after = reloaded
-        .read::<CoverageGrid>()
+    let grid = reloaded.read::<CoverageGrid>();
+    let after = grid
         .kind_telemetry(ServiceKind::Fire)
-        .expect("the reloaded run must republish on the scheduled slot");
+        .expect("the reloaded run must republish on the scheduled slot")
+        .clone();
+    drop(grid);
     assert!(
         !after.partial,
         "reload must not leak the exhausted partial flag into the fresh cache"
