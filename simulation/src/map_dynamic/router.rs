@@ -1088,6 +1088,7 @@ fn routing_changed(
                     &h.location,
                     &world.vehicles,
                     h.work.as_ref(),
+                    &driveways.properties,
                 )
             }
         };
@@ -1166,6 +1167,7 @@ fn routing_changed(
                         &h.location,
                         &world.vehicles,
                         h.work.as_ref(),
+                        &driveways.properties,
                     );
                     router.vehicle = vehicle;
                 }
@@ -1731,18 +1733,15 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                     walk_inside(body, h, cbuf_human);
                 }
                 RoutingStep::GetOutVehicle(vehicle) => {
-                    let gate = resources
-                        .read::<DrivewayTraffic>()
-                        .properties
-                        .pedestrian_gate(vehicle);
-                    let pos = gate
-                        .or_else(|| {
-                            world
-                                .vehicles
-                                .get(vehicle)
-                                .map(|v| v.trans.pos + v.trans.dir.cross(Vec3::Z) * 2.0)
-                        })
-                        .unwrap_or(pos);
+                    let pos = Router::get_out_pos(
+                        &world.vehicles,
+                        vehicle,
+                        resources
+                            .read::<DrivewayTraffic>()
+                            .properties
+                            .pedestrian_gate(vehicle),
+                        pos,
+                    );
                     if h.router.personal_car == Some(vehicle) {
                         // Nobody would move a personal car left on the road again.
                         recover_abandoned_car(
@@ -2178,6 +2177,24 @@ impl Router {
             transit_walks: None,
             drive_check: None,
         }
+    }
+
+    /// Where `GetOutVehicle` puts the pedestrian: the site's pedestrian gate
+    /// when the building lays one out, else a car-width beside the vehicle,
+    /// else the position the step started from. The parked-occupant walk check
+    /// validates from here so it tests the walk the resident actually walks
+    /// (PI-COMPAT-P1.2).
+    fn get_out_pos(
+        cars: &HopSlotMap<VehicleID, VehicleEnt>,
+        vehicle: VehicleID,
+        gate: Option<Vec3>,
+        fallback: Vec3,
+    ) -> Vec3 {
+        gate.or_else(|| {
+            cars.get(vehicle)
+                .map(|v| v.trans.pos + v.trans.dir.cross(Vec3::Z) * 2.0)
+        })
+        .unwrap_or(fallback)
     }
 
     pub fn cur_step(&self) -> Option<&RoutingStep> {
@@ -3073,6 +3090,7 @@ impl Router {
         loc: &Location,
         cars: &HopSlotMap<VehicleID, VehicleEnt>,
         work: Option<&crate::souls::desire::Work>,
+        driveway_parking: &BuildingParking,
     ) -> Result<Vec<RoutingStep>, RouterError> {
         let mut steps = vec![];
         let planned = self.push_steps_to(
@@ -3085,6 +3103,7 @@ impl Router {
             loc,
             cars,
             work,
+            driveway_parking,
         );
         match planned {
             Ok(()) => Ok(steps),
@@ -3111,6 +3130,7 @@ impl Router {
         loc: &Location,
         cars: &HopSlotMap<VehicleID, VehicleEnt>,
         work: Option<&crate::souls::desire::Work>,
+        driveway_parking: &BuildingParking,
     ) -> Result<(), RouterError> {
         if let Location::Building(cur_build) = loc {
             steps.push(RoutingStep::GetOutBuilding(*cur_build));
@@ -3205,8 +3225,22 @@ impl Router {
             }) {
                 if self.personal_car == Some(car) && !can_drive(map, parked.trans.pos, parking_pos)
                 {
-                    // The car cannot reach the destination: leave it parked and walk.
+                    // The car cannot reach the destination: leave it parked and
+                    // walk, but only when the walk from where GetOutVehicle puts
+                    // the pedestrian completes (PI-COMPAT-P1.2): an unchecked walk
+                    // strands the resident with a "path not found" icon instead of
+                    // failing the plan, and validating from the boarding position
+                    // tests a walk nobody walks.
                     parking.free(spot_resa);
+                    let exit_pos = Router::get_out_pos(
+                        cars,
+                        car,
+                        driveway_parking.pedestrian_gate(car),
+                        parked.trans.pos,
+                    );
+                    if Itinerary::route(now, exit_pos, obj, map, PathKind::Pedestrian).is_none() {
+                        return Err(RouterError::NoWalkingRoute);
+                    }
                     steps.push(RoutingStep::GetOutVehicle(car));
                     steps.push(RoutingStep::WalkTo(obj));
                     return Ok(());
@@ -3872,6 +3906,7 @@ mod tests {
         f.ctx.g.write::<Transit>().runs.clear();
         let mut expected = {
             let map = f.ctx.g.map();
+            let driveway_parking = f.ctx.g.read::<DrivewayTraffic>();
             let parking = Bincode::encode(&*f.ctx.g.read::<ParkingManagement>()).unwrap();
             Router::new(Some(car))
                 .steps_to(
@@ -3883,6 +3918,7 @@ mod tests {
                     &Location::Outside,
                     &f.ctx.g.world.vehicles,
                     None,
+                    &driveway_parking.properties,
                 )
                 .unwrap()
         };
@@ -5032,7 +5068,7 @@ mod tests {
     }
 
     #[test]
-    fn finalsim_an_owner_in_a_parked_car_walks_to_an_unreachable_destination() {
+    fn finalsim_an_owner_in_a_parked_car_with_no_walk_fails_the_plan() {
         let (mut ctx, human, car, destination) = traffic1_owner_with_car_on(100.0, 400.0);
         let h = &mut ctx.g.world.humans[human];
         h.location = Location::Vehicle(car);
@@ -5042,15 +5078,41 @@ mod tests {
         assert!(ctx.g.world.vehicles[car].vehicle.state.is_parked());
         let reserved = Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap();
         let steps = traffic1_plan(&mut ctx, human, destination);
-        assert!(
-            matches!(steps.as_slice(), [RoutingStep::WalkTo(end), RoutingStep::GetOutVehicle(out)]
-                if *end == destination && *out == car),
-            "{steps:?}"
-        );
+        // PI-COMPAT-P1.2: the parked-occupant fallback validates the walk from
+        // the position GetOutVehicle puts the pedestrian at. The car cannot
+        // reach the destination's frontage and the walk from the parked car
+        // cannot complete either, so the plan fails instead of stranding the
+        // resident with a "path not found" icon (mirrors
+        // traffic1_car_on_a_disconnected_road_is_left_parked).
+        assert!(steps.is_empty(), "{steps:?}");
+        // The terminal cause persists with the router (PI-COMPAT-P1.2).
+        assert!(matches!(
+            ctx.g.world.humans[human].router.last_error,
+            Some(RouterError::NoWalkingRoute)
+        ));
         assert_eq!(
             Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap(),
             reserved,
             "the spot reserved near the destination was released"
+        );
+    }
+
+    #[test]
+    fn get_out_pos_prefers_the_gate_then_a_position_beside_the_car() {
+        let (mut ctx, _human, car, _) = traffic1_owner_with_car_on(100.0, 400.0);
+        let cars = &ctx.g.world.vehicles;
+        let car_ent = &cars[car];
+        let beside = car_ent.trans.pos + car_ent.trans.dir.cross(Vec3::Z) * 2.0;
+        // No gate: a position beside the car; no car either: the fallback.
+        assert_eq!(Router::get_out_pos(cars, car, None, vec3(9.0, 9.0, 0.0)), beside);
+        assert_eq!(
+            Router::get_out_pos(cars, VehicleID::default(), None, vec3(9.0, 9.0, 0.0)),
+            vec3(9.0, 9.0, 0.0)
+        );
+        // A site gate wins over the beside-the-car position.
+        assert_eq!(
+            Router::get_out_pos(cars, car, Some(vec3(1.0, 2.0, 0.0)), vec3(9.0, 9.0, 0.0)),
+            vec3(1.0, 2.0, 0.0)
         );
     }
 
