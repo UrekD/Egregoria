@@ -99,10 +99,8 @@ impl RoadEdge {
         };
         let (src_wet, dst_wet) = (wet(road.src), wet(road.dst));
         let elevated = road.elevated_span();
-        let deck_wet = elevated
-            && !src_wet
-            && !dst_wet
-            && super::deck_crosses_water(road, map.environment());
+        let deck_wet =
+            elevated && !src_wet && !dst_wet && super::deck_crosses_water(road, map.environment());
         if !is_bridge_edge(elevated, src_wet, dst_wet, deck_wet) {
             return None;
         }
@@ -217,7 +215,7 @@ enum Cycle {
 }
 
 /// All blocks of a map. Index 0 of `by_road` is the backward half-edge, 1 the forward one.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct BlockIndex {
     edges: BTreeMap<RoadID, RoadEdge>,
     adj: BTreeMap<IntersectionID, BTreeSet<RoadID>>,
@@ -232,6 +230,26 @@ pub struct BlockIndex {
     /// between public calls.
     dirty_faces: BTreeSet<BlockKey>,
     dirty_outers: BTreeSet<HalfEdge>,
+    /// Every face `assign_holes` has marked affected since the last
+    /// [`BlockIndex::take_dirty_faces`] — inserted and deleted faces, and both old and new
+    /// hosts of re-hosted boundaries. A render-side journal, not index state: two indexes over
+    /// the same map differ only in this field, which equality ignores (INFILL-1, H3).
+    exported_affected: BTreeSet<BlockKey>,
+}
+
+impl PartialEq for BlockIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.edges == other.edges
+            && self.adj == other.adj
+            && self.faces == other.faces
+            && self.outers == other.outers
+            && self.owner == other.owner
+            && self.by_road == other.by_road
+            && self.by_chunk == other.by_chunk
+            && self.hosts == other.hosts
+            && self.dirty_faces == other.dirty_faces
+            && self.dirty_outers == other.dirty_outers
+    }
 }
 
 impl BlockIndex {
@@ -661,6 +679,10 @@ impl BlockIndex {
                 self.set_by_road(edge, host);
             }
         }
+        // INFILL-1 (H3): journal the complete affected set — deleted keys included, both hole
+        // hosts included — before the loop below consumes it. Accumulates across refreshes until
+        // `take_dirty_faces` drains it.
+        self.exported_affected.extend(affected.iter().copied());
         for key in affected {
             let Some(block) = self.faces.get_mut(&key) else {
                 continue;
@@ -706,6 +728,14 @@ impl BlockIndex {
     /// The graph edge for a road, if the block graph includes it.
     pub fn edge(&self, road: RoadID) -> Option<&RoadEdge> {
         self.edges.get(&road)
+    }
+
+    /// The complete set of block keys affected since the last call: inserted and deleted faces,
+    /// and both old and new hosts of every re-hosted component boundary (INFILL-1, H3). The
+    /// render path invalidates cached rasters, strokes and decks for these keys; each key is
+    /// reported once, and the journal is empty again after the call.
+    pub fn take_dirty_faces(&mut self) -> BTreeSet<BlockKey> {
+        std::mem::take(&mut self.exported_affected)
     }
 }
 
@@ -1519,8 +1549,14 @@ mod tests {
         assert!(is_bridge_edge(false, false, false, false));
         assert!(is_bridge_edge(false, true, true, true));
         // Elevated: a water bridge (wet end or water beneath the deck) with at least one dry end.
-        assert!(is_bridge_edge(true, true, false, false), "land-ended at dst");
-        assert!(is_bridge_edge(true, false, true, false), "land-ended at src");
+        assert!(
+            is_bridge_edge(true, true, false, false),
+            "land-ended at dst"
+        );
+        assert!(
+            is_bridge_edge(true, false, true, false),
+            "land-ended at src"
+        );
         assert!(
             is_bridge_edge(true, false, false, true),
             "dry-bank bridge over water"
@@ -1632,7 +1668,9 @@ mod tests {
         let a = map.add_intersection(vec3(100.0, 100.0, 6.5));
         let b = map.add_intersection(vec3(140.0, 100.0, 6.5));
         let pattern = LanePatternBuilder::default().build();
-        let road = map.connect(a, b, &pattern, RoadSegmentKind::Straight).unwrap();
+        let road = map
+            .connect(a, b, &pattern, RoadSegmentKind::Straight)
+            .unwrap();
         assert!(
             map.roads()[road].elevated_span(),
             "the fixture must be an elevated span"
@@ -1654,5 +1692,169 @@ mod tests {
                 assert!(index.blocks_in_chunk(chunk).any(|k| k == key));
             }
         }
+    }
+
+    #[test]
+    fn take_dirty_faces_reports_every_edit_and_drains() {
+        let (mut map, nodes) = grid_map(3, 120.0);
+        let mut index = BlockIndex::rebuild(&map);
+        // A rebuild journals every face, then the journal drains.
+        let all: BTreeSet<BlockKey> = index.blocks().map(|(k, _)| k).collect();
+        assert_eq!(index.take_dirty_faces(), all);
+        assert!(index.take_dirty_faces().is_empty(), "the journal drains");
+
+        // Remove a middle road: the deleted face and the faces replacing it are reported.
+        let before = snapshot(&map);
+        let before_keys: BTreeSet<BlockKey> = index.blocks().map(|(k, _)| k).collect();
+        let middle = map
+            .roads()
+            .iter()
+            .find(|(_, r)| r.src == nodes[1][0] && r.dst == nodes[1][1])
+            .map(|(id, _)| id)
+            .unwrap();
+        map.remove_road(middle);
+        index.refresh(&map, &touched(&before, &map));
+        let dirty = index.take_dirty_faces();
+        let after_keys: BTreeSet<BlockKey> = index.blocks().map(|(k, _)| k).collect();
+        for key in before_keys.difference(&after_keys) {
+            assert!(dirty.contains(key), "deleted face {key:?} is reported");
+        }
+        for key in after_keys.difference(&before_keys) {
+            assert!(dirty.contains(key), "new face {key:?} is reported");
+        }
+        assert!(index.take_dirty_faces().is_empty());
+    }
+
+    #[test]
+    fn take_dirty_faces_reports_both_hole_hosts_of_a_rehost() {
+        // Outer ring split into a left face A and a right face B; an island inside A makes a
+        // hole. Removing the split road deletes A and re-hosts the island boundary on the
+        // merged face M: the old host (A, deleted) and the new host (M) must both be reported.
+        let mut f = Fixture::new();
+        // Ring through the midpoints so the chord below joins two ring vertices and really splits.
+        let p = [
+            f.node(0.0, 0.0),
+            f.node(200.0, 0.0),
+            f.node(400.0, 0.0),
+            f.node(400.0, 400.0),
+            f.node(200.0, 400.0),
+            f.node(0.0, 400.0),
+        ];
+        for i in 0..6 {
+            f.road(p[i], p[(i + 1) % 6]);
+        }
+        f.road(p[1], p[4]); // the chord mid-south to mid-north: splits into A (left) and B (right)
+        let _island = f.ring(&rect(50.0, 150.0, 150.0, 250.0)); // a hole inside A
+        assert_eq!(f.index.len(), 3, "A, B and the island's own face");
+        let key_of = |index: &BlockIndex, at: Vec2| {
+            index
+                .blocks()
+                .find(|(_, b)| b.curb.contains(at))
+                .map(|(k, _)| k)
+                .unwrap()
+        };
+        let a_key = key_of(&f.index, vec2(100.0, 350.0)); // left of the chord, above the island
+        assert_eq!(
+            f.index.get(a_key).unwrap().holes.len(),
+            1,
+            "A hosts the island"
+        );
+        f.assert_consistent();
+
+        // Remove the chord: A and B merge into M, which re-hosts the island boundary.
+        let chord_id = f
+            .edges
+            .iter()
+            .find(|(_, e)| (e.src == p[1] && e.dst == p[4]) || (e.src == p[4] && e.dst == p[1]))
+            .map(|(id, _)| *id)
+            .unwrap();
+        f.remove(chord_id);
+        assert_eq!(f.index.len(), 2, "A and B merged; the island face remains");
+        let m_key = key_of(&f.index, vec2(300.0, 200.0)); // inside B, away from the island
+        assert_eq!(
+            f.index.get(m_key).unwrap().holes.len(),
+            1,
+            "M hosts the island"
+        );
+        f.assert_consistent();
+
+        let dirty = f.index.take_dirty_faces();
+        assert!(dirty.contains(&a_key), "the old host A must be reported");
+        assert!(dirty.contains(&m_key), "the new host M must be reported");
+    }
+
+    #[test]
+    fn dirty_faces_cover_every_face_an_edit_changes() {
+        let (mut map, nodes) = grid_map(3, 120.0);
+        let mut index = BlockIndex::rebuild(&map);
+        index.take_dirty_faces(); // start from a drained journal
+        let pattern = LanePatternBuilder::new().build();
+        let faces = |index: &BlockIndex| -> BTreeMap<BlockKey, Block> {
+            index.blocks().map(|(k, b)| (k, b.clone())).collect()
+        };
+
+        // Remove a middle road: two blocks merge and one face disappears.
+        let before = snapshot(&map);
+        let before_faces = faces(&index);
+        let middle = map
+            .roads()
+            .iter()
+            .find(|(_, r)| r.src == nodes[1][0] && r.dst == nodes[1][1])
+            .map(|(id, _)| id)
+            .unwrap();
+        map.remove_road(middle);
+        index.refresh(&map, &touched(&before, &map));
+        let journal = index.take_dirty_faces();
+        let after_faces = faces(&index);
+        for (key, after) in &after_faces {
+            if before_faces.get(key) != Some(after) {
+                assert!(
+                    journal.contains(key),
+                    "changed face {key:?} is not journalled"
+                );
+            }
+        }
+        for key in before_faces
+            .keys()
+            .filter(|k| !after_faces.contains_key(*k))
+        {
+            assert!(
+                journal.contains(key),
+                "deleted face {key:?} is not journalled"
+            );
+        }
+        assert_eq!(
+            index,
+            BlockIndex::rebuild(&map),
+            "the incremental state still matches"
+        );
+
+        // Add a diagonal: a block splits and new faces appear.
+        let before = snapshot(&map);
+        let before_faces = faces(&index);
+        map.connect(
+            nodes[0][0],
+            nodes[1][1],
+            &pattern,
+            RoadSegmentKind::Straight,
+        )
+        .unwrap();
+        index.refresh(&map, &touched(&before, &map));
+        let journal = index.take_dirty_faces();
+        let after_faces = faces(&index);
+        let mut appeared = 0;
+        for (key, after) in &after_faces {
+            if before_faces.get(key) != Some(after) {
+                assert!(
+                    journal.contains(key),
+                    "changed face {key:?} is not journalled"
+                );
+                if !before_faces.contains_key(key) {
+                    appeared += 1;
+                }
+            }
+        }
+        assert!(appeared > 0, "the split must create new faces");
+        assert_eq!(index, BlockIndex::rebuild(&map));
     }
 }

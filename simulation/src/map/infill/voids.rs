@@ -13,7 +13,7 @@
 use crate::map::blocks::BlockKey;
 use crate::map::infill::policy::VoidCause;
 use crate::map::{BuildingID, ZoneCell};
-use geom::{vec2, Polygon, Vec2};
+use geom::{vec2, Polygon, Vec2, OBB};
 use prototypes::ZoneKind;
 
 pub const CELL_M: f32 = 1.0;
@@ -33,6 +33,9 @@ pub const CHAMFER_DIAG: u16 = 4;
 pub const MIN_YARD_AREA_M2: u32 = 4;
 /// Depth of the front verge strip (`FRONT_SETBACK_M`, lot.rs).
 pub const VERGE_STRIP_M: f32 = 1.0;
+/// Render-path cap: a block face whose rounded raster extent needs more cells than this is
+/// skipped and logged instead of allocated (INFILL-1, H6). Pure void consumers are unaffected.
+pub const RASTER_MAX_CELLS: usize = 40_000;
 
 /// Decimetre quantisation of a world coordinate, as `GrowableForm::seeded` does.
 #[inline]
@@ -152,6 +155,20 @@ impl Raster {
 
     /// Raster covering the world AABB `[min, max]` in the frame of `dir`, all cells free.
     pub fn covering(dir: Vec2, min: Vec2, max: Vec2, fill: Cell) -> Raster {
+        Self::covering_bounded(dir, min, max, fill, usize::MAX)
+            .expect("an unbounded covering always fits")
+    }
+
+    /// Like [`Raster::covering`], but returns `None` when the rounded extent would need more
+    /// than `max_cells` cells. The dimensions are checked before any allocation, so a huge
+    /// face never allocates (INFILL-1, H6).
+    pub fn covering_bounded(
+        dir: Vec2,
+        min: Vec2,
+        max: Vec2,
+        fill: Cell,
+        max_cells: usize,
+    ) -> Option<Raster> {
         let frame = Frame::new(dir);
         let corners = [min, vec2(max.x, min.y), max, vec2(min.x, max.y)];
         let (mut lo, mut hi) = (vec2(f32::MAX, f32::MAX), vec2(f32::MIN, f32::MIN));
@@ -162,13 +179,12 @@ impl Raster {
         }
         let (i0, j0) = (lo.x.floor() as i32, lo.y.floor() as i32);
         let (i1, j1) = (hi.x.ceil() as i32, hi.y.ceil() as i32);
-        Raster::new(
-            frame,
-            (i0, j0),
-            (i1 - i0).max(1) as u32,
-            (j1 - j0).max(1) as u32,
-            fill,
-        )
+        let w = (i1 - i0).max(1);
+        let h = (j1 - j0).max(1);
+        if (w as usize).checked_mul(h as usize)? > max_cells {
+            return None;
+        }
+        Some(Raster::new(frame, (i0, j0), w as u32, h as u32, fill))
     }
 
     #[inline]
@@ -246,6 +262,62 @@ impl Raster {
             for i in i0..=i1 {
                 if self.get(i, j).is_void() && inside(&poly.0, quantised(self.center(i, j))) {
                     self.set(i, j, Cell::Occupied);
+                }
+            }
+        }
+    }
+
+    /// Mark every cell whose unit square intersects `obb` (lots, buildings, aprons...). The
+    /// test is exact (INFILL-1, H2): separateness on the OBB's two axes and the world axes
+    /// (separating axis theorem for two rectangles). A cell counts when its square touches the
+    /// OBB, so a rotated corner is never hidden and no inflation is applied.
+    pub fn mark_obb(&mut self, obb: &OBB) {
+        let Some((i0, j0, i1, j1)) = self.local_range(&obb.corners) else {
+            return;
+        };
+        // A cell's corners reach sqrt(2)/2 < 1 beyond its centre, so grow the OBB's own cell
+        // range by one cell on each side before the exact test.
+        let (i0, j0) = (i0.saturating_sub(1), j0.saturating_sub(1));
+        let (i1, j1) = (
+            (i1 + 1).min(self.w as i32 - 1),
+            (j1 + 1).min(self.h as i32 - 1),
+        );
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                if self.get(i, j).is_void() && square_intersects_obb(self.center(i, j), obb) {
+                    self.set(i, j, Cell::Occupied);
+                }
+            }
+        }
+    }
+
+    /// Mark every cell whose unit square comes within `radius` of the polyline (road boldlines,
+    /// strokes). Exact (INFILL-1, H2 parity for strokes): the square-to-segment distance is the
+    /// minimum over the square's four edges, so a cell counts when a corner reaches the stroke
+    /// even though its centre is further than `radius` away.
+    pub fn mark_stroke(&mut self, line: &[Vec2], radius: f32) {
+        for w in line.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            // Candidate cells: the segment's bounding box grown by the radius plus the corner
+            // reach of a cell. Every candidate then gets the exact test below.
+            let grow = radius + 0.75;
+            let Some((i0, j0, i1, j1)) = self.local_range(&[
+                vec2(a.x.min(b.x) - grow, a.y.min(b.y) - grow),
+                vec2(a.x.max(b.x) + grow, a.y.max(b.y) + grow),
+            ]) else {
+                continue;
+            };
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    if !self.get(i, j).is_void() {
+                        continue;
+                    }
+                    let c = self.center(i, j);
+                    if point_seg_distance(c, a, b) <= radius + 0.75
+                        && square_seg_distance(c, a, b) <= radius
+                    {
+                        self.set(i, j, Cell::Occupied);
+                    }
                 }
             }
         }
@@ -598,6 +670,101 @@ fn inside(poly: &[Vec2], p: Vec2) -> bool {
         j = i;
     }
     c
+}
+
+/// The four corners of the unit cell square centred on `c`.
+#[inline]
+fn cell_square(c: Vec2) -> [Vec2; 4] {
+    [
+        c + vec2(-0.5, -0.5),
+        c + vec2(0.5, -0.5),
+        c + vec2(0.5, 0.5),
+        c + vec2(-0.5, 0.5),
+    ]
+}
+
+/// Exact rectangle-rectangle intersection test (separating axis theorem): the cell square and
+/// the OBB intersect unless they are separable on one of the four candidate axes. Touching
+/// counts as intersecting, matching the conservative rule of the render path.
+fn square_intersects_obb(c: Vec2, obb: &OBB) -> bool {
+    let square = cell_square(c);
+    let axes = [obb.axis()[0], obb.axis()[1], Vec2::X, Vec2::Y];
+    axes.iter().all(|&a| {
+        let (mut clo, mut chi) = (f32::MAX, f32::MIN);
+        for &p in &square {
+            let d = p.dot(a);
+            clo = clo.min(d);
+            chi = chi.max(d);
+        }
+        let (mut olo, mut ohi) = (f32::MAX, f32::MIN);
+        for p in obb.corners {
+            let d = p.dot(a);
+            olo = olo.min(d);
+            ohi = ohi.max(d);
+        }
+        clo <= ohi && olo <= chi
+    })
+}
+
+/// Distance from point `p` to segment `a..b`.
+fn point_seg_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.mag2();
+    if len2 <= f32::EPSILON {
+        return (p - a).mag();
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    (p - (a + ab * t)).mag()
+}
+
+fn cross_sign(a: Vec2, b: Vec2, c: Vec2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn on_segment(a: Vec2, b: Vec2, p: Vec2) -> bool {
+    p.x.min(a.x).max(b.x) >= p.x
+        && p.x.max(a.x).min(b.x) <= p.x
+        && p.y.min(a.y).max(b.y) >= p.y
+        && p.y.max(a.y).min(b.y) <= p.y
+}
+
+/// True when segments `a..b` and `c..d` share at least one point (crossings included).
+fn segments_intersect(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> bool {
+    const EPS: f32 = 1e-6;
+    let o1 = cross_sign(a, b, c);
+    let o2 = cross_sign(a, b, d);
+    let o3 = cross_sign(c, d, a);
+    let o4 = cross_sign(c, d, b);
+    (o1.abs() > EPS
+        && o2.abs() > EPS
+        && o1.signum() != o2.signum()
+        && o3.abs() > EPS
+        && o4.abs() > EPS
+        && o3.signum() != o4.signum())
+        || (o1.abs() <= EPS && on_segment(a, b, c))
+        || (o2.abs() <= EPS && on_segment(a, b, d))
+        || (o3.abs() <= EPS && on_segment(c, d, a))
+        || (o4.abs() <= EPS && on_segment(c, d, b))
+}
+
+/// Distance between segments `a..b` and `c..d`: zero when they cross, otherwise the minimum
+/// over the four endpoint-to-opposite-segment distances (exact for disjoint segments).
+fn seg_seg_distance(a: Vec2, b: Vec2, c: Vec2, d: Vec2) -> f32 {
+    if segments_intersect(a, b, c, d) {
+        return 0.0;
+    }
+    point_seg_distance(a, c, d)
+        .min(point_seg_distance(b, c, d))
+        .min(point_seg_distance(c, a, b))
+        .min(point_seg_distance(d, a, b))
+}
+
+/// Distance from the unit cell square centred on `c` to segment `a..b`.
+fn square_seg_distance(c: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let square = cell_square(c);
+    (0..4)
+        .map(|k| seg_seg_distance(square[k], square[(k + 1) % 4], a, b))
+        .fold(f32::MAX, f32::min)
 }
 
 fn seg_distance(p: Vec2, a: Vec2, b: Vec2) -> f32 {
@@ -1590,5 +1757,99 @@ mod tests {
         let v = voids_of(&rect_raster((0, 0), 6, 6), &[], &[]);
         assert!(v[0].key.is_some());
         assert_eq!(v[0].key.unwrap().1, v[0].pole_cell);
+    }
+
+    #[test]
+    fn covering_bounded_checks_the_rounded_dims_before_allocating() {
+        let small =
+            Raster::covering_bounded(Vec2::X, vec2(0.0, 0.0), vec2(9.4, 4.2), Cell::Free, 100);
+        let expected = Raster::covering(Vec2::X, vec2(0.0, 0.0), vec2(9.4, 4.2), Cell::Free);
+        assert_eq!(small, Some(expected));
+        // A zero cap never fits, even a single cell.
+        assert_eq!(
+            Raster::covering_bounded(Vec2::X, vec2(0.0, 0.0), vec2(0.0, 0.0), Cell::Free, 0),
+            None
+        );
+        // The cap counts cells: exactly max fits, one more does not.
+        assert!(Raster::covering_bounded(
+            Vec2::X,
+            vec2(0.0, 0.0),
+            vec2(200.0, 200.0),
+            Cell::Free,
+            200 * 200
+        )
+        .is_some());
+        assert!(Raster::covering_bounded(
+            Vec2::X,
+            vec2(0.0, 0.0),
+            vec2(200.0, 200.0),
+            Cell::Free,
+            200 * 200 - 1
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn mark_obb_matches_exact_interval_overlap_when_axis_aligned() {
+        let obb = OBB::new(vec2(3.0, 4.55), Vec2::X, 3.4, 4.7);
+        let mut raster = rect_raster((0, 0), 10, 10);
+        raster.mark_obb(&obb);
+        // Independent reference: interval overlap of the cell square with the OBB extents.
+        let (x0, x1) = (3.0 - 1.7, 3.0 + 1.7);
+        let (y0, y1) = (4.55 - 2.35, 4.55 + 2.35);
+        for j in 0..10 {
+            for i in 0..10 {
+                let (cx, cy) = (i as f32 + 0.5, j as f32 + 0.5);
+                let hit = cx - 0.5 <= x1 && x0 <= cx + 0.5 && cy - 0.5 <= y1 && y0 <= cy + 0.5;
+                assert_eq!(raster.get(i, j) == Cell::Occupied, hit, "cell ({i},{j})");
+            }
+        }
+    }
+
+    #[test]
+    fn mark_obb_marks_corner_touching_cells_and_never_inflates() {
+        // 45-degree diamond centred (5.5, 5.5), half-extent 2: |dx| + |dy| <= 2*sqrt(2).
+        let dir = vec2(1.0, 1.0).try_normalize().unwrap();
+        let obb = OBB::new(vec2(5.5, 5.5), dir, 4.0, 4.0);
+        let mut raster = rect_raster((0, 0), 10, 10);
+        raster.mark_obb(&obb);
+        // Centre cell: inside the diamond.
+        assert_eq!(raster.get(5, 5), Cell::Occupied);
+        // (3,4): centre (3.5,4.5) is outside (2 + 1 > 2*sqrt(2)), but the corner (4,5)
+        // reaches in (1.5 + 0.5 <= 2*sqrt(2)) — the H2 case a centre-only test misses.
+        assert_eq!(raster.get(3, 4), Cell::Occupied);
+        // (3,3): the nearest corner (4,4) sits 3.0 from the centre, beyond 2*sqrt(2):
+        // no inflation may mark it.
+        assert_eq!(raster.get(3, 3), Cell::Free);
+    }
+
+    #[test]
+    fn mark_stroke_marks_cells_reached_by_a_corner_but_not_further() {
+        // Horizontal stroke along y = 0.5, radius 0.6; row centres sit at y = 0.5, 1.5, 2.5.
+        let mut raster = rect_raster((0, 0), 12, 4);
+        raster.mark_stroke(&[vec2(-0.5, 0.5), vec2(11.5, 0.5)], 0.6);
+        for i in 0..12 {
+            assert_eq!(raster.get(i, 0), Cell::Occupied, "centre row ({i},0)");
+            // Centre 1.0 away: the corner reaches 0.5 <= 0.6.
+            assert_eq!(raster.get(i, 1), Cell::Occupied, "corner-reach row ({i},1)");
+            // Centre 2.0 away: even the nearest square edge sits 1.5 > 0.6 away.
+            assert_eq!(raster.get(i, 2), Cell::Free, "far row ({i},2)");
+        }
+        // Vertical stroke x = 5.5, y in [0.5, 2.5]: side reach and capped ends.
+        let mut raster = rect_raster((0, 0), 10, 5);
+        raster.mark_stroke(&[vec2(5.5, 0.5), vec2(5.5, 2.5)], 0.6);
+        for j in 0..3 {
+            for i in 4..=6 {
+                assert_eq!(raster.get(i, j), Cell::Occupied, "({i},{j})");
+            }
+        }
+        // One column further out: the square reaches x = 4.0 / x = 7.0, 1.5 from the stroke.
+        assert_eq!(raster.get(3, 1), Cell::Free);
+        assert_eq!(raster.get(7, 1), Cell::Free);
+        // Past the capped end the corner reach no longer fits: the cell straight above the
+        // end counts (0.5 <= 0.6), the diagonal neighbours miss (0.71 > 0.6).
+        assert_eq!(raster.get(4, 3), Cell::Free);
+        assert_eq!(raster.get(5, 3), Cell::Occupied);
+        assert_eq!(raster.get(6, 3), Cell::Free);
     }
 }
