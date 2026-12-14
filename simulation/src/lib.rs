@@ -2374,14 +2374,26 @@ impl std::error::Error for SaveLoadError {
     }
 }
 
-/// Returned after a durable snapshot replacement.
+/// Returned after a snapshot publication attempt. Only [`SavePhase::Sidecars-
+/// Failed`] means an artifact is missing from disk; a committed rename is
+/// never rolled back, so durability-uncertain outcomes stay `Ok`.
 #[derive(Debug)]
 pub enum SavePhase {
+    /// Snapshot and all sidecars published durably.
     Complete,
+    /// Snapshot published; at least one sidecar failed before its rename and
+    /// is not visible.
     SidecarsFailed {
         replay: Option<AtomicWriteError>,
         meta: Option<AtomicWriteError>,
     },
+    /// Snapshot rename committed and visible, but its post-rename directory
+    /// sync failed: crash durability uncertain. Never rolled back.
+    SnapshotNotDurable,
+    /// Snapshot published durably; every sidecar that should exist is
+    /// committed and visible, but at least one post-rename directory sync
+    /// failed: those sidecars' crash durability is uncertain.
+    SidecarsNotDurable { replay: bool, meta: bool },
 }
 
 /// Owned state for a single revision of a city.
@@ -2640,8 +2652,15 @@ impl EncodedSlot {
             })
         });
         commit_snapshot();
-        if let Err(error) = snapshot_result.unwrap()? {
-            return Some(Err(SaveLoadError::SnapshotWrite(error)));
+        match snapshot_result.unwrap()? {
+            Ok(()) => {}
+            // The rename committed: the new snapshot is visible and must
+            // never be rolled back or reported as an intact previous save.
+            Err(AtomicWriteError::PostCommitDurability(error)) => {
+                log::warn!("Snapshot {id} was replaced but its durability is uncertain: {error}");
+                return Some(Ok(SavePhase::SnapshotNotDurable));
+            }
+            Err(error) => return Some(Err(SaveLoadError::SnapshotWrite(error))),
         }
         let replay = staged_replay
             .unwrap_or_else(|| remove_replay(&paths.replay).map_err(AtomicWriteError::PreCommit));
@@ -2659,11 +2678,23 @@ impl EncodedSlot {
             camera: self.camera,
         };
         let meta = saveload::write_slot_meta(root, id, &meta);
-        Some(Ok(match (replay, meta) {
-            (Ok(()), Ok(())) => SavePhase::Complete,
-            (replay, meta) => SavePhase::SidecarsFailed {
-                replay: replay.err(),
-                meta: meta.err(),
+        let (replay, meta) = (replay.err(), meta.err());
+        let pre_commit = |error: &Option<AtomicWriteError>| {
+            matches!(error, Some(AtomicWriteError::PreCommit(_)))
+        };
+        let post_commit = |error: &Option<AtomicWriteError>| {
+            matches!(error, Some(AtomicWriteError::PostCommitDurability(_)))
+        };
+        Some(Ok(match (&replay, &meta) {
+            (None, None) => SavePhase::Complete,
+            // A sidecar that failed before its rename is not visible; that
+            // outweighs any durability nuance of the other sidecars.
+            _ if pre_commit(&replay) || pre_commit(&meta) => SavePhase::SidecarsFailed { replay, meta },
+            // Every failed sidecar committed and is visible: report which
+            // ones have uncertain durability instead of "could not save".
+            _ => SavePhase::SidecarsNotDurable {
+                replay: post_commit(&replay),
+                meta: post_commit(&meta),
             },
         }))
     }

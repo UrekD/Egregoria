@@ -2943,6 +2943,17 @@ fn apply_save_result(
                     _ => "metadata",
                 };
                 Some(format!("City saved. Could not save {sidecars}."))
+            } else if matches!(phase, simulation::SavePhase::SnapshotNotDurable) {
+                log::warn!("Snapshot {} was replaced but its durability is uncertain", save.request.slot);
+                Some("City saved. Durability uncertain (directory sync failed).".into())
+            } else if let simulation::SavePhase::SidecarsNotDurable { replay, meta } = phase {
+                log::warn!("Saved snapshot; sidecar durability uncertain: replay={replay}, metadata={meta}");
+                let sidecars = match (replay, meta) {
+                    (true, true) => "replay and metadata",
+                    (true, false) => "replay",
+                    _ => "metadata",
+                };
+                Some(format!("City saved. {sidecars} durability uncertain."))
             } else if matches!(save.request.kind, SaveKind::Manual | SaveKind::SaveAs) {
                 Some("City saved.".into())
             } else {

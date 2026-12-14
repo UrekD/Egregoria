@@ -408,3 +408,107 @@ fn compat_p02_post_commit_durability_keeps_a_matching_pair() {
         );
     }
 }
+/// P0.2: a slot publish whose rename committed but whose post-rename
+/// directory sync failed must report *committed, not durable* — never fail
+/// the save and claim the previous slot is intact. The same distinction
+/// applies to sidecars: a committed sidecar rename stays visible and only
+/// its durability is uncertain.
+#[test]
+fn compat_p02_slot_publish_distinguishes_committed_from_durable() {
+    use common::saveload::{set_directory_sync_fault, slot_paths, SlotId};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let dir = claim_save_dir("slotpub");
+    let mut test = TestCtx::new_fast();
+    let id = SlotId::new("p02slot").unwrap();
+    let paths = slot_paths(&dir, &id).unwrap();
+
+    // ---- Phase A: the snapshot rename commits, then the ZIP's directory
+    // sync fails. The new snapshot stays visible; report it as committed but
+    // not durable instead of failing the whole save.
+    {
+        let capture = test.g.capture_slot(SnapshotRevision::new(1)).unwrap();
+        let encoded = capture.encode_with_limit(crate::MAX_SNAPSHOT_BYTES).unwrap();
+        encoded.publish(&dir, &id).unwrap();
+        let baseline = fs::read(&paths.zip).unwrap();
+
+        let zip_file = paths.zip.file_name().unwrap().to_owned();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let counter = fired.clone();
+        let fault = move |path: &std::path::Path| -> std::io::Result<()> {
+            if path.file_name() == Some(zip_file.as_os_str()) {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other("injected directory sync failure"))
+            } else {
+                Ok(())
+            }
+        };
+        set_directory_sync_fault(Some(Arc::new(fault)));
+        let capture = test.g.capture_slot(SnapshotRevision::new(2)).unwrap();
+        let encoded = capture.encode_with_limit(crate::MAX_SNAPSHOT_BYTES).unwrap();
+        let phase = encoded.publish(&dir, &id);
+        set_directory_sync_fault(None);
+
+        assert!(
+            fired.load(Ordering::SeqCst) >= 1,
+            "the injected ZIP sync fault never fired"
+        );
+        let phase = phase.expect("a committed snapshot rename must not fail the save");
+        assert!(
+            matches!(phase, crate::SavePhase::SnapshotNotDurable),
+            "a committed snapshot rename with a failed sync must report \
+             committed-not-durable, got {phase:?}"
+        );
+        assert_ne!(
+            fs::read(&paths.zip).unwrap(),
+            baseline,
+            "a committed rename is never rolled back"
+        );
+    }
+
+    // ---- Phase B: the sidecar rename commits, then its directory sync
+    // fails. The sidecar stays visible; the save reports which sidecars are
+    // committed-but-not-durable instead of "could not save".
+    {
+        test.g.write::<Replay>().enabled = true;
+        test.g.write::<Replay>().registry = Some(prototypes::prototypes().fingerprint());
+        let capture = test.g.capture_slot(SnapshotRevision::new(3)).unwrap();
+        let encoded = capture.encode_with_limit(crate::MAX_SNAPSHOT_BYTES).unwrap();
+        encoded.publish(&dir, &id).unwrap();
+        let baseline_sidecar = fs::read(&paths.replay).unwrap();
+
+        let replay_file = paths.replay.file_name().unwrap().to_owned();
+        let fired = Arc::new(AtomicUsize::new(0));
+        let counter = fired.clone();
+        let fault = move |path: &std::path::Path| -> std::io::Result<()> {
+            if path.file_name() == Some(replay_file.as_os_str()) {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other("injected directory sync failure"))
+            } else {
+                Ok(())
+            }
+        };
+        set_directory_sync_fault(Some(Arc::new(fault)));
+        let capture = test.g.capture_slot(SnapshotRevision::new(4)).unwrap();
+        let encoded = capture.encode_with_limit(crate::MAX_SNAPSHOT_BYTES).unwrap();
+        let phase = encoded.publish(&dir, &id);
+        set_directory_sync_fault(None);
+
+        assert!(
+            fired.load(Ordering::SeqCst) >= 1,
+            "the injected sidecar sync fault never fired"
+        );
+        let phase = phase.expect("a committed sidecar rename must not fail the save");
+        assert!(
+            matches!(phase, crate::SavePhase::SidecarsNotDurable { replay: true, meta: false }),
+            "a committed sidecar rename with a failed sync must report \
+             uncertain sidecar durability, got {phase:?}"
+        );
+        assert_ne!(
+            fs::read(&paths.replay).unwrap(),
+            baseline_sidecar,
+            "a committed sidecar rename is never rolled back"
+        );
+    }
+}

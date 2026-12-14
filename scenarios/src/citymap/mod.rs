@@ -589,6 +589,14 @@ fn export_slot(paths: SourcePaths<'_>, out: &Path, delivery: Delivery) -> Result
                 "lesce_town staging sidecars failed (replay: {replay:?}, metadata: {meta:?})"
             ));
         }
+        SavePhase::SnapshotNotDurable => {
+            return Err("lesce_town staging snapshot durability is uncertain (directory sync failed)".to_string());
+        }
+        SavePhase::SidecarsNotDurable { replay, meta } => {
+            return Err(format!(
+                "lesce_town staging sidecars have uncertain durability (replay: {replay}, metadata: {meta})"
+            ));
+        }
     }
 
     let entries = simulation::list_slots_with_revisions(&stage.path, |path, kind| {
