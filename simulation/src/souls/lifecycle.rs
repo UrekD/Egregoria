@@ -257,7 +257,11 @@ pub(crate) fn reanchor_moved_site(sim: &mut Simulation, id: BuildingID) {
         let site = map.get(id).expect("relocated site is live");
         (site.door_pos, site.obb.center().z(site.height))
     };
-    if let Some(SoulID::GoodsCompany(owner)) = sim.resources.read::<BuildingInfos>().owner(id) {
+    let moved = match sim.resources.read::<BuildingInfos>().owner(id) {
+        Some(SoulID::GoodsCompany(owner)) => Some(owner),
+        _ => None,
+    };
+    if let Some(owner) = moved {
         if let Some(company) = sim.world.companies.get_mut(owner) {
             company.trans.pos = center;
             sim.resources
@@ -270,6 +274,14 @@ pub(crate) fn reanchor_moved_site(sim: &mut Simulation, id: BuildingID) {
                     }
                 }
             }
+        }
+    }
+    // A move swaps the site's road and pipe connections, so re-derive the moved
+    // company's hiring indexes exactly as a reload rebuilds them. Without this,
+    // utility membership and the hiring cursor drift away from a reloaded city.
+    if let Some(owner) = moved {
+        if let Some(max_workers) = sim.world.companies.get(owner).map(|c| c.comp.max_workers) {
+            crate::economy::jobtiers::on_slots_changed(sim, owner, max_workers);
         }
     }
     // Plans can contain a walking endpoint at the former door even though their
