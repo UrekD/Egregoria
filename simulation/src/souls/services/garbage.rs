@@ -34,7 +34,8 @@ use crate::transportation::{Location, VehicleKind, VehicleState};
 use crate::{HumanID, Simulation, VehicleID};
 
 use super::access::{
-    AccessBudget, AccessError, DirectedLaneAnchor, DriveSearch, FireApronPreview, APRON_WORK,
+    AccessBudget, AccessError, DirectedLaneAnchor, DriveSearch, FireApronPreview, ReservedBays,
+    APRON_WORK,
 };
 use super::claims::{
     ClaimConflict, ClaimKey, ClaimOwner, ClaimRegistry, ClaimSet, ClaimTicket, GeoClaim,
@@ -952,8 +953,8 @@ pub(crate) fn prepare_access(
             }
             let mut apron = bay.apron.clone();
             if !super::fire::reanchor_idle_apron(&map, site, &mut apron)
-                || apron.arrival != bay.apron.arrival
-                || apron.departure != bay.apron.departure
+                || !super::fire::anchor_matches(&apron.arrival, &bay.apron.arrival)
+                || !super::fire::anchor_matches(&apron.departure, &bay.apron.departure)
                 || super::fire::validate_apron(&map, &apron, false).is_err()
             {
                 return Err(AccessError::MissingFrontage);
@@ -1007,13 +1008,14 @@ fn prepare_frontage(
             Some(road),
             door,
             proposed_building,
-            &footprints,
+            ReservedBays::from(footprints.as_slice()),
             super::access::ServiceBayDoor::Boarding,
+            false,
             work,
         )?;
         let owner = owner(site, bay as u8, None);
         let shapes = apron.protected_footprints();
-        geometry.extend(shapes.map(|shape| GeoClaim::Frontage { owner, shape }));
+        geometry.extend(apron.frontage_claims(owner));
         footprints.extend(shapes);
         keys.extend(curb_keys(&apron, owner));
         aprons.push((bay as u8, apron));
@@ -1121,10 +1123,7 @@ pub(crate) fn commission(sim: &mut Simulation, site: BuildingID, access: Garbage
         sim.read::<ClaimRegistry>()
             .write()
             .unwrap()
-            .try_claim_all(
-                &keys,
-                &shapes.map(|shape| GeoClaim::Frontage { owner, shape }),
-            )
+            .try_claim_all(&keys, &apron.frontage_claims(owner))
             .expect("prepared garbage frontage");
         sim.write::<ParkingManagement>().install_service_curb(
             ServiceCurbOwner::Bay { site, bay },
@@ -2740,8 +2739,8 @@ impl GarbageFleet {
                 if !pending {
                     let mut reanchored = apron.clone();
                     if !super::fire::reanchor_idle_apron(&map, site, &mut reanchored)
-                        || apron.arrival != reanchored.arrival
-                        || apron.departure != reanchored.departure
+                        || !super::fire::anchor_matches(&apron.arrival, &reanchored.arrival)
+                        || !super::fire::anchor_matches(&apron.departure, &reanchored.departure)
                     {
                         return Err("invalid garbage depot access");
                     }

@@ -36,7 +36,21 @@ jobs:
       - name: Generate playable save slots
         shell: bash
         timeout-minutes: 60
+        # v0.16.0: the regenerated Lesce Town misses its opening gates (food, garbage coverage,
+        # traffic), so it is not regenerated; the v0.15.1 slot is shipped and loaded below instead.
+        env:
+          EGR_RELEASE_TOWN_GENERATOR: ""
         run: scripts/build-windows-with-slots.sh --release-slots world "${CARGO_TARGET_DIR:-target}"
+
+      - name: Add the v0.15.1 Lesce Town slot
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.15.1 --repo "$GITHUB_REPOSITORY" --pattern cities.zip --dir lesce-v0151
+          7z x -olesce-v0151 lesce-v0151/cities.zip 'world/lesce_town.*'
+          cp lesce-v0151/world/lesce_town.* world/
+          cargo run --locked --release -p scenarios -- bench-slot --root world --slot lesce_town --warmup 0 --ticks 1 >/dev/null
 
       - name: Create cities archive
         run: 7z a -tzip cities.zip world

@@ -17,7 +17,8 @@ export CARGO_TARGET_DIR=$2
 town_generator=${3:-}
 cache=$CARGO_TARGET_DIR/windows-slots
 if $release_slots; then
-    town_generator=citymap-build
+    # EGR_RELEASE_TOWN_GENERATOR='' skips generating lesce_town (v0.16.0 ships the v0.15.1 slot instead).
+    town_generator=${EGR_RELEASE_TOWN_GENERATOR-citymap-build}
     cache=$CARGO_TARGET_DIR/release-slots
 fi
 current=$cache/current

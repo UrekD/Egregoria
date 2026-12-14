@@ -1800,20 +1800,30 @@ fn plan_ambulance_bays(
     proposed_building: Option<OBB>,
     count: u32,
 ) -> Result<Vec<FireApronPreview>, AccessError> {
-    let mut work = AccessBudget(access::APRON_WORK);
     let mut aprons = Vec::new();
-    let mut footprints = Vec::new();
-    for _ in 0..count {
+    // Every bay reuses the clinic door, so their walking corridors are the
+    // shared pedestrian approach of the frontage. Only the vehicle
+    // envelopes and curb claims stay exclusive between bays.
+    let mut envelopes = Vec::new();
+    let mut approaches = Vec::new();
+    for index in 0..count {
+        let mut work = AccessBudget(access::APRON_WORK);
         let apron = access::check_service_bay(
             sim,
             road,
             door,
             proposed_building,
-            &footprints,
+            access::ReservedBays {
+                exclusive: &envelopes,
+                shared: &approaches,
+            },
             access::ServiceBayDoor::Building,
+            count > 1 && index == 0,
             &mut work,
         )?;
-        footprints.extend(apron.protected_footprints());
+        let [envelope, corridor] = apron.protected_footprints();
+        envelopes.push(envelope);
+        approaches.push(corridor);
         aprons.push(apron);
     }
     Ok(aprons)
@@ -1861,11 +1871,7 @@ pub fn commission_ambulances(sim: &mut Simulation, site: BuildingID) -> Result<(
     let mut keys = Vec::new();
     for (index, apron) in aprons.iter().enumerate() {
         let owner = ambulance_owner((site, index as u8), None);
-        geometry.extend(
-            apron
-                .protected_footprints()
-                .map(|shape| GeoClaim::Frontage { owner, shape }),
-        );
+        geometry.extend(apron.frontage_claims(owner));
         keys.extend(curb_keys(apron, owner));
     }
     let road = aprons.first().ok_or(AccessError::MissingStation)?.road;
@@ -3895,7 +3901,15 @@ mod tests {
         recover(person, case, &mut cases, elapsed_tick(sim), true);
     }
 
-    fn ambulance_depot(mut test: TestCtx, x: f32) -> (TestCtx, BuildingID, CompanyID) {
+    fn ambulance_depot(test: TestCtx, x: f32) -> (TestCtx, BuildingID, CompanyID) {
+        ambulance_depot_with_door(test, x, vec2(0., -9.))
+    }
+
+    fn ambulance_depot_with_door(
+        mut test: TestCtx,
+        x: f32,
+        door_offset: Vec2,
+    ) -> (TestCtx, BuildingID, CompanyID) {
         use crate::world_command::WorldCommand;
 
         test.g = Simulation::new_authored_flat(1, 0).unwrap();
@@ -3918,7 +3932,7 @@ mod tests {
         let kind = BuildingKind::GoodsCompany(proto);
         let footprint = OBB::new(vec2(x, 147.), Vec2::Y, 20., 20.);
         let gen = BuildingGen::NoWalkway {
-            door_pos: vec2(0., -9.),
+            door_pos: door_offset,
         };
         let preview = preview_new_clinic_frontages(&test.g, footprint, kind, gen, road)
             .expect("clinic frontage preview");
@@ -3967,6 +3981,42 @@ mod tests {
         let (test, clinic, _) = ambulance_depot(TestCtx::new_fast(), 102.0);
         let resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
         assert!(resumed.read::<HealthFleet>().is_commissioned(clinic));
+        assert_eq!(resumed.hashes(), test.g.hashes());
+    }
+
+    #[test]
+    fn a_two_bay_clinic_commissions_both_bays_and_reloads() {
+        if !crate::tests::in_prototype_fixture_process(
+            module_path!(),
+            "a_two_bay_clinic_commissions_both_bays_and_reloads",
+        ) {
+            return;
+        }
+        let test = TestCtx::new_fast();
+        // Every bay of a clinic shares the door's pedestrian corridor, so a
+        // multi-bay clinic needs the shared-frontage rule to commission.
+        prototypes::test_prototypes(
+            r#"
+            package.path = "../base_mod/?.lua"
+            require("data")
+            for _, prototype in ipairs(data) do
+                if prototype.name == "clinic" then
+                    prototype.n_workers = 16
+                    prototype.care.ambulance_bays = 2
+                end
+            end
+            "#,
+        );
+        let (test, clinic, _) = ambulance_depot(test, 200.0);
+        let depot = test.g.read::<HealthFleet>();
+        assert_eq!(depot.depots[&clinic].bays.len(), 2);
+        drop(depot);
+        let resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert!(resumed.read::<HealthFleet>().is_commissioned(clinic));
+        assert_eq!(
+            resumed.read::<HealthFleet>().depots[&clinic].bays.len(),
+            2
+        );
         assert_eq!(resumed.hashes(), test.g.hashes());
     }
 
@@ -4022,6 +4072,24 @@ mod tests {
         );
         drop(fleet);
         (test, home, clinic, patient, crew)
+    }
+
+    #[test]
+    fn a_clinic_door_rounded_outside_its_wall_still_commissions() {
+        // The wet Lesce town clinic: f32 rounding left the door point
+        // ~0.2 mm outside the building's wall, so the zero-tolerance point
+        // projection misses the clinic and its own wall blocks the walking
+        // corridor. The accessed_site fallback must find the building by
+        // its door instead. The fixture exaggerates the rounding error to
+        // 0.2 units: the door sits 0.2 units outside the 20x20 wall, and
+        // the corridor's 0.9-unit overshoot past the door reaches through
+        // the wall, so without the fallback the clinic blocks its own
+        // approach and commissioning fails.
+        let (test, clinic, _) =
+            ambulance_depot_with_door(TestCtx::new_fast(), 200.0, vec2(0., -10.2));
+        let resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert!(resumed.read::<HealthFleet>().is_commissioned(clinic));
+        assert_eq!(resumed.hashes(), test.g.hashes());
     }
 
     #[test]

@@ -20,11 +20,14 @@ Changes since v0.15.1.
 - Construction undo and redo restore every fire-station bay and its truck apron. Moving a station preserves its fleet when the new site fits all of its bays.
 - Undoing a bulldozer operation that removed a building and individual props restores the recorded prop removals. Redo applies them again.
 - Junction geometry uses both sides of a connecting road when it places the point where the two roads meet.
+- Clinics with several ambulance bays keep every bay and ambulance after building, commissioning and reloading.
 - Residents with severe medical cases can still receive an ambulance when they cannot walk to a clinic. Transit selections survive edits, and transit tools validate changes when released.
 
 ### Saves and replays
 
 City saves from v0.12.0 through v0.15.1 remain loadable. They keep the earlier hiring system with households disabled. Stock fire stations in v0.15.0 and v0.15.1 saves keep their assigned crews and gain open jobs for the expanded shifts. The game discards older recordings embedded in a city save. Use the original game version to play a v0.15.x standalone replay. Multiplayer peers must use the current game version.
+
+The bundled Lesce Town city is the v0.15.1 save. It loads with the earlier hiring system and households disabled; a regenerated Lesce Town follows in a later update.
 
 ## v0.15.1
 

@@ -1523,6 +1523,8 @@ pub(crate) mod tests {
         use scenarios::ScenarioCtx;
         use simulation::SimulationOptions;
 
+        // Must pass alone (nextest): set the cwd and init the registries.
+        crate::init::ensure_test_env();
         let mut ctx = ScenarioCtx::new(SimulationOptions {
             terrain_size: 4,
             ..SimulationOptions::LEGACY
@@ -1557,6 +1559,8 @@ pub(crate) mod tests {
         use scenarios::ScenarioCtx;
         use simulation::SimulationOptions;
 
+        // Must pass alone (nextest): set the cwd and init the registries.
+        crate::init::ensure_test_env();
         let mut ctx = ScenarioCtx::new(SimulationOptions {
             terrain_size: 4,
             ..SimulationOptions::LEGACY
