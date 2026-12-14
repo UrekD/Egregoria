@@ -138,6 +138,66 @@ fn construction_history_restores_zones_and_drops_redo_on_a_new_edit() {
     );
 }
 
+/// Yard dispatch is render-only: a `SetLotLayout` far away must not reach the
+/// construction history and invalidate an unrelated paint batch (PI-LOTFILL-R2-f item 1).
+#[test]
+fn yard_layout_dispatch_does_not_block_unrelated_paint_undo() {
+    use crate::map::{
+        Density, LanePatternBuilder, LotLayout, MapProject, SubscriberChunkID, ZoneGrid, ZoneKind,
+    };
+    use geom::{vec2, Vec2, OBB};
+
+    super::init_test_simulation();
+    // A 2 km x 2 km authored map: two diagonal streets put lots in the
+    // (0,0) and (1,1) subscriber chunks, while the paint sits in the lot-free
+    // chunk (0,1) between them.
+    let mut sim = Simulation::new_authored_flat(4, 6042).unwrap();
+    let street = |x: f32, y: f32| WorldCommand::MapMakeConnection {
+        from: MapProject {
+            pos: vec3(x, y, 0.0),
+            kind: ProjectKind::Ground,
+        },
+        to: MapProject {
+            pos: vec3(x + 60.0, y, 0.0),
+            kind: ProjectKind::Ground,
+        },
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+    };
+    apply(&mut sim, &[street(100.0, 200.0), street(1500.0, 1500.0)]);
+    let paint_pos = vec2(500.0, 1300.0);
+    let far_pos = vec2(1530.0, 1500.0);
+    assert_ne!(
+        SubscriberChunkID::new(paint_pos),
+        SubscriberChunkID::new(far_pos),
+        "the paint and the far layout change must sit in different subscriber chunks"
+    );
+    apply(
+        &mut sim,
+        &[WorldCommand::ZonePaint {
+            area: OBB::new(paint_pos, Vec2::X, 40.0, 40.0),
+            kind: Some(ZoneKind::Residential),
+            density: Density::Low,
+        }],
+    );
+    let painted = sim.read::<ZoneGrid>().cells().clone();
+    assert!(!painted.is_empty());
+    // A layout change regenerates every lot and dispatches Yard over the
+    // bounding rectangle of all lots, which spans the paint's chunk. That
+    // dispatch is render-only and must not touch the construction history.
+    apply(&mut sim, &[WorldCommand::SetLotLayout(LotLayout::Uniform)]);
+    assert_eq!(
+        sim.read::<ZoneGrid>().cells(),
+        &painted,
+        "a layout change must not touch zone cells"
+    );
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert!(
+        sim.read::<ZoneGrid>().cells().is_empty(),
+        "an unrelated far-away SetLotLayout blocked the paint undo"
+    );
+}
+
 #[test]
 fn construction_history_moves_garage_atomically_and_can_undo_it() {
     use crate::map::building_parking::{parking_entrance_near, GarageKind};

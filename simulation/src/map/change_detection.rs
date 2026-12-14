@@ -17,28 +17,23 @@ pub trait CanonicalPosition {
 
 pub type SubscriberChunkID = ChunkID_1024;
 
-/// Subscriber chunks covering the union of the given world-space AABBs.
-/// Render-only yard invalidation (paint, lot layout) uses it to mark the
-/// parcels whose plates must be rebuilt; it never feeds the simulation.
+/// Subscriber chunks covering the given world-space AABBs, per rect rather
+/// than one bounding rectangle over their union: distant parcels must not
+/// dirty every chunk between them. Render-only yard invalidation (paint, lot
+/// layout) uses it to mark the parcels whose plates must be rebuilt; it never
+/// feeds the simulation.
 pub fn chunks_covering(rects: impl IntoIterator<Item = AABB>) -> Vec<SubscriberChunkID> {
-    let mut min = Vec2::splat(f32::INFINITY);
-    let mut max = Vec2::splat(f32::NEG_INFINITY);
+    let mut chunks = BTreeSet::new();
     for rect in rects {
-        min = min.min(rect.ll);
-        max = max.max(rect.ur);
-    }
-    if !(min.x <= max.x && min.y <= max.y) {
-        return Vec::new();
-    }
-    let lo = SubscriberChunkID::new(min);
-    let hi = SubscriberChunkID::new(max);
-    let mut chunks = Vec::new();
-    for x in lo.0..=hi.0 {
-        for y in lo.1..=hi.1 {
-            chunks.push(SubscriberChunkID::new_i16(x, y));
+        let lo = SubscriberChunkID::new(rect.ll);
+        let hi = SubscriberChunkID::new(rect.ur);
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                chunks.insert(SubscriberChunkID::new_i16(x, y));
+            }
         }
     }
-    chunks
+    chunks.into_iter().collect()
 }
 
 bitflags::bitflags! {
