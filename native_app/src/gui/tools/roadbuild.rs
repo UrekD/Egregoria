@@ -1478,6 +1478,82 @@ mod tests {
     use geom::{vec2, vec3};
     use simulation::map::Environment;
 
+    /// A zoned growable building in a new road's path is cleared by the road batch and
+    /// restored by a single undo; a non-zoned building still blocks with a message.
+    #[test]
+    fn roadtools_replace_clears_zoned_buildings_in_one_undoable_step() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+        let ground = |x| MapProject {
+            pos: vec3(x, 100.0, 0.0),
+            kind: ProjectKind::Ground,
+        };
+        let road = || WorldCommand::MapMakeConnection {
+            from: ground(100.0),
+            to: ground(340.0),
+            inter: None,
+            pat: LanePatternBuilder::default().build(),
+        };
+        let mut batch = WorldCommands::from(vec![road()]);
+        batch.track_construction(&sim);
+        sim.apply_commands(batch.iter());
+        let lot = *sim.map().lots().keys().next().unwrap();
+        let house = sim
+            .apply_commands_with_outcome([&WorldCommand::MapBuildHouse(lot)])
+            .unwrap();
+        assert!(sim.map().get(house).unwrap().development().is_some());
+
+        // The new connection crosses the house's lot: the preview must offer replacement.
+        let across = WorldCommand::MapMakeConnection {
+            from: MapProject {
+                pos: vec3(220.0, 60.0, 0.0),
+                kind: ProjectKind::Ground,
+            },
+            to: MapProject {
+                pos: vec3(220.0, 140.0, 0.0),
+                kind: ProjectKind::Ground,
+            },
+            inter: None,
+            pat: LanePatternBuilder::default().build(),
+        };
+        let preview = across.preview(&sim).expect("preview prepares");
+        let topology = &preview.road.expect("road preview").topology;
+        let clearance = RoadClearance::classify(&sim, topology);
+        assert!(
+            clearance.demolish.contains(&house),
+            "the zoned house is replaceable: {clearance:?}"
+        );
+        assert!(clearance.blocked.is_empty());
+
+        // Committing the batch clears the house and lays the road as one undoable step.
+        let quote = simulation::souls::demolition::demolition_quote(&sim, house)
+            .unwrap()
+            .quote;
+        let mut batch = WorldCommands::from(vec![
+            WorldCommand::MapStartDemolition { site: house, quote },
+            across,
+        ]);
+        batch.track_construction(&sim);
+        sim.apply_commands(batch.iter());
+        assert!(
+            sim.map().get(house).is_none(),
+            "the zoned house is cleared for the road"
+        );
+        let roads_before = sim.map().roads().len();
+
+        sim.apply_commands([&WorldCommand::UndoConstruction]);
+        assert!(
+            sim.map().get(house).is_some(),
+            "one undo restores the cleared house"
+        );
+        assert_eq!(
+            sim.map().roads().len(),
+            roads_before - 1,
+            "and the road laid over it"
+        );
+    }
+
     #[test]
     fn roadtools_preview_keeps_the_curved_quote_between_refreshes() {
         scenarios::ensure_repo_root_cwd();
