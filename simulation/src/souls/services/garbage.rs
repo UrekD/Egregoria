@@ -3161,7 +3161,7 @@ pub(crate) fn dbg_staffing(sim: &Simulation, site: BuildingID) -> (bool, usize, 
             (
                 h.is_some(),
                 h.map_or(false, |h| h.location == Location::Building(site)),
-                h.and_then(|h| h.work).is_some_and(|w| w.workplace == site),
+                h.is_some_and(|h| h.work.as_ref().is_some_and(|w| w.workplace == site)),
             )
         })
         .collect();
