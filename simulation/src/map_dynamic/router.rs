@@ -3211,19 +3211,6 @@ impl Router {
             steps.push(RoutingStep::GetOutVehicle(car));
         }
 
-        if vehicle.is_none()
-            && !self.walk_only_pickup
-            && Itinerary::route(now, start, obj, map, PathKind::Pedestrian).is_none()
-        {
-            // A walk that cannot complete would strand the resident with a
-            // "path not found" icon; fail the plan instead so callers abort
-            // the trip and the routing pass ends it cleanly
-            // (PI-HOTFIX-0161-H review). Walk-only pickup errands are exempt:
-            // their goods are already reserved and the pickup-stall refund
-            // (PICKUP_STALL_TICKS) is their safety net for a road edit that
-            // cuts the store off mid-errand.
-            return Err(RouterError::NoWalkingRoute);
-        }
         steps.push(RoutingStep::WalkTo(obj));
         Ok(())
     }

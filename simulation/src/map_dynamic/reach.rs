@@ -23,60 +23,28 @@ pub(crate) fn any_mode_reaches(
     transit: Option<&Transit>,
 ) -> bool {
     walk_reaches(map, walking, origin, target)
-        || car.is_some_and(|pos| car_reaches(map, walking, origin, pos, target))
+        || car.is_some_and(|pos| car_reaches(map, pos, target))
         || transit.is_some_and(|network| transit_connects(network, walking, map, origin, target))
 }
 
-/// The whole trip a car-using resident would actually take: walk to the car
-/// where it stands, drive to the road the building fronts, and walk from the
-/// drop-off point to the door. A car the resident cannot reach on foot, or a
-/// frontage whose door no walk reaches, is not a usable trip (PI-HOTFIX-0161-H
-/// review). Parking availability does not gate the trip: when no bay is free
-/// the router drops the resident at the curb and walks them in, so the final
-/// walk — not a spot — is what decides.
-fn car_reaches(
-    map: &Map,
-    walking: &mut WalkingComponents,
-    origin: Vec3,
-    car: Vec3,
-    target: &Building,
-) -> bool {
+/// Whether the household's car can drive to the building's frontage: the
+/// building fronts a road the car can reach, aimed at that road's frontage
+/// point so a door beside an unrelated stretch of asphalt does not make a
+/// disconnected frontage car-reachable (PI-HOTFIX-0161-H). This is the metering
+/// question every destination choice, retail credit and hiring gate shares:
+/// *does the household own a car that reaches the door's street?* Getting the
+/// resident to the car, a free bay and the curb-to-door walk are dispatch
+/// concerns the router validates when a trip is committed — parking availability
+/// deliberately does not gate this: when no bay is free the router drops the
+/// resident at the curb and walks them in. A drivable commute therefore counts
+/// even from a lot isolated on foot (the household's car is available to the
+/// household wherever it stands).
+fn car_reaches(map: &Map, car: Vec3, target: &Building) -> bool {
     let Some(road) = target.connected_road.and_then(|road| map.get(road)) else {
         return false;
     };
     let anchor = road.points.project(target.door_pos);
-    // Walk to the car where it stands.
-    if !walk_leg_reaches(map, walking, origin, car) {
-        return false;
-    }
-    // Drive to the frontage, then walk from the drop-off point to the door.
-    // A door that happens to sit beside an unrelated stretch of asphalt must
-    // not make a disconnected frontage car-reachable: the building is only
-    // served by the road it is actually connected to, so the drive is aimed
-    // at that road's frontage point, not at the door.
-    let (Some(dropoff), Some(door)) = (
-        walking.component_at(map, anchor),
-        walking.door_component(map, target),
-    ) else {
-        return false;
-    };
-    dropoff == door && can_drive(map, car, anchor)
-}
-
-/// Whether a pedestrian leg exists between two positions: both sit on a
-/// walking component and it is the same one. The cheap check every fallback
-/// shares — the router's drive-to-walk drop-offs ask it before emitting a
-/// `WalkTo` that could never complete.
-pub(crate) fn walk_leg_reaches(
-    map: &Map,
-    walking: &mut WalkingComponents,
-    from: Vec3,
-    to: Vec3,
-) -> bool {
-    match (walking.component_at(map, from), walking.component_at(map, to)) {
-        (Some(from), Some(to)) => from == to,
-        _ => false,
-    }
+    can_drive(map, car, anchor)
 }
 
 /// Whether the resident can walk to the target's door: same walking component
