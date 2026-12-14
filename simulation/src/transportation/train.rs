@@ -254,6 +254,9 @@ pub fn traverse_forward<'a>(
     // Audit HOTFIX-D item 6: the switch extension anchors at the first switch
     // that can be cleared and must not chain through later switches; a chain
     // would reserve whole lines to each of two meeting trains and deadlock.
+    // A switch INSIDE the braking distance anchors too: the lane right after it
+    // starts outside the braking distance, and dropping it would leave its
+    // occupancy unchecked (the review's threshold case).
     let mut anchor: Option<f32> = None;
     route
         .into_iter()
@@ -271,20 +274,16 @@ pub fn traverse_forward<'a>(
             Some((v.kind, oldacc, l, acc_inter))
         })
         .take_while(move |(kind, acc, _, acc_l)| {
+            let is_switch = matches!(kind, TraverseKind::Turn(_)) && *acc_l == 0.0;
+            if anchor.is_none() && is_switch && until_length >= 0.0 && *acc <= dist + until_length {
+                anchor = Some(*acc);
+            }
             if *acc < dist {
                 return true;
             }
             match anchor {
                 Some(anchor) => *acc - anchor <= until_length,
-                None => {
-                    let is_switch = matches!(kind, TraverseKind::Turn(_)) && *acc_l == 0.0;
-                    if is_switch && until_length >= 0.0 && *acc <= dist + until_length {
-                        anchor = Some(*acc);
-                        true
-                    } else {
-                        false
-                    }
-                }
+                None => false,
             }
         })
 }
@@ -871,6 +870,109 @@ mod legacy_tests {
         );
         // Bounded span: no element may sit further than `until_length` past the
         // first switch. Chaining (the bug) pushes the reach to ~2 sections out.
+        let reach = seen
+            .iter()
+            .map(|(_, a, _, _)| *a)
+            .fold(f32::MIN, f32::max)
+            - s1;
+        assert!(
+            reach <= until_length + 0.5,
+            "lookahead chained past the first switch: reach={reach}, until_length={until_length}, seen={seen:?}"
+        );
+    }
+
+    /// HOTFIX-D item 6 boundary: a switch just inside the braking distance
+    /// anchors the extension too, so the lane right after it — starting outside
+    /// the braking distance — stays in the occupancy scan instead of being
+    /// dropped (which would leave its occupancy unchecked and could let two
+    /// trains claim the same lane).
+    #[test]
+    fn train_lookahead_keeps_the_lane_after_a_switch_inside_the_braking_distance() {
+        drop(crate::tests::TestCtx::new_fast());
+        let mut sim = Simulation::new_authored_flat(8, 0).unwrap();
+        let p = |x, y| MapProject::ground(vec3(x, y, 0.0));
+        sim.apply_commands([&WorldCommand::MapMakeConnection {
+            from: p(200.0, 200.0),
+            to: p(440.0, 200.0),
+            inter: None,
+            pat: LanePatternBuilder::new().rail(true).build(),
+        }]);
+        // Stub arms landing on the line make three-road switches.
+        for (x, y) in [(260.0, 280.0), (320.0, 120.0), (380.0, 280.0)] {
+            let onto = sim
+                .map()
+                .project(vec3(x, 200.0, 0.0), 2.0, crate::map::ProjectFilter::ROAD);
+            sim.apply_commands([&WorldCommand::MapMakeConnection {
+                from: p(x, y),
+                to: onto,
+                inter: None,
+                pat: LanePatternBuilder::new().rail(true).build(),
+            }]);
+        }
+        let itin = Itinerary::route(
+            prototypes::Tick(0),
+            vec3(205.0, 200.0, 0.0),
+            vec3(435.0, 200.0, 0.0),
+            &sim.map(),
+            crate::map::PathKind::Rail,
+        )
+        .expect("a rail route along the line");
+        let route = itin.get_route().expect("route").reversed_route.clone();
+        let map = sim.map();
+        let lanes = map.lanes();
+        let inters = map.intersections();
+        // Walk the route exactly the way traverse_forward does, recording every
+        // element's start position and length so the boundary geometry is
+        // measured on the real route, not assumed.
+        let mut acc = 0.0;
+        let mut elements: Vec<(TraverseKind, f32, f32)> = Vec::new();
+        for v in route.iter().rev() {
+            let l = v.kind.length(lanes, inters).unwrap_or_default();
+            elements.push((v.kind, acc, l));
+            acc += l;
+        }
+        let mut switches: Vec<(f32, f32)> = Vec::new();
+        for (kind, pos, l) in &elements {
+            if let TraverseKind::Turn(id) = *kind {
+                if inters.get(id.parent).is_some_and(|i| i.roads.len() > 2) {
+                    switches.push((*pos, *l));
+                }
+            }
+        }
+        assert!(
+            switches.len() >= 2,
+            "need at least two three-road switches, got {switches:?}"
+        );
+        let (s1, l1) = switches[0];
+        assert!(
+            l1 > 0.5,
+            "fixture: the first switch is too short to straddle the threshold (l1={l1})"
+        );
+        let section = switches[1].0 - s1;
+        assert!(
+            section > 1.0,
+            "fixture: switches too close together to isolate the boundary (section={section})"
+        );
+        // Braking distance ends halfway through the first switch: the switch
+        // start sits just inside it, the lane right after it starts just outside.
+        let dist = s1 + l1 / 2.0;
+        let until_length = section + 1.0;
+        let seen: Vec<_> = traverse_forward(&sim.map(), &itin, dist, 0.0, until_length).collect();
+        assert!(
+            seen.iter()
+                .any(|(k, a, _, _)| matches!(k, TraverseKind::Turn(_)) && (*a - s1).abs() < 0.5),
+            "the switch itself must stay in the scan, saw {seen:?}"
+        );
+        // The lane after the switch starts at s1 + l1, outside the braking
+        // distance: it must remain in the occupancy scan (the review's
+        // threshold case — dropping it leaves its occupancy unchecked).
+        assert!(
+            seen.iter()
+                .any(|(k, a, _, _)| matches!(k, TraverseKind::Lane(_))
+                    && (*a - (s1 + l1)).abs() < 0.5),
+            "the lane after an inside-braking-distance switch was dropped from the scan: {seen:?}"
+        );
+        // Anchoring must not chain: the reach stays bounded past the first switch.
         let reach = seen
             .iter()
             .map(|(_, a, _, _)| *a)
