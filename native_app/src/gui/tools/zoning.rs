@@ -315,13 +315,48 @@ pub fn properties(uiworld: &UiWorld, width: f32) {
     .hovered;
 }
 
+/// Owner 12-12 (PI-UX-ROADS-ZONES-3 item 3): show the zone overlay while a road tool is
+/// placing roads, so the player sees which zones the road will cut or create. Render-only:
+/// queues the same overlay frame the zoning tool draws, with an empty brush stamp and no
+/// pointer interaction. Issues no command and touches no sim state.
+fn road_tool_zone_overlay(sim: &Simulation, uiworld: &UiWorld, state: &mut ZoningState) {
+    let map = sim.map();
+    let world = uiworld.read::<SessionState>().generation;
+    let zones = sim.read::<ZoneGrid>();
+    let grid = state
+        .overlay_grid
+        .get_or_insert_with(|| (world, Arc::new((*zones).clone())));
+    if grid.0 != world || grid.1.generation() != zones.generation() {
+        *grid = (world, Arc::new((*zones).clone()));
+    }
+    let grid = grid.1.clone();
+    let camera = uiworld.camera();
+    let empty = EligiblePaintCells::default();
+    MapRenderer::queue_zoning_overlay(
+        &map,
+        grid,
+        world,
+        camera.camera.pos.xy(),
+        camera.camera.dist,
+        ZoningPreview {
+            stamp: &empty,
+            pointer: None,
+            hover_radius: 0.0,
+            pitch: state.pitch(),
+            held: false,
+        },
+    );
+}
+
 pub fn zoning(sim: &Simulation, uiworld: &UiWorld) {
     let tool = *uiworld.read::<Tool>();
     let mut state = uiworld.write::<ZoningState>();
     if tool != Tool::Zoning {
         state.cancel_gesture();
         uiworld.write::<InputMap>().rotate_claimed = false;
-        if tool.show_lots() {
+        if tool.is_roadbuild() {
+            road_tool_zone_overlay(sim, uiworld, &mut state);
+        } else if tool.show_lots() {
             let camera = uiworld.camera();
             MapRenderer::draw_zoned_lots(
                 &sim.map(),
