@@ -511,6 +511,9 @@ struct FireMaintenance {
     alarm_wake_cursor: Option<Option<AlarmKey>>,
     alarm_wakes: BTreeMap<AlarmKey, Tick>,
     station_scan_after: BTreeMap<AlarmKey, StationScanCursor>,
+    /// Roadside lane cursors of the live alarms (P1.1): alarm progress that
+    /// a save/reload continuation must keep.
+    roadside_lanes: BTreeMap<AlarmKey, usize>,
     epoch_changed: bool,
     wake_overrides: BTreeMap<BuildingID, Tick>,
 }
@@ -524,6 +527,7 @@ impl FireMaintenance {
             && self.alarm_wake_cursor.is_none()
             && self.alarm_wakes.is_empty()
             && self.station_scan_after.is_empty()
+            && self.roadside_lanes.is_empty()
             && !self.epoch_changed
             && self.wake_overrides.is_empty()
     }
@@ -1069,6 +1073,12 @@ impl FireFleet {
                 .map(|(&key, &last)| (key, last))
                 .collect(),
             station_scan_after: fleet.station_scan_after.clone(),
+            roadside_lanes: fleet
+                .roadside_lane
+                .iter()
+                .filter(|(key, _)| fleet.alarms.contains_key(key))
+                .map(|(key, &lanes)| (*key, lanes))
+                .collect(),
             epoch_changed: !fleet.alarms.is_empty()
                 && fleet.routes.graph != Some(access_revision(&map)),
             wake_overrides: fleet
@@ -1132,6 +1142,10 @@ impl FireFleet {
                 .station_scan_after
                 .keys()
                 .any(|key| !fleet.alarms.contains_key(key))
+            || state
+                .roadside_lanes
+                .keys()
+                .any(|key| !fleet.alarms.contains_key(key))
             || ranks.iter().any(|(key, &(distance, _))| {
                 !fleet.alarms.contains_key(key) || !distance.is_finite() || distance < 0.0
             })
@@ -1149,6 +1163,7 @@ impl FireFleet {
         fleet.alarm_wake_cursor = state.alarm_wake_cursor;
         fleet.alarm_wakes = state.alarm_wakes;
         fleet.station_scan_after = state.station_scan_after;
+        fleet.roadside_lane = state.roadside_lanes;
         fleet.station_scan_rank = ranks;
         fleet.epoch_changed = state.epoch_changed;
         fleet.maintenance_loaded = true;
@@ -1219,7 +1234,10 @@ impl FireFleet {
         self.alarm_wakes.remove(&key);
         self.station_scan_after.remove(&key);
         self.station_scan_rank.remove(&key);
-        self.roadside_lane.remove(&key);
+        // The lane cursor is alarm progress, not per-attempt state: it must
+        // survive the dequeue of a failed attempt (P1.1). It is cleared when
+        // a stop is found, when routes are invalidated, and when the alarm
+        // leaves the save filter.
         if let Some(search) = self.routes.dispatch.remove(&key) {
             let mut work = RouteWork::default();
             work.dispatch.insert(key, search);
@@ -1357,7 +1375,16 @@ impl FireFleet {
     }
 
     fn invalidate_routes(&mut self) {
+        self.invalidate_routes_inner(true);
+    }
+
+    fn invalidate_routes_inner(&mut self, clear_lane_cursor: bool) {
         let previous = std::mem::take(&mut self.routes);
+        if clear_lane_cursor {
+            // A topology change invalidates the roadside lane cursors: the
+            // frontage they walked may no longer exist (P1.1).
+            self.roadside_lane.clear();
+        }
         let mut invalidated = std::mem::take(&mut self.due_alarms[0]);
         // Merge the smaller index into the larger one. A new search can be
         // retired only once, even if several edits arrive before its retry.
@@ -1375,7 +1402,12 @@ impl FireFleet {
 
     fn sync_routes(&mut self, revision: (u64, u64)) {
         if self.routes.graph != Some(revision) {
-            self.invalidate_routes();
+            // The lane cursor indexes the frontage lane order: it survives a
+            // driving-policy change (the lanes still exist and eligibility is
+            // re-checked per attempt) and dies only when the walking topology
+            // moves under it (P1.1).
+            let topology_moved = self.routes.graph.is_some_and(|graph| graph.0 != revision.0);
+            self.invalidate_routes_inner(topology_moved);
             self.routes.graph = Some(revision);
         }
     }
@@ -3670,10 +3702,12 @@ fn prepare_trip(
         }
         // A lane whose round trip cannot complete is tried once; the next
         // attempt walks to the next eligible lane in stable frontage order.
-        // A deferred scan (no candidate this batch) is no lane failure.
+        // A deferred scan (no candidate this batch) is no lane failure: its
+        // cursor survives until a lane is actually exhausted or a stop is
+        // found.
         if result == Err(AccessError::NoReturnLoop) {
             *fleet.roadside_lane.entry(key).or_insert(0) += 1;
-        } else {
+        } else if search.best.is_some() {
             fleet.roadside_lane.remove(&key);
         }
     }
@@ -3812,13 +3846,17 @@ impl DispatchSearch {
             // Reconsider candidates pruned against the old winner on the next alarm attempt.
             return Err(AccessError::NoReturnLoop);
         }
+        let mut tried = false;
+        let mut tried_candidate = false;
         while let Some(&id) = self.stations.last() {
             if work.0 == 0 {
                 return Err(AccessError::WorkLimit);
             }
             work.0 -= 1;
+            tried = true;
             let result = match fleet.stations.get(&id) {
                 Some(station) if dispatch_crew(sim, fleet, id, station).is_ok() => {
+                    tried_candidate = true;
                     self.advance_candidate(map, id, station, work, retired)
                 }
                 _ => Err(AccessError::NoReturnLoop),
@@ -3829,6 +3867,17 @@ impl DispatchSearch {
             self.stations.pop();
             retired.extend(self.search.take());
             self.outgoing = None;
+        }
+        if tried && !tried_candidate {
+            // No station can take the call right now: deferral, not a lane
+            // failure (P1.1) — the lane cursor must not advance.
+            return Err(AccessError::WorkLimit);
+        }
+        if tried && self.best.is_none() {
+            // Every candidate was consumed without a round trip: the stop is
+            // exhausted, not deferred (P1.1). The caller advances the lane
+            // cursor instead of retrying the first inaccessible stop.
+            return Err(AccessError::NoReturnLoop);
         }
         Ok(())
     }
@@ -7819,7 +7868,7 @@ mod tests {
         use crate::souls::service_dispatch::{service_station, ServiceTripPhase};
         use crate::tests::p9_fire::dense_street_fire;
 
-        let (mut test, station, target) = dense_street_fire();
+        let (mut test, station, target, _crew) = dense_street_fire();
 
         // Phase 1 — a suspended roadside route search. The fixture's search
         // completes synchronously, so park one under the live alarm key: the
@@ -7914,7 +7963,7 @@ mod tests {
         use crate::tests::p9_fire::dense_street_fire;
         use crate::transportation::{spawn_driving_vehicle, VehicleKind};
 
-        let (mut test, station, target) = dense_street_fire();
+        let (mut test, station, target, _crew) = dense_street_fire();
 
         // Run until the engine is parked at its roadside stop.
         let mut parked = None;
@@ -8116,6 +8165,212 @@ mod tests {
         );
     }
 
+    /// P1.1: an exhausted roadside lane advances the lane cursor — every
+    /// candidate consumed without a round trip — and the cursor is alarm
+    /// progress: it survives save/reload, clears on a topology change, and
+    /// the next attempt walks the second eligible lane instead of retrying
+    /// the first inaccessible stop.
+    #[test]
+    fn p11_fire_exhausted_lane_advances_the_cursor_and_survives_reload() {
+        use crate::souls::events::{hold_fixture_fire, offer_fixture_fire, remove_incident};
+        use crate::tests::p9_fire::dense_street_fire;
+
+        let (mut test, station, dense_target, crew) = dense_street_fire();
+        // An 80 m spur off the loop's north edge — away from the station's
+        // frontage, whose lane a junction would split and re-anchor the bay:
+        // both spur lanes are eligible for the target's door (the stable-order
+        // test proves the geometry), and the station reaches it through the
+        // loop.
+        test.build_roads(&[vec3(250.0, 410.0, 0.0), vec3(250.0, 330.0, 0.0)]);
+        let spur_road = test
+            .g
+            .map()
+            .roads()
+            .values()
+            .find(|r| r.points.first().y == 410.0 && r.points.last().y == 330.0)
+            .expect("the spur road")
+            .id;
+        let spur_target = test
+            .g
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(268.0, 370.0), Vec2::Y, 20.0, 20.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: vec2(-9.0, 0.0),
+                },
+                None,
+                Some(spur_road),
+            )
+            .unwrap();
+        // Neighbours box the spur in the way the dense fixture boxes its
+        // street: no station-sized pull-off fits, so the response has to walk
+        // a temporary roadside stop and the lane cursor applies.
+        for (x, y, door_x) in [
+            (225.0, 345.0, 9.0),
+            (225.0, 375.0, 9.0),
+            (225.0, 405.0, 9.0),
+            (275.0, 405.0, -9.0),
+        ] {
+            test.g
+                .map_mut()
+                .build_special_building(
+                    &OBB::new(vec2(x, y), Vec2::Y, 20.0, 20.0),
+                    BuildingKind::House,
+                    BuildingGen::NoWalkway {
+                        door_pos: vec2(door_x, 0.0),
+                    },
+                    None,
+                    Some(spur_road),
+                )
+                .unwrap();
+        }
+        // Two eligible frontage lanes, so the exhausted first lane has a
+        // working second one to walk. Computed before the first tick: the
+        // eligibility check reads live traffic.
+        let (lane_a, lane_b) = {
+            let map = test.g.map();
+            let building = map.get(spur_target).unwrap();
+            let (connected_road, door_pos) = (building.connected_road, building.door_pos);
+            let stop = |skip| {
+                check_scene_roadside_stop(
+                    &test.g,
+                    connected_road,
+                    door_pos,
+                    &mut AccessBudget(APRON_WORK),
+                    skip,
+                )
+                .expect("the spur must offer two roadside stops")
+            };
+            let a = stop(0);
+            let b = stop(1);
+            assert_ne!(a.arrival.lane, b.arrival.lane);
+            (a, b)
+        };
+
+        remove_incident(&test.g, dense_target);
+        // The fixture crew leaves the roster once its call is removed; put
+        // them back so the spur alarm can staff without waiting for hiring.
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            let roster = &mut fleet.stations.get_mut(&station).unwrap().roster;
+            roster[0] = Some(crew[0]);
+            roster[1] = Some(crew[1]);
+        }
+        // Send the fixture crew out: the first response attempts must defer
+        // on staffing instead of dispatching the first lane before the
+        // exhausted search below is parked.
+        use crate::transportation::Location;
+        for id in [crew[0], crew[1]] {
+            test.g.world.edit_human(id, |human| {
+                human.location = Location::Outside;
+            });
+        }
+        assert!(offer_fixture_fire(&test.g, spur_target));
+
+        let mut incident = None;
+        for _ in 0..64 {
+            hold_fixture_fire(&test.g, spur_target);
+            test.tick_fast();
+            if let Some(view) = fire_incident(&test.g, spur_target) {
+                incident = Some(view);
+                break;
+            }
+        }
+        let incident = incident.expect("the spur fixture never raised an incident");
+        let key = (incident.alarm_tick, spur_target, incident.id);
+        // Bring the crew back: the parked exhausted search is now the first
+        // attempt's pending search, so the lane cursor advances instead of a
+        // dispatch on the first lane.
+        for id in [crew[0], crew[1]] {
+            test.g.world.edit_human(id, |human| {
+                human.location = Location::Building(station);
+            });
+        }
+
+        // Park an exhausted search for this exact alarm. An access-revision
+        // change wipes injected searches (`invalidate_routes`), and the
+        // fixture truck must first return from the dense response before
+        // the spur alarm clears its staffing block; re-parking every tick
+        // covers both until the response pass consumes the search.
+        let mut unreachable = lane_a.clone();
+        unreachable.arrival.offset_cm = 999_999;
+        let mut exhausted = false;
+        for _ in 0..4_000 {
+            test.g.write::<FireFleet>().routes.dispatch.insert(
+                key,
+                DispatchSearch {
+                    scene: unreachable.clone(),
+                    stations: vec![station],
+                    search: None,
+                    outgoing: None,
+                    best: None,
+                },
+            );
+            hold_fixture_fire(&test.g, spur_target);
+            test.tick_fast();
+            if test.g.read::<FireFleet>().roadside_lane.get(&key) == Some(&1) {
+                exhausted = true;
+                break;
+            }
+        }
+        assert!(
+            exhausted,
+            "an exhausted roadside lane must advance the lane cursor"
+        );
+
+        // The cursor is alarm progress: a reload keeps it, a topology change
+        // invalidates it.
+        let reloaded: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert_eq!(
+            reloaded.read::<FireFleet>().roadside_lane.get(&key),
+            Some(&1),
+            "the lane cursor must survive the save"
+        );
+        test.g.write::<FireFleet>().invalidate_routes();
+        assert!(
+            test.g.read::<FireFleet>().roadside_lane.is_empty(),
+            "a topology change must invalidate the lane cursor"
+        );
+        // Re-arm the cursor for the final attempt.
+        test.g.write::<FireFleet>().roadside_lane.insert(key, 1);
+
+        // Attempt 2: the next attempt walks the second eligible lane and
+        // dispatches the response.
+        let mut dispatched = false;
+        for _ in 0..28_000 {
+            hold_fixture_fire(&test.g, spur_target);
+            test.tick_fast();
+            dispatched = test
+                .g
+                .read::<FireFleet>()
+                .stations[&station]
+                .units[0]
+                .trip
+                .as_ref()
+                .is_some_and(|trip| trip.incident == incident.id);
+            if dispatched {
+                break;
+            }
+        }
+        assert!(dispatched, "the second lane never dispatched the response");
+        let lane = test
+            .g
+            .read::<FireFleet>()
+            .stations[&station]
+            .units[0]
+            .trip
+            .as_ref()
+            .expect("the dispatched trip survives")
+            .scene
+            .arrival
+            .lane;
+        assert_eq!(
+            lane, lane_b.arrival.lane,
+            "the response must walk the second eligible lane"
+        );
+    }
+
     /// RC fix: a block barely longer than the 28 m minimum rounds both
     /// approach anchors to the same centimetre. Dispatching such a scene
     /// made the city impossible to reopen (restore rejects an arrival
@@ -8176,10 +8431,8 @@ mod tests {
             .roads()
             .values()
             .find(|r| r.points.first().x == 200.0)
-            .copied()
-            .expect("roomy road");
-        eprintln!("DEBUG wide road: {:?} -> {:?} len={}", roomy.points.first(), roomy.points.last(), roomy.points.length());
-        let roomy = roomy.id;
+            .expect("roomy road")
+            .id;
         let roomy_target = test
             .g
             .map_mut()

@@ -791,12 +791,17 @@ fn p9_staffed_truck_suppresses_and_returns_after_saved_boarding() {
 /// y≈116 at every shift), so no station-sized apron fits anywhere along the
 /// block; a temporary roadside stop the neighbours merely sit beside must
 /// carry the dispatch. The target sits at x=121 on the y=95 circuit.
-pub(crate) fn dense_street_fire() -> (TestCtx, crate::map::BuildingID, crate::map::BuildingID) {
+pub(crate) fn dense_street_fire() -> (
+    TestCtx,
+    crate::map::BuildingID,
+    crate::map::BuildingID,
+    Vec<crate::HumanID>,
+) {
     use crate::BuildingKind;
     use geom::{OBB, Vec2};
     use prototypes::BuildingGen;
 
-    let (mut test, station, target, _crew) = staffed_fire_at_alarm();
+    let (mut test, station, target, crew) = staffed_fire_at_alarm();
     // Line the target's street with houses whose fronts reach into the bay
     // envelope, so the burning property has no station-sized pull-off
     // anywhere along its road — the shipped-Lesce failure mode.
@@ -829,7 +834,7 @@ pub(crate) fn dense_street_fire() -> (TestCtx, crate::map::BuildingID, crate::ma
             )
             .unwrap_or_else(|| panic!("could not place a far-side neighbour at x={x}"));
     }
-    (test, station, target)
+    (test, station, target, crew)
 }
 
 /// HOTFIX-J root cause 1: a fire on a fully built street must still be
@@ -845,7 +850,7 @@ fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
         fire_response_blocker, service_station, FireFleet, FireResponseEventKind, ServiceTripPhase,
     };
 
-    let (mut test, station, target) = dense_street_fire();
+    let (mut test, station, target, _crew) = dense_street_fire();
 
     // One active call on the first tick.
     test.tick_fast();
@@ -979,7 +984,7 @@ fn p9_hotfix_161j_f3_released_scene_survives_road_removal_and_reload() {
     };
     use crate::world_command::WorldCommand;
 
-    let (mut test, station, target) = dense_street_fire();
+    let (mut test, station, target, _crew) = dense_street_fire();
     let road = test
         .g
         .map()
