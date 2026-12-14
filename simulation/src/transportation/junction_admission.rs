@@ -795,13 +795,8 @@ impl JunctionFrame {
             };
             let mut complete = true;
             let mut capped = false;
-            // Audit HOTFIX-D item 4: raw truncation cancels every grant before
-            // relevance filtering. Scan with a generous budget and cap per
-            // approach below, so one dense sidewalk cannot starve a vehicle
-            // approach; the budget only guards against pathological cells.
-            let scan_budget = candidate_limit * 4;
             for (i, (handle, position)) in grid.query(center - reach, center + reach).enumerate() {
-                if i == scan_budget {
+                if i == candidate_limit {
                     capped = true;
                     break;
                 }
@@ -846,21 +841,6 @@ impl JunctionFrame {
                 .iter()
                 .filter(|actor| matches!(actor.owner.owner, EntryOwner::Vehicle(_)))
                 .collect::<Vec<_>>();
-            // Index actual approaches separately: only an approach that alone
-            // exceeds the cap defers the junction, so a dense but irrelevant
-            // queue spread over several arms cannot cancel every grant.
-            let mut per_approach: BTreeMap<LaneID, usize> = BTreeMap::new();
-            let mut unindexed = 0;
-            for actor in &actors {
-                match actor.itinerary.get_travers().map(|step| step.kind) {
-                    Some(TraverseKind::Lane(lane)) => {
-                        *per_approach.entry(lane).or_default() += 1;
-                    }
-                    _ => unindexed += 1,
-                }
-            }
-            let crowded = unindexed > candidate_limit
-                || per_approach.values().any(|&count| count > candidate_limit);
             let mut active_owners = vehicles.len();
             let mut requests = Vec::new();
             let mut recoveries = Vec::new();
@@ -943,7 +923,7 @@ impl JunctionFrame {
                     speed: actor.speed,
                 });
             }
-            let capped = crowded || active_owners > MAX_LOCAL_OWNERS;
+            let capped = active_owners > MAX_LOCAL_OWNERS;
             #[cfg(feature = "junction-work")]
             record_query(capped);
             if !complete || capped {
@@ -1338,7 +1318,7 @@ fn receiving_room(
 ) -> Option<bool> {
     let lane = map.get(request.crossing.to_lane())?;
     let needed = receiving_storage(request.user.half_extent * 2.0);
-    if lane.points.length() < needed && !exit_continues(map, request.crossing.to_lane(), needed, work) {
+    if lane.points.length() < needed {
         return Some(false);
     }
     let start = lane.points.first();
@@ -1392,49 +1372,6 @@ fn receiving_room(
         }
     }
     Some(true)
-}
-
-/// Audit HOTFIX-D item 5: a short exit lane must not starve the exit when it
-/// runs into a junction whose lanes can take the storage. Reserve through the
-/// next junction: walk successor lanes longest-first (one continuous path, not
-/// the sum of every branch) until `needed` metres are covered, bounded by hops
-/// and the shared work budget, in deterministic lane order.
-fn exit_continues(map: &Map, start: LaneID, needed: f32, work: &mut usize) -> bool {
-    let reached = map.get(start).map_or(0.0, |lane| lane.points.length());
-    let mut seen = BTreeSet::new();
-    walk_exit(map, start, reached, needed, 4, work, &mut seen)
-}
-
-fn walk_exit(
-    map: &Map,
-    lane: LaneID,
-    reached: f32,
-    needed: f32,
-    depth: u32,
-    work: &mut usize,
-    seen: &mut BTreeSet<LaneID>,
-) -> bool {
-    if reached >= needed {
-        return true;
-    }
-    if depth == 0 || work.checked_sub(1).is_none() || !seen.insert(lane) {
-        return false;
-    }
-    let inters = map.intersections();
-    let Some(inter) = map.get(lane).and_then(|lane| inters.get(lane.dst)) else {
-        return false;
-    };
-    let mut successors: Vec<(f32, LaneID)> = inter
-        .turns_from(lane)
-        .filter_map(|(turn, _)| {
-            map.get(turn.dst)
-                .map(|next| (next.points.length(), turn.dst))
-        })
-        .collect();
-    successors.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    successors
-        .into_iter()
-        .any(|(length, next)| walk_exit(map, next, reached + length, needed, depth - 1, work, seen))
 }
 
 fn at_directed_approach(map: &Map, crossing: Crossing, actor: &Actor<'_>) -> bool {
