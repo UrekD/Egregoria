@@ -1166,18 +1166,24 @@ fn routing_changed(
         router.steps = match route {
             Ok(steps) => steps,
             Err(error) => {
-                router.last_error = parking_budget.as_ref().and_then(PropertyBudget::error).or(Some(error));
                 if matches!(error, RouterError::NoWalkingRoute) {
                     // No mode can complete this trip: end it so the routing
                     // pass stops retrying, and leave one path-not-found alert
                     // that self-heals if the map changes (PI-HOTFIX-0161-H).
+                    // The reason stays TRANSIENT: Router.last_error is persisted
+                    // inside World and a v0.16.0 reader cannot decode the
+                    // appended NoWalkingRoute variant (PI-HOTFIX-0161-H-f2
+                    // save-compat). The cleared destination and the idle reroute
+                    // wait carry the "trip over" signal instead.
                     on_cancel(router);
                     router.clear_steps(parking);
                     router.target_dest = None;
                     router.cur_dest = None;
                     router.replan_at_alight = false;
-                    router.last_error = Some(RouterError::NoWalkingRoute);
+                    router.last_error = None;
                     h.it = Itinerary::wait_for_reroute(PathKind::Pedestrian, pos);
+                } else {
+                    router.last_error = parking_budget.as_ref().and_then(PropertyBudget::error).or(Some(error));
                 }
                 return;
             }
@@ -3865,6 +3871,20 @@ mod tests {
         );
     }
 
+    /// `RouterError` as a v0.16.0 reader knows it: the six variants that existed
+    /// before `NoWalkingRoute` was appended (PI-HOTFIX-0161-H). Decoding a
+    /// persisted `RouterError` with this mirror proves a v0.16.0 build can still
+    /// load snapshots this branch writes (PI-HOTFIX-0161-H-f2 save-compat).
+    #[derive(serde::Deserialize)]
+    enum RouterErrorV16 {
+        ReservingParkingSpot(crate::map_dynamic::ParkingReserveError),
+        TranslatingParkingSpotToDrivePos,
+        LocatingVehicle,
+        PropertyParkingBlocked,
+        PropertyParkingUnavailable(crate::map::BuildingID),
+        PropertyParkingBudgetExhausted,
+    }
+
     /// A personal car parked on a road that has no driving connection to the destination.
     fn traffic1_owner_with_car_on(
         car_road_y: f32,
@@ -3948,10 +3968,16 @@ mod tests {
         // where the resident stands cannot complete either: the plan fails
         // instead of emitting an impossible WalkTo (PI-HOTFIX-0161-H review).
         assert!(steps.is_empty(), "{steps:?}");
-        assert!(matches!(
+        // The failure reason stays transient: last_error never holds the appended
+        // NoWalkingRoute variant, so a v0.16.0 reader (which only knows the six
+        // pre-existing variants) can still decode this world (PI-HOTFIX-0161-H-f2
+        // save-compat). Asserted by decoding with the v0.16.0 mirror enum.
+        assert!(!matches!(
             ctx.g.world.humans[human].router.last_error,
             Some(RouterError::NoWalkingRoute)
         ));
+        let encoded = Bincode::encode(&ctx.g.world.humans[human].router.last_error).unwrap();
+        let _decoded: Option<RouterErrorV16> = Bincode::decode_bounded(&encoded).unwrap();
         // The parking spot reserved near the destination was released.
         assert_eq!(
             Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap(),
