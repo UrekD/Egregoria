@@ -24,6 +24,10 @@ pub struct CoverageGrid {
     allocations: BTreeMap<ServiceKind, BTreeMap<BuildingID, ServiceAllocation>>,
     #[serde(skip)]
     display_sources: BTreeMap<ServiceKind, CoverageSources>,
+    // S0 read-only telemetry (SERVICE-COVERAGE r3 §6): never serialized,
+    // never feeds dispatch, land value, or scores.
+    #[serde(skip)]
+    telemetry: BTreeMap<ServiceKind, super::coverage_telemetry::KindTelemetry>,
 }
 
 struct CoverageSources {
@@ -52,6 +56,14 @@ impl CoverageGrid {
             .and_then(|receivers| receivers.get(&building))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// S0 read-only telemetry for one kind (SERVICE-COVERAGE r3 §6).
+    pub fn kind_telemetry(
+        &self,
+        kind: ServiceKind,
+    ) -> Option<&super::coverage_telemetry::KindTelemetry> {
+        self.telemetry.get(&kind)
     }
 
     /// Farthest network distance at which this provider allocated any service in the last pass.
@@ -307,8 +319,171 @@ pub fn coverage_update(sim: &mut Simulation) {
             },
         );
     }
+
+    // S0 telemetry: bounded distance measurement cached across refreshes;
+    // crew-complete capacity refreshes every pass, occupancy is recorded.
+    rebuild_telemetry(sim, kind, &providers, &mut grid.telemetry);
+
     let revision = grid.revisions.entry(kind).or_default();
     *revision = revision.wrapping_add(1);
+}
+
+// ---------------------------------------------------------------------------
+// S0 read-only telemetry (SERVICE-COVERAGE r3 §6/§8): bounded per-provider
+// network distances to burnable sites, cached across refreshes. Never feeds
+// dispatch, land value, or scores.
+// ---------------------------------------------------------------------------
+
+/// Work cap for one telemetry measurement pass (mirrors the RISK_BUDGET style).
+const TELEMETRY_SCAN_WORK: usize = 4096;
+
+fn rebuild_telemetry(
+    sim: &Simulation,
+    kind: ServiceKind,
+    providers: &[Provider],
+    telemetry: &mut BTreeMap<ServiceKind, super::coverage_telemetry::KindTelemetry>,
+) {
+    let map = sim.map();
+    let entry = telemetry.entry(kind).or_default();
+    let topology = map.directed_route_revision();
+    let addresses = crate::info_views::fields::regional_address_seq(sim);
+    let occupancy = sim.read::<BuildingInfos>().coverage_occupancy_revision();
+    let stale = entry.topology != topology || entry.addresses != addresses;
+    entry.capacity_passes += 1;
+    if stale || entry.distance_passes == 0 {
+        entry.distance_passes += 1;
+        entry.response = measure_responses(sim, kind, providers);
+        entry.topology = topology;
+        entry.addresses = addresses;
+    }
+    entry.occupancy = occupancy;
+    entry.capacity = providers
+        .iter()
+        .filter_map(|provider| {
+            map.get(provider.building).map(|building| {
+                (
+                    provider.building,
+                    super::coverage_telemetry::provider_capacity_for(sim, kind, building),
+                )
+            })
+        })
+        .collect();
+}
+
+/// Bounded per-provider network distances (decimetres) to burnable sites,
+/// Fire only for now (r3 §4 planner input). Visit budget keeps the pass bounded.
+fn measure_responses(
+    sim: &Simulation,
+    kind: ServiceKind,
+    providers: &[Provider],
+) -> BTreeMap<(BuildingID, BuildingID), u32> {
+    let mut out = BTreeMap::new();
+    if kind != ServiceKind::Fire || providers.is_empty() {
+        return out;
+    }
+    let map = sim.map();
+    // Sites: the burnable cohort including empty sites (r3 §4).
+    let mut sites: BTreeMap<RoadID, Vec<(BuildingID, f32, f32)>> = BTreeMap::new();
+    for (id, building) in map.buildings() {
+        if !crate::souls::events::can_burn(building.kind) || building.is_abandoned_growable() {
+            continue;
+        }
+        let Some(road_id) = building.connected_road else {
+            continue;
+        };
+        let Some(road) = map.get(road_id) else {
+            continue;
+        };
+        let position = RoadPosition::at_door(road, building.door_pos);
+        sites
+            .entry(road_id)
+            .or_default()
+            .push((id, position.along, position.offset));
+    }
+    let mut directions: SecondaryMap<RoadID, [bool; 2]> =
+        SecondaryMap::with_capacity(map.roads().len());
+    for (road, road_struct) in map.roads() {
+        let dirs = road_directions(&map, road_struct, false);
+        if dirs != [false; 2] {
+            directions.insert(road, dirs);
+        }
+    }
+    for provider in providers {
+        let Some(origin) = directions.get(provider.road).copied() else {
+            continue;
+        };
+        let Some(origin_road) = map.get(provider.road) else {
+            continue;
+        };
+        let source = RoadPosition::at_door(origin_road, provider.door);
+        let length = origin_road.length();
+        let mut best: BTreeMap<BuildingID, f32> = BTreeMap::new();
+        let mut queue: BinaryHeap<Reverse<(OrderedFloat<f32>, IntersectionID)>> =
+            BinaryHeap::new();
+        let mut visited: SecondaryMap<IntersectionID, f32> =
+            SecondaryMap::with_capacity(map.intersections().len());
+        if origin[0] {
+            queue.push(Reverse((
+                OrderedFloat(source.offset + (length - source.along)),
+                origin_road.dst,
+            )));
+        }
+        if origin[1] {
+            queue.push(Reverse((OrderedFloat(source.offset + source.along), origin_road.src)));
+        }
+        let mut budget = TELEMETRY_SCAN_WORK;
+        while budget > 0 {
+            let Some(Reverse((OrderedFloat(distance), node))) = queue.pop() else {
+                break;
+            };
+            budget -= 1;
+            if visited.get(node).is_some_and(|&seen| seen <= distance) {
+                continue;
+            }
+            visited.insert(node, distance);
+            let Some(intersection) = map.intersections().get(node) else {
+                continue;
+            };
+            for &road_id in &intersection.roads {
+                let Some(road) = map.get(road_id) else {
+                    continue;
+                };
+                let Some(&[forward, backward]) = directions.get(road_id) else {
+                    continue;
+                };
+                let road_length = road.length();
+                let forward_ok = road.src == node && forward;
+                let backward_ok = road.dst == node && backward;
+                if !(forward_ok || backward_ok) {
+                    continue;
+                }
+                let other = if forward_ok { road.dst } else { road.src };
+                if let Some(site_list) = sites.get(&road_id) {
+                    for (site, along, offset) in site_list {
+                        let d = if forward_ok {
+                            distance + *along + *offset
+                        } else {
+                            distance + (road_length - *along) + *offset
+                        };
+                        best.entry(*site)
+                            .and_modify(|v| *v = v.min(d))
+                            .or_insert(d);
+                    }
+                }
+                queue.push(Reverse((OrderedFloat(distance + road_length), other)));
+            }
+        }
+        for (site, metres) in best {
+            if metres > provider.radius + EXTENT_MARGIN_M {
+                continue;
+            }
+            let dm = (metres * 10.0).ceil();
+            if dm.is_finite() && dm > 0.0 {
+                out.insert((provider.building, site), dm as u32);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

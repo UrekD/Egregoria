@@ -1,5 +1,6 @@
 mod binfos;
 mod coverage;
+pub(crate) mod coverage_telemetry;
 mod dispatch;
 mod electricity;
 mod environment;

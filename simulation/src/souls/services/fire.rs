@@ -1693,6 +1693,48 @@ pub fn fire_response_blocker(sim: &Simulation, site: BuildingID) -> Option<FireR
         .blocker
 }
 
+/// S0 telemetry (SERVICE-COVERAGE r3 §6): complete on-shift crews with a
+/// live vehicle, counted once each. Committed crews return, so they still
+/// count toward U — the score degrades through ρ, never through a cliff.
+/// Read-only; never feeds dispatch or scores.
+pub(crate) fn telemetry_crews_complete(sim: &Simulation, station: BuildingID) -> u16 {
+    let Ok(record) = sim.resources.try_read::<FireFleet>() else {
+        return 0;
+    };
+    let Some(record) = record.stations.get(&station) else {
+        return 0;
+    };
+    let Some(spec) = fire_spec(&sim.map(), station) else {
+        return 0;
+    };
+    let daytime = sim.resources.read::<GameTime>().daytime;
+    let size = usize::from(spec.crew_per_trip);
+    let mut complete = 0usize;
+    for (index, chunk) in record.roster.chunks(size).enumerate() {
+        if chunk.len() != size {
+            continue;
+        }
+        // Complete crews count whether or not they are deployed: committed
+        // crews return, so U degrades through ρ, never through a cliff (r3 §6).
+        let on_shift = chunk.iter().enumerate().all(|(offset, seat_id)| {
+            let seat = index * size + offset;
+            seat_id.is_some_and(|human| {
+                sim.get(human).is_some_and(|human| {
+                    human.work.as_ref().is_some_and(|work| work.workplace == station)
+                        && shift(seat, &spec, &daytime).is_active(&daytime)
+                })
+            })
+        });
+        if on_shift {
+            complete += 1;
+        }
+    }
+    // A crew needs a live vehicle: one truck per bay caps the count.
+    complete
+        .min(record.units.len())
+        .min(u16::MAX as usize) as u16
+}
+
 pub(crate) fn commissioned_apron(sim: &Simulation, site: BuildingID) -> Option<FireApronPreview> {
     Some(
         sim.resources

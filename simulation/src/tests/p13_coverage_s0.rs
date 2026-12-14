@@ -1,0 +1,551 @@
+//! S0 service-coverage telemetry (PI-COVERAGE-S0, SERVICE-COVERAGE r3 §11).
+//!
+//! Red-first scaffolding tests: integer spec edges (§3), split-demand
+//! conservation (§4), crew-complete eligibility (§6), clinic streams (§5),
+//! and the two identity pins (budget cursor survives reload; occupancy-only
+//! refresh keeps cached distances).
+
+use prototypes::ServiceKind;
+use slotmapd::KeyData;
+use std::collections::BTreeSet;
+
+use crate::map::BuildingID;
+use crate::map_dynamic::coverage_telemetry::{
+    availability, quality, response_seconds, score_permille, split_shares, utilisation_permille,
+    RHO_SATURATED, T_FULL_S, T_ZERO_S, V_EFF_DM_PER_S,
+};
+use crate::map_dynamic::{CoverageGrid, REFRESH_INTERVAL, REFRESH_SLOT};
+use crate::tests::p9_fire::staffed_fire_at_alarm;
+use crate::tests::TestCtx;
+use crate::{Simulation, SoulID};
+use geom::vec2;
+
+struct TempDir(std::path::PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Copy of the p2abc fixture helper (private there); places a service building
+/// beside a road, starts its company and returns the building id.
+fn place_company(test: &mut TestCtx, name: &str, position: geom::Vec2, road: crate::map::RoadID) -> crate::map::BuildingID {
+    use crate::map::{BuildingKind, Zone};
+    use prototypes::GoodsCompanyID;
+    use crate::souls::goods_company::company_soul;
+    use crate::world_command::WorldCommand;
+    use geom::{OBB, Polygon, Vec2};
+    let proto = GoodsCompanyID::new(name).prototype();
+    let kind = BuildingKind::GoodsCompany(proto.id);
+    let (position, direction) = if proto.id.is_service() {
+        let map = test.g.map();
+        let road = &map.roads()[road];
+        let nearest = road.points().project_2d(position).xy();
+        let outward = (position - nearest).normalize();
+        (nearest + outward * (road.width * 0.5 + 10.25), outward)
+    } else {
+        (position, Vec2::X)
+    };
+    let zone = proto.zone.as_ref().map(|_| {
+        let bounds = OBB::new(position, Vec2::X, 120.0, 120.0);
+        Zone::new(Polygon::from(bounds.corners.as_slice()), Vec2::X)
+    });
+    test.apply(&[WorldCommand::MapBuildSpecialBuilding {
+        pos: OBB::new(position, direction, 20.0, 20.0),
+        kind,
+        gen: proto.bgen,
+        zone,
+        connected_road: Some(road),
+    }]);
+    let building = test
+        .g
+        .map()
+        .buildings()
+        .values()
+        .find(|b| b.kind == kind && b.obb.center() == position)
+        .unwrap_or_else(|| panic!("could not place {name}"))
+        .id;
+    assert!(company_soul(&mut test.g, building, proto.id).is_some());
+    building
+}
+
+fn bid(n: u64) -> BuildingID {
+    BuildingID::from(KeyData::from_ffi(n))
+}
+
+/// §3 pin: ρ_pm = round_half_up(M·B/(60·U)) for milli-calls M=900, B=45, U=2.
+#[test]
+fn s0_rho_pin_rounds_half_up() {
+    assert_eq!(utilisation_permille(900, 45, 2), 338);
+    assert_eq!(utilisation_permille(450, 45, 2), 169); // 168.75 → 169
+    assert_eq!(utilisation_permille(225, 45, 2), 84); // 84.375 → 84
+    assert_eq!(utilisation_permille(9000, 45, 2), 3375);
+    assert_eq!(utilisation_permille(0, 45, 2), 0);
+    // U = 0 has no utilisation; availability collapses to 0.
+    assert_eq!(utilisation_permille(900, 45, 0), RHO_SATURATED);
+}
+
+/// §3: soft knee truncates; the §4 table values reproduce exactly.
+#[test]
+fn s0_availability_soft_knee_truncates() {
+    assert_eq!(availability(338), 747);
+    assert_eq!(availability(169), 855);
+    assert_eq!(availability(84), 922);
+    assert_eq!(availability(3375), 228);
+    assert_eq!(availability(1688), 372);
+    assert_eq!(availability(844), 542);
+    assert_eq!(availability(RHO_SATURATED), 0);
+    // Monotone decreasing in ρ.
+    let mut prev = u32::MAX;
+    for rho in (0..4000).step_by(37) {
+        let a = availability(rho);
+        assert!(a <= prev && a <= 1_000_000);
+        prev = a;
+    }
+}
+
+/// §3: ordered thresholds, saturating subtraction on the time term only.
+#[test]
+fn s0_quality_thresholds_and_monotonicity() {
+    assert_eq!(quality(T_FULL_S), 1000);
+    assert_eq!(quality(T_FULL_S - 100), 1000);
+    assert_eq!(quality(T_ZERO_S), 0);
+    assert_eq!(quality(T_ZERO_S + 100), 0);
+    let mut prev = 1001u32;
+    for t in (0..=T_ZERO_S).step_by(7) {
+        let q = quality(t);
+        assert!(q <= prev && q <= 1000);
+        prev = q;
+    }
+    // Linear between the thresholds, truncated: (720−480)·1000/480 = 500.
+    assert_eq!(quality(480), 500);
+    // Response seconds round up at V_EFF (750 m/min = 125 dm/s).
+    assert_eq!(response_seconds(0), 0);
+    assert_eq!(response_seconds(V_EFF_DM_PER_S), 1);
+    assert_eq!(response_seconds(V_EFF_DM_PER_S + 1), 2);
+    assert_eq!(response_seconds(8_990), 72); // 899 m at 750 m/min (design §3)
+}
+
+/// §3: zero total weight yields no shares and no division; E = 0 downstream.
+#[test]
+fn s0_zero_weight_yields_no_shares() {
+    assert!(split_shares(&[(bid(1), 0), (bid(2), 0)]).is_empty());
+    assert!(split_shares(&[]).is_empty());
+    assert_eq!(score_permille(&[]), 0);
+}
+
+/// §3: shares by largest remainder to permille, Σ = 1000 exactly, ties by
+/// ascending BuildingID; positive total weight only.
+#[test]
+fn s0_shares_largest_remainder_and_ties() {
+    let shares = split_shares(&[(bid(3), 1), (bid(1), 1), (bid(2), 1)]);
+    assert_eq!(shares.values().sum::<u32>(), 1000);
+    // 333⅓ each: the two lowest IDs take the remainder units, in ID order.
+    assert_eq!(shares[&bid(1)], 334);
+    assert_eq!(shares[&bid(2)], 333);
+    assert_eq!(shares[&bid(3)], 333);
+    // Equal weights → equal remainders → ascending-ID tie-break.
+    let even = split_shares(&[(bid(9), 5), (bid(4), 5)]);
+    assert_eq!(even.values().sum::<u32>(), 1000);
+    assert_eq!(even[&bid(4)], 500);
+    // Weights are deterministic regardless of input order.
+    let reordered = split_shares(&[(bid(2), 1), (bid(3), 1), (bid(1), 1)]);
+    assert_eq!(reordered, shares);
+    // Conservation on an uneven split: 2/3 vs 1/3 → 667/333.
+    let two_thirds = split_shares(&[(bid(1), 2), (bid(2), 1)]);
+    assert_eq!(two_thirds[&bid(1)], 667);
+    assert_eq!(two_thirds[&bid(2)], 333);
+}
+
+/// §3/§4: single provider on a single site reduces to q·a/1000; wide products
+/// stay in u128 and truncate.
+#[test]
+fn s0_score_reduces_and_saturates() {
+    assert_eq!(score_permille(&[(1000, 1000, 747)]), 747);
+    assert_eq!(score_permille(&[(500, 1000, 855), (500, 1000, 855)]), 855);
+    assert_eq!(score_permille(&[(1000, 0, 1000)]), 0);
+    // s·q·a at the widest inputs stays in u128; the permille result truncates.
+    assert_eq!(score_permille(&[(1000, 1000, u32::MAX)]), u32::MAX);
+    assert_eq!(score_permille(&[(333, 1000, 747)]), 248); // 248.751 → 248
+}
+
+/// Build up to `count` houses on the lots nearest `center`. Building consumes
+/// the lot record, so this walks a snapshot of the lot list and skips any lot
+/// that refuses a house — it never panics on lot exhaustion.
+fn build_houses_toward(test: &mut TestCtx, center: geom::Vec2, count: usize) -> Vec<BuildingID> {
+    let mut candidates: Vec<(f32, crate::map::LotID)> = test
+        .g
+        .map()
+        .lots()
+        .values()
+        .map(|lot| (lot.shape.center().distance2(center), lot.id))
+        .collect();
+    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut built = Vec::new();
+    for (_dist, lot) in candidates {
+        if built.len() >= count {
+            break;
+        }
+        let Some(b) = test.g.map_mut().build_house(lot) else { continue };
+        test.g
+            .write::<crate::map_dynamic::BuildingInfos>()
+            .insert(b);
+        crate::souls::residence::on_house_built(&test.g, b);
+        built.push(b);
+    }
+    built
+}
+
+/// §6(a): one staffed bay of two → U = 1 (crew-complete units, not heads);
+/// §6(c): an unstaffed station has no complete crews.
+#[test]
+fn s0_crew_complete_counts_crews_not_heads() {
+    let (mut test, station, _site, _crew) = staffed_fire_at_alarm();
+    // The roster fills on the first ticks; count once crews are indoors.
+    for _ in 0..40 {
+        if crate::services::fire::service_station(&test.g, station)
+            .is_some_and(|view| view.crews_home >= 1)
+        {
+            break;
+        }
+        test.tick_fast();
+    }
+    assert_eq!(
+        crate::services::fire::telemetry_crews_complete(&test.g, station),
+        1
+    );
+    let (unstaffed, empty_station) = crate::tests::p9_fire::fire_station_on_parking_loop();
+    assert_eq!(
+        crate::services::fire::telemetry_crews_complete(&unstaffed.g, empty_station),
+        0
+    );
+}
+
+/// §6(b): committed crews count once — with every truck out on a call the
+/// crew-complete cache is unchanged (no cliff to zero).
+#[test]
+fn s0_committed_crews_keep_their_capacity() {
+    use crate::services::fire::service_station;
+    let (mut test, station, _site, _crew) = staffed_fire_at_alarm();
+    for _ in 0..40 {
+        if service_station(&test.g, station).is_some_and(|view| view.crews_home >= 1) {
+            break;
+        }
+        test.tick_fast();
+    }
+    let before = crate::services::fire::telemetry_crews_complete(&test.g, station);
+    assert_eq!(before, 1);
+    // Run until the alarm dispatches a truck; the crew leaves the station.
+    let mut dispatched = false;
+    for _ in 0..200 {
+        test.tick_fast();
+        if service_station(&test.g, station).is_some_and(|view| view.crews_out >= 1) {
+            dispatched = true;
+            break;
+        }
+    }
+    assert!(dispatched, "the fixture alarm must dispatch a crew");
+    let after = crate::services::fire::telemetry_crews_complete(&test.g, station);
+    assert_eq!(after, before, "committed crews must still count toward U");
+}
+
+/// §5/High-2: a household 900 m from the only clinic misses both streams
+/// despite falling within the 1500 m fire reach; in-catchment residents count.
+#[test]
+fn s0_clinic_catchment_gates_both_streams() {
+    // A larger map: the default 512-unit map cannot hold a household beyond
+    // the clinic's 800 m catchment at all.
+    let mut test = TestCtx::new_with_terrain(3);
+    // The clinic's supply road along y=190; the door lands just south of it.
+    let before: BTreeSet<_> = test.g.map().roads().keys().collect();
+    test.build_roads(&[geom::vec3(50.0, 190.0, 0.0), geom::vec3(400.0, 190.0, 0.0)]);
+    let road_a = test
+        .g
+        .map()
+        .roads()
+        .keys()
+        .find(|r| !before.contains(r))
+        .expect("clinic supply road");
+    let clinic = place_company(&mut test, "clinic", vec2(220.0, 160.0), road_a);
+    let door = {
+        let map = test.g.map();
+        let building = map.buildings().values().find(|b| b.id == clinic).unwrap();
+        building.door_pos.xy()
+    };
+    // A second road 900 m from the door; its lots feed the far household.
+    let before2: BTreeSet<_> = test.g.map().roads().keys().collect();
+    let far_y = door.y + 900.0;
+    test.build_roads(&[geom::vec3(170.0, far_y, 0.0), geom::vec3(270.0, far_y, 0.0)]);
+    let road_b = test
+        .g
+        .map()
+        .roads()
+        .keys()
+        .find(|r| !before2.contains(r))
+        .expect("far supply road");
+    let lot_near = |road: crate::map::RoadID, aim: geom::Vec2| -> crate::map::LotID {
+        test.g
+            .map()
+            .lots()
+            .values()
+            .filter(|lot| lot.parent == road)
+            .min_by(|a, b| {
+                a.shape
+                    .center()
+                    .distance2(aim)
+                    .total_cmp(&b.shape.center().distance2(aim))
+            })
+            .expect("the fixture road must offer lots")
+            .id
+    };
+    let build_lot = |test: &mut TestCtx, lot: crate::map::LotID| -> BuildingID {
+        let b = test.g.map_mut().build_house(lot).expect("lot must take a house");
+        test.g
+            .write::<crate::map_dynamic::BuildingInfos>()
+            .insert(b);
+        crate::souls::residence::on_house_built(&test.g, b);
+        b
+    };
+    // One household on the clinic's own road (inside the catchment), one on
+    // the far road ~900 m out (outside it).
+    let near_lot = lot_near(road_a, vec2(350.0, 190.0));
+    let far_lot = lot_near(road_b, vec2(220.0, far_y));
+    let near = build_lot(&mut test, near_lot);
+    let far = build_lot(&mut test, far_lot);
+    for house in [near, far] {
+        let soul = crate::souls::human::spawn_human(&mut test.g, house).unwrap();
+        test.g
+            .write::<crate::map_dynamic::BuildingInfos>()
+            .add_resident(house, SoulID::Human(soul));
+    }
+    let inside = crate::map_dynamic::coverage_telemetry::clinic_estimate(&test.g, clinic, 10)
+        .unwrap();
+    assert_eq!(inside.clinic, clinic);
+    assert_eq!(inside.catchment_pop, 1, "only the in-catchment resident counts");
+    assert_eq!(inside.multiplier, 2, "baseline overflow factor, applied once");
+    assert_eq!(inside.lambda_bed_micro > 0, true);
+    assert_eq!(inside.lambda_amb_micro, inside.lambda_bed_micro / 20); // 5 % severe share
+    // ρ_bed and ρ_amb are independent streams.
+    assert!(inside.rho_bed != inside.rho_amb || inside.lambda_bed_micro != inside.lambda_amb_micro);
+    assert!(inside.transport_minutes >= 1);
+}
+
+/// §8/identity: an occupancy-only change (resident added) refreshes the
+/// crew-complete cache but keeps the cached network distances.
+#[test]
+fn s0_occupancy_only_refresh_keeps_cached_distances() {
+    use crate::map_dynamic::coverage_update;
+    use prototypes::{GameTime, Tick};
+    let (mut test, station, _site, _crew) = staffed_fire_at_alarm();
+    // First fire pass: REFRESH_SLOT offset lands on COVERAGE_KINDS index 1 (Fire).
+    *test.g.write::<GameTime>() = GameTime::new(Tick(
+        REFRESH_SLOT + REFRESH_SLOT / 2,
+    ));
+    coverage_update(&mut test.g);
+    let before = test
+        .g
+        .read::<CoverageGrid>()
+        .kind_telemetry(ServiceKind::Fire)
+        .expect("fire telemetry after pass")
+        .clone();
+    assert!(before.distance_passes >= 1);
+    assert!(before.capacity.contains_key(&station));
+
+    // Occupancy-only change: a new resident, no topology or address edit.
+    let house = test.build_house_near(vec2(185.0, 445.0));
+    let soul = crate::souls::human::spawn_human(&mut test.g, house).unwrap();
+    test.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .add_resident(house, SoulID::Human(soul));
+
+    // Next fire pass in the following refresh interval.
+    *test.g.write::<GameTime>() = GameTime::new(Tick(
+        REFRESH_INTERVAL + REFRESH_SLOT + REFRESH_SLOT / 2,
+    ));
+    coverage_update(&mut test.g);
+    let after = test
+        .g
+        .read::<CoverageGrid>()
+        .kind_telemetry(ServiceKind::Fire)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        after.distance_passes, before.distance_passes,
+        "occupancy-only refresh must reuse cached distances"
+    );
+    assert!(
+        after.capacity_passes > before.capacity_passes,
+        "crew-complete cache refreshes every pass"
+    );
+    assert_eq!(after.response, before.response);
+    assert!(after.occupancy > before.occupancy);
+}
+
+/// §8/identity: the risk-sampling cursor (budget state) survives save/reload,
+/// so publication sampling continues identically after a reload.
+#[test]
+fn s0_budget_cursor_survives_reload_for_identical_publications() {
+    use common::saveload::{SlotId, SnapshotRevision};
+    use crate::souls::events::ServiceIncidents;
+
+    let mut test = TestCtx::new_fast();
+    // Two crossing supply roads regenerate lots along their frontage (the p12
+    // fixture pattern); houses on the nearest lots give risk minutes many sites.
+    test.build_roads(&[geom::vec3(60.0, 200.0, 0.0), geom::vec3(420.0, 200.0, 0.0)]);
+    test.build_roads(&[geom::vec3(240.0, 100.0, 0.0), geom::vec3(240.0, 300.0, 0.0)]);
+    let sites = build_houses_toward(&mut test, vec2(240.0, 200.0), 40);
+    assert!(sites.len() >= 8, "the fixture roads must offer burnable sites");
+    let mut schedule = Simulation::schedule();
+    // Sample the first risk minutes (default cursor starts at minute 60).
+    let target = 70 * prototypes::TICKS_PER_MINUTE;
+    while test.g.get_tick() < target {
+        test.g.tick(&mut schedule, []);
+    }
+    let sampled = test.g.read::<ServiceIncidents>().counters.site_hours;
+    assert!(sampled > 0, "risk sampling must have run");
+    let minute = test.g.read::<ServiceIncidents>().next_risk_minute;
+
+    let root = TempDir(std::env::temp_dir().join(format!("egr-s0-cursor-{}", std::process::id())));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let slot = SlotId::new("s0-cursor").unwrap();
+    test.g
+        .save_to_slot(&root.0, &slot, SnapshotRevision::new(1))
+        .unwrap();
+    let mut loaded = Simulation::load_from_slot(&root.0, &slot).unwrap();
+    assert_eq!(loaded.read::<ServiceIncidents>().next_risk_minute, minute);
+    assert_eq!(
+        loaded.read::<ServiceIncidents>().counters.site_hours,
+        sampled,
+        "the sampling cursor must survive reload"
+    );
+
+    // Continue both runs; sampling must advance identically.
+    let horizon = target + 10 * prototypes::TICKS_PER_MINUTE;
+    while test.g.get_tick() < horizon {
+        test.g.tick(&mut schedule, []);
+    }
+    while loaded.get_tick() < horizon {
+        loaded.tick(&mut schedule, []);
+    }
+    assert_eq!(
+        loaded.read::<ServiceIncidents>().counters.site_hours,
+        test.g.read::<ServiceIncidents>().counters.site_hours
+    );
+    assert_eq!(
+        loaded.read::<ServiceIncidents>().next_risk_minute,
+        test.g.read::<ServiceIncidents>().next_risk_minute
+    );
+}
+
+/// S0 item 3 — measurement harness (design §9): dense ring city, controlled
+/// fixture fires, hourly counters and station busy time. Gated `#[ignore]`;
+/// run locally/CI with `cargo test -p simulation --lib s0_measurement -- --ignored`.
+/// Prints arrival counters, busy crews and predicted response seconds so
+/// V_EFF can be fitted against measured arrivals.
+#[test]
+#[ignore = "measurement harness; not a gate"]
+fn s0_measurement_harness_dense_city() {
+    use crate::map_dynamic::coverage_update;
+    use crate::souls::events::offer_fixture_fire;
+    use crate::services::fire::service_station;
+    use prototypes::{Tick, TICKS_PER_HOUR, TICKS_PER_MINUTE};
+
+    let (mut test, station, _site, _crew) = staffed_fire_at_alarm();
+    // Dense ring of burnable houses around the station area.
+    let center = {
+        let map = test.g.map();
+        let building = map.buildings().values().find(|b| b.id == station).unwrap();
+        building.door_pos.xy()
+    };
+    let (cx, cy) = (center.x as f64, center.y as f64);
+    let _ = (cx, cy);
+    // Regenerate lots along two crossing supply roads through the station so
+    // the dense ring has burnable sites regardless of procedural placement.
+    let clamp = |v: f32| v.clamp(24.0, 488.0);
+    test.build_roads(&[
+        geom::vec3(clamp(center.x - 180.0), clamp(center.y), 0.0),
+        geom::vec3(clamp(center.x + 180.0), clamp(center.y), 0.0),
+    ]);
+    test.build_roads(&[
+        geom::vec3(clamp(center.x), clamp(center.y - 120.0), 0.0),
+        geom::vec3(clamp(center.x), clamp(center.y + 120.0), 0.0),
+    ]);
+    let sites = build_houses_toward(&mut test, center, 160);
+    assert!(sites.len() >= 16, "the fixture map must offer enough lots");
+    let mut schedule = Simulation::schedule();
+    // Advance (never rewind) to the next Fire refresh slot so telemetry picks
+    // up the new houses and the risk-sampling cursor stays coherent. Fire is
+    // refreshed where `tick % REFRESH_INTERVAL == 3 * TICKS_PER_MINUTE`.
+    let now = test.g.get_tick();
+    let mut target = now - now % REFRESH_INTERVAL + 3 * TICKS_PER_MINUTE;
+    if target <= now {
+        target += REFRESH_INTERVAL;
+    }
+    while test.g.get_tick() < target {
+        test.g.tick(&mut schedule, []);
+    }
+    coverage_update(&mut test.g);
+    let mut previous = test.g.read::<crate::souls::events::ServiceIncidents>().counters;
+    let mut busy_samples = Vec::new();
+    let mut offered_total = 0u64;
+    for hour in 0..6u32 {
+        // Controlled incidents: offer a spread of fixture fires each hour.
+        let mut offered = 0u64;
+        for (index, site) in sites.iter().enumerate() {
+            if index % 20 == hour as usize % 20 && offer_fixture_fire(&test.g, *site) {
+                offered += 1;
+            }
+        }
+        offered_total += offered;
+        let target = Tick(
+            test.g.get_tick() + TICKS_PER_HOUR,
+        );
+        while test.g.get_tick() < target.0 {
+            test.g.tick(&mut schedule, []);
+        }
+        let counters = test.g.read::<crate::souls::events::ServiceIncidents>().counters;
+        let view = service_station(&test.g, station);
+        let (crews_out, open_calls) = view
+            .as_ref()
+            .map(|view| (view.crews_out, view.open_calls))
+            .unwrap_or((0, 0));
+        busy_samples.push((hour, crews_out, open_calls));
+        println!(
+            "hour {hour}: offered={offered} admitted={} deferred={} expired={} overflow={} \
+             crews_out={crews_out} open_calls={open_calls}",
+            counters.admitted - previous.admitted,
+            counters.deferred - previous.deferred,
+            counters.expired - previous.expired,
+            counters.overflow - previous.overflow,
+        );
+        previous = counters;
+    }
+    let final_counters = test.g.read::<crate::souls::events::ServiceIncidents>().counters;
+    let grid = test.g.read::<CoverageGrid>();
+    let telemetry = grid
+        .kind_telemetry(ServiceKind::Fire)
+        .expect("fire telemetry");
+    // Predicted response seconds for the sampled cache, for the V_EFF fit.
+    let mut predicted: Vec<u32> = telemetry
+        .response
+        .values()
+        .map(|dm| response_seconds(*dm))
+        .collect();
+    predicted.sort_unstable();
+    let missed = final_counters.deferred + final_counters.expired;
+    println!(
+        "summary: site_hours={} admitted={} missed(deferred+expired)={} overflow={} \
+         predicted_response_s(p10/p50/p90)=({}/{}/{}) max_dm={}",
+        final_counters.site_hours,
+        final_counters.admitted,
+        missed,
+        final_counters.overflow,
+        predicted.iter().nth(predicted.len() / 10).copied().unwrap_or(0),
+        predicted.iter().nth(predicted.len() / 2).copied().unwrap_or(0),
+        predicted.iter().nth(predicted.len() * 9 / 10).copied().unwrap_or(0),
+        telemetry.response.values().copied().max().unwrap_or(0),
+    );
+    assert!(final_counters.site_hours > 0, "risk sampling must run");
+    assert!(offered_total > 0, "controlled incidents must be offered");
+    let _ = TICKS_PER_MINUTE;
+}

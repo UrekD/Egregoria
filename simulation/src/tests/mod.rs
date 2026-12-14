@@ -492,12 +492,18 @@ impl TestCtx {
     /// A context whose households are active, as in a new game: residents have
     /// a life course and jobs go through the education-tiered matcher.
     pub(crate) fn new() -> Self {
+        Self::new_with_terrain(1)
+    }
+
+    /// A context on a larger map (`terrain_size` chunks per side, 512 units
+    /// each); for fixtures that need distances beyond the default 512-unit map.
+    pub(crate) fn new_with_terrain(terrain_size: u16) -> Self {
         static INIT_LOGGER: Once = Once::new();
         INIT_LOGGER.call_once(MyLog::init);
         init_test_simulation();
 
         let g = Simulation::new_with_options(SimulationOptions {
-            terrain_size: 1,
+            terrain_size,
             save_replay: false,
             ..SimulationOptions::LEGACY
         });
