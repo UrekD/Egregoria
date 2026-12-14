@@ -173,10 +173,21 @@ pub fn resolve(kinds: &PropKinds, empty: &PropAttachment) -> Option<PropPoint> {
 }
 
 /// FNV-1a: a hash of a name that is the same in every build, unlike `DefaultHasher`'s.
-fn name_hash(name: &str) -> u64 {
+pub(super) fn name_hash(name: &str) -> u64 {
     name.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
+}
+
+/// Prop names are local to a model. Prefix them with the unit's position on a terrace.
+pub(crate) fn terrace_prop_name(unit: usize, name: &str) -> Arc<str> {
+    let suffix = name.strip_prefix("prop_").unwrap_or(name);
+    let qualified = format!("prop_{unit}_{suffix}");
+    if RemovedProps::valid_name(&qualified) {
+        qualified.into()
+    } else {
+        format!("prop_{unit}_{:016x}", name_hash(name)).into()
+    }
 }
 
 /// Whether `building` keeps its optional prop `name`: a fixed hash of the two, so the same

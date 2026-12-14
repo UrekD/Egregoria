@@ -239,6 +239,37 @@ pub struct CPUMesh {
     pub asset_path: PathBuf,
 }
 
+impl CPUMesh {
+    /// A conservative model-space box for the base LOD, including scene node transforms.
+    /// The position accessors supply the bounds without reading or triangulating vertices.
+    pub fn base_bounds(&self) -> Option<AABB3> {
+        let doc = &self.gltf_doc;
+        let scene = doc.default_scene()?;
+        find_nodes(&scene, |id| doc.nodes().nth(id).unwrap())
+            .into_iter()
+            .filter(|(_, lod, _, _, _)| *lod == 0)
+            .filter_map(|(node, _, _, transform, _)| Some((node.mesh()?, transform)))
+            .flat_map(|(mesh, transform)| {
+                mesh.primitives().flat_map(move |primitive| {
+                    let bounds = primitive.bounding_box();
+                    (0..8).map(move |corner| {
+                        let [x, y, z] = std::array::from_fn(|axis| {
+                            if corner & (1 << axis) == 0 {
+                                bounds.min[axis]
+                            } else {
+                                bounds.max[axis]
+                            }
+                        });
+                        let point = transform * Vec3::new(x, y, z).w(1.0);
+                        point.xyz() / point.w
+                    })
+                })
+            })
+            .map(|point| AABB3::new(point, point))
+            .reduce(AABB3::union)
+    }
+}
+
 pub fn glb_buffer_id(document: &Document) -> usize {
     document
         .buffers()

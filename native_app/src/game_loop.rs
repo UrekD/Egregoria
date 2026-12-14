@@ -38,7 +38,7 @@ use crate::gui::{render_newgui, GuiState, TimeAlways, Tool};
 use crate::inputmap::{Bindings, InputAction, InputMap, WorldInput};
 #[cfg(feature = "multiplayer")]
 use crate::network::NetworkState;
-use crate::rendering::{InstancedRender, MapRenderOptions, MapRenderer, OrbitCamera, ZoningStamp};
+use crate::rendering::{InstancedRender, MapRenderOptions, MapRenderer, MapStaging, OrbitCamera, ZoningStamp};
 use crate::session::save_coordinator::{SaveCoordinator, SavePermit};
 use crate::session::{
     self, CityProgress, Departure, DeparturePhase, DiscoveredSlots, FailedSnapshots, PreparedWorld,
@@ -110,7 +110,7 @@ pub struct State {
 
 struct StagedMap {
     input: MapPrepInput,
-    remaining: BTreeMap<SubscriberChunkID, UpdateType>,
+    staging: MapStaging,
     view: Arc<WorldView>,
     replacement: Option<MapRenderer>,
 }
@@ -927,8 +927,12 @@ impl State {
                         input.affected_chunks.insert(chunk, UpdateType::all());
                     }
                 }
+                let previous = self.prepared.as_ref().filter(|_| !full_refresh);
                 self.staged_map = Some(StagedMap {
-                    remaining: input.affected_chunks.clone(),
+                    staging: MapStaging::new(
+                        std::mem::take(&mut input.affected_chunks),
+                        previous.map(|frame| frame.map.clone()),
+                    ),
                     replacement: full_refresh
                         .then(|| MapRenderer::new(&mut ctx.gfx, &input.source)),
                     input,
@@ -955,13 +959,13 @@ impl State {
                 .as_mut()
                 .or(self.map_renderer.as_mut())
                 .unwrap();
-            renderer.stage(
+            if renderer.stage(
                 &staged.input.source,
-                &mut staged.remaining,
+                &mut staged.staging,
+                &mut staged.input.affected_chunks,
                 &mut ctx.gfx,
                 staged.input.full_refresh,
-            );
-            if staged.remaining.is_empty() {
+            ) {
                 let staged = self.staged_map.take().unwrap();
                 if let Some(replacement) = staged.replacement {
                     self.map_renderer = Some(replacement);
@@ -1475,7 +1479,12 @@ impl State {
             followed: self.uiw.read::<FollowEntity>().0,
         };
         let mut picker = self.uiw.write::<gui::selectable::VehiclePicker>();
-        let displayed = picker.record_displayed(view.stamp, camera, prepared.map.clone());
+        let displayed = picker.record_displayed(
+            view.stamp,
+            camera,
+            prepared.map.clone(),
+            Some(map_renderer.meshb.rendered_sites()),
+        );
         self.instanced_renderer.render(
             view,
             self.views.previous_for(view),
@@ -3183,7 +3192,7 @@ mod p4_fix_esc_tests {
         uiw.insert(OrbitCamera::from_camera(camera));
         let mut picker = uiw.write::<VehiclePicker>();
         picker
-            .record_displayed(stamp, camera, map.clone())
+            .record_displayed(stamp, camera, map.clone(), None)
             .push(DisplayedVehicle {
                 part: id.into(),
                 entity: id.into(),
@@ -3193,7 +3202,7 @@ mod p4_fix_esc_tests {
         assert_eq!(picker.pick_displayed_oracle(ray).unwrap().entity, id.into());
         let vehicle_click = picker.hand_pick(ray, stamp.generation).unwrap();
         // Present another actor pose before the saved click has consumed any page.
-        picker.record_displayed(stamp, camera, map);
+        picker.record_displayed(stamp, camera, map, None);
         let road_click = picker.hand_pick(ray, stamp.generation).unwrap();
         drop(picker);
 
@@ -3277,7 +3286,7 @@ mod p4_fix_esc_tests {
         uiw.insert(camera);
         uiw.insert(OrbitCamera::from_camera(camera));
         let mut picker = uiw.write::<VehiclePicker>();
-        picker.record_displayed(stamp, camera, Arc::new(sim.map().render_snapshot()));
+        picker.record_displayed(stamp, camera, Arc::new(sim.map().render_snapshot()), None);
         let pick = picker.hand_pick(ray, stamp.generation).unwrap();
         drop(picker);
 

@@ -1348,6 +1348,7 @@ mod tests {
                 stamp,
                 Camera::new(vehicle.trans.pos, 800.0, 600.0),
                 Arc::new(sim.map().render_snapshot()),
+                None,
             );
             for actor in entities
                 .actors
