@@ -1735,6 +1735,9 @@ impl Simulation {
 
     /// Load the world, or back up a refused save before creating its replacement.
     /// The optional message describes the recovery for the caller to display.
+    /// A snapshot whose embedded recording cannot drive this build is refused
+    /// with an explicit untouched-file error: it is never backed up and never
+    /// replaced by a fresh world.
     pub fn load_or_new(save_name: &str) -> Result<(Self, Option<String>), String> {
         let error = match Self::load_from_disk(save_name) {
             Ok(sim) => return Ok((sim, None)),
@@ -1750,7 +1753,21 @@ impl Simulation {
             SaveLoadError::Incompatible { version } => Some(version.as_str()),
             SaveLoadError::Corrupt { version, .. } => version.as_deref(),
             SaveLoadError::SnapshotTooLarge { .. } | SaveLoadError::PrototypeRegistry => None,
-            _ => unreachable!(),
+            // The snapshot is readable but its recording cannot drive this
+            // build: surface the diagnostic and keep the city untouched,
+            // rather than backing it up and starting a new world.
+            SaveLoadError::IncompatibleReplay { .. } => {
+                return Err(format!("{error}. The save was left untouched."));
+            }
+            // Load-side errors that carry no version and are not refused
+            // above: back them up like any other unreadable save. NotFound
+            // and Io are returned by the load above before this match runs;
+            // the arm keeps the pattern exhaustive.
+            SaveLoadError::SnapshotChanged
+            | SaveLoadError::Encode(_)
+            | SaveLoadError::SnapshotWrite(_)
+            | SaveLoadError::NotFound
+            | SaveLoadError::Io(_) => None,
         };
         let backups = saveload::backup_save_files(save_name, version).map_err(|backup_error| {
             format!("{error}. Could not back up the save: {backup_error}")
