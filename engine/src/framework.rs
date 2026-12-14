@@ -55,7 +55,12 @@ async fn run<S: State>(el: EventLoop<()>, window: Arc<Window>) {
     let mut state = S::new(&mut ctx);
     ctx.gfx.defines_changed = false;
 
-    let mut scale_factor = ctx.gfx.window.scale_factor();
+    let mut scale_factor = ctx
+        .gfx
+        .window
+        .as_deref()
+        .map(Window::scale_factor)
+        .unwrap_or(1.0);
     log::info!("initial scale factor: {:?}", scale_factor);
     let mut last_update = Instant::now();
     let report_frames = std::env::var_os("EGREGORIA_FRAME_TIMINGS").is_some();
@@ -67,7 +72,9 @@ async fn run<S: State>(el: EventLoop<()>, window: Arc<Window>) {
 
         if let Event::WindowEvent { event, .. } = &event {
             let egui_events = ctx.egui.platform.egui_input().events.len();
-            ctx.egui.handle_event(&ctx.gfx.window, event);
+            if let Some(window) = &ctx.gfx.window {
+                ctx.egui.handle_event(window, event);
+            }
             let raw = ctx.egui.platform.egui_input_mut();
             if raw.events.len() == egui_events {
                 if let WindowEvent::MouseInput {
@@ -104,7 +111,9 @@ async fn run<S: State>(el: EventLoop<()>, window: Arc<Window>) {
             Event::AboutToWait if retry_redraw.is_some_and(|retry| Instant::now() >= retry) => {
                 retry_redraw = None;
                 target.set_control_flow(ControlFlow::Poll);
-                ctx.gfx.window.request_redraw();
+                if let Some(window) = &ctx.gfx.window {
+                    window.request_redraw();
+                }
             }
             Event::DeviceEvent { event, .. } => {
                 ctx.input.handle_device(&event);
@@ -181,7 +190,9 @@ async fn run<S: State>(el: EventLoop<()>, window: Arc<Window>) {
                         }
                         let (icon, changed) = get_cursor_icon();
                         if changed {
-                            ctx.gfx.window.set_cursor_icon(icon);
+                            if let Some(window) = &ctx.gfx.window {
+                                window.set_cursor_icon(icon);
+                            }
                         }
                         ctx.input.end_frame();
                         ctx.times.total_cpu_time = last_update.elapsed().as_secs_f32();
@@ -213,7 +224,9 @@ async fn run<S: State>(el: EventLoop<()>, window: Arc<Window>) {
                             }
                         } else {
                             target.set_control_flow(ControlFlow::Poll);
-                            ctx.gfx.window.request_redraw();
+                            if let Some(window) = &ctx.gfx.window {
+                                window.request_redraw();
+                            }
                         }
                     }
                     _ => (),
@@ -444,7 +457,10 @@ impl Context {
             screenshot_result: None,
             exit_requested: false,
             #[cfg(feature = "yakui")]
-            yakui: crate::yakui::YakuiWrapper::new(&gfx, &gfx.window),
+            yakui: crate::yakui::YakuiWrapper::new(
+                &gfx,
+                gfx.window.as_deref().expect("windowed context"),
+            ),
             gfx,
         }
     }
@@ -463,7 +479,11 @@ impl Context {
             return true;
         }
         let start = self.gfx.profile_timer();
-        let surface = self.gfx.surface.get_current_texture();
+        let Some(current) = &self.gfx.surface else {
+            // Headless context: no surface to acquire.
+            return false;
+        };
+        let surface = current.get_current_texture();
         self.gfx.profile_elapsed(CpuPhase::SurfaceAcquire, start);
         match surface {
             Ok(surface) => {
@@ -495,7 +515,10 @@ impl Context {
         self.yakui.prepare(|| render_yakui(state));
         let egui = self
             .egui
-            .prepare(&self.gfx.window, |ui| render_gui(state, ui, &self.gfx));
+            .prepare(
+                self.gfx.window.as_deref().expect("windowed gui"),
+                |ui| render_gui(state, ui, &self.gfx),
+            );
         PreparedGui {
             egui,
             build_time: start.elapsed().as_secs_f32(),

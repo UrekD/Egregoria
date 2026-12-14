@@ -4,8 +4,8 @@ use crate::wgpu::ShaderSource;
 use common::FastMap;
 use std::borrow::Cow;
 use std::ops::Deref;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use wgpu::{Device, ShaderModule};
 
@@ -37,6 +37,22 @@ fn mk_module(data: String, device: &Device) -> ShaderModule {
 
 /// if type isn't provided it will be detected by looking at extension
 /// name shouldn't include "assets/shaders" or ".wgsl" extension. It will be added automatically
+static ASSET_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// Stable root for shader and texture assets. Production resolves assets
+/// against the process working directory (the executable is launched from the
+/// repository root); tests pin this instead of mutating the process cwd.
+pub fn set_asset_root(root: impl Into<PathBuf>) {
+    let _ = ASSET_ROOT.set(root.into());
+}
+
+pub(crate) fn resolve_asset(p: impl AsRef<Path>) -> PathBuf {
+    match ASSET_ROOT.get() {
+        Some(root) => root.join(p),
+        None => p.as_ref().to_path_buf(),
+    }
+}
+
 pub fn compile_shader(
     device: &Device,
     name: &str,
@@ -51,6 +67,7 @@ pub fn compile_shader(
     let mut p = common::resource_root();
     p.push("assets/shaders");
     p.push(format!("{name}.wgsl"));
+    let p = resolve_asset(p);
 
     let mut source = std::fs::read_to_string(&p)
         .map_err(|e| {

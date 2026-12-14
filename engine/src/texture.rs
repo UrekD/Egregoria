@@ -17,7 +17,7 @@ use wgpu::{
 
 use common::FastMap;
 
-use crate::{compile_shader, CompiledModule};
+use crate::{compile_shader, resolve_asset, CompiledModule};
 
 pub struct Texture {
     pub texture: wgpu::Texture,
@@ -44,7 +44,7 @@ pub enum TL {
 impl Texture {
     pub fn read_image(p: impl AsRef<Path>) -> Option<(Vec<u8>, u32, u32)> {
         let mut buf = vec![];
-        let mut f = File::open(p).ok()?;
+        let mut f = File::open(resolve_asset(p)).ok()?;
         f.read_to_end(&mut buf).ok()?;
         image::load_from_memory(&buf).ok().map(|x| {
             let w = x.width();
@@ -136,7 +136,10 @@ impl Texture {
         it.enumerate().flat_map(move |(i, bgtype)| {
             std::iter::once(BindGroupLayoutEntry {
                 binding: binding_offset + (i * 2) as u32,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                // COMPUTE as well: headless probes sample production bind
+                // groups through compute pipelines; production shaders only
+                // ever use vertex/fragment.
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Texture {
                     multisampled: matches!(
                         bgtype,
@@ -165,7 +168,7 @@ impl Texture {
             })
             .chain(std::iter::once(BindGroupLayoutEntry {
                 binding: binding_offset + (i * 2 + 1) as u32,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT | wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Sampler(
                     if matches!(bgtype, TL::Depth | TL::DepthMultisampled | TL::DepthArray) {
                         wgpu::SamplerBindingType::Comparison
@@ -454,9 +457,9 @@ impl<'a> TextureBuilder<'a> {
     }
 
     pub fn try_from_path(p: impl AsRef<Path>) -> Result<Self, TextureBuildError> {
-        let p = p.as_ref();
+        let p = resolve_asset(p.as_ref());
         let mut buf = vec![];
-        let mut f = File::open(p)?;
+        let mut f = File::open(&p)?;
         f.read_to_end(&mut buf)?;
         Self::from_bytes(&buf)
     }

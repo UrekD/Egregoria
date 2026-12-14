@@ -7,7 +7,17 @@ use simulation::map::LotLayout;
 use simulation::{MapPreset, NewGameOptions, Simulation};
 
 use super::{self as session, PreparedWorld, SessionUi, WorldJobKind, WorldReplacement};
+use engine::native_chunk_cap;
 use crate::uiworld::UiWorld;
+
+/// The picker's map-size bound: the GPU-derived native cap (granted
+/// `max_texture_dimension_2d` / 128 texels per chunk), clamped into the
+/// simulation's constructible range.
+fn picker_chunk_cap() -> u16 {
+    u16::try_from(native_chunk_cap())
+        .unwrap_or(u16::MAX)
+        .min(NewGameOptions::MAX_TERRAIN_CHUNKS)
+}
 
 #[derive(Default)]
 pub(super) struct NewGameForm {
@@ -21,7 +31,7 @@ pub(super) struct NewGameForm {
     population_scale: PopulationScale,
     advanced: bool,
     record_replay: bool,
-    error: Option<&'static str>,
+    error: Option<String>,
 }
 
 impl NewGameForm {
@@ -36,22 +46,25 @@ impl NewGameForm {
         }
     }
 
-    fn options(&self) -> Result<NewGameOptions, &'static str> {
+    fn options(&self) -> Result<NewGameOptions, String> {
         let seed = self
             .seed
             .trim()
             .parse()
             .map_err(|_| "Enter a whole seed from 0 to 18446744073709551615.")?;
+        let cap = picker_chunk_cap();
         let terrain_chunks = self
             .size
             .trim()
             .parse()
             .ok()
-            .filter(|size| {
-                (NewGameOptions::MIN_TERRAIN_CHUNKS..=simulation::map::MAX_NATIVE_LAND_SIDE)
-                    .contains(size)
-            })
-            .ok_or("Enter a map size from 16 to 50 chunks.")?;
+            .filter(|size| (NewGameOptions::MIN_TERRAIN_CHUNKS..=cap).contains(size))
+            .ok_or_else(|| {
+                format!(
+                    "Enter a map size from {} to {} chunks.",
+                    NewGameOptions::MIN_TERRAIN_CHUNKS, cap
+                )
+            })?;
         let starting_money_bucks = self
             .money
             .trim()
@@ -62,7 +75,7 @@ impl NewGameForm {
                     ..=NewGameOptions::MAX_STARTING_MONEY_BUCKS)
                     .contains(money)
             })
-            .ok_or("Enter starting money from 10,000 to 10,000,000 bucks.")?;
+            .ok_or_else(|| "Enter starting money from 10,000 to 10,000,000 bucks.".to_string())?;
         Ok(NewGameOptions {
             preset: self.preset,
             seed,
@@ -87,7 +100,7 @@ pub(super) fn render(uiw: &UiWorld) {
             VertScrollSize::Percent(0.8).show(|| {
                 mincolumn(8.0, || render_fields(form));
             });
-            if let Some(message) = form.error {
+            if let Some(message) = form.error.clone() {
                 textc(error(), message);
             }
             minrow(8.0, || {
@@ -103,7 +116,7 @@ pub(super) fn render(uiw: &UiWorld) {
     } else if generate {
         let name = form.name.trim().to_owned();
         if name.is_empty() {
-            form.error = Some("Enter a city name.");
+            form.error = Some("Enter a city name.".into());
             return;
         }
         let options = match form.options() {
@@ -177,12 +190,24 @@ fn render_fields(form: &mut NewGameForm) {
         }
     });
 
-    textc(on_secondary_container(), "Map size (16–80 chunks)");
+    let cap = picker_chunk_cap();
+    textc(
+        on_secondary_container(),
+        format!(
+            "Map size ({}–{} chunks)",
+            NewGameOptions::MIN_TERRAIN_CHUNKS, cap
+        ),
+    );
     minrow(8.0, || {
         text_edit(65.0, &mut form.size, "Size");
-        for (size, label) in [("16", "Small"), ("50", "Standard"), ("80", "Large")] {
-            if selectable_label_primary(form.size == size, label).clicked {
-                form.size = size.into();
+        let presets = [
+            ("16".to_string(), "Small"),
+            ("50".to_string(), "Standard"),
+            (cap.to_string(), "Large"),
+        ];
+        for (size, label) in &presets {
+            if selectable_label_primary(form.size == *size, label).clicked {
+                form.size = size.clone();
             }
         }
     });

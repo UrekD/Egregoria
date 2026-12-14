@@ -201,23 +201,26 @@ impl engine::framework::State for State {
 impl State {
     fn camera_movement(&mut self, ctx: &mut Context) -> f32 {
         if ctx.input.mouse.pressed.contains(&MouseButton::Left) {
-            let _ = ctx
-                .gfx
-                .window
-                .set_cursor_grab(engine::CursorGrabMode::Confined);
-            ctx.gfx.window.set_cursor_visible(false);
+            if let Some(window) = &ctx.gfx.window {
+                let _ = window.set_cursor_grab(engine::CursorGrabMode::Confined);
+                window.set_cursor_visible(false);
+            }
             self.is_captured = true;
         }
 
         if ctx.input.cursor_left {
-            let _ = ctx.gfx.window.set_cursor_grab(engine::CursorGrabMode::None);
-            ctx.gfx.window.set_cursor_visible(true);
+            if let Some(window) = &ctx.gfx.window {
+                let _ = window.set_cursor_grab(engine::CursorGrabMode::None);
+                window.set_cursor_visible(true);
+            }
             self.is_captured = false;
         }
 
         if ctx.input.keyboard.pressed.contains(&Key::Escape) {
-            let _ = ctx.gfx.window.set_cursor_grab(engine::CursorGrabMode::None);
-            ctx.gfx.window.set_cursor_visible(true);
+            if let Some(window) = &ctx.gfx.window {
+                let _ = window.set_cursor_grab(engine::CursorGrabMode::None);
+                window.set_cursor_visible(true);
+            }
             self.is_captured = false;
         }
 

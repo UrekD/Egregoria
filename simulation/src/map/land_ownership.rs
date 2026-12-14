@@ -14,7 +14,9 @@ use crate::Simulation;
 
 pub const LAND_TILE_SIZE: f32 = 512.0;
 pub const MAX_NATIVE_TILED_SIDE: u16 = 32;
-pub const MAX_NATIVE_LAND_SIDE: u16 = 50;
+/// Largest map side the native client accepts. Must stay >= NewGameOptions::MAX_TERRAIN_CHUNKS;
+/// keep in sync with LampLights::MAP_SIZE (the lamp lightmap covers this many chunks of 512 m).
+pub const MAX_NATIVE_LAND_SIDE: u16 = 80;
 const MAX_RESERVES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

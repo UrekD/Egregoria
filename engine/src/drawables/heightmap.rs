@@ -322,7 +322,7 @@ pub struct HeightmapPrepared {
 }
 
 impl<const CSIZE: u32, const CRESOLUTION: usize> HeightmapRender<CSIZE, CRESOLUTION> {
-    const LOD0_RESOLUTION: usize = CRESOLUTION * (1 << UPSCALE_LOD);
+    pub const LOD0_RESOLUTION: usize = CRESOLUTION * (1 << UPSCALE_LOD);
 
     /// Accept an atlas revision, or return false and retain the current atlas.
     pub fn set_ground_overlay(

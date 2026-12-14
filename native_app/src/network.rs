@@ -373,7 +373,7 @@ mod inner {
     pub(crate) fn poll_bootstrap(client: &mut Client) -> Bootstrap {
         match client.get_mut().unwrap().poll(WorldCommands::default()) {
             PollResult::Wait(_) => Bootstrap::Waiting,
-            PollResult::GameWorld(_, sim) => match crate::session::validate_native_world(&sim) {
+            PollResult::GameWorld(_, sim) => match crate::session::validate_native_world(&sim, engine::native_chunk_cap()) {
                 Ok(()) => Bootstrap::Ready(sim),
                 Err(error) => Bootstrap::Failed(error),
             },

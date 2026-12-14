@@ -455,10 +455,12 @@ impl engine::framework::State for State {
         let driver_view = self.driver.as_ref().map(SimThread::view);
         if let Some(view) = &driver_view {
             view.set_redraw_waker(|| {
-                let window = Arc::downgrade(&ctx.gfx.window);
+                let window = ctx.gfx.window.as_ref().map(Arc::downgrade);
                 move || {
-                    if let Some(window) = window.upgrade() {
-                        window.request_redraw();
+                    if let Some(window) = &window {
+                        if let Some(window) = window.upgrade() {
+                            window.request_redraw();
+                        }
                     }
                 }
             });
@@ -1564,7 +1566,7 @@ impl State {
 
         let replacement = self.uiw.write::<SaveLoadState>().pending.take();
         if let Some(replacement) = replacement {
-            match replacement.validate_native_size() {
+            match replacement.validate_native_size(engine::native_chunk_cap()) {
                 Ok(()) => self.install = Some(Install::Replacement(replacement)),
                 Err(error) => session::notify(&self.uiw, error),
             }
@@ -2220,7 +2222,7 @@ impl State {
         let mut io = self.uiw.write::<SaveLoadState>();
         match result {
             Ok(WorldJobOutcome::Replace(world)) if crate::network::is_singleplayer(&self.uiw) => {
-                match world.replacement.validate_native_size() {
+                match world.replacement.validate_native_size(engine::native_chunk_cap()) {
                     Ok(()) => self.install = Some(Install::Job(world, job.kind)),
                     Err(error) if matches!(job.kind, WorldJobKind::Replay) => {
                         drop(io);
@@ -3696,7 +3698,7 @@ fn startup_world() -> Result<StartupWorld, String> {
             }
             match Simulation::load_listed_snapshot(root, entry) {
                 Ok(sim) => {
-                    if let Err(error) = session::validate_native_world(&sim) {
+                    if let Err(error) = session::validate_native_world(&sim, engine::native_chunk_cap()) {
                         log::warn!("Could not load {} at startup: {error}", entry.id);
                         message.get_or_insert(error);
                         continue;
@@ -3733,7 +3735,7 @@ fn startup_world() -> Result<StartupWorld, String> {
     }
 
     let (mut sim, recovery) = Simulation::load_or_new("world")?;
-    if let Err(error) = session::validate_native_world(&sim) {
+    if let Err(error) = session::validate_native_world(&sim, engine::native_chunk_cap()) {
         message.get_or_insert(error);
         sim = Simulation::new(true);
     }

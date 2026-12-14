@@ -136,7 +136,9 @@ impl MapRenderer {
         self.meshb.promote();
         self.trees.promote();
         if full_refresh {
-            ctx.gfx.lamplights.reset(&ctx.gfx.device, &ctx.gfx.queue);
+            // Replace the lamp textures and rebind the lighting group so the
+            // new world never samples the previous world's street lamps.
+            ctx.gfx.reset_lamplights();
             self.changes
                 .dispatch_all_terrain(map.environment().chunks().map(|(chunk, _)| chunk));
         }

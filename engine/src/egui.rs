@@ -93,7 +93,7 @@ impl EguiWrapper {
             .render(&mut render_pass, &clipped_primitives, &desc);
 
         self.platform
-            .handle_platform_output(&gfx.gfx.window, output.platform_output);
+            .handle_platform_output(gfx.gfx.window.as_deref().expect("windowed"), output.platform_output);
 
         self.last_mouse_captured = self.platform.egui_ctx().wants_pointer_input();
         self.last_kb_captured = self.platform.egui_ctx().wants_keyboard_input();
