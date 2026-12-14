@@ -301,13 +301,19 @@ impl Raster {
     pub fn mark_stroke(&mut self, line: &[Vec2], radius: f32) {
         for w in line.windows(2) {
             let (a, b) = (w[0], w[1]);
-            // Candidate cells: the segment's bounding box grown by the radius plus the corner
-            // reach of a cell. Every candidate then gets the exact test below.
+            // Candidate cells: the segment's own LOCAL bounds grown by the radius plus the
+            // corner reach of a cell. A rotated frame's world-space AABB corners project to a
+            // different local range and can hide the endpoint cells, so the range comes from
+            // the endpoints themselves (INFILL-2, 0b); rotation preserves distance, so growing
+            // the local bounds by radius + corner reach is exact. Every candidate then gets
+            // the exact test below.
             let grow = radius + 0.75;
-            let Some((i0, j0, i1, j1)) = self.local_range(&[
-                vec2(a.x.min(b.x) - grow, a.y.min(b.y) - grow),
-                vec2(a.x.max(b.x) + grow, a.y.max(b.y) + grow),
-            ]) else {
+            let la = self.frame.to_local(a);
+            let lb = self.frame.to_local(b);
+            let Some((i0, j0, i1, j1)) = self.cell_range(
+                vec2(la.x.min(lb.x) - grow, la.y.min(lb.y) - grow),
+                vec2(la.x.max(lb.x) + grow, la.y.max(lb.y) + grow),
+            ) else {
                 continue;
             };
             for j in j0..=j1 {
@@ -317,7 +323,7 @@ impl Raster {
                     }
                     let c = self.center(i, j);
                     if point_seg_distance(c, a, b) <= radius + 0.75
-                        && square_seg_distance(c, a, b, &self.frame) <= radius
+                        && square_seg_distance(c, a, b, &self.frame) <= radius + 1e-4
                     {
                         self.set(i, j, Cell::Occupied);
                     }
@@ -337,6 +343,11 @@ impl Raster {
         if pts.is_empty() {
             return None;
         }
+        self.cell_range(lo, hi)
+    }
+
+    /// Clamped inclusive cell range for a local-space box, if it intersects the raster.
+    fn cell_range(&self, lo: Vec2, hi: Vec2) -> Option<(i32, i32, i32, i32)> {
         let i0 = (lo.x.floor() as i32 - self.off.0).max(0);
         let j0 = (lo.y.floor() as i32 - self.off.1).max(0);
         let i1 = (hi.x.ceil() as i32 - self.off.0).min(self.w as i32 - 1);
@@ -1929,6 +1940,34 @@ mod tests {
                 assert_eq!(
                     raster.get(i, j) == Cell::Occupied,
                     expected,
+                    "cell ({i},{j})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mark_stroke_covers_its_endpoints_in_a_rotated_frame() {
+        // A stroke running along the raster's LOCAL y axis must mark the cells around both of
+        // its endpoints. The candidate range has to come from the endpoints' own local bounds
+        // grown by the margin: in a rotated frame the world-space AABB's corners project to a
+        // different local range and hide the endpoint cells (INFILL-2, 0b).
+        let frame = Frame::new(vec2(1.0, 1.0)); // 45 degrees
+        let mut raster = Raster::new(frame, (0, 0), 16, 16, Cell::Free);
+        let a = frame.to_world(vec2(10.5, 2.5));
+        let b = frame.to_world(vec2(10.5, 8.5));
+        raster.mark_stroke(&[a, b], 0.5);
+        // Radius-0.5 capsule around local x = 10.5, y in [2.5, 8.5]: columns 9..=11 and rows
+        // 1..=9, minus the four diagonal corners, whose square-to-segment distance is
+        // sqrt(2)/2 > 0.5.
+        for j in 0..16 {
+            for i in 0..16 {
+                let in_capsule = (9..=11).contains(&i)
+                    && (1..=9).contains(&j)
+                    && ![(9, 1), (11, 1), (9, 9), (11, 9)].contains(&(i, j));
+                assert_eq!(
+                    raster.get(i, j) == Cell::Occupied,
+                    in_capsule,
                     "cell ({i},{j})"
                 );
             }
