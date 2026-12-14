@@ -186,7 +186,9 @@ pub struct ScanEpoch {
 /// frontier as `Partial`, and only Partial providers advance on a refresh.
 #[derive(Clone, Debug)]
 pub enum ScanState {
-    Complete { epoch: ScanEpoch },
+    Complete {
+        epoch: ScanEpoch,
+    },
     Partial {
         frontier: ScanFrontier,
         epoch: ScanEpoch,
@@ -524,9 +526,7 @@ pub fn clinic_estimates(
         .collect();
     let points: Vec<(BuildingID, geom::Vec3, f32)> = clinics
         .iter()
-        .map(|(clinic, door, radius, _)| {
-            (*clinic, geom::Vec3::new(door.x, door.y, 0.0), *radius)
-        })
+        .map(|(clinic, door, radius, _)| (*clinic, geom::Vec3::new(door.x, door.y, 0.0), *radius))
         .collect();
     let mut pop: BTreeMap<BuildingID, u32> = BTreeMap::new();
     let mut overflowed: BTreeMap<BuildingID, u32> = BTreeMap::new();
@@ -553,8 +553,7 @@ pub fn clinic_estimates(
                 .get(&clinic)
                 .is_some_and(|spec| cases.available_bed(clinic, *spec).is_some())
         };
-        let Some(clinic) =
-            crate::services::health::receiving_clinic(origin, &points, &admits)
+        let Some(clinic) = crate::services::health::receiving_clinic(origin, &points, &admits)
         else {
             continue;
         };

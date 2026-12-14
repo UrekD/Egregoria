@@ -587,13 +587,12 @@ fn measure_responses(
             };
         let mut visited: SecondaryMap<IntersectionID, u32> =
             SecondaryMap::with_capacity(map.intersections().len());
-        let mut visited_log: Vec<(IntersectionID, u32)> =
-            match states.get(&provider.building) {
-                Some(super::coverage_telemetry::ScanState::Partial { frontier, .. }) => {
-                    frontier.visited.clone()
-                }
-                _ => Vec::new(),
-            };
+        let mut visited_log: Vec<(IntersectionID, u32)> = match states.get(&provider.building) {
+            Some(super::coverage_telemetry::ScanState::Partial { frontier, .. }) => {
+                frontier.visited.clone()
+            }
+            _ => Vec::new(),
+        };
         for &(node, distance) in &visited_log {
             visited.insert(node, distance);
         }
@@ -654,7 +653,10 @@ fn measure_responses(
             states.insert(
                 provider.building,
                 super::coverage_telemetry::ScanState::Partial {
-                    frontier: super::coverage_telemetry::ScanFrontier { pending, visited: visited_log },
+                    frontier: super::coverage_telemetry::ScanFrontier {
+                        pending,
+                        visited: visited_log,
+                    },
                     epoch,
                 },
             );

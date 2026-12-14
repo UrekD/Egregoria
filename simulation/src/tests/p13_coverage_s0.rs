@@ -29,12 +29,17 @@ impl Drop for TempDir {
 
 /// Copy of the p2abc fixture helper (private there); places a service building
 /// beside a road, starts its company and returns the building id.
-fn place_company(test: &mut TestCtx, name: &str, position: geom::Vec2, road: crate::map::RoadID) -> crate::map::BuildingID {
+fn place_company(
+    test: &mut TestCtx,
+    name: &str,
+    position: geom::Vec2,
+    road: crate::map::RoadID,
+) -> crate::map::BuildingID {
     use crate::map::{BuildingKind, Zone};
-    use prototypes::GoodsCompanyID;
     use crate::souls::goods_company::company_soul;
     use crate::world_command::WorldCommand;
-    use geom::{OBB, Polygon, Vec2};
+    use geom::{Polygon, Vec2, OBB};
+    use prototypes::GoodsCompanyID;
     let proto = GoodsCompanyID::new(name).prototype();
     let kind = BuildingKind::GoodsCompany(proto.id);
     let (position, direction) = if proto.id.is_service() {
@@ -84,7 +89,11 @@ fn two_road_city() -> (TestCtx, crate::map::BuildingID, BuildingID) {
     // only through the route graph, never the same-road direct path.
     let mut lots: Vec<_> = {
         let map = test.g.map();
-        let station_road = map.get(station).unwrap().connected_road.expect("station road");
+        let station_road = map
+            .get(station)
+            .unwrap()
+            .connected_road
+            .expect("station road");
         let door = map.get(station).unwrap().door_pos.xy();
         let lots: Vec<_> = map
             .lots()
@@ -116,17 +125,16 @@ fn two_road_city() -> (TestCtx, crate::map::BuildingID, BuildingID) {
 
 /// coverage_update staggers the six kinds across refresh slots; advance
 /// through slots until the Fire telemetry exists and return it.
-fn first_fire_pass(
-    test: &mut TestCtx,
-) -> crate::map_dynamic::coverage_telemetry::KindTelemetry {
+fn first_fire_pass(test: &mut TestCtx) -> crate::map_dynamic::coverage_telemetry::KindTelemetry {
     // offset 3 minutes selects coverage kind index 1 (Fire).
     let mut tick = 3 * prototypes::TICKS_PER_MINUTE;
     for _ in 0..12 {
-        *test.g.write::<prototypes::GameTime>() =
-            prototypes::GameTime::new(prototypes::Tick(tick));
+        *test.g.write::<prototypes::GameTime>() = prototypes::GameTime::new(prototypes::Tick(tick));
         crate::map_dynamic::coverage_update(&mut test.g);
-        if let Some(telemetry) =
-            test.g.read::<CoverageGrid>().kind_telemetry(ServiceKind::Fire)
+        if let Some(telemetry) = test
+            .g
+            .read::<CoverageGrid>()
+            .kind_telemetry(ServiceKind::Fire)
         {
             return telemetry.clone();
         }
@@ -248,7 +256,9 @@ fn build_houses_toward(test: &mut TestCtx, center: geom::Vec2, count: usize) -> 
         if built.len() >= count {
             break;
         }
-        let Some(b) = test.g.map_mut().build_house(lot) else { continue };
+        let Some(b) = test.g.map_mut().build_house(lot) else {
+            continue;
+        };
         test.g
             .write::<crate::map_dynamic::BuildingInfos>()
             .insert(b);
@@ -361,7 +371,11 @@ fn s0_clinic_catchment_gates_both_streams() {
             .id
     };
     let build_lot = |test: &mut TestCtx, lot: crate::map::LotID| -> BuildingID {
-        let b = test.g.map_mut().build_house(lot).expect("lot must take a house");
+        let b = test
+            .g
+            .map_mut()
+            .build_house(lot)
+            .expect("lot must take a house");
         test.g
             .write::<crate::map_dynamic::BuildingInfos>()
             .insert(b);
@@ -380,17 +394,20 @@ fn s0_clinic_catchment_gates_both_streams() {
             .write::<crate::map_dynamic::BuildingInfos>()
             .add_resident(house, SoulID::Human(soul));
     }
-    let inside = crate::map_dynamic::coverage_telemetry::clinic_estimate(&test.g, clinic, 10)
-        .unwrap();
+    let inside =
+        crate::map_dynamic::coverage_telemetry::clinic_estimate(&test.g, clinic, 10).unwrap();
     assert_eq!(inside.clinic, clinic);
-    assert_eq!(inside.catchment_pop, 1, "only the in-catchment resident counts");
+    assert_eq!(
+        inside.catchment_pop, 1,
+        "only the in-catchment resident counts"
+    );
     assert_eq!(
         inside.overflowed_pop, 0,
         "the clean fixture home reports no waste overflow"
     );
     assert_eq!(inside.lambda_bed_micro > 0, true);
     assert_eq!(inside.lambda_amb_micro, inside.lambda_bed_micro / 20); // 5 % severe share
-    // ρ_bed and ρ_amb are independent streams.
+                                                                       // ρ_bed and ρ_amb are independent streams.
     assert!(inside.rho_bed != inside.rho_amb || inside.lambda_bed_micro != inside.lambda_amb_micro);
     assert!(inside.transport_minutes >= 1);
 }
@@ -398,8 +415,7 @@ fn s0_clinic_catchment_gates_both_streams() {
 /// A two-clinic city for walk-in attribution: one road, a near clinic at
 /// x=195, a far clinic at x=285, and a home at x=230 inside both catchments
 /// and nearer the near clinic.
-fn two_clinic_city(
-) -> (
+fn two_clinic_city() -> (
     TestCtx,
     crate::map::BuildingID,
     crate::map::BuildingID,
@@ -444,7 +460,11 @@ fn fixture_lot(test: &TestCtx, road: crate::map::RoadID, aim: geom::Vec2) -> cra
 }
 
 fn fixture_house(test: &mut TestCtx, lot: crate::map::LotID) -> BuildingID {
-    let b = test.g.map_mut().build_house(lot).expect("lot must take a house");
+    let b = test
+        .g
+        .map_mut()
+        .build_house(lot)
+        .expect("lot must take a house");
     test.g
         .write::<crate::map_dynamic::BuildingInfos>()
         .insert(b);
@@ -456,11 +476,7 @@ fn fixture_house(test: &mut TestCtx, lot: crate::map::LotID) -> BuildingID {
 /// holder gets its own house (a single household's capacity would refuse the
 /// rest) and leaves it again on admission, so no holder ever counts as a
 /// catchment site itself.
-fn occupy_all_beds(
-    test: &mut TestCtx,
-    clinic: crate::map::BuildingID,
-    road: crate::map::RoadID,
-) {
+fn occupy_all_beds(test: &mut TestCtx, clinic: crate::map::BuildingID, road: crate::map::RoadID) {
     use crate::services::health::{
         clinic_spec, occupy_fixture_bed, BedRef, CaseOrigin, Conditions, Severity,
     };
@@ -501,7 +517,14 @@ fn occupy_all_beds(
             Severity::Mild,
             CaseOrigin::Illness { site: *home },
         );
-        occupy_fixture_bed(&mut test.g, holder, BedRef { clinic, slot: slot as u16 });
+        occupy_fixture_bed(
+            &mut test.g,
+            holder,
+            BedRef {
+                clinic,
+                slot: slot as u16,
+            },
+        );
     }
 }
 
@@ -523,13 +546,12 @@ fn s0_clinic_estimates_charge_the_receiving_clinic() {
         "the fixture clinic must be full"
     );
 
-    let near_est = crate::map_dynamic::coverage_telemetry::clinic_estimate(&test.g, near, 10)
-        .unwrap();
-    let far_est = crate::map_dynamic::coverage_telemetry::clinic_estimate(&test.g, far, 10)
-        .unwrap();
+    let near_est =
+        crate::map_dynamic::coverage_telemetry::clinic_estimate(&test.g, near, 10).unwrap();
+    let far_est =
+        crate::map_dynamic::coverage_telemetry::clinic_estimate(&test.g, far, 10).unwrap();
     assert_eq!(
-        near_est.catchment_pop,
-        0,
+        near_est.catchment_pop, 0,
         "a full clinic must not be charged walk-ins it cannot admit"
     );
     assert_eq!(near_est.lambda_bed_micro, 0);
@@ -549,9 +571,7 @@ fn s0_clinic_estimates_charge_the_receiving_clinic() {
 /// a request.
 #[test]
 fn s0_severe_request_counts_until_a_transport_completes() {
-    use crate::services::health::{
-        occupy_fixture_bed, BedRef, CaseOrigin, Conditions, Severity,
-    };
+    use crate::services::health::{occupy_fixture_bed, BedRef, CaseOrigin, Conditions, Severity};
     let (mut test, _near, far, home, _road) = two_clinic_city();
     let person = crate::souls::human::spawn_human(&mut test.g, home).expect("second resident");
     Conditions::register_case(
@@ -565,7 +585,14 @@ fn s0_severe_request_counts_until_a_transport_completes() {
     assert_eq!(streams.transports_completed, 0);
 
     // A walk-in admission (bed present, no trip) is still not a transport.
-    occupy_fixture_bed(&mut test.g, person, BedRef { clinic: far, slot: 0 });
+    occupy_fixture_bed(
+        &mut test.g,
+        person,
+        BedRef {
+            clinic: far,
+            slot: 0,
+        },
+    );
     let streams = test.g.read::<Conditions>().health_streams();
     assert_eq!(streams.severe_requests, 1);
     assert_eq!(streams.transports_completed, 0);
@@ -579,9 +606,7 @@ fn s0_occupancy_only_refresh_keeps_cached_distances() {
     use prototypes::{GameTime, Tick};
     let (mut test, station, _site, crew) = staffed_fire_at_alarm();
     // First fire pass: REFRESH_SLOT offset lands on COVERAGE_KINDS index 1 (Fire).
-    *test.g.write::<GameTime>() = GameTime::new(Tick(
-        REFRESH_SLOT + REFRESH_SLOT / 2,
-    ));
+    *test.g.write::<GameTime>() = GameTime::new(Tick(REFRESH_SLOT + REFRESH_SLOT / 2));
     coverage_update(&mut test.g);
     let before = test
         .g
@@ -608,9 +633,8 @@ fn s0_occupancy_only_refresh_keeps_cached_distances() {
         .add_resident(home, SoulID::Human(soul));
 
     // Next fire pass in the following refresh interval.
-    *test.g.write::<GameTime>() = GameTime::new(Tick(
-        REFRESH_INTERVAL + REFRESH_SLOT + REFRESH_SLOT / 2,
-    ));
+    *test.g.write::<GameTime>() =
+        GameTime::new(Tick(REFRESH_INTERVAL + REFRESH_SLOT + REFRESH_SLOT / 2));
     coverage_update(&mut test.g);
     let after = test
         .g
@@ -642,20 +666,17 @@ fn s0_split_demand_pairs_conserves_and_drops_ineligible() {
         powered: true,
         proxy: false,
     };
-    let (near, far, dead, site_a, site_b) = (
-        bid(1),
-        bid(2),
-        bid(3),
-        bid(10),
-        bid(11),
-    );
+    let (near, far, dead, site_a, site_b) = (bid(1), bid(2), bid(3), bid(10), bid(11));
     let capacities: BTreeMap<BuildingID, ProviderCapacity> = BTreeMap::from([
         (near, capacity(1)),
         (far, capacity(2)),
-        (dead, ProviderCapacity {
-            crews_complete: 0,
-            ..capacity(0)
-        }),
+        (
+            dead,
+            ProviderCapacity {
+                crews_complete: 0,
+                ..capacity(0)
+            },
+        ),
     ]);
     // Site A: near and far in reach, dead has no cached distance at all.
     // Site B: only far has a cached distance.
@@ -666,7 +687,11 @@ fn s0_split_demand_pairs_conserves_and_drops_ineligible() {
     let plan = split_demand(&sites, &capacities, 30);
     assert_eq!(plan.sites.len(), 2);
     let shares_a = &plan.sites[0].shares;
-    assert_eq!(shares_a.values().sum::<u32>(), 1000, "site A split conserves");
+    assert_eq!(
+        shares_a.values().sum::<u32>(),
+        1000,
+        "site A split conserves"
+    );
     assert!(
         shares_a[&near] > shares_a[&far],
         "the nearer provider takes the larger share"
@@ -677,7 +702,10 @@ fn s0_split_demand_pairs_conserves_and_drops_ineligible() {
     // λ conservation: every micro-call lands on exactly one provider.
     let total: u64 = plan.providers.values().map(|p| p.lambda_micro).sum();
     assert_eq!(total, 2_000, "provider λ sums to the site demand");
-    assert!(!plan.providers.contains_key(&dead), "ineligible providers stay out");
+    assert!(
+        !plan.providers.contains_key(&dead),
+        "ineligible providers stay out"
+    );
 }
 
 /// §5 fix round: overlapping clinic catchments charge each household once —
@@ -714,7 +742,11 @@ fn s0_clinic_estimates_conserve_overlapping_catchments() {
         })
         .expect("the fixture road must offer lots")
         .id;
-    let house = test.g.map_mut().build_house(lot).expect("lot must take a house");
+    let house = test
+        .g
+        .map_mut()
+        .build_house(lot)
+        .expect("lot must take a house");
     test.g
         .write::<crate::map_dynamic::BuildingInfos>()
         .insert(house);
@@ -727,7 +759,8 @@ fn s0_clinic_estimates_conserve_overlapping_catchments() {
     let estimate_a = estimates.get(&clinic_a).expect("clinic A estimated");
     let estimate_b = estimates.get(&clinic_b).expect("clinic B estimated");
     assert_eq!(
-        estimate_a.catchment_pop + estimate_b.catchment_pop, 1,
+        estimate_a.catchment_pop + estimate_b.catchment_pop,
+        1,
         "the household is charged exactly once across overlapping catchments"
     );
     assert_eq!(estimate_a.clinic, clinic_a);
@@ -775,7 +808,10 @@ fn s0_partial_budget_resume_matches_the_full_pass() {
         tick += REFRESH_INTERVAL;
     }
     set_telemetry_scan_budget(None);
-    assert!(passes >= 2, "a one-visit budget must need more than one pass");
+    assert!(
+        passes >= 2,
+        "a one-visit budget must need more than one pass"
+    );
     assert_eq!(resumed.response, full.response);
     assert_eq!(resumed.plan.providers.len(), full.plan.providers.len());
 }
@@ -787,7 +823,9 @@ fn s0_partial_budget_resume_matches_the_full_pass() {
 /// a fully Complete cache is not re-measured on later passes.
 #[test]
 fn s0_completed_provider_waits_only_for_its_own_resume() {
-    use crate::map_dynamic::{coverage_update, coverage_telemetry::ScanState, set_telemetry_scan_budget};
+    use crate::map_dynamic::{
+        coverage_telemetry::ScanState, coverage_update, set_telemetry_scan_budget,
+    };
     use geom::{vec3, Vec2};
     use prototypes::{GameTime, Tick, TICKS_PER_MINUTE};
 
@@ -809,7 +847,11 @@ fn s0_completed_provider_waits_only_for_its_own_resume() {
         map.roads()
             .values()
             .find(|r| {
-                r.points().project_2d(Vec2::new(x, 50.0)).xy().distance2(Vec2::new(x, 50.0)) < 1.0
+                r.points()
+                    .project_2d(Vec2::new(x, 50.0))
+                    .xy()
+                    .distance2(Vec2::new(x, 50.0))
+                    < 1.0
             })
             .expect("chain road at x")
             .id
@@ -873,10 +915,7 @@ fn s0_completed_provider_waits_only_for_its_own_resume() {
             .clone();
         for provider in [west, middle] {
             if !done.contains_key(&provider)
-                && matches!(
-                    entry.scan.get(&provider),
-                    Some(ScanState::Complete { .. })
-                )
+                && matches!(entry.scan.get(&provider), Some(ScanState::Complete { .. }))
             {
                 done.insert(provider, passes);
             }
@@ -900,7 +939,10 @@ fn s0_completed_provider_waits_only_for_its_own_resume() {
         west_pass < middle_pass,
         "the gate-limited providers finish in strictly different passes ({west_pass} vs {middle_pass})"
     );
-    assert_eq!(middle_pass, passes, "the slower provider defines the convergence pass");
+    assert_eq!(
+        middle_pass, passes,
+        "the slower provider defines the convergence pass"
+    );
     assert!(west_complete_epoch.is_some(), "the west provider completed");
 
     // A fully Complete cache is not re-measured: one more scheduled pass
@@ -931,7 +973,7 @@ fn s0_completed_provider_waits_only_for_its_own_resume() {
 #[test]
 fn s0_split_demand_relief_is_layout_invariant() {
     use crate::map_dynamic::coverage_telemetry::{
-        split_demand, B_FIRE_MIN, ProviderCapacity, T_FULL_S, V_EFF_DM_PER_S,
+        split_demand, ProviderCapacity, B_FIRE_MIN, T_FULL_S, V_EFF_DM_PER_S,
     };
     let capacity = || ProviderCapacity {
         crews_complete: 2,
@@ -978,8 +1020,7 @@ fn s0_split_demand_relief_is_layout_invariant() {
         "two stations relieve a single station"
     );
     assert_eq!(
-        overlap.providers[&a].e_permille,
-        disjoint.providers[&a].e_permille,
+        overlap.providers[&a].e_permille, disjoint.providers[&a].e_permille,
         "relief is layout-invariant: overlapping and disjoint catchments publish the same E"
     );
 }
@@ -992,8 +1033,8 @@ fn s0_split_demand_relief_is_layout_invariant() {
 /// uninterrupted run converged on.
 #[test]
 fn s0_forced_exhaustion_reloads_on_identical_publication_ticks() {
-    use common::saveload::{SlotId, SnapshotRevision};
     use crate::map_dynamic::{coverage_update, set_telemetry_scan_budget};
+    use common::saveload::{SlotId, SnapshotRevision};
     use prototypes::{GameTime, Tick, TICKS_PER_MINUTE};
 
     // Both runs share the one-visit exhaustion; a publication tick is a tick
@@ -1031,10 +1072,7 @@ fn s0_forced_exhaustion_reloads_on_identical_publication_ticks() {
     let (mut exhausted, _s, _h) = two_road_city();
     let first = first_fire_pass(&mut exhausted);
     assert!(first.partial(), "the forced budget must stop partial");
-    let root = TempDir(std::env::temp_dir().join(format!(
-        "egr-s0-exhaust-{}",
-        std::process::id()
-    )));
+    let root = TempDir(std::env::temp_dir().join(format!("egr-s0-exhaust-{}", std::process::id())));
     std::fs::create_dir_all(&root.0).unwrap();
     let slot = SlotId::new("s0-exhaust").unwrap();
     exhausted
@@ -1098,8 +1136,8 @@ fn s0_forced_exhaustion_reloads_on_identical_publication_ticks() {
 /// so publication sampling continues identically after a reload.
 #[test]
 fn s0_budget_cursor_survives_reload_for_identical_publications() {
-    use common::saveload::{SlotId, SnapshotRevision};
     use crate::souls::events::ServiceIncidents;
+    use common::saveload::{SlotId, SnapshotRevision};
 
     let mut test = TestCtx::new_fast();
     // Two crossing supply roads regenerate lots along their frontage (the p12
@@ -1107,7 +1145,10 @@ fn s0_budget_cursor_survives_reload_for_identical_publications() {
     test.build_roads(&[geom::vec3(60.0, 200.0, 0.0), geom::vec3(420.0, 200.0, 0.0)]);
     test.build_roads(&[geom::vec3(240.0, 100.0, 0.0), geom::vec3(240.0, 300.0, 0.0)]);
     let sites = build_houses_toward(&mut test, vec2(240.0, 200.0), 40);
-    assert!(sites.len() >= 8, "the fixture roads must offer burnable sites");
+    assert!(
+        sites.len() >= 8,
+        "the fixture roads must offer burnable sites"
+    );
     let mut schedule = Simulation::schedule();
     // Sample the first risk minutes (default cursor starts at minute 60).
     let target = 70 * prototypes::TICKS_PER_MINUTE;
@@ -1159,8 +1200,8 @@ fn s0_budget_cursor_survives_reload_for_identical_publications() {
 #[ignore = "measurement harness; not a gate"]
 fn s0_measurement_harness_dense_city() {
     use crate::map_dynamic::coverage_update;
-    use crate::souls::events::offer_fixture_fire;
     use crate::services::fire::service_station;
+    use crate::souls::events::offer_fixture_fire;
     use prototypes::{Tick, TICKS_PER_HOUR, TICKS_PER_MINUTE};
 
     let (mut test, station, _site, _crew) = staffed_fire_at_alarm();
@@ -1198,7 +1239,10 @@ fn s0_measurement_harness_dense_city() {
         test.g.tick(&mut schedule, []);
     }
     coverage_update(&mut test.g);
-    let mut previous = test.g.read::<crate::souls::events::ServiceIncidents>().counters;
+    let mut previous = test
+        .g
+        .read::<crate::souls::events::ServiceIncidents>()
+        .counters;
     let mut busy_samples = Vec::new();
     let mut offered_total = 0u64;
     for hour in 0..6u32 {
@@ -1210,13 +1254,14 @@ fn s0_measurement_harness_dense_city() {
             }
         }
         offered_total += offered;
-        let target = Tick(
-            test.g.get_tick() + TICKS_PER_HOUR,
-        );
+        let target = Tick(test.g.get_tick() + TICKS_PER_HOUR);
         while test.g.get_tick() < target.0 {
             test.g.tick(&mut schedule, []);
         }
-        let counters = test.g.read::<crate::souls::events::ServiceIncidents>().counters;
+        let counters = test
+            .g
+            .read::<crate::souls::events::ServiceIncidents>()
+            .counters;
         let view = service_station(&test.g, station);
         let (crews_out, open_calls) = view
             .as_ref()
@@ -1233,7 +1278,10 @@ fn s0_measurement_harness_dense_city() {
         );
         previous = counters;
     }
-    let final_counters = test.g.read::<crate::souls::events::ServiceIncidents>().counters;
+    let final_counters = test
+        .g
+        .read::<crate::souls::events::ServiceIncidents>()
+        .counters;
     let grid = test.g.read::<CoverageGrid>();
     let telemetry = grid
         .kind_telemetry(ServiceKind::Fire)
@@ -1253,9 +1301,21 @@ fn s0_measurement_harness_dense_city() {
         final_counters.admitted,
         missed,
         final_counters.overflow,
-        predicted.iter().nth(predicted.len() / 10).copied().unwrap_or(0),
-        predicted.iter().nth(predicted.len() / 2).copied().unwrap_or(0),
-        predicted.iter().nth(predicted.len() * 9 / 10).copied().unwrap_or(0),
+        predicted
+            .iter()
+            .nth(predicted.len() / 10)
+            .copied()
+            .unwrap_or(0),
+        predicted
+            .iter()
+            .nth(predicted.len() / 2)
+            .copied()
+            .unwrap_or(0),
+        predicted
+            .iter()
+            .nth(predicted.len() * 9 / 10)
+            .copied()
+            .unwrap_or(0),
         telemetry.response.values().copied().max().unwrap_or(0),
     );
     assert!(final_counters.site_hours > 0, "risk sampling must run");
@@ -1332,8 +1392,7 @@ fn triangle_city() -> (
         vec3(390.0, 115.0, 0.0),
     ]);
     let intersection_near = |p: Vec2| -> IntersectionID {
-        test
-            .g
+        test.g
             .map()
             .intersections()
             .values()
@@ -1342,8 +1401,7 @@ fn triangle_city() -> (
             .id
     };
     let road_between = |a: IntersectionID, b: IntersectionID| -> RoadID {
-        test
-            .g
+        test.g
             .map()
             .roads()
             .values()
@@ -1475,7 +1533,10 @@ fn s0_blackout_during_first_scan_keeps_distances_after_recovery() {
         .read::<crate::map_dynamic::ElectricityFlow>()
         .blackout(net));
 
-    let after = fire_pass_at(&mut test, REFRESH_INTERVAL + REFRESH_SLOT + REFRESH_SLOT / 2);
+    let after = fire_pass_at(
+        &mut test,
+        REFRESH_INTERVAL + REFRESH_SLOT + REFRESH_SLOT / 2,
+    );
     assert_eq!(
         after.distance_passes, before.distance_passes,
         "recovery must not invalidate cached distances"
@@ -1497,7 +1558,10 @@ fn s0_removing_the_shortcut_road_increases_distances() {
         .map_mut()
         .remove_road(road_a)
         .expect("road A carries no buildings");
-    let after = fire_pass_at(&mut test, REFRESH_INTERVAL + REFRESH_SLOT + REFRESH_SLOT / 2);
+    let after = fire_pass_at(
+        &mut test,
+        REFRESH_INTERVAL + REFRESH_SLOT + REFRESH_SLOT / 2,
+    );
     let detour = *after
         .response
         .get(&(station, house))
@@ -1518,7 +1582,10 @@ fn s0_unreachable_site_loses_its_cached_distance() {
         .map_mut()
         .remove_road(road_b2)
         .expect("house road removal");
-    let after = fire_pass_at(&mut test, REFRESH_INTERVAL + REFRESH_SLOT + REFRESH_SLOT / 2);
+    let after = fire_pass_at(
+        &mut test,
+        REFRESH_INTERVAL + REFRESH_SLOT + REFRESH_SLOT / 2,
+    );
     assert!(
         !after.response.contains_key(&(station, house)),
         "a site without a road is unreachable"
