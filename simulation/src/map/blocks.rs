@@ -215,7 +215,7 @@ enum Cycle {
 }
 
 /// All blocks of a map. Index 0 of `by_road` is the backward half-edge, 1 the forward one.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BlockIndex {
     edges: BTreeMap<RoadID, RoadEdge>,
     adj: BTreeMap<IntersectionID, BTreeSet<RoadID>>,
@@ -233,9 +233,40 @@ pub struct BlockIndex {
     /// Every face `assign_holes` has marked affected since the last
     /// [`BlockIndex::take_dirty_faces`] — inserted and deleted faces, and both old and new
     /// hosts of re-hosted boundaries. A render-side journal, not index state: two indexes over
-    /// the same map differ only in this field, which equality ignores (INFILL-1, H3).
+    /// the same map differ only in this field, which equality ignores (INFILL-1, H3). Deleted
+    /// keys are retained until drained (INFILL-2, 0a); past `journal_cap` the journal is dropped
+    /// and `full_invalidate` is raised instead.
     exported_affected: BTreeSet<BlockKey>,
+    /// Largest journal size kept before an overflow drops it and raises
+    /// [`BlockIndex::full_invalidation_pending`] (INFILL-2, 0a).
+    journal_cap: usize,
+    /// Raised when the journal overflowed since the last [`BlockIndex::take_full_invalidation`]:
+    /// the consumer must treat every block as dirty (INFILL-2, 0a).
+    full_invalidate: bool,
 }
+
+impl Default for BlockIndex {
+    fn default() -> Self {
+        Self {
+            edges: BTreeMap::new(),
+            adj: BTreeMap::new(),
+            faces: BTreeMap::new(),
+            outers: BTreeMap::new(),
+            owner: BTreeMap::new(),
+            by_road: BTreeMap::new(),
+            by_chunk: BTreeMap::new(),
+            hosts: BTreeMap::new(),
+            dirty_faces: BTreeSet::new(),
+            dirty_outers: BTreeSet::new(),
+            exported_affected: BTreeSet::new(),
+            journal_cap: DIRTY_JOURNAL_MAX_KEYS,
+            full_invalidate: false,
+        }
+    }
+}
+
+/// The invalidation journal's default size cap; see [`BlockIndex::journal_cap`].
+const DIRTY_JOURNAL_MAX_KEYS: usize = 4096;
 
 impl PartialEq for BlockIndex {
     fn eq(&self, other: &Self) -> bool {
@@ -683,13 +714,14 @@ impl BlockIndex {
         // hosts included — before the loop below consumes it. Accumulates across refreshes until
         // `take_dirty_faces` drains it.
         self.exported_affected.extend(affected.iter().copied());
-        // Bound the journal: a key is kept only while it is still a live face or part of this
-        // refresh's affected set (which already carries this cycle's deletions). Keys left over
-        // from an earlier undrained refresh whose face has since been deleted are dropped, so the
-        // journal stays O(live faces + current affected) instead of growing with history. The
-        // render path drains via take_dirty_faces after every refresh, so this is a no-op there.
-        self.exported_affected
-            .retain(|key| self.faces.contains_key(key) || affected.contains(key));
+        // INFILL-2 (0a): the journal is never pruned while undrained — a deletion from an
+        // earlier refresh must survive until the consumer sees it. Past the cap the journal is
+        // dropped whole and the full-invalidation flag raised: the consumer invalidates every
+        // cached raster instead of acting on a truncated set.
+        if self.exported_affected.len() > self.journal_cap {
+            self.exported_affected.clear();
+            self.full_invalidate = true;
+        }
         for key in affected {
             let Some(block) = self.faces.get_mut(&key) else {
                 continue;
@@ -738,11 +770,25 @@ impl BlockIndex {
     }
 
     /// The complete set of block keys affected since the last call: inserted and deleted faces,
-    /// and both old and new hosts of every re-hosted component boundary (INFILL-1, H3). The
-    /// render path invalidates cached rasters, strokes and decks for these keys; each key is
+    /// and both old and new hosts of every re-hosted component boundary (INFILL-1, H3). Keys
+    /// accumulate until drained — a deletion survives undrained refreshes (INFILL-2, 0a) — past
+    /// [`BlockIndex::journal_cap`] the journal is dropped and the full-invalidation flag raised.
+    /// The render path invalidates cached rasters, strokes and decks for these keys; each key is
     /// reported once, and the journal is empty again after the call.
     pub fn take_dirty_faces(&mut self) -> BTreeSet<BlockKey> {
         std::mem::take(&mut self.exported_affected)
+    }
+
+    /// True while the invalidation journal has overflowed since the last
+    /// [`BlockIndex::take_full_invalidation`]: the journal was dropped rather than truncated, so
+    /// the consumer must invalidate every cached block raster (INFILL-2, 0a).
+    pub fn full_invalidation_pending(&self) -> bool {
+        self.full_invalidate
+    }
+
+    /// Takes the full-invalidation flag; drains like [`BlockIndex::take_dirty_faces`].
+    pub fn take_full_invalidation(&mut self) -> bool {
+        std::mem::take(&mut self.full_invalidate)
     }
 }
 
@@ -1733,7 +1779,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_face_journal_prunes_historical_deletions_across_undrained_refreshes() {
+    fn dirty_face_journal_retains_deletions_until_drained() {
         let (mut map, nodes) = grid_map(3, 120.0);
         let mut index = BlockIndex::rebuild(&map);
         index.take_dirty_faces(); // start from a drained journal
@@ -1745,8 +1791,7 @@ mod tests {
                 .unwrap()
         };
 
-        // First refresh deletes a face; remember one deleted key. It is journalled (this cycle's
-        // deletion) and survives the prune.
+        // First refresh deletes a face; remember one deleted key.
         let before1 = snapshot(&map);
         let faces1: BTreeSet<BlockKey> = index.blocks().map(|(k, _)| k).collect();
         let r1 = road_between(&map, nodes[1][0], nodes[1][1]);
@@ -1758,8 +1803,9 @@ mod tests {
             .next()
             .expect("a deleted face");
 
-        // Second refresh, still undrained, touching a different road. The first deletion's face
-        // is gone and is not re-affected, so the prune must drop its key from the journal.
+        // Second refresh, still undrained, touching a different road. The consumer has not
+        // consumed the journal yet, so the first deletion's key must survive: pruning it would
+        // silently lose the invalidation of the deleted face's cached raster (INFILL-2, 0a).
         let before2 = snapshot(&map);
         let r2 = road_between(&map, nodes[0][0], nodes[0][1]);
         map.remove_road(r2);
@@ -1767,10 +1813,53 @@ mod tests {
 
         let journal = index.take_dirty_faces();
         assert!(
-            !journal.contains(&gone),
-            "historical deleted key {gone:?} must be pruned once its face is gone"
+            journal.contains(&gone),
+            "deleted key {gone:?} must be retained until the journal is drained"
         );
-        assert!(!journal.is_empty(), "the latest refresh is still reported");
+        assert!(index.take_dirty_faces().is_empty(), "and drains again");
+    }
+
+    #[test]
+    fn dirty_journal_overflow_raises_full_invalidation() {
+        let (mut map, nodes) = grid_map(3, 120.0);
+        let mut index = BlockIndex::rebuild(&map);
+        index.take_dirty_faces(); // start from a drained journal
+        // Test-only cap: a refresh that journals two or more keys overflows it.
+        index.journal_cap = 1;
+
+        let before = snapshot(&map);
+        let middle = map
+            .roads()
+            .iter()
+            .find(|(_, r)| r.src == nodes[1][0] && r.dst == nodes[1][1])
+            .map(|(id, _)| id)
+            .unwrap();
+        map.remove_road(middle);
+        index.refresh(&map, &touched(&before, &map));
+
+        // The overflowed journal is dropped and replaced by the explicit flag: the consumer
+        // rebuilds every block raster instead of acting on a truncated set (INFILL-2, 0a).
+        assert!(index.full_invalidation_pending());
+        assert!(
+            index.take_dirty_faces().is_empty(),
+            "an overflowed journal is cleared, not partially reported"
+        );
+        assert!(index.take_full_invalidation());
+        assert!(!index.full_invalidation_pending(), "the flag drains with take");
+
+        // Later edits journal normally again while the consumer keeps draining.
+        index.journal_cap = usize::MAX;
+        let before = snapshot(&map);
+        let r2 = map
+            .roads()
+            .iter()
+            .find(|(_, r)| r.src == nodes[0][0] && r.dst == nodes[0][1])
+            .map(|(id, _)| id)
+            .unwrap();
+        map.remove_road(r2);
+        index.refresh(&map, &touched(&before, &map));
+        assert!(!index.full_invalidation_pending());
+        assert!(!index.take_dirty_faces().is_empty());
     }
 
     #[test]
