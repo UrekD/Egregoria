@@ -16,9 +16,10 @@
 // wired helpers below are intentionally dead in the lib build until then.
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use prototypes::{try_prototype, ServiceID};
+use geom::Vec2;
+use prototypes::{try_prototype, CareServiceSpec, ServiceID};
 
 use crate::map::{Building, BuildingID};
 use crate::Simulation;
@@ -172,6 +173,13 @@ pub struct KindTelemetry {
     pub distance_passes: u32,
     /// Coverage passes run for this kind since load.
     pub capacity_passes: u32,
+    /// The last measuring pass exhausted its visit budget: the cached
+    /// distances are incomplete and the next pass resumes where it stopped
+    /// instead of freezing the partial cache (S0 fix round).
+    pub partial: bool,
+    /// Split-demand plan computed from the cache on the last pass (S0 §6
+    /// planner output; the inspector reads the summed calls/hour from it).
+    pub plan: DemandPlan,
 }
 
 /// A site's pre-prevention demand split over eligible providers.
@@ -242,8 +250,11 @@ pub fn provider_capacity_for(sim: &Simulation, kind: prototypes::ServiceKind, bu
             capacity.proxy = true;
             proto.patrol.map_or(0, |patrol| patrol.cars.min(u16::MAX as u32) as u16)
         }
-        // Transport units: each ambulance bay is one transport capacity.
-        prototypes::ServiceKind::Health => proto.care.map_or(0, |care| care.ambulance_bays.min(u16::MAX as u32) as u16),
+        // Transport units: live ambulance crews with an intact bay, not the
+        // nominal bay count (S0 fix round: U counts what can roll).
+        prototypes::ServiceKind::Health => {
+            crate::services::health::telemetry_crews_complete(sim, building.id)
+        }
         _ => 0,
     };
     capacity
@@ -255,16 +266,22 @@ pub fn provider_capacity_for(sim: &Simulation, kind: prototypes::ServiceKind, bu
 /// only. Providers enter with a cached time below `T_ZERO_S` and an eligible
 /// crew-complete cache; shares go by largest remainder per site.
 pub fn demand_plan(sim: &Simulation, kind: prototypes::ServiceKind) -> DemandPlan {
-    let mut plan = DemandPlan::default();
-    if kind != prototypes::ServiceKind::Fire {
-        return plan;
-    }
     let grid = sim.read::<crate::map_dynamic::CoverageGrid>();
     let Some(telemetry) = grid.kind_telemetry(kind) else {
-        return plan;
+        return DemandPlan::default();
     };
-    if telemetry.capacity.is_empty() {
-        return plan;
+    demand_plan_with(sim, kind, telemetry)
+}
+
+/// The same plan from an explicitly passed telemetry entry: the coverage pass
+/// holds the grid write borrow while refreshing, so it cannot re-read the grid.
+pub(crate) fn demand_plan_with(
+    sim: &Simulation,
+    kind: prototypes::ServiceKind,
+    telemetry: &KindTelemetry,
+) -> DemandPlan {
+    if kind != prototypes::ServiceKind::Fire || telemetry.capacity.is_empty() {
+        return DemandPlan::default();
     }
     let denominator = try_prototype(ServiceID::new("fire-station"))
         .and_then(|proto| proto.fire)
@@ -273,19 +290,19 @@ pub fn demand_plan(sim: &Simulation, kind: prototypes::ServiceKind) -> DemandPla
     let environment = sim.read::<crate::map_dynamic::EnvGrid>();
 
     // Providers with an eligible, non-zero crew-complete cache.
-    let providers: Vec<BuildingID> = telemetry
+    let providers: BTreeSet<BuildingID> = telemetry
         .capacity
         .iter()
         .filter(|(_, capacity)| capacity.eligible())
         .map(|(id, _)| *id)
         .collect();
     if providers.is_empty() {
-        return plan;
+        return DemandPlan::default();
     }
 
-    let mut lambda_by_provider: BTreeMap<BuildingID, u128> = BTreeMap::new();
     let mut buildings: Vec<&Building> = map.buildings().values().collect();
     buildings.sort_unstable_by_key(|building| building.id);
+    let mut sites: Vec<(BuildingID, u64, Vec<(BuildingID, u32)>)> = Vec::new();
     for building in buildings {
         if !crate::souls::events::can_burn(building.kind) || building.is_abandoned_growable() {
             continue;
@@ -294,39 +311,78 @@ pub fn demand_plan(sim: &Simulation, kind: prototypes::ServiceKind) -> DemandPla
             .pollution_at(building.obb.center())
             .clamp(0.0, 100.0) as u64;
         let lambda_micro = site_micro_calls(pollution, denominator);
-        let weights: Vec<(BuildingID, u32)> = providers
+        let distances: Vec<(BuildingID, u32)> = providers
             .iter()
             .filter_map(|provider| {
-                let distance_dm = *telemetry.response.get(&(*provider, building.id))?;
+                telemetry
+                    .response
+                    .get(&(*provider, building.id))
+                    .map(|&distance_dm| (*provider, distance_dm))
+            })
+            .collect();
+        sites.push((building.id, lambda_micro, distances));
+    }
+    split_demand(&sites, &telemetry.capacity, B_FIRE_MIN)
+}
+
+/// Pure split-demand aggregation over fixed inputs — the testable core of the
+/// planner (no simulation state): per site, `(site, λ_micro, distances)` with
+/// each eligible provider's cached decimetre distance; per provider, its
+/// eligibility cache; busy minutes are uniform per kind. Deterministic:
+/// equal inputs produce equal plans.
+pub fn split_demand(
+    sites: &[(BuildingID, u64, Vec<(BuildingID, u32)>)],
+    capacities: &BTreeMap<BuildingID, ProviderCapacity>,
+    busy_minutes: u32,
+) -> DemandPlan {
+    let mut plan = DemandPlan::default();
+    let providers: Vec<BuildingID> = capacities
+        .iter()
+        .filter(|(_, capacity)| capacity.eligible())
+        .map(|(id, _)| *id)
+        .collect();
+    if providers.is_empty() {
+        return plan;
+    }
+    let eligible: BTreeSet<BuildingID> = providers.iter().copied().collect();
+
+    let mut lambda_by_provider: BTreeMap<BuildingID, u128> = BTreeMap::new();
+    for (site, lambda_micro, distances) in sites {
+        let weights: Vec<(BuildingID, u32)> = distances
+            .iter()
+            .filter(|(provider, _)| eligible.contains(provider))
+            .filter_map(|&(provider, distance_dm)| {
                 let t_s = response_seconds(distance_dm);
-                (t_s < T_ZERO_S).then_some((*provider, T_ZERO_S - t_s))
+                (t_s < T_ZERO_S).then_some((provider, T_ZERO_S - t_s))
             })
             .collect();
         let shares = split_shares(&weights);
         let mut detail = BTreeMap::new();
         for (provider, share) in &shares {
-            let distance_dm = telemetry.response[&(*provider, building.id)];
+            let distance_dm = distances
+                .iter()
+                .find(|&&(p, _)| p == *provider)
+                .map_or(0, |&(_, distance)| distance);
             let t_s = response_seconds(distance_dm);
-            let quality = quality(t_s);
-            detail.insert(*provider, (t_s, quality));
+            detail.insert(*provider, (t_s, quality(t_s)));
             let entry = lambda_by_provider.entry(*provider).or_default();
-            *entry += u128::from(*share) * u128::from(lambda_micro);
+            *entry += u128::from(*share) * u128::from(*lambda_micro);
         }
         plan.sites.push(SitePlan {
-            site: building.id,
-            lambda_micro,
+            site: *site,
+            lambda_micro: *lambda_micro,
             shares,
             detail,
         });
     }
 
     // Aggregate per provider: micro-calls/hour, then ρ, availability and the
-    // demand-weighted site E. Busy time is B_fire for every fire call.
+    // demand-weighted site E.
     for provider in providers {
         let lambda_micro = (lambda_by_provider.get(&provider).copied().unwrap_or(0) / 1000)
             .min(u128::from(u64::MAX)) as u64;
-        let capacity = telemetry.capacity[&provider];
-        let rho = utilisation_permille(milli_calls(lambda_micro), B_FIRE_MIN, capacity.crews_complete);
+        let capacity = capacities[&provider];
+        let rho = utilisation_permille(milli_calls(lambda_micro), busy_minutes, capacity.crews_complete);
         let availability = availability(rho);
         // Demand-weighted site E: Σ(share·λ·q·a) / (1000·Σ(share·λ)), which
         // reduces to q·a/1000 for a single provider on a single site (§2.6).
@@ -365,19 +421,144 @@ pub fn demand_plan(sim: &Simulation, kind: prototypes::ServiceKind) -> DemandPla
     plan
 }
 
-/// Clinic stream estimate for one clinic (§5): bed stream from in-catchment
-/// onsets, ambulance stream from eligible severe requests, each with its own
-/// ρ. The overflow factor is read from the city's waste state and applied
-/// exactly once; requests are never reduced by fleet saturation.
+/// Clinic stream estimate for one clinic (§5): bed stream from allocated
+/// in-catchment onsets, ambulance stream from eligible severe requests, each
+/// with its own ρ. Pollution and waste overflow are sampled at the home —
+/// never at the clinic — and the overflow factor applies exactly once.
+pub fn clinic_estimates(
+    sim: &Simulation,
+    transport_minutes: u32,
+) -> BTreeMap<BuildingID, ClinicEstimate> {
+    let map = sim.map();
+    let environment = sim.read::<crate::map_dynamic::EnvGrid>();
+    let waste = sim.read::<crate::services::garbage::WasteBook>();
+    let infos = sim.read::<crate::map_dynamic::BuildingInfos>();
+    // Clinics with a care spec, ascending BuildingID.
+    let mut clinics: Vec<(BuildingID, Vec2, f32, CareServiceSpec)> = Vec::new();
+    let mut buildings: Vec<&Building> = map.buildings().values().collect();
+    buildings.sort_unstable_by_key(|building| building.id);
+    for building in &buildings {
+        let Some(found) = building
+            .kind
+            .as_goods_company()
+            .and_then(|kind| try_prototype(ServiceID::from(kind)))
+            .filter(|proto| proto.service_kind == prototypes::ServiceKind::Health)
+        else {
+            continue;
+        };
+        let Some(care) = found.care else {
+            continue;
+        };
+        clinics.push((building.id, building.door_pos.xy(), found.radius_m, care));
+    }
+    if clinics.is_empty() {
+        return BTreeMap::new();
+    }
+    // One allocation pass: every household's onset stream is charged once, to
+    // the nearest clinic whose catchment covers it (ties to the ascending
+    // BuildingID), so overlapping catchments conserve the served population.
+    let mut pop: BTreeMap<BuildingID, u32> = BTreeMap::new();
+    let mut overflowed: BTreeMap<BuildingID, u32> = BTreeMap::new();
+    let mut lambda_bed: BTreeMap<BuildingID, u64> = BTreeMap::new();
+    for building in &buildings {
+        if !building.has_residential_use() {
+            continue;
+        }
+        let Some(info) = infos.get(building.id) else {
+            continue;
+        };
+        let population = info
+            .residents
+            .iter()
+            .filter(|soul| matches!(soul, crate::SoulID::Human(_)))
+            .count() as u32;
+        if population == 0 {
+            continue;
+        }
+        let center = building.obb.center();
+        let mut candidates: Vec<(f32, BuildingID)> = Vec::new();
+        for (clinic, door, radius, _) in &clinics {
+            let distance = door.distance(center);
+            if distance <= *radius {
+                candidates.push((distance, *clinic));
+            }
+        }
+        candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let Some(&(_, clinic)) = candidates.first() else {
+            continue;
+        };
+        let pollution = environment
+            .pollution_at(center)
+            .clamp(0.0, 100.0) as u64;
+        let overflow = waste.overflow(building.id);
+        let multiplier = if overflow { OVERFLOW_LOADED } else { OVERFLOW_BASE };
+        let lambda = onset_micro_calls(population, pollution, multiplier);
+        *pop.entry(clinic).or_default() += population;
+        if overflow {
+            *overflowed.entry(clinic).or_default() += population;
+        }
+        *lambda_bed.entry(clinic).or_default() =
+            lambda_bed.get(&clinic).copied().unwrap_or(0).saturating_add(lambda);
+    }
+    // Eligible severe requests: the 5 % severe share of onsets, counted even
+    // when the fleet saturates; completions are measured separately. ρ_amb
+    // counts live ambulance crews, so walk-in beds stay eligible regardless
+    // of ambulance staffing.
+    let transport_minutes = transport_minutes.max(1);
+    let mut out = BTreeMap::new();
+    for (clinic, _, _, care) in &clinics {
+        let catchment_pop = pop.get(clinic).copied().unwrap_or(0);
+        let lambda_bed_micro = lambda_bed.get(clinic).copied().unwrap_or(0);
+        let lambda_amb_micro =
+            (u128::from(lambda_bed_micro) * u128::from(SEVERE_PERMILLE) / 1000) as u64;
+        let rho_bed = utilisation_permille(
+            milli_calls(lambda_bed_micro),
+            care.treat_minutes,
+            care.beds.min(u16::MAX as u32) as u16,
+        );
+        let rho_amb = utilisation_permille(
+            milli_calls(lambda_amb_micro),
+            transport_minutes,
+            crate::services::health::telemetry_crews_complete(sim, *clinic),
+        );
+        out.insert(
+            *clinic,
+            ClinicEstimate {
+                clinic: *clinic,
+                catchment_pop,
+                overflowed_pop: overflowed.get(clinic).copied().unwrap_or(0),
+                lambda_bed_micro,
+                lambda_amb_micro,
+                rho_bed,
+                rho_amb,
+                transport_minutes,
+            },
+        );
+    }
+    out
+}
+
+/// Clinic stream estimate for one clinic (§5); see [`clinic_estimates`] for
+/// the allocation rule and field meanings. `transport_minutes` is the round
+/// trip implied by the cached response times (callers pass ≥ 1).
+pub fn clinic_estimate(
+    sim: &Simulation,
+    clinic: BuildingID,
+    transport_minutes: u32,
+) -> Option<ClinicEstimate> {
+    clinic_estimates(sim, transport_minutes).remove(&clinic)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClinicEstimate {
     pub clinic: BuildingID,
-    /// Residents whose home falls inside the clinic catchment.
+    /// Residents whose home is allocated to this clinic (nearest catchment wins).
     pub catchment_pop: u32,
-    /// Overflow state behind the multiplier actually applied.
-    pub overflow: bool,
-    pub multiplier: u32,
+    /// Of those residents, how many live in a home reporting waste overflow.
+    pub overflowed_pop: u32,
+    /// Micro-calls/hour of bed-bound onsets charged to this clinic.
     pub lambda_bed_micro: u64,
+    /// Severe (5 %) share of the bed stream: eligible ambulance requests.
     pub lambda_amb_micro: u64,
     pub rho_bed: u32,
     pub rho_amb: u32,
@@ -396,77 +577,6 @@ pub fn onset_micro_calls(population: u32, pollution: u64, multiplier: u32) -> u6
     (u128::from(population) * per_resident_micro).min(u128::from(u64::MAX)) as u64
 }
 
-/// Estimate the clinic streams. `transport_minutes` is the round trip implied
-/// by the cached response times (callers pass ≥ 1); beds charge `treat_minutes`.
-pub fn clinic_estimate(
-    sim: &Simulation,
-    clinic: BuildingID,
-    transport_minutes: u32,
-) -> Option<ClinicEstimate> {
-    let map = sim.map();
-    let building = map.get(clinic)?;
-    let proto = try_prototype(ServiceID::from(building.kind.as_goods_company()?))?;
-    if proto.service_kind != prototypes::ServiceKind::Health {
-        return None;
-    }
-    let care = proto.care?;
-    let radius = proto.radius_m;
-    let door = building.door_pos.xy();
-    let infos = sim.read::<crate::map_dynamic::BuildingInfos>();
-    let mut catchment_pop = 0u32;
-    let mut buildings: Vec<&Building> = map.buildings().values().collect();
-    buildings.sort_unstable_by_key(|building| building.id);
-    for building in buildings {
-        if building.id == clinic || !building.has_residential_use() {
-            continue;
-        }
-        if building.obb.center().distance(door) > radius {
-            continue;
-        }
-        if let Some(info) = infos.get(building.id) {
-            catchment_pop += info
-                .residents
-                .iter()
-                .filter(|soul| matches!(soul, crate::SoulID::Human(_)))
-                .count() as u32;
-        }
-    }
-    let environment = sim.read::<crate::map_dynamic::EnvGrid>();
-    let pollution = environment
-        .pollution_at(building.obb.center())
-        .clamp(0.0, 100.0) as u64;
-    let overflow = sim
-        .read::<crate::services::garbage::WasteBook>()
-        .overflow(clinic);
-    let multiplier = if overflow { OVERFLOW_LOADED } else { OVERFLOW_BASE };
-    let lambda_bed_micro = onset_micro_calls(catchment_pop, pollution, multiplier);
-    // Eligible severe requests: the 5 % severe share of onsets, counted even
-    // when the fleet saturates (review 2); completions are measured separately.
-    let lambda_amb_micro =
-        (u128::from(lambda_bed_micro) * u128::from(SEVERE_PERMILLE) / 1000) as u64;
-    let transport_minutes = transport_minutes.max(1);
-    let rho_bed = utilisation_permille(
-        milli_calls(lambda_bed_micro),
-        care.treat_minutes,
-        care.beds.min(u16::MAX as u32) as u16,
-    );
-    let rho_amb = utilisation_permille(
-        milli_calls(lambda_amb_micro),
-        transport_minutes,
-        care.ambulance_bays.min(u16::MAX as u32) as u16,
-    );
-    Some(ClinicEstimate {
-        clinic,
-        catchment_pop,
-        overflow,
-        multiplier,
-        lambda_bed_micro,
-        lambda_amb_micro,
-        rho_bed,
-        rho_amb,
-        transport_minutes,
-    })
-}
 
 #[cfg(test)]
 #[path = "../tests/p13_coverage_s0.rs"]

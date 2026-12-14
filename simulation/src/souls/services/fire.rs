@@ -1694,8 +1694,10 @@ pub fn fire_response_blocker(sim: &Simulation, site: BuildingID) -> Option<FireR
 }
 
 /// S0 telemetry (SERVICE-COVERAGE r3 §6): complete on-shift crews with a
-/// live vehicle, counted once each. Committed crews return, so they still
-/// count toward U — the score degrades through ρ, never through a cliff.
+/// live vehicle, counted once each. Seat-aligned crews pair first exactly as
+/// dispatch does; workers left by roster gaps re-pair across the gaps instead
+/// of vanishing, so one empty seat does not cliff U to zero. Committed crews
+/// return, so they still count toward U — the score degrades through ρ.
 /// Read-only; never feeds dispatch or scores.
 pub(crate) fn telemetry_crews_complete(sim: &Simulation, station: BuildingID) -> u16 {
     let Ok(record) = sim.resources.try_read::<FireFleet>() else {
@@ -1709,30 +1711,54 @@ pub(crate) fn telemetry_crews_complete(sim: &Simulation, station: BuildingID) ->
     };
     let daytime = sim.resources.read::<GameTime>().daytime;
     let size = usize::from(spec.crew_per_trip);
-    let mut complete = 0usize;
-    for (index, chunk) in record.roster.chunks(size).enumerate() {
-        if chunk.len() != size {
-            continue;
-        }
-        // Complete crews count whether or not they are deployed: committed
-        // crews return, so U degrades through ρ, never through a cliff (r3 §6).
-        let on_shift = chunk.iter().enumerate().all(|(offset, seat_id)| {
-            let seat = index * size + offset;
+    if size == 0 {
+        return 0;
+    }
+    // On-shift seat map: workplace and shift window decide presence.
+    let on_shift: Vec<bool> = record
+        .roster
+        .iter()
+        .enumerate()
+        .map(|(seat, seat_id)| {
             seat_id.is_some_and(|human| {
                 sim.get(human).is_some_and(|human| {
                     human.work.as_ref().is_some_and(|work| work.workplace == station)
                         && shift(seat, &spec, &daytime).is_active(&daytime)
                 })
             })
-        });
-        if on_shift {
-            complete += 1;
+        })
+        .collect();
+    // Mirror dispatch pairing: seat-aligned chunks first, everything else
+    // pooled and re-paired (`crews`/`left` in the dispatch path).
+    let mut crews = 0usize;
+    let mut pooled: Vec<HumanID> = Vec::new();
+    for (index, chunk) in record.roster.chunks(size).enumerate() {
+        let seat_aligned = (index + 1) * size <= spec.shift_seats();
+        let complete = chunk.len() == size
+            && chunk
+                .iter()
+                .enumerate()
+                .all(|(offset, _)| on_shift[index * size + offset]);
+        if complete && seat_aligned {
+            crews += 1;
+        } else {
+            pooled.extend(
+                chunk
+                    .iter()
+                    .enumerate()
+                    .filter(|(offset, _)| on_shift[index * size + *offset])
+                    .filter_map(|(_, seat_id)| *seat_id),
+            );
         }
     }
-    // A crew needs a live vehicle: one truck per bay caps the count.
-    complete
-        .min(record.units.len())
-        .min(u16::MAX as usize) as u16
+    crews += pooled.chunks_exact(size).count();
+    // A crew needs a live vehicle: count bays whose truck still exists.
+    let live_trucks = record
+        .units
+        .iter()
+        .filter(|unit| sim.get(unit.truck).is_some())
+        .count();
+    crews.min(live_trucks).min(u16::MAX as usize) as u16
 }
 
 pub(crate) fn commissioned_apron(sim: &Simulation, site: BuildingID) -> Option<FireApronPreview> {
@@ -5115,6 +5141,92 @@ mod tests {
     use crate::transportation::road::{vehicle_decision_system, vehicle_state_update_system};
     use geom::{vec2, vec3, Intersect, Transform, Vec2, OBB};
     use prototypes::{BuildingGen, DELTA};
+
+    /// S0 fix round (COVERAGE-S0-f): crew pairing mirrors dispatch — seat
+    /// -aligned chunks first, roster gaps pooled and re-paired. One emptied
+    /// seat plus both relief seats on shift must still pair into two complete
+    /// crews (the aligned-chunk count alone would report one).
+    #[test]
+    fn s0_fire_crews_pool_across_roster_gaps() {
+        if !crate::tests::in_prototype_fixture_process(
+            module_path!(),
+            "s0_fire_crews_pool_across_roster_gaps",
+        ) {
+            return;
+        }
+        let TwoCrewStation { mut test, station, .. } = two_crew_station();
+        // The roster fills on the first ticks; wait for both crews indoors.
+        for _ in 0..40 {
+            if crate::services::fire::service_station(&test.g, station)
+                .is_some_and(|view| view.crews_home >= 2)
+            {
+                break;
+            }
+            test.tick_fast();
+        }
+        // Commission two trucks so the live-vehicle cap admits both crews.
+        for bay in 0..2u8 {
+            let apron =
+                crate::souls::service_access::preview_fire_apron(&test.g, station).unwrap();
+            let unit = commission_unit(&mut test.g, bay_owner(station, bay), apron);
+            test.g
+                .write::<FireFleet>()
+                .stations
+                .get_mut(&station)
+                .unwrap()
+                .units
+                .push(unit);
+        }
+        assert_eq!(
+            telemetry_crews_complete(&test.g, station), 2,
+            "two commissioned bays with four on-shift workers report two crews"
+        );
+        // Empty one occupied seat: pooling must re-pair the remaining three
+        // workers into one complete crew — U falls to one, never to zero.
+        let seats: Vec<usize> = test.g
+            .read::<FireFleet>()
+            .stations[&station]
+            .roster
+            .iter()
+            .enumerate()
+            .filter(|(_, seat)| seat.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(seats.len(), 4, "four seated crew members");
+        let seat_one = test.g.read::<FireFleet>().stations[&station].roster[seats[1]];
+        test.g
+            .write::<FireFleet>()
+            .stations
+            .get_mut(&station)
+            .unwrap()
+            .roster[seats[1]] = None;
+        assert_eq!(
+            telemetry_crews_complete(&test.g, station), 1,
+            "a roster gap re-pairs the remaining workers instead of collapsing U"
+        );
+        // Restore the seat and ground one truck: the live-vehicle cap binds.
+        test.g
+            .write::<FireFleet>()
+            .stations
+            .get_mut(&station)
+            .unwrap()
+            .roster[seats[1]] = seat_one;
+        // Ground every truck but the first: the live-vehicle cap binds.
+        let dead = VehicleID::from(slotmapd::KeyData::from_ffi(10_000));
+        test.g
+            .write::<FireFleet>()
+            .stations
+            .get_mut(&station)
+            .unwrap()
+            .units
+            .iter_mut()
+            .skip(1)
+            .for_each(|unit| unit.truck = dead);
+        assert_eq!(
+            telemetry_crews_complete(&test.g, station), 1,
+            "one grounded truck caps U at one crew"
+        );
+    }
 
     #[test]
     fn p9_fire_construction_undo_restores_the_second_bay_after_a_road_edit() {

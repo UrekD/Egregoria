@@ -2147,6 +2147,80 @@ fn available_crew(
         .collect())
 }
 
+/// S0 telemetry (SERVICE-COVERAGE r3 §6): complete on-shift crews with a
+/// live ambulance bay, counted once each. Seat-aligned crews pair first; the
+/// roster gaps left by sick or reassigned workers re-pair across the gap,
+/// mirroring dispatch, so one empty seat does not cliff U to zero. Committed
+/// crews count (they return). Read-only; never feeds dispatch or scores.
+pub(crate) fn telemetry_crews_complete(sim: &Simulation, clinic: BuildingID) -> u16 {
+    let Ok(fleet) = sim.resources.try_read::<HealthFleet>() else {
+        return 0;
+    };
+    let Some(depot) = fleet.depots.get(&clinic) else {
+        return 0;
+    };
+    let Some((_, _, spec)) = clinic_at(sim, clinic) else {
+        return 0;
+    };
+    let size = spec.crew_per_trip as usize;
+    let shifts = spec.shift_count.max(1) as usize;
+    let seats_per_shift = (spec.ambulance_bays * spec.crew_per_trip) as usize;
+    if size == 0 || seats_per_shift == 0 {
+        return 0;
+    }
+    let daytime = sim.resources.read::<prototypes::GameTime>().daytime;
+    let cases = sim.resources.read::<Conditions>();
+    // Seat shift windows mirror the roster refresh; a sick or reassigned
+    // worker is not on shift.
+    let on_shift: Vec<bool> = depot
+        .roster
+        .iter()
+        .enumerate()
+        .map(|(seat, &person)| {
+            let shift = seat / seats_per_shift;
+            let interval = prototypes::RecTimeInterval::new_daysec(
+                (86400 * shift / shifts) as i32,
+                (86400 * (shift + 1) / shifts) as i32,
+            );
+            interval.is_active(&daytime)
+                && !cases.is_sick(person)
+                && sim.world.humans[person]
+                    .work
+                    .as_ref()
+                    .is_some_and(|work| work.workplace == clinic)
+        })
+        .collect();
+    let mut crews = 0usize;
+    let mut pooled: Vec<HumanID> = Vec::new();
+    for (index, chunk) in depot.roster.chunks(size).enumerate() {
+        if chunk.len() == size
+            && chunk
+                .iter()
+                .enumerate()
+                .all(|(offset, _)| on_shift[index * size + offset])
+        {
+            crews += 1;
+        } else {
+            pooled.extend(
+                chunk
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(offset, person)| {
+                        on_shift[index * size + offset].then_some(*person)
+                    }),
+            );
+        }
+    }
+    crews += pooled.chunks_exact(size).count();
+    // One crew per live ambulance bay.
+    let live_bays = depot
+        .bays
+        .iter()
+        .filter(|bay| bay.vehicle.is_some_and(|vehicle| sim.get(vehicle).is_some()))
+        .count();
+    crews.min(live_bays).min(u16::MAX as usize) as u16
+}
+
 type RoutePath = Vec<crate::map::Traversable>;
 type Delivery = (u64, BedRef, AmbulanceStop, RoutePath);
 type DispatchRank = (u64, BayKey, crate::map::LaneID);
@@ -4072,6 +4146,41 @@ mod tests {
         );
         drop(fleet);
         (test, home, clinic, patient, crew)
+    }
+
+    /// S0 fix round (COVERAGE-S0-f): U counts live ambulance bays, not the
+    /// nominal bay count — an uncommissioned bay reports zero complete crews.
+    #[test]
+    fn s0_health_u_counts_live_bays_only() {
+        let (mut test, _home, clinic, _patient, _crew) = ambulance_city();
+        // Clear every bay first: U counts live vehicles, and the fixture may
+        // leave a commissioned ambulance parked.
+        let bays = test.g.read::<HealthFleet>().depots[&clinic].bays.len();
+        for bay in 0..bays as u8 {
+            test.g.write::<HealthFleet>().bay_mut((clinic, bay)).vehicle = None;
+        }
+        assert_eq!(
+            telemetry_crews_complete(&test.g, clinic), 0,
+            "no commissioned ambulance means no crews"
+        );
+        let apron = test
+            .g
+            .read::<HealthFleet>()
+            .depots[&clinic]
+            .bays[0]
+            .apron
+            .clone();
+        let vehicle = spawn_ambulance(&mut test.g, &apron, ambulance_owner((clinic, 0), None));
+        test.g.write::<HealthFleet>().bay_mut((clinic, 0)).vehicle = Some(vehicle);
+        assert_eq!(
+            telemetry_crews_complete(&test.g, clinic), 1,
+            "a commissioned bay with its on-shift crew reports one crew"
+        );
+        test.g.write::<HealthFleet>().bay_mut((clinic, 0)).vehicle = None;
+        assert_eq!(
+            telemetry_crews_complete(&test.g, clinic), 0,
+            "a bay without a live vehicle reports no crews"
+        );
     }
 
     #[test]

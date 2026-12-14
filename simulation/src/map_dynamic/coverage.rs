@@ -59,6 +59,8 @@ pub struct TelemetrySummary {
     pub providers: u32,
     /// True when the capacity count is a stand-in (police cars until S3).
     pub proxy: bool,
+    /// Summed planner demand in milli-calls/hour, rounded once per provider.
+    pub calls_per_hour: u32,
 }
 
 impl CoverageGrid {
@@ -71,7 +73,7 @@ impl CoverageGrid {
     }
 
     /// S0 read-only telemetry for one kind (SERVICE-COVERAGE r3 §6).
-    pub fn kind_telemetry(
+    pub(crate) fn kind_telemetry(
         &self,
         kind: ServiceKind,
     ) -> Option<&super::coverage_telemetry::KindTelemetry> {
@@ -88,6 +90,11 @@ impl CoverageGrid {
             if capacity.eligible() {
                 summary.crews_complete += u32::from(capacity.crews_complete);
             }
+        }
+        for plan in entry.plan.providers.values() {
+            summary.calls_per_hour = summary
+                .calls_per_hour
+                .saturating_add(super::coverage_telemetry::milli_calls(plan.lambda_micro));
         }
         Some(summary)
     }
@@ -363,6 +370,19 @@ pub fn coverage_update(sim: &mut Simulation) {
 /// Work cap for one telemetry measurement pass (mirrors the RISK_BUDGET style).
 const TELEMETRY_SCAN_WORK: usize = 4096;
 
+#[cfg(test)]
+thread_local! {
+    static TELEMETRY_BUDGET_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: bound one provider's telemetry measurement pass to `budget` pops
+/// so a forced-exhaustion path can be exercised; `None` restores the constant.
+#[cfg(test)]
+pub(crate) fn set_telemetry_scan_budget(budget: Option<usize>) {
+    TELEMETRY_BUDGET_OVERRIDE.with(|value| value.set(budget));
+}
+
 fn rebuild_telemetry(
     sim: &Simulation,
     kind: ServiceKind,
@@ -376,9 +396,24 @@ fn rebuild_telemetry(
     let occupancy = sim.read::<BuildingInfos>().coverage_occupancy_revision();
     let stale = entry.topology != topology || entry.addresses != addresses;
     entry.capacity_passes += 1;
-    if stale || entry.distance_passes == 0 {
+    if stale || entry.distance_passes == 0 || entry.partial {
+        #[cfg(not(test))]
+        let budget = TELEMETRY_SCAN_WORK;
+        #[cfg(test)]
+        let budget = TELEMETRY_BUDGET_OVERRIDE
+            .with(|override_| override_.get())
+            .unwrap_or(TELEMETRY_SCAN_WORK);
         entry.distance_passes += 1;
-        entry.response = measure_responses(sim, kind, providers);
+        let (measured, partial) = measure_responses(sim, kind, providers, budget);
+        // Geometry outlives availability: keep cached entries for providers
+        // that are merely inactive or blacked out right now, and prune only
+        // buildings that left the map, so a blackout/recovery cycle reuses
+        // the measured distances instead of discarding them (S0 fix round).
+        entry.response.retain(|(provider, site), _| {
+            map.buildings().contains_key(*provider) && map.buildings().contains_key(*site)
+        });
+        entry.response.extend(measured);
+        entry.partial = partial;
         entry.topology = topology;
         entry.addresses = addresses;
     }
@@ -394,22 +429,35 @@ fn rebuild_telemetry(
             })
         })
         .collect();
+    // Planner output refreshes with the capacity cache (S0 §6); the grid is
+    // write-borrowed here, so the plan reads the entry directly.
+    let plan = super::coverage_telemetry::demand_plan_with(sim, kind, entry);
+    entry.plan = plan;
 }
 
 /// Bounded per-provider network distances (decimetres) to burnable sites,
-/// Fire only for now (r3 §4 planner input). Visit budget keeps the pass bounded.
+/// Fire only for now (r3 §4 planner input). Distances are quantised to
+/// decimetres before the search (integers throughout), same-road sites are
+/// served directly from the provider door, the plain prototype reach
+/// (`max_response_m`) gates eligibility, and the visit budget bounds the
+/// pass. The second value flags a budget-exhausted pass so the cache resumes
+/// instead of freezing incomplete (S0 fix round).
 fn measure_responses(
     sim: &Simulation,
     kind: ServiceKind,
     providers: &[Provider],
-) -> BTreeMap<(BuildingID, BuildingID), u32> {
+    budget_per_provider: usize,
+) -> (BTreeMap<(BuildingID, BuildingID), u32>, bool) {
     let mut out = BTreeMap::new();
+    let mut partial = false;
     if kind != ServiceKind::Fire || providers.is_empty() {
-        return out;
+        return (out, partial);
     }
     let map = sim.map();
-    // Sites: the burnable cohort including empty sites (r3 §4).
-    let mut sites: BTreeMap<RoadID, Vec<(BuildingID, f32, f32)>> = BTreeMap::new();
+    let dm = |metres: f32| (metres * 10.0).ceil().max(0.0) as u32;
+    // Sites: the burnable cohort including empty sites (r3 §4), quantised to
+    // decimetres along/offset from their road before any search runs.
+    let mut sites: BTreeMap<RoadID, Vec<(BuildingID, u32, u32)>> = BTreeMap::new();
     for (id, building) in map.buildings() {
         if !crate::souls::events::can_burn(building.kind) || building.is_abandoned_growable() {
             continue;
@@ -424,7 +472,7 @@ fn measure_responses(
         sites
             .entry(road_id)
             .or_default()
-            .push((id, position.along, position.offset));
+            .push((id, dm(position.along), dm(position.offset)));
     }
     let mut directions: SecondaryMap<RoadID, [bool; 2]> =
         SecondaryMap::with_capacity(map.roads().len());
@@ -434,6 +482,13 @@ fn measure_responses(
             directions.insert(road, dirs);
         }
     }
+    // The plain prototype eligibility gate (1500 m for fire), in decimetres.
+    let gate_dm: u32 = prototypes::prototypes_iter::<prototypes::ServicePrototype>()
+        .filter(|proto| proto.service_kind == kind)
+        .filter_map(|proto| proto.fire)
+        .map(|fire| u32::from(fire.max_response_m) * 10)
+        .max()
+        .unwrap_or(15_000);
     for provider in providers {
         let Some(origin) = directions.get(provider.road).copied() else {
             continue;
@@ -442,24 +497,44 @@ fn measure_responses(
             continue;
         };
         let source = RoadPosition::at_door(origin_road, provider.door);
-        let length = origin_road.length();
-        let mut best: BTreeMap<BuildingID, f32> = BTreeMap::new();
-        let mut queue: BinaryHeap<Reverse<(OrderedFloat<f32>, IntersectionID)>> =
-            BinaryHeap::new();
-        let mut visited: SecondaryMap<IntersectionID, f32> =
+        let source_along = dm(source.along);
+        let source_offset = dm(source.offset);
+        let length_dm = dm(origin_road.length());
+        let mut best: BTreeMap<BuildingID, u32> = BTreeMap::new();
+        // Direct same-road sites from the door, in each allowed direction.
+        if let Some(site_list) = sites.get(&provider.road) {
+            for (site, along, offset) in site_list {
+                let forward_ok = origin[0] && *along >= source_along;
+                let backward_ok = origin[1] && *along <= source_along;
+                if !(forward_ok || backward_ok) {
+                    continue;
+                }
+                let distance = source_offset + along.abs_diff(source_along) + offset;
+                if distance > 0 && distance <= gate_dm {
+                    best.entry(*site)
+                        .and_modify(|value| *value = (*value).min(distance))
+                        .or_insert(distance);
+                }
+            }
+        }
+        let mut queue: BinaryHeap<Reverse<(u32, IntersectionID)>> = BinaryHeap::new();
+        let mut visited: SecondaryMap<IntersectionID, u32> =
             SecondaryMap::with_capacity(map.intersections().len());
         if origin[0] {
-            queue.push(Reverse((
-                OrderedFloat(source.offset + (length - source.along)),
-                origin_road.dst,
-            )));
+            let distance = source_offset + length_dm.saturating_sub(source_along);
+            if distance <= gate_dm {
+                queue.push(Reverse((distance, origin_road.dst)));
+            }
         }
         if origin[1] {
-            queue.push(Reverse((OrderedFloat(source.offset + source.along), origin_road.src)));
+            let distance = source_offset + source_along;
+            if distance <= gate_dm {
+                queue.push(Reverse((distance, origin_road.src)));
+            }
         }
-        let mut budget = TELEMETRY_SCAN_WORK;
+        let mut budget = budget_per_provider;
         while budget > 0 {
-            let Some(Reverse((OrderedFloat(distance), node))) = queue.pop() else {
+            let Some(Reverse((distance, node))) = queue.pop() else {
                 break;
             };
             budget -= 1;
@@ -477,39 +552,43 @@ fn measure_responses(
                 let Some(&[forward, backward]) = directions.get(road_id) else {
                     continue;
                 };
-                let road_length = road.length();
                 let forward_ok = road.src == node && forward;
                 let backward_ok = road.dst == node && backward;
                 if !(forward_ok || backward_ok) {
                     continue;
                 }
+                let road_length_dm = dm(road.length());
                 let other = if forward_ok { road.dst } else { road.src };
                 if let Some(site_list) = sites.get(&road_id) {
                     for (site, along, offset) in site_list {
-                        let d = if forward_ok {
-                            distance + *along + *offset
+                        let distance = if forward_ok {
+                            distance.saturating_add(*along).saturating_add(*offset)
                         } else {
-                            distance + (road_length - *along) + *offset
+                            distance
+                                .saturating_add(road_length_dm.saturating_sub(*along))
+                                .saturating_add(*offset)
                         };
-                        best.entry(*site)
-                            .and_modify(|v| *v = v.min(d))
-                            .or_insert(d);
+                        if distance > 0 && distance <= gate_dm {
+                            best.entry(*site)
+                                .and_modify(|value| *value = (*value).min(distance))
+                                .or_insert(distance);
+                        }
                     }
                 }
-                queue.push(Reverse((OrderedFloat(distance + road_length), other)));
+                let exit = distance.saturating_add(road_length_dm);
+                if exit <= gate_dm {
+                    queue.push(Reverse((exit, other)));
+                }
             }
         }
-        for (site, metres) in best {
-            if metres > provider.radius + EXTENT_MARGIN_M {
-                continue;
-            }
-            let dm = (metres * 10.0).ceil();
-            if dm.is_finite() && dm > 0.0 {
-                out.insert((provider.building, site), dm as u32);
-            }
+        if !queue.is_empty() {
+            partial = true;
+        }
+        for (site, distance) in best {
+            out.insert((provider.building, site), distance);
         }
     }
-    out
+    (out, partial)
 }
 
 #[cfg(test)]

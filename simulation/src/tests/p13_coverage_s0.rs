@@ -7,7 +7,7 @@
 
 use prototypes::ServiceKind;
 use slotmapd::KeyData;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::map::BuildingID;
 use crate::map_dynamic::coverage_telemetry::{
@@ -322,7 +322,10 @@ fn s0_clinic_catchment_gates_both_streams() {
         .unwrap();
     assert_eq!(inside.clinic, clinic);
     assert_eq!(inside.catchment_pop, 1, "only the in-catchment resident counts");
-    assert_eq!(inside.multiplier, 2, "baseline overflow factor, applied once");
+    assert_eq!(
+        inside.overflowed_pop, 0,
+        "the clean fixture home reports no waste overflow"
+    );
     assert_eq!(inside.lambda_bed_micro > 0, true);
     assert_eq!(inside.lambda_amb_micro, inside.lambda_bed_micro / 20); // 5 % severe share
     // ρ_bed and ρ_amb are independent streams.
@@ -349,6 +352,10 @@ fn s0_occupancy_only_refresh_keeps_cached_distances() {
         .expect("fire telemetry after pass")
         .clone();
     assert!(before.distance_passes >= 1);
+    assert!(
+        !before.response.is_empty(),
+        "the fixture must measure at least one distance"
+    );
     assert!(before.capacity.contains_key(&station));
 
     // Occupancy-only change: a new resident, no topology or address edit.
@@ -379,6 +386,209 @@ fn s0_occupancy_only_refresh_keeps_cached_distances() {
     );
     assert_eq!(after.response, before.response);
     assert!(after.occupancy > before.occupancy);
+}
+
+/// §4 pure core: split_demand pairs each site's demand over eligible providers
+/// by cached distance, conserves λ, and drops ineligible providers (S0 fix
+/// round: the aggregation is testable without simulation state).
+#[test]
+fn s0_split_demand_pairs_conserves_and_drops_ineligible() {
+    use crate::map_dynamic::coverage_telemetry::{split_demand, ProviderCapacity};
+    let capacity = |crews: u16| ProviderCapacity {
+        crews_complete: crews,
+        road_connected: true,
+        powered: true,
+        proxy: false,
+    };
+    let (near, far, dead, site_a, site_b) = (
+        bid(1),
+        bid(2),
+        bid(3),
+        bid(10),
+        bid(11),
+    );
+    let capacities: BTreeMap<BuildingID, ProviderCapacity> = BTreeMap::from([
+        (near, capacity(1)),
+        (far, capacity(2)),
+        (dead, ProviderCapacity {
+            crews_complete: 0,
+            ..capacity(0)
+        }),
+    ]);
+    // Site A: near and far in reach, dead has no cached distance at all.
+    // Site B: only far has a cached distance.
+    let sites = vec![
+        (site_a, 1_000u64, vec![(near, 3_000u32), (far, 9_000u32)]),
+        (site_b, 1_000u64, vec![(far, 6_000u32), (dead, 1_000u32)]),
+    ];
+    let plan = split_demand(&sites, &capacities, 30);
+    assert_eq!(plan.sites.len(), 2);
+    let shares_a = &plan.sites[0].shares;
+    assert_eq!(shares_a.values().sum::<u32>(), 1000, "site A split conserves");
+    assert!(
+        shares_a[&near] > shares_a[&far],
+        "the nearer provider takes the larger share"
+    );
+    let shares_b = &plan.sites[1].shares;
+    assert_eq!(shares_b.len(), 1, "the ineligible provider is dropped");
+    assert!(shares_b.contains_key(&far));
+    // λ conservation: every micro-call lands on exactly one provider.
+    let total: u64 = plan.providers.values().map(|p| p.lambda_micro).sum();
+    assert_eq!(total, 2_000, "provider λ sums to the site demand");
+    assert!(!plan.providers.contains_key(&dead), "ineligible providers stay out");
+}
+
+/// §5 fix round: overlapping clinic catchments charge each household once —
+/// the nearest clinic wins — and a household outside every catchment stays
+/// unallocated.
+#[test]
+fn s0_clinic_estimates_conserve_overlapping_catchments() {
+    let mut test = TestCtx::new_fast();
+    let before: BTreeSet<_> = test.g.map().roads().keys().collect();
+    test.build_roads(&[geom::vec3(50.0, 190.0, 0.0), geom::vec3(400.0, 190.0, 0.0)]);
+    let road_a = test
+        .g
+        .map()
+        .roads()
+        .keys()
+        .find(|r| !before.contains(r))
+        .expect("clinic supply road");
+    let clinic_a = place_company(&mut test, "clinic", vec2(220.0, 160.0), road_a);
+    let door_a = test.g.map().get(clinic_a).unwrap().door_pos.xy();
+    // A second clinic 30 m down the same road: both catchments cover the
+    // household built at clinic A's door.
+    let clinic_b = place_company(&mut test, "clinic", vec2(250.0, 160.0), road_a);
+    let lot = test
+        .g
+        .map()
+        .lots()
+        .values()
+        .filter(|lot| lot.parent == road_a)
+        .min_by(|a, b| {
+            a.shape
+                .center()
+                .distance2(door_a)
+                .total_cmp(&b.shape.center().distance2(door_a))
+        })
+        .expect("the fixture road must offer lots")
+        .id;
+    let house = test.g.map_mut().build_house(lot).expect("lot must take a house");
+    test.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .insert(house);
+    crate::souls::residence::on_house_built(&test.g, house);
+    let soul = crate::souls::human::spawn_human(&mut test.g, house).unwrap();
+    test.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .add_resident(house, SoulID::Human(soul));
+    let estimates = crate::map_dynamic::coverage_telemetry::clinic_estimates(&test.g, 10);
+    let estimate_a = estimates.get(&clinic_a).expect("clinic A estimated");
+    let estimate_b = estimates.get(&clinic_b).expect("clinic B estimated");
+    assert_eq!(
+        estimate_a.catchment_pop + estimate_b.catchment_pop, 1,
+        "the household is charged exactly once across overlapping catchments"
+    );
+    assert_eq!(estimate_a.clinic, clinic_a);
+}
+
+/// §8 fix round: a measurement pass that exhausts its visit budget is marked
+/// partial and the next pass resumes to the same cache an unbounded pass
+/// produced, instead of freezing the incomplete distances.
+#[test]
+fn s0_partial_budget_resume_matches_the_full_pass() {
+    use crate::map_dynamic::{coverage_update, set_telemetry_scan_budget};
+    use geom::vec3;
+    use prototypes::{GameTime, Tick, TICKS_PER_MINUTE};
+
+    /// The staffed fire fixture plus a household on a *different* loop road:
+    /// the household is only reachable through the search queue (never the
+    /// same-road direct path), so a tiny scan budget stops mid-search and the
+    /// next pass must resume.
+    fn two_road_city() -> (TestCtx, crate::map::BuildingID, BuildingID) {
+        let (mut test, station, _site, _crew) = staffed_fire_at_alarm();
+        let map = test.g.map();
+        let station_road = map.get(station).unwrap().connected_road.expect("station road");
+        let door = map.get(station).unwrap().door_pos.xy();
+        // Build on the nearest free lot of a *different* loop road: reachable
+        // only through the route graph, never the same-road direct path.
+        let mut lots: Vec<_> = map
+            .lots()
+            .values()
+            .filter(|lot| lot.parent != station_road)
+            .map(|lot| (lot.shape.center().distance2(door), lot.id))
+            .collect();
+        lots.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut house = None;
+        for (_distance, lot) in lots {
+            if let Ok(built) = test.g.map_mut().build_house(lot) {
+                house = Some(built);
+                break;
+            }
+        }
+        let house = house.expect("a loop-road lot must take a house");
+        test.g
+            .write::<crate::map_dynamic::BuildingInfos>()
+            .insert(house);
+        crate::souls::residence::on_house_built(&test.g, house);
+        let soul = crate::souls::human::spawn_human(&mut test.g, house).unwrap();
+        test.g
+            .write::<crate::map_dynamic::BuildingInfos>()
+            .add_resident(house, SoulID::Human(soul));
+        (test, station, house)
+    }
+
+    /// coverage_update staggers the six kinds across refresh slots; advance
+    /// through slots until the Fire telemetry exists and return it.
+    fn first_fire_pass(test: &mut TestCtx) -> crate::map_dynamic::coverage_telemetry::KindTelemetry {
+        // offset 3 minutes selects coverage kind index 1 (Fire).
+        let mut tick = 3 * TICKS_PER_MINUTE;
+        for _ in 0..12 {
+            *test.g.write::<GameTime>() = GameTime::new(Tick(tick));
+            coverage_update(&mut test.g);
+            if let Some(telemetry) =
+                test.g.read::<CoverageGrid>().kind_telemetry(ServiceKind::Fire)
+            {
+                return telemetry.clone();
+            }
+            tick += REFRESH_INTERVAL;
+        }
+        panic!("the fire pass never ran");
+    }
+
+    let (mut test, station, house) = two_road_city();
+    set_telemetry_scan_budget(None);
+    let full = first_fire_pass(&mut test);
+    assert!(!full.partial, "an unbounded pass completes");
+    assert!(
+        full.response.contains_key(&(station, house)),
+        "the unbounded pass reaches the queued household"
+    );
+
+    // A fresh city under a one-visit budget stops partial; repeated passes
+    // resume from the heap cursor and converge on the unbounded cache.
+    let (mut test2, _station2, _house2) = two_road_city();
+    set_telemetry_scan_budget(Some(1));
+    let mut resumed = first_fire_pass(&mut test2);
+    assert!(resumed.partial, "a one-visit budget must stop partial");
+    let mut passes = 1;
+    let mut tick = 3 * TICKS_PER_MINUTE + REFRESH_INTERVAL;
+    while resumed.partial {
+        *test2.g.write::<GameTime>() = GameTime::new(Tick(tick));
+        coverage_update(&mut test2.g);
+        passes += 1;
+        assert!(passes <= 64, "the resumed passes must converge");
+        resumed = test2
+            .g
+            .read::<CoverageGrid>()
+            .kind_telemetry(ServiceKind::Fire)
+            .expect("fire telemetry")
+            .clone();
+        tick += REFRESH_INTERVAL;
+    }
+    set_telemetry_scan_budget(None);
+    assert!(passes >= 2, "a one-visit budget must need more than one pass");
+    assert_eq!(resumed.response, full.response);
+    assert_eq!(resumed.plan.providers.len(), full.plan.providers.len());
 }
 
 /// §8/identity: the risk-sampling cursor (budget state) survives save/reload,
