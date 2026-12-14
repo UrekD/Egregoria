@@ -860,9 +860,10 @@ pub fn residence_update(sim: &mut Simulation) {
                     // PI-HOTFIX-0161-H: residence upgrade retail credit
                     // follows the shared reachability rule.
                     {
-                        let car = household_car_pos(sim.world(), id);
+                        let car = household_car_pos(sim.world(), &infos, id);
+                        let transit = sim.read::<crate::map_dynamic::Transit>();
                         let mut walking = sim.write::<WalkingReach>();
-                        retail.has_reachable_access(&map, &mut walking, building, car)
+                        retail.has_reachable_access(&map, &mut walking, building, car, Some(&*transit))
                     },
                     pipes,
                 )

@@ -580,6 +580,10 @@ pub enum RouterError {
     PropertyParkingBlocked,
     PropertyParkingUnavailable(BuildingID),
     PropertyParkingBudgetExhausted,
+    /// The drive to the destination failed and the walk from where the
+    /// resident stands cannot complete either: no mode serves the trip
+    /// (PI-HOTFIX-0161-H review).
+    NoWalkingRoute,
 }
 
 debug_inspect_impl!(RouterError);
@@ -1068,6 +1072,8 @@ fn routing_changed(
             } else {
                 router.steps_to(
                     pos,
+                    h.trans.pos,
+                    now,
                     parking,
                     map,
                     &h.location,
@@ -1144,6 +1150,8 @@ fn routing_changed(
                     let vehicle = router.vehicle.take();
                     route = router.steps_to(
                         pos,
+                        h.trans.pos,
+                        now,
                         parking,
                         map,
                         &h.location,
@@ -1159,6 +1167,18 @@ fn routing_changed(
             Ok(steps) => steps,
             Err(error) => {
                 router.last_error = parking_budget.as_ref().and_then(PropertyBudget::error).or(Some(error));
+                if matches!(error, RouterError::NoWalkingRoute) {
+                    // No mode can complete this trip: end it so the routing
+                    // pass stops retrying, and leave one path-not-found alert
+                    // that self-heals if the map changes (PI-HOTFIX-0161-H).
+                    on_cancel(router);
+                    router.clear_steps(parking);
+                    router.target_dest = None;
+                    router.cur_dest = None;
+                    router.replan_at_alight = false;
+                    router.last_error = Some(RouterError::NoWalkingRoute);
+                    h.it = Itinerary::wait_for_reroute(PathKind::Pedestrian, pos);
+                }
                 return;
             }
         };
@@ -1611,15 +1631,27 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             PathKind::Pedestrian,
                         );
                         if route.is_none() {
-                            h.router
-                                .cancel_route(&mut resources.write::<ParkingManagement>());
+                            // PI-HOTFIX-0161-H review: a walk that cannot
+                            // complete replans the trip from here with every
+                            // mode before any cancellation; the routing pass
+                            // picks the reset destination up next tick and
+                            // validates the walk again.
+                            h.router.reset_dest();
                             h.it = Itinerary::NONE;
                             h.decision.wait = 0;
                             return;
                         }
                     }
-                    h.it = route
-                        .unwrap_or_else(|| Itinerary::wait_for_reroute(PathKind::Pedestrian, obj));
+                    if let Some(route) = route {
+                        h.it = route;
+                    } else {
+                        // Normal WalkTo activation (not a transit rebuild, not
+                        // a walk-only errand): keep the original self-healing
+                        // retry so a transient miss re-routes instead of
+                        // stranding the resident.
+                        h.it =
+                            Itinerary::wait_for_reroute(PathKind::Pedestrian, obj);
+                    }
                 }
                 RoutingStep::WalkProperty(target, ref mut plan) => {
                     h.it = std::mem::take(plan.as_mut());
@@ -3006,6 +3038,8 @@ impl Router {
     fn steps_to(
         &mut self,
         obj: Vec3,
+        start: Vec3,
+        now: Tick,
         parking: &mut ParkingManagement,
         map: &Map,
         loc: &Location,
@@ -3013,7 +3047,17 @@ impl Router {
         work: Option<&crate::souls::desire::Work>,
     ) -> Result<Vec<RoutingStep>, RouterError> {
         let mut steps = vec![];
-        let planned = self.push_steps_to(&mut steps, obj, parking, map, loc, cars, work);
+        let planned = self.push_steps_to(
+            &mut steps,
+            obj,
+            start,
+            now,
+            parking,
+            map,
+            loc,
+            cars,
+            work,
+        );
         match planned {
             Ok(()) => Ok(steps),
             Err(error) => {
@@ -3032,6 +3076,8 @@ impl Router {
         &mut self,
         steps: &mut Vec<RoutingStep>,
         obj: Vec3,
+        start: Vec3,
+        now: Tick,
         parking: &mut ParkingManagement,
         map: &Map,
         loc: &Location,
@@ -3104,7 +3150,14 @@ impl Router {
                 if let Some(pos) = cars.get(car).map(|x| x.trans.pos) {
                     if self.personal_car == Some(car) && !can_drive(map, pos, parking_pos) {
                         // An unparked car would wait on the road forever for a route.
+                        // Fall back to walking only when that walk exists: a walk
+                        // that cannot complete would strand the resident with a
+                        // "path not found" icon instead of failing the plan
+                        // (PI-HOTFIX-0161-H review).
                         parking.free(spot_resa);
+                        if Itinerary::route(now, start, obj, map, PathKind::Pedestrian).is_none() {
+                            return Err(RouterError::NoWalkingRoute);
+                        }
                         steps.push(RoutingStep::WalkTo(obj));
                         return Ok(());
                     }
@@ -3158,6 +3211,19 @@ impl Router {
             steps.push(RoutingStep::GetOutVehicle(car));
         }
 
+        if vehicle.is_none()
+            && !self.walk_only_pickup
+            && Itinerary::route(now, start, obj, map, PathKind::Pedestrian).is_none()
+        {
+            // A walk that cannot complete would strand the resident with a
+            // "path not found" icon; fail the plan instead so callers abort
+            // the trip and the routing pass ends it cleanly
+            // (PI-HOTFIX-0161-H review). Walk-only pickup errands are exempt:
+            // their goods are already reserved and the pickup-stall refund
+            // (PICKUP_STALL_TICKS) is their safety net for a road edit that
+            // cuts the store off mid-errand.
+            return Err(RouterError::NoWalkingRoute);
+        }
         steps.push(RoutingStep::WalkTo(obj));
         Ok(())
     }
@@ -3792,6 +3858,8 @@ mod tests {
             Router::new(Some(car))
                 .steps_to(
                     f.destination,
+                    f.origin,
+                    Tick(0),
                     &mut Bincode::decode(&parking).unwrap(),
                     &map,
                     &Location::Outside,
@@ -3889,11 +3957,14 @@ mod tests {
         let (mut ctx, human, car, destination) = traffic1_owner_with_car_on(100.0, 400.0);
         let reserved = Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap();
         let steps = traffic1_plan(&mut ctx, human, destination);
-        assert!(
-            matches!(steps.as_slice(), [RoutingStep::WalkTo(end)] if *end == destination),
-            "{steps:?}"
-        );
-        assert!(ctx.g.world.humans[human].router.last_error.is_none());
+        // The car cannot reach the destination's frontage and the walk from
+        // where the resident stands cannot complete either: the plan fails
+        // instead of emitting an impossible WalkTo (PI-HOTFIX-0161-H review).
+        assert!(steps.is_empty(), "{steps:?}");
+        assert!(matches!(
+            ctx.g.world.humans[human].router.last_error,
+            Some(RouterError::NoWalkingRoute)
+        ));
         // The parking spot reserved near the destination was released.
         assert_eq!(
             Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap(),

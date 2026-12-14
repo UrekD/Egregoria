@@ -731,9 +731,10 @@ fn update_with_limits(
                     if homes.by_building.contains_key(&id) {
                         // PI-HOTFIX-0161-H: residential upgrade retail credit
                         // follows the shared reachability rule.
-                        let car = household_car_pos(sim.world(), id);
+                        let car = household_car_pos(sim.world(), &infos, id);
+                        let transit = sim.read::<crate::map_dynamic::Transit>();
                         let mut walking = sim.write::<WalkingReach>();
-                        retail.has_reachable_access(&map, &mut walking, building, car)
+                        retail.has_reachable_access(&map, &mut walking, building, car, Some(&*transit))
                     } else {
                         retail.has_access(building.door_pos.xy())
                     },

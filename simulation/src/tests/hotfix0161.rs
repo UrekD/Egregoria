@@ -164,11 +164,10 @@ fn park_at(test: &mut TestCtx, at: Vec2) -> map::BuildingID {
     building
 }
 
-/// Two stops on opposite sidewalks, one line between them, one running bus:
-/// the minimum a carless resident needs to ride across the road. The stop
-/// positions come from the driving lanes the fixture street created — a
-/// hand-picked offset can miss the 4 m berth reach — one stop per side.
-fn bus_across(test: &mut TestCtx) -> crate::VehicleID {
+/// Two stops on opposite sidewalks and one line between them — without a bus.
+/// The stop positions come from the driving lanes the fixture street created
+/// — a hand-picked offset can miss the 4 m berth reach — one stop per side.
+fn line_across(test: &mut TestCtx) -> crate::map_dynamic::transit::LineID {
     // The north-most driving lane of each street: a stop there puts the
     // stop's walk position on the sidewalk the resident actually arrives on
     // (the house sits north of the upper street, the park north of the lower).
@@ -210,7 +209,14 @@ fn bus_across(test: &mut TestCtx) -> crate::VehicleID {
             .expect("the south stop was not created")
     };
     test.apply(&[WorldCommand::TransitCreateLine { stops: vec![north_id, south_id] }]);
-    let line = test.g.read::<Transit>().lines.keys().next().unwrap();
+    test.g.read::<Transit>().lines.keys().next().unwrap()
+}
+
+/// Two stops on opposite sidewalks, one line between them, one running bus:
+/// the minimum a carless resident needs to ride across the road.
+fn bus_across(test: &mut TestCtx) -> crate::VehicleID {
+    let line = line_across(test);
+    let north_id = test.g.read::<Transit>().lines[line].stops[0];
     let stop = test.g.read::<Transit>().stops[north_id].clone();
     let bus = spawn_driving_vehicle(
         &mut test.g,
@@ -530,4 +536,270 @@ fn retail_credit_and_hiring_follow_the_reachability_rule() {
             .is_some()
     };
     assert!(applies(&test, far_id), "the skipped applicant's application was removed");
+}
+
+/// The carless park claim of `park_across_road_carless_visits_by_bus`,
+/// factored out so the idle-line variant can reuse it.
+fn claim_park(
+    test: &TestCtx,
+    id: crate::HumanID,
+    transit: Option<&Transit>,
+) -> Option<map::BuildingID> {
+    let (world, resources) = (test.g.world(), &test.g.resources);
+    let choices = ParkChoices {
+        companies: &world.companies,
+        map: &resources.read::<map::Map>(),
+        infos: &resources.read::<crate::map_dynamic::BuildingInfos>(),
+        electricity: &resources.read::<crate::map_dynamic::ElectricityFlow>(),
+        walk_distances: Default::default(),
+    };
+    let h = &world.humans[id];
+    choices.claim(
+        &resources.read::<HouseholdClaims>(),
+        &mut resources.write::<WalkingReach>(),
+        h.trans.pos,
+        h.pedestrian.walking_speed,
+        &Location::Outside,
+        None,
+        transit,
+    )
+}
+
+/// A line counts only with running service: an unsuspended line with no bus
+/// running it must not make a cut-off destination reachable (review).
+#[test]
+fn idle_line_does_not_make_a_cut_off_destination_reachable() {
+    let (mut test, id, _home) = street();
+    set_car(&mut test, id, false);
+    let park = park_at(&mut test, vec2(230.0, 70.0));
+    let line = line_across(&mut test);
+    // Scheduled but never driven: no vehicle, no run.
+    {
+        let mut transit = test.g.write::<Transit>();
+        transit.lines[line].target_vehicles = 0;
+        assert!(transit.runs.is_empty());
+    }
+    let claimed = claim_park(&test, id, Some(&test.g.read::<Transit>()));
+    assert_eq!(
+        claimed,
+        None,
+        "an unsuspended line nobody drives made the park at {park:?} reachable"
+    );
+}
+
+/// The bus is the only way across the gap and the straight-line walk
+/// estimate is short: the planner must not reject it for an estimate that
+/// has no route — an impossible walk stays infinite cost (review).
+#[test]
+fn only_route_bus_is_ridden_when_the_walk_is_impossible() {
+    let (mut test, id, _home) = street();
+    set_car(&mut test, id, false);
+    let retail = ItemID::new("retail-goods");
+    let (_shop, seller) = business_at(&mut test, vec2(230.0, 70.0), "commercial-l1");
+    shelf(&test, seller, retail, 5);
+    let _bus = bus_across(&mut test);
+    due(&mut test, id);
+
+    let mut carried = false;
+    for _ in 0..10 * TICKS_PER_HOUR {
+        test.tick_fast();
+        if !test.g.get(id).unwrap().household.carried.is_empty() {
+            carried = true;
+            break;
+        }
+    }
+    assert!(
+        carried,
+        "a carless resident was never carried across by the only bus"
+    );
+}
+
+/// The other half of the car round trip: after the basket is picked up across
+/// the road, the return leg must replan with the car too and the resident must
+/// deposit the goods at home (review: tests must not stop at pickup).
+#[test]
+fn deposit_completes_the_round_trip_across_road() {
+    let (mut test, id, home) = street();
+    set_car(&mut test, id, true);
+    let retail = ItemID::new("retail-goods");
+    let (_store, seller) = business_at(&mut test, vec2(230.0, 70.0), "commercial-l1");
+    shelf(&test, seller, retail, 5);
+    due(&mut test, id);
+
+    let mut carried = false;
+    for _ in 0..6 * TICKS_PER_HOUR {
+        test.tick_fast();
+        if !test.g.get(id).unwrap().household.carried.is_empty() {
+            carried = true;
+            break;
+        }
+    }
+    assert!(carried, "the cut-off resident never picked the basket up");
+
+    let mut deposited = false;
+    for _ in 0..10 * TICKS_PER_HOUR {
+        test.tick_fast();
+        let h = test.g.get(id).unwrap();
+        if h.household.carried.is_empty() && h.location == Location::Building(home) {
+            deposited = true;
+            break;
+        }
+    }
+    assert!(
+        deposited,
+        "the round trip across the road never ended with the basket deposited at home"
+    );
+}
+
+/// Boarding and the return leg: a carless resident rides the only bus across,
+/// shops, rides back and deposits at home. The carried assertion already proves
+/// the outbound boarding (the gap cannot be walked); this pins the whole loop.
+#[test]
+fn bus_round_trip_boards_deposits_at_home() {
+    let (mut test, id, home) = street();
+    set_car(&mut test, id, false);
+    let retail = ItemID::new("retail-goods");
+    let (_store, seller) = business_at(&mut test, vec2(230.0, 70.0), "commercial-l1");
+    shelf(&test, seller, retail, 5);
+    let _bus = bus_across(&mut test);
+    due(&mut test, id);
+
+    let mut carried = false;
+    for _ in 0..10 * TICKS_PER_HOUR {
+        test.tick_fast();
+        if !test.g.get(id).unwrap().household.carried.is_empty() {
+            carried = true;
+            break;
+        }
+    }
+    assert!(carried, "the carless resident never boarded the bus across");
+
+    let mut deposited = false;
+    for _ in 0..10 * TICKS_PER_HOUR {
+        test.tick_fast();
+        let h = test.g.get(id).unwrap();
+        if h.household.carried.is_empty() && h.location == Location::Building(home) {
+            deposited = true;
+            break;
+        }
+    }
+    assert!(
+        deposited,
+        "the bus round trip never ended with the basket deposited at home"
+    );
+}
+
+/// Mid-trip disconnection: the connector is removed while the car trip across
+/// is in progress. The router must replan from the current position, find no
+/// mode that completes the trip, and end it cleanly — one RouteInterrupted,
+/// the trip closed — instead of looping plans or cancelling the basket while
+/// an alternative still existed.
+#[test]
+fn mid_trip_disconnection_ends_the_trip_cleanly() {
+    let (mut test, id, _home) = street();
+    set_car(&mut test, id, true);
+    let retail = ItemID::new("retail-goods");
+    let (_store, seller) = business_at(&mut test, vec2(230.0, 70.0), "commercial-l1");
+    shelf(&test, seller, retail, 5);
+    due(&mut test, id);
+
+    let car = test.g.world().humans[id].router.personal_car.unwrap();
+    let mut boarded = false;
+    for _ in 0..2 * TICKS_PER_HOUR {
+        test.tick_fast();
+        if test.g.get(id).unwrap().location == Location::Vehicle(car) {
+            boarded = true;
+            break;
+        }
+    }
+    assert!(boarded, "the car trip across the road never started");
+
+    // The car just boarded at the home door on the north side: the connector
+    // under it is free, so the removal is accepted mid-trip.
+    let connector = match test
+        .g
+        .map()
+        .project(geom::vec3(250.0, 75.0, 0.0), 0.0, ProjectFilter::ROAD)
+        .kind
+    {
+        ProjectKind::Road(road) => road,
+        other => panic!("the fixture gap has no connector road: {other:?}"),
+    };
+    test.apply(&[WorldCommand::MapRemoveRoad(connector)]);
+
+    let mut interrupted = 0;
+    for _ in 0..2 * TICKS_PER_HOUR {
+        test.tick_fast();
+        interrupted = *test
+            .g
+            .read::<Market>()
+            .basket_failures()
+            .get(&BasketFailure::RouteInterrupted)
+            .unwrap_or(&0);
+        if test.g.get(id).unwrap().router.target_dest.is_none() && interrupted >= 1 {
+            break;
+        }
+    }
+    assert!(
+        interrupted >= 1,
+        "the disconnected trip never reported a clean interruption"
+    );
+    assert!(
+        test.g.get(id).unwrap().router.target_dest.is_none(),
+        "the disconnected trip kept a destination instead of closing cleanly"
+    );
+}
+
+/// Full parking: every bay near the shop taken means the car trip cannot
+/// complete. The trip must fail once and stay failed (seller excluded for the
+/// shortfall window) rather than retrying the parking hunt every tick.
+#[test]
+fn full_parking_fails_the_trip_once_and_throttles() {
+    let (mut test, id, _home) = street();
+    set_car(&mut test, id, true);
+    let retail = ItemID::new("retail-goods");
+    let (store, seller) = business_at(&mut test, vec2(230.0, 70.0), "commercial-l1");
+    shelf(&test, seller, retail, 5);
+    // PERSONAL_CAR_ACCESS_RADIUS is 4× the near radius: fill both rings.
+    let door = test.g.map().get(store).unwrap().door_pos;
+    fill_parking(&mut test.g, door, 400.0);
+    due(&mut test, id);
+
+    let mut interrupted = 0;
+    for _ in 0..2 * TICKS_PER_HOUR {
+        test.tick_fast();
+        interrupted = *test
+            .g
+            .read::<Market>()
+            .basket_failures()
+            .get(&BasketFailure::RouteInterrupted)
+            .unwrap_or(&0);
+        if interrupted >= 1 {
+            break;
+        }
+    }
+    assert_eq!(
+        interrupted, 1,
+        "full parking produced more than one interruption alert"
+    );
+
+    // The exclusion window (4 h) plus the failure backoff keep the alert
+    // rare: at most one more interruption over the next six hours.
+    for _ in 0..6 * TICKS_PER_HOUR {
+        test.tick_fast();
+    }
+    let total = *test
+        .g
+        .read::<Market>()
+        .basket_failures()
+        .get(&BasketFailure::RouteInterrupted)
+        .unwrap_or(&0);
+    assert!(
+        total <= 2,
+        "full parking spammed interruption alerts ({total} in 8 h)"
+    );
+    assert!(
+        test.g.get(id).unwrap().household.carried.is_empty(),
+        "a resident with full parking somehow shopped anyway"
+    );
 }

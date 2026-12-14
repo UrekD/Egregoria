@@ -222,9 +222,10 @@ pub fn building_diagnostics(sim: &Simulation, id: BuildingID) -> Option<Building
     // counts when the household's car can drive to it.
     let (retail, retail_access) = if house {
         let index = ActiveRetailIndex::build(&map, &infos, sim.world());
+        let car = household_car_pos(sim.world(), &infos, id);
+        let transit = sim.read::<crate::map_dynamic::Transit>();
         let mut walking = sim.write::<WalkingReach>();
-        let car = household_car_pos(sim.world(), id);
-        let reachable = index.reachable_shops(&map, &mut walking, building, car);
+        let reachable = index.reachable_shops(&map, &mut walking, building, car, Some(&*transit));
         (
             Some(reachable.iter().map(|(door, _)| *door).collect::<Vec<_>>()),
             Some(!reachable.is_empty()),

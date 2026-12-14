@@ -162,9 +162,10 @@ pub fn happiness_update(sim: &mut Simulation) {
         };
         let utility = network_services(sim, &map, home, &mut services);
         // PI-HOTFIX-0161-H: retail credit follows the shared reachability rule.
-        let car = household_car_pos(sim.world(), id);
+        let car = household_car_pos(sim.world(), &infos, id);
+        let transit = sim.read::<crate::map_dynamic::Transit>();
         let mut walking = sim.write::<WalkingReach>();
-        let retail_reaches = stores.has_reachable_access(&map, &mut walking, home, car);
+        let retail_reaches = stores.has_reachable_access(&map, &mut walking, home, car, Some(&*transit));
         let score = service_score
             + f32::from(site_power_status(&map, &electricity, home) == PowerStatus::Available)
                 * HAPPINESS_POWER

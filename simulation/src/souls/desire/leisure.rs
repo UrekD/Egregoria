@@ -168,14 +168,30 @@ impl ParkChoices<'_> {
         }
         candidates.sort_unstable();
         let start = walking.component_at(self.map, origin);
-        let (_, id) = candidates.into_iter().find(|&(_, id)| {
+        let mut walkable = |&(_, id): &(OrderedFloat<f32>, BuildingID)| {
             let park = self.map.get(id).unwrap();
-            // Walking stays the preferred mode; any other mode must still
-            // reach the park before giving up (PI-HOTFIX-0161-H).
-            (start.is_some_and(|start| walking.reaches_building(self.map, start, park))
-                && self.walk_fits(origin, park, speed, PARK_TRAVEL_LIMIT))
-                || any_mode_reaches(self.map, walking, origin, park, car, transit)
-        })?;
+            start.is_some_and(|start| walking.reaches_building(self.map, start, park))
+                && self.walk_fits(origin, park, speed, PARK_TRAVEL_LIMIT)
+        };
+        // A feasible walk outranks a nearer car-only or transit-only park
+        // (PI-HOTFIX-0161-H review): take the nearest walkable park first,
+        // then fall back to any mode that genuinely reaches one.
+        let (_, id) = candidates
+            .iter()
+            .copied()
+            .find(|candidate| walkable(candidate))
+            .or_else(|| {
+                candidates.into_iter().find(|&(_, id)| {
+                    any_mode_reaches(
+                        self.map,
+                        walking,
+                        origin,
+                        self.map.get(id).unwrap(),
+                        car,
+                        transit,
+                    )
+                })
+            })?;
         Some(id)
     }
 }

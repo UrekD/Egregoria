@@ -654,8 +654,11 @@ impl<'a> TransitPaths<'a> {
         };
         let seconds = |metres: f64, speed: f64| metres / speed * TICKS_PER_REALTIME_SECOND as f64;
         let walk_ticks_for = |walk_distance: f64| {
-            if walk_distance.is_infinite() && self.platform_walks.is_empty() && !self.has_interchanges() {
-                travel_ticks(origin.distance(destination), walk_speed)
+            // An impossible walk stays infinite (PI-HOTFIX-0161-H review): a
+            // straight-line estimate must never reject the only ride across
+            // the gap — the bus is then the route, not an upgrade.
+            if walk_distance.is_infinite() {
+                f64::INFINITY
             } else {
                 seconds(walk_distance, walk_speed)
             }

@@ -6,13 +6,13 @@ use prototypes::MAX_PROFILED_SLOTS;
 use crate::economy::balance::RETAIL_ACCESS_RADIUS_M;
 use crate::map::{river_site_summary, Building, BuildingID, ElectricityNetworkID, Map};
 use crate::map_dynamic::{
-    active_business, can_drive, effective_load, ActiveBusiness, BuildingInfos, BuildingUtilityStatus,
-    BusinessRates, ElectricityFlow, SiteLoad, UtilityFlow, UtilityNetworkReadout, UtilityStatus,
-    UtilityTotals,
+    active_business, any_mode_reaches, effective_load, ActiveBusiness, BuildingInfos,
+    BuildingUtilityStatus, BusinessRates, ElectricityFlow, SiteLoad, UtilityFlow, UtilityNetworkReadout,
+    UtilityStatus, UtilityTotals,
 };
 use crate::souls::residence::{self, PowerStatus, Residence, ResidenceEntries, Residences};
 use crate::utils::resources::Ref;
-use crate::{Simulation, World};
+use crate::{Simulation, SoulID, World};
 
 impl ActiveBusiness {
     /// Checked market-quantity change for a profiled firm upgrade. A firm that
@@ -568,25 +568,22 @@ impl ActiveRetailIndex {
     }
 
     /// PI-HOTFIX-0161-H: retail credit follows the shared reachability rule.
-    /// A shop counts when a resident at `home`'s door reaches it on foot, or
-    /// — when the household owns a car standing at `car_pos` — by driving to
-    /// its door. An unreachable shop earns no credit.
+    /// A shop counts when a resident at `home`'s door reaches it on foot, by
+    /// the household's car standing at `car_pos`, or on a transit line
+    /// connecting the two sides. An unreachable shop earns no credit.
     pub(crate) fn reachable_shops(
         &self,
         map: &Map,
         walking: &mut crate::economy::WalkingComponents,
         home: &Building,
         car_pos: Option<Vec3>,
+        transit: Option<&crate::map_dynamic::Transit>,
     ) -> Vec<(Vec2, BuildingID)> {
-        let home_component = walking.door_component(map, home);
         self.nearby_shops(home.door_pos.xy())
             .copied()
             .filter(|(_, shop)| {
-                map.get(*shop).is_some_and(|shop| {
-                    (home_component.is_some()
-                        && walking.door_component(map, shop) == home_component)
-                        || car_pos.is_some_and(|pos| can_drive(map, pos, shop.door_pos))
-                })
+                map.get(*shop)
+                    .is_some_and(|shop| any_mode_reaches(map, walking, home.door_pos, shop, car_pos, transit))
             })
             .collect()
     }
@@ -597,10 +594,16 @@ impl ActiveRetailIndex {
         walking: &mut crate::economy::WalkingComponents,
         home: &Building,
         car_pos: Option<Vec3>,
+        transit: Option<&crate::map_dynamic::Transit>,
     ) -> bool {
-        !self
-            .reachable_shops(map, walking, home, car_pos)
-            .is_empty()
+        // Short-circuit on the first reachable shop: the callers only ask
+        // whether any shop is reachable (PI-HOTFIX-0161-H review).
+        self.nearby_shops(home.door_pos.xy())
+            .copied()
+            .any(|(_, shop)| {
+                map.get(shop)
+                    .is_some_and(|shop| any_mode_reaches(map, walking, home.door_pos, shop, car_pos, transit))
+            })
     }
 
     pub(crate) fn nearby(&self, door: Vec2) -> impl Iterator<Item = Vec2> + '_ {
@@ -619,13 +622,18 @@ impl ActiveRetailIndex {
 
 /// The household's car for a residence: the standing position of the first
 /// resident's personal car, when the household owns one. Deterministic: the
-/// resident order is the stable storage order.
-pub fn household_car_pos(world: &World, home: BuildingID) -> Option<Vec3> {
-    world
-        .humans
+/// resident order is the stable storage order. Reuses the residence's
+/// resident list instead of scanning every human (PI-HOTFIX-0161-H review).
+pub fn household_car_pos(world: &World, infos: &BuildingInfos, home: BuildingID) -> Option<Vec3> {
+    infos
+        .get(home)?
+        .residents
         .iter()
-        .filter(|(_, human)| human.home.house == home)
-        .filter_map(|(_, human)| human.router.personal_car)
+        .filter_map(|resident| match resident {
+            SoulID::Human(human) => world.humans.get(*human),
+            _ => None,
+        })
+        .filter_map(|human| human.router.personal_car)
         .filter_map(|car| world.vehicles.get(car))
         .map(|car| car.trans.pos)
         .next()

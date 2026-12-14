@@ -2940,6 +2940,7 @@ impl Market {
             Self::network_staffing(&map, world, &infos, &electricity, &residences, network)
         };
         let mut donors = None;
+        let mut inspected = 0usize;
         let mut trades = Vec::new();
         for (priority, id) in vacancies {
             let seller = SoulID::GoodsCompany(id);
@@ -2994,6 +2995,13 @@ impl Market {
                             let Some(home) = map.get(state.home.house) else {
                                 return false;
                             };
+                            // Meter the reachability scans per candidate like the
+                            // applicant pools' scan budget does (PI-HOTFIX-0161-H
+                            // review): past the hard cap no candidate is probed.
+                            if inspected >= MATCH_SCAN {
+                                return false;
+                            }
+                            inspected += 1;
                             let car = state
                                 .router
                                 .personal_car
