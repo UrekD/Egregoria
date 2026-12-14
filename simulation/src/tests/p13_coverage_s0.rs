@@ -582,7 +582,10 @@ fn s0_partial_budget_resume_matches_the_full_pass() {
         *test2.g.write::<GameTime>() = GameTime::new(Tick(tick));
         coverage_update(&mut test2.g);
         passes += 1;
-        assert!(passes <= 64, "the resumed passes must converge");
+        // A one-visit budget pops exactly one intersection per pass (plus
+        // visited-skips), so convergence needs roughly the reachable
+        // intersection count — keep a wide cap.
+        assert!(passes <= 4096, "the resumed passes must converge");
         resumed = test2
             .g
             .read::<CoverageGrid>()
@@ -634,8 +637,9 @@ fn s0_split_demand_relief_is_layout_invariant() {
     );
     let disjoint = split_demand(
         &[
-            (site_one, lambda, vec![(a, fast_dm)]),
-            (site_two, lambda, vec![(b, fast_dm)]),
+            // Fixed total demand: the 0.9 calls/h split over the two sites.
+            (site_one, lambda / 2, vec![(a, fast_dm)]),
+            (site_two, lambda / 2, vec![(b, fast_dm)]),
         ],
         &BTreeMap::from([(a, capacity()), (b, capacity())]),
         B_FIRE_MIN,
