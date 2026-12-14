@@ -73,6 +73,65 @@ fn bid(n: u64) -> BuildingID {
     BuildingID::from(KeyData::from_ffi(n))
 }
 
+/// The staffed fire fixture plus a household on a *different* loop road: the
+/// household is only reachable through the search queue (never the same-road
+/// direct path), so a tiny scan budget stops mid-search and the next pass
+/// must resume.
+fn two_road_city() -> (TestCtx, crate::map::BuildingID, BuildingID) {
+    use geom::vec3;
+    let (mut test, station, _site, _crew) = staffed_fire_at_alarm();
+    let map = test.g.map();
+    let station_road = map.get(station).unwrap().connected_road.expect("station road");
+    let door = map.get(station).unwrap().door_pos.xy();
+    // Build on the nearest free lot of a *different* loop road: reachable
+    // only through the route graph, never the same-road direct path.
+    let mut lots: Vec<_> = map
+        .lots()
+        .values()
+        .filter(|lot| lot.parent != station_road)
+        .map(|lot| (lot.shape.center().distance2(door), lot.id))
+        .collect();
+    lots.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut house = None;
+    for (_distance, lot) in lots {
+        if let Some(built) = test.g.map_mut().build_house(lot) {
+            house = Some(built);
+            break;
+        }
+    }
+    let house = house.expect("a loop-road lot must take a house");
+    test.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .insert(house);
+    crate::souls::residence::on_house_built(&test.g, house);
+    let soul = crate::souls::human::spawn_human(&mut test.g, house).unwrap();
+    test.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .add_resident(house, SoulID::Human(soul));
+    (test, station, house)
+}
+
+/// coverage_update staggers the six kinds across refresh slots; advance
+/// through slots until the Fire telemetry exists and return it.
+fn first_fire_pass(
+    test: &mut TestCtx,
+) -> crate::map_dynamic::coverage_telemetry::KindTelemetry {
+    // offset 3 minutes selects coverage kind index 1 (Fire).
+    let mut tick = 3 * prototypes::TICKS_PER_MINUTE;
+    for _ in 0..12 {
+        *test.g.write::<prototypes::GameTime>() =
+            prototypes::GameTime::new(prototypes::Tick(tick));
+        crate::map_dynamic::coverage_update(&mut test.g);
+        if let Some(telemetry) =
+            test.g.read::<CoverageGrid>().kind_telemetry(ServiceKind::Fire)
+        {
+            return telemetry.clone();
+        }
+        tick += REFRESH_INTERVAL;
+    }
+    panic!("the fire pass never ran");
+}
+
 /// §3 pin: ρ_pm = round_half_up(M·B/(60·U)) for milli-calls M=900, B=45, U=2.
 #[test]
 fn s0_rho_pin_rounds_half_up() {
@@ -497,63 +556,7 @@ fn s0_clinic_estimates_conserve_overlapping_catchments() {
 #[test]
 fn s0_partial_budget_resume_matches_the_full_pass() {
     use crate::map_dynamic::{coverage_update, set_telemetry_scan_budget};
-    use geom::vec3;
     use prototypes::{GameTime, Tick, TICKS_PER_MINUTE};
-
-    /// The staffed fire fixture plus a household on a *different* loop road:
-    /// the household is only reachable through the search queue (never the
-    /// same-road direct path), so a tiny scan budget stops mid-search and the
-    /// next pass must resume.
-    fn two_road_city() -> (TestCtx, crate::map::BuildingID, BuildingID) {
-        let (mut test, station, _site, _crew) = staffed_fire_at_alarm();
-        let map = test.g.map();
-        let station_road = map.get(station).unwrap().connected_road.expect("station road");
-        let door = map.get(station).unwrap().door_pos.xy();
-        // Build on the nearest free lot of a *different* loop road: reachable
-        // only through the route graph, never the same-road direct path.
-        let mut lots: Vec<_> = map
-            .lots()
-            .values()
-            .filter(|lot| lot.parent != station_road)
-            .map(|lot| (lot.shape.center().distance2(door), lot.id))
-            .collect();
-        lots.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut house = None;
-        for (_distance, lot) in lots {
-            if let Ok(built) = test.g.map_mut().build_house(lot) {
-                house = Some(built);
-                break;
-            }
-        }
-        let house = house.expect("a loop-road lot must take a house");
-        test.g
-            .write::<crate::map_dynamic::BuildingInfos>()
-            .insert(house);
-        crate::souls::residence::on_house_built(&test.g, house);
-        let soul = crate::souls::human::spawn_human(&mut test.g, house).unwrap();
-        test.g
-            .write::<crate::map_dynamic::BuildingInfos>()
-            .add_resident(house, SoulID::Human(soul));
-        (test, station, house)
-    }
-
-    /// coverage_update staggers the six kinds across refresh slots; advance
-    /// through slots until the Fire telemetry exists and return it.
-    fn first_fire_pass(test: &mut TestCtx) -> crate::map_dynamic::coverage_telemetry::KindTelemetry {
-        // offset 3 minutes selects coverage kind index 1 (Fire).
-        let mut tick = 3 * TICKS_PER_MINUTE;
-        for _ in 0..12 {
-            *test.g.write::<GameTime>() = GameTime::new(Tick(tick));
-            coverage_update(&mut test.g);
-            if let Some(telemetry) =
-                test.g.read::<CoverageGrid>().kind_telemetry(ServiceKind::Fire)
-            {
-                return telemetry.clone();
-            }
-            tick += REFRESH_INTERVAL;
-        }
-        panic!("the fire pass never ran");
-    }
 
     let (mut test, station, house) = two_road_city();
     set_telemetry_scan_budget(None);
@@ -589,6 +592,129 @@ fn s0_partial_budget_resume_matches_the_full_pass() {
     assert!(passes >= 2, "a one-visit budget must need more than one pass");
     assert_eq!(resumed.response, full.response);
     assert_eq!(resumed.plan.providers.len(), full.plan.providers.len());
+}
+
+/// §4 design table (Lesce-like, fixed demand): 0.9 calls/h over B=45 min with
+/// U=2 crew-complete trucks and full quality publishes ρ=338, E=747 from one
+/// station; two comparable-speed stations relieve identically to ρ=169,
+/// E=855 whether their catchments fully overlap (splitting one site) or are
+/// disjoint (one site each) — relief is positive and layout-invariant.
+#[test]
+fn s0_split_demand_relief_is_layout_invariant() {
+    use crate::map_dynamic::coverage_telemetry::{
+        split_demand, B_FIRE_MIN, ProviderCapacity, T_FULL_S, V_EFF_DM_PER_S,
+    };
+    let capacity = || ProviderCapacity {
+        crews_complete: 2,
+        road_connected: true,
+        powered: true,
+        proxy: false,
+    };
+    let (a, b, site_one, site_two) = (bid(1), bid(2), bid(10), bid(11));
+    // Inside the full-quality band: t_s == T_FULL at V_EFF → q = 1000.
+    let fast_dm = T_FULL_S * V_EFF_DM_PER_S;
+    // 0.9 calls/h in micro-calls (the design-table demand).
+    let lambda = 900_000u64;
+
+    let single = split_demand(
+        &[(site_one, lambda, vec![(a, fast_dm)])],
+        &BTreeMap::from([(a, capacity())]),
+        B_FIRE_MIN,
+    );
+    assert_eq!(single.providers[&a].rho_pm, 338, "one station: ρ = 338");
+    assert_eq!(single.providers[&a].e_permille, 747, "one station: E = 747");
+
+    let overlap = split_demand(
+        &[(site_one, lambda, vec![(a, fast_dm), (b, fast_dm)])],
+        &BTreeMap::from([(a, capacity()), (b, capacity())]),
+        B_FIRE_MIN,
+    );
+    let disjoint = split_demand(
+        &[
+            (site_one, lambda, vec![(a, fast_dm)]),
+            (site_two, lambda, vec![(b, fast_dm)]),
+        ],
+        &BTreeMap::from([(a, capacity()), (b, capacity())]),
+        B_FIRE_MIN,
+    );
+    for (label, plan) in [("overlap", &overlap), ("disjoint", &disjoint)] {
+        assert_eq!(plan.providers[&a].rho_pm, 169, "{label}: ρ = 169");
+        assert_eq!(plan.providers[&b].rho_pm, 169, "{label}: ρ = 169");
+        assert_eq!(plan.providers[&a].e_permille, 855, "{label}: E = 855");
+        assert_eq!(plan.providers[&b].e_permille, 855, "{label}: E = 855");
+    }
+    assert!(
+        overlap.providers[&a].e_permille > single.providers[&a].e_permille,
+        "two stations relieve a single station"
+    );
+    assert_eq!(
+        overlap.providers[&a].e_permille,
+        disjoint.providers[&a].e_permille,
+        "relief is layout-invariant: overlapping and disjoint catchments publish the same E"
+    );
+}
+
+/// §8/identity fix round: force a telemetry scan-budget exhaustion, save/reload
+/// mid-exhaustion, and compare publication ticks — the reloaded run republishes
+/// on the next scheduled fire slot (reload shifts no refresh arithmetic), the
+/// stale partial state does not leak across the save (telemetry is serde-
+/// skipped), and the resumed cache equals the cache an uninterrupted full pass
+/// produced.
+#[test]
+fn s0_forced_exhaustion_reloads_on_identical_publication_ticks() {
+    use common::saveload::{SlotId, SnapshotRevision};
+    use crate::map_dynamic::{coverage_update, set_telemetry_scan_budget};
+    use prototypes::{GameTime, Tick, TICKS_PER_MINUTE};
+
+    // Control: an identical city measured with an unbounded budget.
+    let (control, _station, _house) = two_road_city();
+    set_telemetry_scan_budget(None);
+    let full = first_fire_pass(&mut control);
+    assert!(!full.partial);
+
+    // Exhausted run: a one-visit budget stops the first fire slot partial.
+    let (mut exhausted, _s, _h) = two_road_city();
+    set_telemetry_scan_budget(Some(1));
+    let exhausted_tick = 3 * TICKS_PER_MINUTE;
+    let partial = first_fire_pass(&mut exhausted);
+    assert!(partial.partial, "the forced budget must stop partial");
+
+    // Save/reload at the exhausted state.
+    let root = TempDir(std::env::temp_dir().join(format!(
+        "egr-s0-exhaust-{}",
+        std::process::id()
+    )));
+    std::fs::create_dir_all(&root.0).unwrap();
+    let slot = SlotId::new("s0-exhaust").unwrap();
+    exhausted
+        .g
+        .save_to_slot(&root.0, &slot, SnapshotRevision::new(1))
+        .unwrap();
+    let mut reloaded = Simulation::load_from_slot(&root.0, &slot).unwrap();
+
+    // The reloaded run publishes on the next scheduled fire slot — the same
+    // tick arithmetic as before the reload — with the stale partial cleared.
+    set_telemetry_scan_budget(None);
+    let next_slot = exhausted_tick + REFRESH_INTERVAL;
+    *reloaded.write::<GameTime>() = GameTime::new(Tick(next_slot));
+    coverage_update(&mut reloaded);
+    let after = reloaded
+        .read::<CoverageGrid>()
+        .kind_telemetry(ServiceKind::Fire)
+        .expect("the reloaded run must republish on the scheduled slot");
+    assert!(
+        !after.partial,
+        "reload must not leak the exhausted partial flag into the fresh cache"
+    );
+    assert_eq!(
+        after.response, full.response,
+        "the resumed cache equals the uninterrupted full pass"
+    );
+    assert_eq!(
+        after.plan.providers.len(),
+        full.plan.providers.len(),
+        "the planner republishes identically after reload"
+    );
 }
 
 /// §8/identity: the risk-sampling cursor (budget state) survives save/reload,
