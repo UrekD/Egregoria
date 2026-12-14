@@ -901,6 +901,7 @@ fn apply_router_error(view: &mut TripView, error: Option<RouterError>) {
                 RouterError::PropertyParkingBlocked => "Property parking entrance unavailable",
                 RouterError::PropertyParkingUnavailable(_) => "Property parking claim unavailable",
                 RouterError::PropertyParkingBudgetExhausted => "Parking search limit reached",
+                RouterError::NoWalkingRoute => "No walking route",
             };
             view.state = format!("Stuck · {reason}");
         }

@@ -7,6 +7,7 @@ mod itinerary;
 pub(crate) mod mode_choice;
 mod parking;
 mod property_walk;
+mod reach;
 mod router;
 pub mod transit;
 mod utilities;
@@ -18,6 +19,11 @@ pub use electricity::*;
 pub use environment::*;
 pub use itinerary::*;
 pub use parking::*;
+// The reach helpers keep no live call sites until V017-FOLLOWUPS wires the
+// walk||car||transit rule back in (PI-HOTFIX-0161-H-fallback); tests exercise
+// them directly, so the re-export stays warning-free here.
+#[allow(unused_imports)]
+pub(crate) use reach::*;
 pub use router::*;
 pub use transit::{BusRun, LineID, StopID, Transit, TransitLine, TransitStop};
 pub use utilities::*;

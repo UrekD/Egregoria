@@ -195,5 +195,8 @@ fn blocker_description(blocker: CitizenBlocker) -> &'static str {
             ParkingReserveError::FetchingLaneData => "The parking lane is unavailable",
             ParkingReserveError::NoSpotFoundAfterSearch => "Could not find a parking spot",
         },
+        CitizenBlocker::Route(RouterError::NoWalkingRoute) => {
+            "No walking route reaches the destination"
+        }
     }
 }
