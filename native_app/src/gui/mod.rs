@@ -47,6 +47,20 @@ impl Default for GuiState {
 
 pub fn run_ui_systems(sim: &Simulation, uiworld: &UiWorld) {
     profiling::scope!("gui::run_ui_systems");
+    // A selection may point at an entity that despawned between frames;
+    // validate once before any tool dispatch so tools never see stale ids.
+    let inspected_sel = uiworld.read::<InspectedEntity>().e;
+    if let Some(e) = inspected_sel {
+        if !sim.contains(e) {
+            uiworld.write::<InspectedEntity>().e = None;
+        }
+    }
+    let follow_sel = uiworld.read::<follow::FollowEntity>().0;
+    if let Some(e) = follow_sel {
+        if !sim.contains(e) {
+            uiworld.write::<follow::FollowEntity>().0 = None;
+        }
+    }
     tool_shortcuts(uiworld);
     let tool = *uiworld.read::<Tool>();
     if tool != Tool::Hand {

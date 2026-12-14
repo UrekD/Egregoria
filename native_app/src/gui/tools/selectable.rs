@@ -468,7 +468,7 @@ impl VehiclePicker {
     }
 
     pub(crate) fn load_models(&mut self, _gfx: &mut GfxContext) {
-        self.load_pick_meshes(Path::new("assets"));
+        self.load_pick_meshes(&common::resource_path("assets"));
     }
 
     fn load_pick_meshes(&mut self, assets: &Path) {

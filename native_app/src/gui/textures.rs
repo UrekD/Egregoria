@@ -18,7 +18,11 @@ impl UiTextures {
         let mut yakui_textures: FastMap<String, yakui::TextureId> = Default::default();
 
         for (prefix, path) in texdirs.iter().flat_map(|(path, prefix)| {
-            common::saveload::walkdir(Path::new(path)).map(move |x| (prefix, x))
+            // Root the scan at the resource root: a packaged binary started
+            // from an empty cwd must still find the UI textures
+            // (audit: native_app/src/gui/textures.rs:16-21).
+            common::saveload::walkdir(&common::resource_path(Path::new(path)))
+                .map(move |x| (prefix, x))
         }) {
             let name = prefix.to_string() + path.file_stem().unwrap().to_str().unwrap();
 

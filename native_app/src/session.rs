@@ -99,6 +99,14 @@ pub struct SessionState {
     pub(crate) world_job_id: u64,
     pub(crate) replay_requested: bool,
     pub(crate) slot_error: Option<String>,
+    /// Set when the active city was imported from a legacy snapshot and has
+    /// no save slot of its own yet. It may still create a new save (Save As,
+    /// autosave, save-and-exit); it must not overwrite the source slot.
+    pub(crate) migrated: bool,
+    /// Autosave slot a migrated city published into. Legacy rotation slots
+    /// (autosave_0..3) may hold originals the simulation gate protects, so
+    /// the migrated series extends past them and keeps reusing this slot.
+    pub(crate) autosave_recovery: Option<SlotId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,6 +349,82 @@ fn choose_city_slot(root: &Path, name: &str, mut existing: Vec<SlotId>) -> io::R
         }
         existing.push(slot);
     }
+}
+
+/// First unoccupied autosave stem at or after `from`. Rotation slots belong to
+/// fresh sessions; a migrated city whose rotation slots all hold legacy
+/// originals extends the series instead of touching them.
+fn free_autosave_slot(root: &Path, from: u8) -> io::Result<SlotId> {
+    for n in from..=u8::MAX {
+        let slot = SlotId::autosave(n);
+        match saveload::slot_paths(root, &slot) {
+            Ok(paths) => {
+                let occupied = [paths.zip, paths.bc, paths.meta, paths.replay]
+                    .iter()
+                    .any(|path| path.symlink_metadata().is_ok());
+                if !occupied {
+                    return Ok(slot);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("No free autosave slot"))
+}
+
+/// Autosave target for the current session. Fresh sessions rotate
+/// autosave_0..3. `blocked` lists slots the catalog reports as holding
+/// legacy/unreadable snapshots the simulation gate would reject. A migrated
+/// city must not overwrite those, so it reuses its published recovery slot
+/// when still accepted, otherwise the rotating slot when not blocked,
+/// otherwise the first free stem of the extended series.
+pub(crate) fn autosave_target(
+    session: &SessionState,
+    index: u8,
+    blocked: &[SlotId],
+    root: &Path,
+) -> io::Result<SlotId> {
+    let rotating = SlotId::autosave(index);
+    if !session.migrated {
+        return Ok(rotating);
+    }
+    let is_blocked = |slot: &SlotId| blocked.iter().any(|b| b == slot);
+    if let Some(slot) = &session.autosave_recovery {
+        if !is_blocked(slot) {
+            return Ok(slot.clone());
+        }
+    }
+    if !is_blocked(&rotating) {
+        return Ok(rotating);
+    }
+    free_autosave_slot(root, 3)
+}
+
+/// Slots an autosave must not target: entries the catalog reports as
+/// legacy/unreadable or load-incompatible, plus — for a migrated city —
+/// entries whose snapshot predates the current format. Overwrite eligibility
+/// is tracked separately from load compatibility: a v0.15.1 snapshot loads,
+/// but the simulation's migration gate refuses to publish over the original.
+pub(crate) fn autosave_blocklist(state: &SessionState) -> Vec<SlotId> {
+    let mut blocked: Vec<SlotId> = state
+        .slots
+        .iter()
+        .filter(|(_, compatibility)| !matches!(compatibility, SlotCompatibility::Compatible))
+        .map(|(entry, _)| entry.id.clone())
+        .collect();
+    if state.migrated {
+        blocked.extend(state.slots.iter().filter_map(|(entry, compatibility)| {
+            if !matches!(compatibility, SlotCompatibility::Compatible) {
+                return None;
+            }
+            let current =
+                simulation::slot_snapshot_is_current_format(entry.snapshot_path(), entry.snapshot)
+                    .unwrap_or(false);
+            (!current).then(|| entry.id.clone())
+        }));
+    }
+    blocked
 }
 
 pub(crate) fn random_seed() -> u64 {
@@ -812,9 +896,10 @@ pub fn world_interaction(uiw: &UiWorld) -> bool {
 }
 
 pub fn can_save(uiw: &UiWorld) -> bool {
+    let state = uiw.read::<SessionState>();
     playing(uiw)
-        && !uiw.read::<SessionState>().interaction_blocked
-        && uiw.read::<SessionState>().snapshot_slot().is_some()
+        && !state.interaction_blocked
+        && (state.snapshot_slot().is_some() || state.migrated)
         && !uiw.read::<SaveLoadState>().is_replaying()
 }
 
@@ -999,14 +1084,24 @@ pub(crate) fn install_world(
     };
 
     let city_name = slot.as_ref().map(ToString::to_string).unwrap_or_default();
-    let migrated = next.read::<simulation::Replay>().migrated_from_legacy_slot();
-    if migrated {
+    let replay_state = next.read::<simulation::Replay>();
+    let migrated_from_legacy = replay_state.migrated_from_legacy_slot();
+    // Mirror the publication gate: the simulation protects originals for any
+    // migrated city — including one reloaded from its own adopted slot — so
+    // the session keeps avoiding legacy slots until the city migrates away.
+    let migrated = replay_state.migrated_city();
+    drop(replay_state);
+    if migrated_from_legacy {
         slot = None;
     }
     {
         let mut session = uiw.write::<SessionState>();
         session.generation = generation;
         session.city_name = city_name;
+        session.migrated = migrated;
+        // A replacement world must not inherit the previous city's recovery
+        // target, or a second imported city would overwrite its autosave.
+        session.autosave_recovery = None;
         session.set_snapshot_slot(slot);
         session.replay_requested = false;
         session.interaction_blocked = true;
@@ -1035,7 +1130,7 @@ pub(crate) fn install_world(
     for reset in hooks {
         reset(uiw, generation);
     }
-    if migrated {
+    if migrated_from_legacy {
         notify(uiw, "City migrated. Save to a new slot. Replay is unavailable for this city.");
     }
     next

@@ -63,7 +63,7 @@ async fn run<S: State>(el: EventLoop<()>, window: Arc<Window>) {
     let mut retry_redraw = None;
 
     el.run(move |event, target| {
-        target.set_control_flow(retry_redraw.map_or(ControlFlow::Poll, ControlFlow::WaitUntil));
+        target.set_control_flow(redraw_control_flow(retry_redraw, ctx.gfx.suspended));
 
         if let Event::WindowEvent { event, .. } = &event {
             let egui_events = ctx.egui.platform.egui_input().events.len();
@@ -114,19 +114,32 @@ async fn run<S: State>(el: EventLoop<()>, window: Arc<Window>) {
 
                 if ctx.gfx.update_sc {
                     ctx.gfx.update_sc = false;
-                    let size = (ctx.gfx.size.0, ctx.gfx.size.1, scale_factor);
-                    ctx.next_surface = None;
-                    ctx.gfx.resize(size);
-                    state.resized(&mut ctx, size);
+                    if ctx.gfx.size.0 > 0 && ctx.gfx.size.1 > 0 {
+                        let size = (ctx.gfx.size.0, ctx.gfx.size.1, scale_factor);
+                        ctx.next_surface = None;
+                        ctx.gfx.resize(size);
+                        state.resized(&mut ctx, size);
+                    }
                 }
 
                 match event {
                     WindowEvent::Resized(physical_size) => {
                         log::info!("resized: {:?}", physical_size);
-                        let size = (physical_size.width, physical_size.height, scale_factor);
-                        ctx.next_surface = None;
-                        ctx.gfx.resize(size);
-                        state.resized(&mut ctx, size);
+                        if physical_size.width == 0 || physical_size.height == 0 {
+                            // A minimized/zero-sized window cannot configure a surface;
+                            // suspend acquisition and rendering until a valid resize.
+                            ctx.next_surface = None;
+                            ctx.gfx.suspended = true;
+                        } else {
+                            ctx.gfx.suspended = false;
+                            let size = (physical_size.width, physical_size.height, scale_factor);
+                            ctx.next_surface = None;
+                            ctx.gfx.resize(size);
+                            state.resized(&mut ctx, size);
+                            // The loop may be waiting on a suspended-window skip;
+                            // restore drives the next frame explicitly.
+                            ctx.gfx.window.request_redraw();
+                        }
                     }
                     WindowEvent::ScaleFactorChanged {
                         scale_factor: sf, ..
@@ -189,9 +202,15 @@ async fn run<S: State>(el: EventLoop<()>, window: Arc<Window>) {
                             }
                         }
                         if ctx.gfx.tick == before {
-                            let retry = Instant::now() + std::time::Duration::from_millis(1);
-                            retry_redraw = Some(retry);
-                            target.set_control_flow(ControlFlow::WaitUntil(retry));
+                            if ctx.gfx.suspended {
+                                // Minimized: nothing to draw; the restore resize
+                                // requests a redraw instead of a 1 ms retry.
+                                target.set_control_flow(ControlFlow::Wait);
+                            } else {
+                                let retry = Instant::now() + std::time::Duration::from_millis(1);
+                                retry_redraw = Some(retry);
+                                target.set_control_flow(ControlFlow::WaitUntil(retry));
+                            }
                         } else {
                             target.set_control_flow(ControlFlow::Poll);
                             ctx.gfx.window.request_redraw();
@@ -251,6 +270,34 @@ mod tests {
         let _ = ctx.run(raw, |_| {});
         assert!(!ctx.input(|input| input.pointer.primary_down()));
         assert!(ctx.input(|input| input.pointer.hover_pos().is_none()));
+    }
+
+    #[test]
+    fn suspended_window_defers_redraw_retries() {
+        // State machine: pending retry wins; a suspended window waits instead
+        // of retrying skipped draws every 1 ms; a live window keeps polling.
+        let retry = Instant::now() + std::time::Duration::from_millis(1);
+        assert!(matches!(
+            redraw_control_flow(Some(retry), true),
+            ControlFlow::WaitUntil(t) if t == retry
+        ));
+        assert!(matches!(
+            redraw_control_flow(Some(retry), false),
+            ControlFlow::WaitUntil(t) if t == retry
+        ));
+        assert!(matches!(redraw_control_flow(None, true), ControlFlow::Wait));
+        assert!(matches!(redraw_control_flow(None, false), ControlFlow::Poll));
+    }
+}
+
+/// Redraw scheduling for the event loop. A pending retry wins; while the
+/// window is suspended (minimized) the loop waits instead of retrying skipped
+/// draws every millisecond, and the restore resize requests the redraw.
+fn redraw_control_flow(retry: Option<Instant>, suspended: bool) -> ControlFlow {
+    match (retry, suspended) {
+        (Some(retry), _) => ControlFlow::WaitUntil(retry),
+        (None, true) => ControlFlow::Wait,
+        (None, false) => ControlFlow::Poll,
     }
 }
 
@@ -406,6 +453,10 @@ impl Context {
     /// this before taking its read lease so graphics backpressure does not hold it.
     pub fn acquire_surface(&mut self) -> bool {
         if self.exit_requested {
+            return false;
+        }
+        if self.gfx.suspended {
+            // Zero-sized window: skip acquisition entirely (wgpu rejects zero area).
             return false;
         }
         if self.next_surface.is_some() {

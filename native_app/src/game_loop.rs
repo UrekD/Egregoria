@@ -2384,7 +2384,9 @@ impl State {
         }
         let threaded = crate::network::is_singleplayer(&self.uiw);
         let mut io = self.uiw.write::<SaveLoadState>();
-        io.notice = save_notice;
+        // `install_world` may have posted a migration notice; keep it rather
+        // than clobbering it with the (often absent) pre-replacement notice.
+        io.notice = io.notice.take().or(save_notice);
         io.threaded = threaded;
         if threaded {
             let replay = io.replay.take();
@@ -2484,8 +2486,26 @@ impl State {
         } else if let Some(request) = &io.pending_save {
             request.clone()
         } else {
-            let slot = SlotId::autosave(io.autosave_index);
             let state = self.uiw.read::<SessionState>();
+            // Slots an autosave must not touch: catalog-blocked entries plus,
+            // for a migrated city, load-compatible but legacy-format originals
+            // the simulation gate would reject publishing over (audit:
+            // session autosave_blocklist / autosave_target).
+            let blocked = session::autosave_blocklist(&state);
+            let slot =
+                match session::autosave_target(&state, io.autosave_index, &blocked, &saveload::save_dir())
+                {
+                    Ok(slot) => slot,
+                    Err(error) => {
+                        io.please_save = false;
+                        drop(io);
+                        session::notify(
+                            &self.uiw,
+                            format!("Could not choose an autosave slot. {error}"),
+                        );
+                        return;
+                    }
+                };
             SaveRequest {
                 slot,
                 name: format!(
@@ -2864,6 +2884,15 @@ fn apply_save_result(
                 if matches!(save.request.kind, SaveKind::SaveAs | SaveKind::Departure) {
                     session.set_snapshot_slot(Some(save.request.slot.clone()));
                     session.city_name = save.request.name;
+                    // Migration status persists across Save As: the simulation
+                    // still protects the legacy originals (its replay keeps
+                    // migrated_city), so autosaves must keep avoiding them.
+                }
+                if matches!(save.request.kind, SaveKind::Autosave) && session.migrated {
+                    // Remember where the migrated series landed so the next
+                    // autosave reuses it instead of probing blocked legacy
+                    // rotation slots (and never overwrites them).
+                    session.autosave_recovery = Some(save.request.slot.clone());
                 }
                 if !matches!(save.request.kind, SaveKind::Autosave) {
                     io.saved_progress = Some(progress);
@@ -3433,6 +3462,22 @@ mod p4_fix_esc_tests {
             result,
         };
         (uiw, save, progress)
+    }
+
+    #[test]
+    fn save_as_f2_keeps_migration_status_so_autosave_still_protects_originals() {
+        let (uiw, mut save, progress) = save_ack_fixture();
+        save.request.kind = SaveKind::SaveAs;
+        uiw.write::<SessionState>().migrated = true;
+        apply_save_result(
+            &uiw,
+            save,
+            Ok((progress, simulation::SavePhase::Complete)),
+            SaveDisposition::Current,
+        );
+        // The simulation still protects the legacy originals (its replay
+        // keeps migrated_city), so the session must keep avoiding them.
+        assert!(uiw.read::<SessionState>().migrated);
     }
 
     #[test]

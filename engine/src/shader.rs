@@ -4,7 +4,7 @@ use crate::wgpu::ShaderSource;
 use common::FastMap;
 use std::borrow::Cow;
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use wgpu::{Device, ShaderModule};
@@ -48,7 +48,7 @@ pub fn compile_shader(
         name,
         t.elapsed()
     ));
-    let mut p = PathBuf::new();
+    let mut p = common::resource_root();
     p.push("assets/shaders");
     p.push(format!("{name}.wgsl"));
 

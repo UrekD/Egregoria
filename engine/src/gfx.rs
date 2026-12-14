@@ -40,6 +40,39 @@ pub struct FBOs {
     pub format: TextureFormat,
 }
 
+/// Surface-derived extents; wgpu rejects zero-area textures and surfaces.
+pub(crate) fn clamp_extents(size: (u32, u32)) -> (u32, u32) {
+    (size.0.max(1), size.1.max(1))
+}
+
+/// Whether the window is minimized: a zero-sized raw window cannot configure
+/// a surface, so suspension derives from the raw size, not the clamped one
+/// (audit: gfx.rs constructor, framework.rs resize path).
+pub(crate) fn window_suspended(raw: (u32, u32)) -> bool {
+    raw.0 == 0 || raw.1 == 0
+}
+
+/// Presentation-surface usage mask. GLES advertises `COLOR_TARGET` alone for
+/// presentable surfaces; asking for `TEXTURE_BINDING` it does not advertise
+/// fails `configure_surface` later (audit: engine/src/gfx.rs:337-376). Ask only
+/// for what the surface supports; the surface view is render-attachment-only.
+pub(crate) fn surface_usage(capabilities: TextureUsages) -> TextureUsages {
+    (TextureUsages::RENDER_ATTACHMENT
+        | TextureUsages::TEXTURE_BINDING
+        | (capabilities & TextureUsages::COPY_SRC))
+        & capabilities
+}
+
+/// Whether the presentation surface may be bound as a sampled texture. GLES
+/// presentable surfaces advertise render-attachment usage only; the UI blur
+/// samples the surface view every frame, so it must stay off when the
+/// configured usage lacks TEXTURE_BINDING (audit: gfx.rs:382,861;
+/// passes/blur.rs:61-69; texture.rs:857-863). Yakui keeps its fallback
+/// texture when the blur cannot run.
+pub(crate) fn surface_sampleable(usage: TextureUsages) -> bool {
+    usage.contains(TextureUsages::TEXTURE_BINDING)
+}
+
 pub struct GfxContext {
     pub window: Arc<Window>,
     pub surface: Surface<'static>,
@@ -50,6 +83,7 @@ pub struct GfxContext {
     pub size: (u32, u32, f64),
     pub(crate) sc_desc: SurfaceConfiguration,
     pub update_sc: bool,
+    pub suspended: bool,
     settings: Option<GfxSettings>,
 
     pub(crate) materials: MaterialMap,
@@ -347,6 +381,9 @@ impl GfxContext {
             .expect("failed to find a suitable device");
 
         let capabilities = surface.get_capabilities(&adapter);
+        if !capabilities.usages.contains(TextureUsages::TEXTURE_BINDING) {
+            log::warn!("presentation surface lacks TEXTURE_BINDING; using attachment-only usage");
+        }
 
         let format = *capabilities
             .formats
@@ -354,14 +391,13 @@ impl GfxContext {
             .find(|x| x.is_srgb())
             .unwrap_or_else(|| &capabilities.formats[0]);
 
-        let win_width = window.inner_size().width;
-        let win_height = window.inner_size().height;
+        let win_raw = (window.inner_size().width, window.inner_size().height);
+        let win_width = win_raw.0.max(1);
+        let win_height = win_raw.1.max(1);
         let win_scale_factor = window.scale_factor();
 
         let sc_desc = SurfaceConfiguration {
-            usage: TextureUsages::RENDER_ATTACHMENT
-                | TextureUsages::TEXTURE_BINDING
-                | (capabilities.usages & TextureUsages::COPY_SRC),
+            usage: surface_usage(capabilities.usages),
             format,
             width: win_width,
             height: win_height,
@@ -389,18 +425,20 @@ impl GfxContext {
 
         let mipmap_gen = MipmapGenerator::new(&device);
 
-        let blue_noise = TextureBuilder::from_path("assets/sprites/blue_noise_512.png")
-            .with_label("blue noise")
-            .with_srgb(false)
-            .with_sampler(Texture::nearest_sampler())
-            .build(&device, &queue);
+        let blue_noise = TextureBuilder::from_path(
+            common::resource_root().join("assets/sprites/blue_noise_512.png"),
+        )
+        .with_label("blue noise")
+        .with_srgb(false)
+        .with_sampler(Texture::nearest_sampler())
+        .build(&device, &queue);
 
         let bnoise_bg =
             blue_noise.bindgroup(&device, &Texture::bindgroup_layout(&device, [TL::Float]));
 
         let mut textures = FastMap::default();
         textures.insert(
-            PathBuf::from("assets/sprites/blue_noise_512.png"),
+            common::resource_root().join("assets/sprites/blue_noise_512.png"),
             Arc::new(blue_noise),
         );
 
@@ -460,6 +498,7 @@ impl GfxContext {
             size: (win_width, win_height, win_scale_factor),
             sc_desc,
             update_sc: false,
+            suspended: window_suspended((win_raw.0, win_raw.1)),
             adapter,
             fbos,
             surface,
@@ -499,7 +538,7 @@ impl GfxContext {
 
         me.update_simplelit_bg();
 
-        let palette = TextureBuilder::from_path("assets/sprites/palette.png")
+        let palette = TextureBuilder::from_path(common::resource_path("assets/sprites/palette.png"))
             .with_label("palette")
             .with_sampler(Texture::nearest_sampler())
             .with_mipmaps(&me.mipmap_gen)
@@ -613,7 +652,7 @@ impl GfxContext {
     }
 
     pub fn set_texture(&mut self, path: impl Into<PathBuf>, tex: Texture) {
-        let p = path.into();
+        let p = common::resource_path(path.into());
         self.texture_cache_paths.insert(p, Arc::new(tex));
     }
 
@@ -635,6 +674,10 @@ impl GfxContext {
         p: PathBuf,
         label: &'static str,
     ) -> Result<Arc<Texture>, TextureBuildError> {
+        // Resolve relative resource paths against the resource root so a
+        // packaged binary started from an empty cwd still loads assets
+        // (audit: gfx.rs texture accessors; common/src/resource_root.rs).
+        let p = common::resource_path(p);
         if let Some(tex) = self.texture_cache_paths.get(&p) {
             return Ok(tex.clone());
         }
@@ -650,7 +693,8 @@ impl GfxContext {
     }
 
     pub fn read_texture(&self, path: impl Into<PathBuf>) -> Option<&Arc<Texture>> {
-        self.texture_cache_paths.get(&path.into())
+        self.texture_cache_paths
+            .get(&common::resource_path(path.into()))
     }
 
     pub fn mesh(&mut self, path: &Path) -> Result<Arc<Mesh>, LoadMeshError> {
@@ -675,14 +719,14 @@ impl GfxContext {
 
     pub fn palette(&self) -> Arc<Texture> {
         self.texture_cache_paths
-            .get(&*PathBuf::from("assets/sprites/palette.png"))
+            .get(&common::resource_path("assets/sprites/palette.png"))
             .expect("palette not loaded")
             .clone()
     }
 
     pub fn palette_ref(&self) -> &Texture {
         self.texture_cache_paths
-            .get(&*PathBuf::from("assets/sprites/palette.png"))
+            .get(&common::resource_path("assets/sprites/palette.png"))
             .expect("palette not loaded")
     }
 
@@ -837,7 +881,11 @@ impl GfxContext {
         let after_main = |encoder: &mut CommandEncoder| {
             encode.measure(|| {
                 passes::render_background(self, encoder, target);
-                passes::gen_ui_blur(self, encoder, target);
+                // The blur samples the surface view; skip it when the surface
+                // usage masks TEXTURE_BINDING (GLES presentation).
+                if surface_sampleable(self.sc_desc.usage) {
+                    passes::gen_ui_blur(self, encoder, target);
+                }
             });
         };
         let parallel = self.settings.is_some_and(|v| v.parallel_render);
@@ -1231,7 +1279,7 @@ impl GfxContext {
         );
         let fog = Texture::create_fbo(
             device,
-            (size.0 / 3, size.1 / 3),
+            ((size.0 / 3).max(1), (size.1 / 3).max(1)),
             TextureFormat::Rgba16Float,
             TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             None,
@@ -1255,8 +1303,15 @@ impl GfxContext {
 
     pub fn resize(&mut self, size: (u32, u32, f64)) {
         self.size = size;
-        self.sc_desc.width = self.size.0;
-        self.sc_desc.height = self.size.1;
+        if self.suspended {
+            // Minimized window: defer surface configuration and framebuffer
+            // recreation until a restore resize arrives (audit:
+            // framework.rs ScaleFactorChanged path).
+            return;
+        }
+        let (w, h) = clamp_extents((self.size.0, self.size.1));
+        self.sc_desc.width = w;
+        self.sc_desc.height = h;
 
         self.surface.configure(&self.device, &self.sc_desc);
         self.fbos = Self::create_textures(&self.device, &self.sc_desc, self.samples);
@@ -1267,7 +1322,7 @@ impl GfxContext {
         self.simplelit_bg = Texture::multi_bindgroup(
             &[
                 &self
-                    .read_texture("assets/sprites/blue_noise_512.png")
+                    .read_texture(common::resource_root().join("assets/sprites/blue_noise_512.png"))
                     .expect("blue noise not initialized"),
                 &self.sun_shadowmap,
                 &self.pbr.diffuse_irradiance_cube,
@@ -1408,6 +1463,49 @@ const UV_INDICES: &[IndexType] = &[0, 1, 2, 0, 2, 3];
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clamp_extents_never_zero() {
+        // Zero-area extents abort surface configuration and texture creation.
+        assert_eq!(clamp_extents((0, 0)), (1, 1));
+        assert_eq!(clamp_extents((2, 600)), (2, 600));
+    }
+
+    #[test]
+    fn zero_sized_window_starts_suspended() {
+        // Suspension derives from the raw window size: a minimized window
+        // (0×0, or zero on one axis) must not present or reconfigure, even
+        // though extents clamp to 1×1.
+        assert!(window_suspended((0, 0)));
+        assert!(window_suspended((2, 0)));
+        assert!(window_suspended((0, 600)));
+        assert!(!window_suspended((2, 600)));
+    }
+
+    #[test]
+    fn surface_usage_masks_unadvertised_bits() {
+        // GLES advertises render-attachment-only for presentation surfaces; asking
+        // for TEXTURE_BINDING it lacks fails configuration (gfx.rs:337-376).
+        let gles = TextureUsages::RENDER_ATTACHMENT;
+        assert_eq!(surface_usage(gles), TextureUsages::RENDER_ATTACHMENT);
+        assert!(!surface_usage(gles).contains(TextureUsages::TEXTURE_BINDING));
+        let full = gles | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC;
+        assert_eq!(surface_usage(full), full);
+    }
+
+    #[test]
+    fn frame_blur_requires_a_sampleable_surface() {
+        // Frame-encoding decision with attachment-only usage: the blur samples
+        // the surface, so it must not run when TEXTURE_BINDING is masked off.
+        let gles = surface_usage(TextureUsages::RENDER_ATTACHMENT);
+        assert!(!surface_sampleable(gles));
+        let full = surface_usage(
+            TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
+        );
+        assert!(surface_sampleable(full));
+    }
 
     #[test]
     fn a_cascade_is_found_by_address_not_by_value() {

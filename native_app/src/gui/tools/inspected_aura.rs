@@ -9,7 +9,7 @@ use simulation::{AnyEntity, Simulation};
 /// InspectedAura shows the circle around the inspected entity
 pub fn inspected_aura(sim: &Simulation, uiworld: &UiWorld) {
     profiling::scope!("gui::inspected_aura");
-    let inspected = uiworld.write::<InspectedEntity>();
+    let mut inspected = uiworld.write::<InspectedEntity>();
     let mut inspected_b = uiworld.write::<InspectedBuilding>();
     let map = sim.map();
     let mut draw = uiworld.write::<ImmediateDraw>();
@@ -18,13 +18,19 @@ pub fn inspected_aura(sim: &Simulation, uiworld: &UiWorld) {
         let mut pos = sim.pos_any(sel);
 
         if let AnyEntity::HumanID(id) = sel {
-            let loc = &sim.world().get(id).unwrap().location;
-            match *loc {
-                Location::Outside => {}
-                Location::Vehicle(v) | Location::Transit(v) => pos = sim.pos(v),
-                Location::RailTransit(train) => pos = sim.pos(train),
-                Location::TransitHeld => {}
-                Location::Building(b) => pos = map.buildings().get(b).map(|b| b.door_pos),
+            match sim.world().get(id) {
+                Some(human) => {
+                    let loc = &human.location;
+                    match *loc {
+                        Location::Outside => {}
+                        Location::Vehicle(v) | Location::Transit(v) => pos = sim.pos(v),
+                        Location::RailTransit(train) => pos = sim.pos(train),
+                        Location::TransitHeld => {}
+                        Location::Building(b) => pos = map.buildings().get(b).map(|b| b.door_pos),
+                    }
+                }
+                // The resident despawned between frames; drop the stale selection.
+                None => inspected.e = None,
             }
         }
 
@@ -51,5 +57,28 @@ pub fn inspected_aura(sim: &Simulation, uiworld: &UiWorld) {
 
         draw.obb(b.obb, b.height + 0.01)
             .color(simulation::colors().gui_primary);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item2_despawned_inspected_resident_is_cleared() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new(false);
+        let mut uiw = UiWorld::with_defaults();
+        // A resident despawned between frames leaves a selection the world no
+        // longer knows; the aura must clear it instead of unwrapping.
+        let ghost = simulation::HumanID::from(slotmapd::KeyData::from_ffi(1 << 20));
+        assert!(sim.get(ghost).is_none());
+        *uiw.write::<crate::gui::InspectedEntity>() = crate::gui::InspectedEntity {
+            e: Some(AnyEntity::HumanID(ghost)),
+            ..Default::default()
+        };
+        inspected_aura(&sim, &uiw);
+        assert!(uiw.read::<crate::gui::InspectedEntity>().e.is_none());
     }
 }

@@ -83,8 +83,13 @@ impl YakuiWrapper {
     }
 
     pub(crate) fn paint(&mut self, gfx: &mut GuiRenderContext<'_>) {
-        self.renderer
-            .update_texture(self.blur_bg_texture, gfx.gfx.fbos.ui_blur.mip_view(0));
+        // Keep the fallback texture when the surface cannot be sampled: the
+        // blur pass never runs, so mip 0 holds no frame data (audit:
+        // gfx.rs:382,861; passes/blur.rs:61-69).
+        if crate::gfx::surface_sampleable(gfx.gfx.sc_desc.usage) {
+            self.renderer
+                .update_texture(self.blur_bg_texture, gfx.gfx.fbos.ui_blur.mip_view(0));
+        }
 
         let surface_info = if gfx.gfx.samples > 1 {
             yakui_wgpu::SurfaceInfo {

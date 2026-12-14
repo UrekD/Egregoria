@@ -68,7 +68,7 @@ pub fn scaled_bounds(assets: &Path, model: VehicleModel) -> Option<(AABB3, f32)>
 }
 
 pub fn load_vehicle_mesh(gfx: &mut GfxContext, model: VehicleModel) -> Result<Mesh, LoadMeshError> {
-    let scale = scaled_bounds(Path::new("assets"), model).map_or_else(
+    let scale = scaled_bounds(&common::resource_path("assets"), model).map_or_else(
         || {
             log::error!(
                 "cannot measure {}: drawn unscaled, but picked as a box",
