@@ -157,10 +157,26 @@ impl ProviderCapacity {
     }
 }
 
+/// Persistent per-provider search state for an interrupted telemetry pass
+/// (S0 fix round, review item 2): the pending (distance, node) frontier and
+/// the visited distances. The next pass resumes these instead of restarting
+/// from the provider door — a budget-exhausted pass can no longer re-expand
+/// the same frontier forever. Empty once a pass completes.
+#[derive(Clone, Debug, Default)]
+pub struct ScanFrontier {
+    /// Pending nodes in arbitrary order (rebuilt as a min-heap on resume).
+    pub pending: Vec<(u32, crate::map::IntersectionID)>,
+    /// Best distance seen per intersection, insertion order.
+    pub visited: Vec<(crate::map::IntersectionID, u32)>,
+}
+
 /// Telemetry for one service kind, rebuilt by its coverage pass. Never
 /// serialized (`#[serde(skip)]` on [`crate::map_dynamic::CoverageGrid`]).
 #[derive(Clone, Debug, Default)]
 pub struct KindTelemetry {
+    /// Per-provider interrupted-search state (empty unless a pass ran
+    /// partial); cleared on topology/address changes.
+    pub frontier: BTreeMap<BuildingID, ScanFrontier>,
     /// (provider, site) → network distance in decimetres within the pass radius.
     pub response: BTreeMap<(BuildingID, BuildingID), u32>,
     /// Per-provider eligibility and crew-complete capacity.
@@ -215,10 +231,10 @@ pub struct DemandPlan {
 fn provider_capacity(sim: &Simulation, building: &Building) -> ProviderCapacity {
     let road_connected = building.connected_road.is_some();
     let map = sim.map();
-    let powered = !map
-        .electricity
-        .net_id(building.id)
-        .is_some_and(|net| sim.read::<crate::map_dynamic::ElectricityFlow>().blackout(net));
+    let powered = !map.electricity.net_id(building.id).is_some_and(|net| {
+        sim.read::<crate::map_dynamic::ElectricityFlow>()
+            .blackout(net)
+    });
     ProviderCapacity {
         crews_complete: 0,
         road_connected,
@@ -231,11 +247,17 @@ fn provider_capacity(sim: &Simulation, building: &Building) -> ProviderCapacity 
 ///
 /// Fire reads the live roster; police and health report their vehicle counts
 /// as a labelled proxy until crime-driven calls and ambulance rosters land.
-pub fn provider_capacity_for(sim: &Simulation, kind: prototypes::ServiceKind, building: &Building) -> ProviderCapacity {
+pub fn provider_capacity_for(
+    sim: &Simulation,
+    kind: prototypes::ServiceKind,
+    building: &Building,
+) -> ProviderCapacity {
     let mut capacity = provider_capacity(sim, building);
-    let Some(proto) = building.kind.as_goods_company().and_then(|kind| {
-        try_prototype(ServiceID::from(kind))
-    }) else {
+    let Some(proto) = building
+        .kind
+        .as_goods_company()
+        .and_then(|kind| try_prototype(ServiceID::from(kind)))
+    else {
         return capacity;
     };
     if proto.service_kind != kind {
@@ -248,7 +270,9 @@ pub fn provider_capacity_for(sim: &Simulation, kind: prototypes::ServiceKind, bu
         // Proxy until S3: station cars stand in for crew-complete units.
         prototypes::ServiceKind::Police => {
             capacity.proxy = true;
-            proto.patrol.map_or(0, |patrol| patrol.cars.min(u16::MAX as u32) as u16)
+            proto
+                .patrol
+                .map_or(0, |patrol| patrol.cars.min(u16::MAX as u32) as u16)
         }
         // Transport units: live ambulance crews with an intact bay, not the
         // nominal bay count (S0 fix round: U counts what can roll).
@@ -382,7 +406,11 @@ pub fn split_demand(
         let lambda_micro = (lambda_by_provider.get(&provider).copied().unwrap_or(0) / 1000)
             .min(u128::from(u64::MAX)) as u64;
         let capacity = capacities[&provider];
-        let rho = utilisation_permille(milli_calls(lambda_micro), busy_minutes, capacity.crews_complete);
+        let rho = utilisation_permille(
+            milli_calls(lambda_micro),
+            busy_minutes,
+            capacity.crews_complete,
+        );
         let availability = availability(rho);
         // Demand-weighted site E: Σ(share·λ·q·a) / (1000·Σ(share·λ)), which
         // reduces to q·a/1000 for a single provider on a single site (§2.6).
@@ -487,18 +515,23 @@ pub fn clinic_estimates(
         let Some(&(_, clinic)) = candidates.first() else {
             continue;
         };
-        let pollution = environment
-            .pollution_at(center)
-            .clamp(0.0, 100.0) as u64;
+        let pollution = environment.pollution_at(center).clamp(0.0, 100.0) as u64;
         let overflow = waste.overflow(building.id);
-        let multiplier = if overflow { OVERFLOW_LOADED } else { OVERFLOW_BASE };
+        let multiplier = if overflow {
+            OVERFLOW_LOADED
+        } else {
+            OVERFLOW_BASE
+        };
         let lambda = onset_micro_calls(population, pollution, multiplier);
         *pop.entry(clinic).or_default() += population;
         if overflow {
             *overflowed.entry(clinic).or_default() += population;
         }
-        *lambda_bed.entry(clinic).or_default() =
-            lambda_bed.get(&clinic).copied().unwrap_or(0).saturating_add(lambda);
+        *lambda_bed.entry(clinic).or_default() = lambda_bed
+            .get(&clinic)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(lambda);
     }
     // Eligible severe requests: the 5 % severe share of onsets, counted even
     // when the fleet saturates; completions are measured separately. ρ_amb
@@ -573,10 +606,10 @@ pub fn onset_micro_calls(population: u32, pollution: u64, multiplier: u32) -> u6
     // RATE_DENOMINATOR·TICKS_PER_HOUR·10_000·2; elapsed = TICKS_PER_HOUR cancels,
     // leaving p = 6·pollution_bp·multiplier / 2e8 per resident-hour.
     let pollution_bp = u128::from(pollution.min(100)) * 100 + 10_000;
-    let per_resident_micro = u128::from(ONSET_PER_RESIDENT) * pollution_bp * u128::from(multiplier) / 200;
+    let per_resident_micro =
+        u128::from(ONSET_PER_RESIDENT) * pollution_bp * u128::from(multiplier) / 200;
     (u128::from(population) * per_resident_micro).min(u128::from(u64::MAX)) as u64
 }
-
 
 #[cfg(test)]
 #[path = "../tests/p13_coverage_s0.rs"]

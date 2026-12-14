@@ -397,6 +397,11 @@ fn rebuild_telemetry(
     let stale = entry.topology != topology || entry.addresses != addresses;
     entry.capacity_passes += 1;
     if stale || entry.distance_passes == 0 || entry.partial {
+        if stale {
+            // Topology or provider set changed: the interrupted search no
+            // longer applies; start from the door on the next pass.
+            entry.frontier.clear();
+        }
         #[cfg(not(test))]
         let budget = TELEMETRY_SCAN_WORK;
         #[cfg(test)]
@@ -404,7 +409,8 @@ fn rebuild_telemetry(
             .with(|override_| override_.get())
             .unwrap_or(TELEMETRY_SCAN_WORK);
         entry.distance_passes += 1;
-        let (measured, partial) = measure_responses(sim, kind, providers, budget);
+        let (measured, partial) =
+            measure_responses(sim, kind, providers, budget, &mut entry.frontier);
         // Geometry outlives availability: keep cached entries for providers
         // that are merely inactive or blacked out right now, and prune only
         // buildings that left the map, so a blackout/recovery cycle reuses
@@ -412,6 +418,9 @@ fn rebuild_telemetry(
         entry.response.retain(|(provider, site), _| {
             map.buildings().contains_key(*provider) && map.buildings().contains_key(*site)
         });
+        entry
+            .frontier
+            .retain(|provider, _| providers.iter().any(|p| p.building == *provider));
         entry.response.extend(measured);
         entry.partial = partial;
         entry.topology = topology;
@@ -440,13 +449,15 @@ fn rebuild_telemetry(
 /// decimetres before the search (integers throughout), same-road sites are
 /// served directly from the provider door, the plain prototype reach
 /// (`max_response_m`) gates eligibility, and the visit budget bounds the
-/// pass. The second value flags a budget-exhausted pass so the cache resumes
-/// instead of freezing incomplete (S0 fix round).
+/// pass. The second value flags a budget-exhausted pass; the interrupted
+/// frontier (pending + visited) is persisted in `frontiers` so the next
+/// pass resumes instead of restarting from the provider door (S0 fix round).
 fn measure_responses(
     sim: &Simulation,
     kind: ServiceKind,
     providers: &[Provider],
     budget_per_provider: usize,
+    frontiers: &mut BTreeMap<BuildingID, super::coverage_telemetry::ScanFrontier>,
 ) -> (BTreeMap<(BuildingID, BuildingID), u32>, bool) {
     let mut out = BTreeMap::new();
     let mut partial = false;
@@ -517,20 +528,34 @@ fn measure_responses(
                 }
             }
         }
-        let mut queue: BinaryHeap<Reverse<(u32, IntersectionID)>> = BinaryHeap::new();
+        let mut queue: BinaryHeap<Reverse<(u32, IntersectionID)>> =
+            match frontiers.get(&provider.building) {
+                Some(frontier) => frontier.pending.iter().copied().map(Reverse).collect(),
+                None => {
+                    let mut fresh = BinaryHeap::new();
+                    if origin[0] {
+                        let distance = source_offset + length_dm.saturating_sub(source_along);
+                        if distance <= gate_dm {
+                            fresh.push(Reverse((distance, origin_road.dst)));
+                        }
+                    }
+                    if origin[1] {
+                        let distance = source_offset + source_along;
+                        if distance <= gate_dm {
+                            fresh.push(Reverse((distance, origin_road.src)));
+                        }
+                    }
+                    fresh
+                }
+            };
         let mut visited: SecondaryMap<IntersectionID, u32> =
             SecondaryMap::with_capacity(map.intersections().len());
-        if origin[0] {
-            let distance = source_offset + length_dm.saturating_sub(source_along);
-            if distance <= gate_dm {
-                queue.push(Reverse((distance, origin_road.dst)));
-            }
-        }
-        if origin[1] {
-            let distance = source_offset + source_along;
-            if distance <= gate_dm {
-                queue.push(Reverse((distance, origin_road.src)));
-            }
+        let mut visited_log: Vec<(IntersectionID, u32)> = match frontiers.get(&provider.building) {
+            Some(frontier) => frontier.visited.clone(),
+            None => Vec::new(),
+        };
+        for &(node, distance) in &visited_log {
+            visited.insert(node, distance);
         }
         let mut budget = budget_per_provider;
         while budget > 0 {
@@ -542,6 +567,7 @@ fn measure_responses(
                 continue;
             }
             visited.insert(node, distance);
+            visited_log.push((node, distance));
             let Some(intersection) = map.intersections().get(node) else {
                 continue;
             };
@@ -582,7 +608,19 @@ fn measure_responses(
             }
         }
         if !queue.is_empty() {
+            // Persist the interrupted frontier so the next pass resumes it
+            // instead of re-expanding the same door node forever.
+            let pending = queue.into_iter().map(|Reverse(item)| item).collect();
+            frontiers.insert(
+                provider.building,
+                super::coverage_telemetry::ScanFrontier {
+                    pending,
+                    visited: visited_log,
+                },
+            );
             partial = true;
+        } else {
+            frontiers.remove(&provider.building);
         }
         for (site, distance) in best {
             out.insert((provider.building, site), distance);
@@ -604,7 +642,10 @@ pub(crate) fn attendance_factor(
     if workers.is_empty() || conditions.is_empty() {
         return 1.0;
     }
-    let absent = workers.iter().filter(|&&worker| conditions.is_sick(worker)).count();
+    let absent = workers
+        .iter()
+        .filter(|&&worker| conditions.is_sick(worker))
+        .count();
     (workers.len() - absent) as f32 / workers.len() as f32
 }
 
@@ -669,7 +710,9 @@ fn provider_capacity(
     let depot_factor = sim
         .read::<crate::services::garbage::GarbageFleet>()
         .depot(building.id)
-        .map_or(1.0, |depot| f32::from(depot.performance_permille(now)) / 1000.0);
+        .map_or(1.0, |depot| {
+            f32::from(depot.performance_permille(now)) / 1000.0
+        });
     let capacity = proto.capacity as f32
         * productivity
         * attendance_factor(company, &conditions)
