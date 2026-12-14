@@ -447,3 +447,26 @@ mod tests {
         assert!(settings == JSON::decode::<Settings>(&saved).unwrap());
     }
 }
+
+#[test]
+fn auto_bulldoze_abandoned_defaults_off_and_round_trips() {
+    let settings: Settings = JSON::decode(br#"{}"#).unwrap();
+    assert!(
+        !settings.auto_bulldoze_abandoned,
+        "the sweep must default to off"
+    );
+    let legacy: Settings = JSON::decode(br#"{"bulldozer_drag":true}"#).unwrap();
+    assert!(
+        !legacy.auto_bulldoze_abandoned,
+        "legacy settings files keep the sweep off"
+    );
+    for enabled in [true, false] {
+        let input = format!(r#"{{"auto_bulldoze_abandoned":{enabled}}}"#);
+        let settings: Settings = JSON::decode(input.as_bytes()).unwrap();
+        assert_eq!(settings.auto_bulldoze_abandoned, enabled);
+        let saved = JSONPretty::encode(&settings).unwrap();
+        let key = format!(r#""auto_bulldoze_abandoned": {enabled}"#);
+        assert!(std::str::from_utf8(&saved).unwrap().contains(&key));
+        assert!(settings == JSON::decode::<Settings>(&saved).unwrap());
+    }
+}

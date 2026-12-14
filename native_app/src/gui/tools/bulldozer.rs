@@ -1491,4 +1491,172 @@ mod tests {
         assert!(removed.is_removed(house, "house_2", "prop_bench_01"));
         assert!(removed.is_removed(house, "house_2", "prop_small_tree_02"));
     }
+
+    // The sweep targets a developed growable. The fixture splices an abandoned
+    // development record into a built house exactly the way the power-marker
+    // test profiles a store (native_app/src/gui/overlays/mod.rs): the sim's own
+    // growth passes cannot be reached in a unit budget, and the splice is the
+    // same state the sim writes when it marks a site abandoned.
+    fn abandon_a_house(city: &mut ScenarioCtx) -> BuildingID {
+        use common::saveload::Bincode;
+        use simulation::map::{
+            Density, GrowableBusinessState, GrowableDevelopment, GrowableSiteState, ZoneCell,
+            ZoneKind,
+        };
+        let house = fill_houses(city, 1)[0];
+        let profile = GrowableDevelopment {
+            zone: ZoneCell {
+                kind: ZoneKind::Residential,
+                density: Density::Low,
+            },
+            level: 1,
+            floors: 1,
+            roof_z: city.sim.map().get(house).unwrap().height + 4.0,
+            approved_value_band: 0,
+            home: None,
+            planned_jobs: 0,
+            site: GrowableSiteState::Abandoned {
+                since_elapsed_tick: 0,
+            },
+            business: None,
+            frozen_shell: None,
+        };
+        let record = Bincode::encode(city.sim.map().get(house).unwrap()).unwrap();
+        let mut encoded = Bincode::encode(&*city.sim.map()).unwrap();
+        let start = encoded
+            .windows(record.len())
+            .position(|bytes| bytes == record.as_slice())
+            .expect("the house record must be inside the map encoding");
+        let option = start + record.len() - 1;
+        assert_eq!(encoded[option], 0, "a built house has no development yet");
+        encoded.splice(
+            option..=option,
+            Bincode::encode(&Some(profile)).unwrap(),
+        );
+        *city.sim.write::<Map>() = Bincode::decode(&encoded).unwrap();
+        assert!(
+            city.sim.map().get(house).unwrap().is_abandoned_growable(),
+            "the fixture abandoned the growable"
+        );
+        house
+    }
+
+    #[test]
+    fn auto_bulldoze_on_stages_a_recorded_demolition_for_an_abandoned_growable() {
+        let mut city = city();
+        let house = abandon_a_house(&mut city);
+        crate::init::init();
+        let ui = UiWorld::with_defaults();
+        *ui.write::<Settings>() = JSON::decode(br#"{"auto_bulldoze_abandoned":true}"#).unwrap();
+
+        auto_bulldoze_sweep(&city.sim, &ui);
+
+        let quote = demolition_quote(&city.sim, house).unwrap().quote;
+        assert!(
+            matches!(ui.commands().as_ref(),
+                [WorldCommand::MapStartDemolition { site, quote: terms }]
+                    if *site == house && *terms == quote),
+            "the sweep must issue one ordinary recorded demolition"
+        );
+
+        // The recorded command is the whole mechanism: applying it clears the site.
+        city.sim.apply_commands(ui.commands().as_ref());
+        assert!(
+            city.sim.map().get(house).is_none(),
+            "the abandoned growable is demolished"
+        );
+        assert!(
+            demolition_status(&city.sim, house).is_some_and(|status| status.quote.is_some()),
+            "the demolition job is running"
+        );
+    }
+
+    #[test]
+    fn auto_bulldoze_off_stages_no_demolitions() {
+        let mut city = city();
+        let house = abandon_a_house(&mut city);
+        crate::init::init();
+        let ui = UiWorld::with_defaults();
+        *ui.write::<Settings>() = Settings::default();
+
+        auto_bulldoze_sweep(&city.sim, &ui);
+
+        assert!(
+            ui.commands().as_ref().is_empty(),
+            "with the toggle off the sweep stages nothing"
+        );
+        assert!(
+            city.sim.map().get(house).is_some(),
+            "the abandoned growable stands"
+        );
+    }
+
+    #[test]
+    fn auto_bulldoze_skips_sites_the_bulldozer_is_waiting_to_confirm() {
+        let mut city = city();
+        let house = abandon_a_house(&mut city);
+        let quote = demolition_quote(&city.sim, house).unwrap().quote;
+
+        crate::init::init();
+        let ui = UiWorld::with_defaults();
+        *ui.write::<Settings>() = JSON::decode(br#"{"auto_bulldoze_abandoned":true}"#).unwrap();
+        ui.write::<BulldozerState>()
+            .pending_demolitions
+            .push(WorldCommand::MapStartDemolition { site: house, quote });
+
+        auto_bulldoze_sweep(&city.sim, &ui);
+
+        assert!(
+            ui.commands().as_ref().is_empty(),
+            "the player's own pending demolition owns the site"
+        );
+    }
+
+    #[test]
+    fn auto_bulldoze_does_not_double_stage_a_site_already_queued() {
+        let mut city = city();
+        let house = abandon_a_house(&mut city);
+        let quote = demolition_quote(&city.sim, house).unwrap().quote;
+
+        crate::init::init();
+        let ui = UiWorld::with_defaults();
+        *ui.write::<Settings>() = JSON::decode(br#"{"auto_bulldoze_abandoned":true}"#).unwrap();
+        ui.commands()
+            .push(WorldCommand::MapStartDemolition { site: house, quote });
+
+        auto_bulldoze_sweep(&city.sim, &ui);
+
+        assert_eq!(
+            ui.commands().as_ref().len(),
+            1,
+            "the queued demolition is not duplicated"
+        );
+    }
+
+    #[test]
+    fn auto_bulldoze_passes_are_throttled_by_sim_time() {
+        let mut city = city();
+        let house = abandon_a_house(&mut city);
+        crate::init::init();
+        let ui = UiWorld::with_defaults();
+        *ui.write::<Settings>() = JSON::decode(br#"{"auto_bulldoze_abandoned":true}"#).unwrap();
+
+        auto_bulldoze_sweep(&city.sim, &ui);
+        assert_eq!(ui.commands().as_ref().len(), 1);
+        *ui.commands() = WorldCommands::default();
+
+        auto_bulldoze_sweep(&city.sim, &ui);
+        assert!(
+            ui.commands().as_ref().is_empty(),
+            "a second pass inside the throttle window stages nothing"
+        );
+
+        city.sim.write::<prototypes::GameTime>().tick.0 += prototypes::TICKS_PER_MINUTE;
+        auto_bulldoze_sweep(&city.sim, &ui);
+        assert_eq!(
+            ui.commands().as_ref().len(),
+            1,
+            "the next game minute sweeps again"
+        );
+    }
 }
