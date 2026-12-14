@@ -124,6 +124,30 @@ pub fn fits_replay_batch(commands: &[(Tick, WorldCommand)]) -> bool {
         && Bincode::encode_writer(&commands, LimitedWriter(REPLAY_BYTES)).is_ok()
 }
 
+/// The shared admission decision for map imports. Both the live driver and
+/// the replay driver consult this before choosing an execution path, so a
+/// rejected import cannot change the Undo outcome between them: a rejected
+/// import stays on the inline path where construction history is recorded.
+pub fn import_admission(map: &Map, commands: &[WorldCommand]) -> Option<Rejection> {
+    commands
+        .iter()
+        .find_map(|command| match command {
+            MapLoadParis | MapLoadTestField { .. } => command.validate(map).err(),
+            _ => None,
+        })
+}
+
+/// The shared staging decision for map imports: the oversized imports that
+/// both drivers stage on a copy of the world, and only those. Everything
+/// else runs inline, so a staged copy can never publish over the live city
+/// for work the inline path already handles.
+pub fn stages_map_import_as_background(commands: &[(Tick, WorldCommand)]) -> bool {
+    !fits_replay_batch(commands)
+        && commands
+            .iter()
+            .any(|(_, command)| matches!(command, MapLoadParis | MapLoadTestField { .. }))
+}
+
 // Include generated objects and indexed outcomes as well as the command itself.
 pub fn command_preparation_fits<'a>(
     commands: impl Iterator<Item = &'a WorldCommand>,
@@ -2307,6 +2331,12 @@ impl WorldCommands {
 
     pub fn append(&mut self, mut src: WorldCommands) {
         self.commands.append(&mut src.commands);
+    }
+
+    /// Discards every command for which `keep` returns false. Networked
+    /// sessions use it to strip local-only edits from the command queue.
+    pub fn retain(&mut self, mut keep: impl FnMut(&WorldCommand) -> bool) {
+        self.commands.retain(keep);
     }
 
     pub fn merge(&mut self, src: &WorldCommands) {
