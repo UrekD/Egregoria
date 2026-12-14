@@ -19,7 +19,6 @@ Changes since v0.16.0.
 - The curb quote refreshes when buildings or lots beside the road change, before you compare or confirm it.
 - A road batch with some invalid links replays the partial build it made: the invalid links are refused and the rest are built and charged.
 - In multiplayer, a rejected map import no longer stalls the replay; peer calendar edits stay local; clean disconnects on connection close.
-- Cities saved with v0.14.0–v0.14.2 or v0.15.0–v0.15.1 reconcile legacy garbage fleets and ambulances on load.
 - Staff hiring drops only candidates whose building is still orphaned.
 - Trains scan the lane right after a switch for occupancy even when the switch sits at the edge of the braking distance; before, that lane could go unchecked.
 - Transit trip planning keeps an impossible walk impossible instead of treating an unreachable stop as walkable; the marker for this never reaches saved cities, so v0.16.0 cities load unchanged.
