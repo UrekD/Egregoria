@@ -1665,8 +1665,13 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             PathKind::Pedestrian,
                         );
                         if route.is_none() {
-                            h.router
-                                .cancel_route(&mut resources.write::<ParkingManagement>());
+                            // PI-COMPAT-P1.2 (pre-fallback HIGH-1): a walk that cannot
+                            // complete replans the trip from here with every
+                            // mode before any cancellation; the routing pass
+                            // picks the reset destination up next tick and
+                            // validates the walk again. Cancelling here would
+                            // drop the trip without ever trying the other modes.
+                            h.router.reset_dest();
                             h.it = Itinerary::NONE;
                             h.decision.wait = 0;
                             return;
@@ -5117,6 +5122,46 @@ mod tests {
     }
 
     #[test]
+    fn finalsim_a_failed_walk_only_pickup_replans_before_it_cancels() {
+        let (mut ctx, human, _car, destination) = traffic1_owner_with_car_on(100.0, 400.0);
+        let dest = Destination::Outside(destination);
+        {
+            let h = &mut ctx.g.world.humans[human];
+            h.household.carried.insert(ItemID::new("goods"), 1);
+            h.router.walk_only_pickup = true;
+            h.router.cur_dest = Some(dest);
+            h.router.target_dest = Some(dest);
+            h.router.steps = vec![RoutingStep::WalkTo(destination)];
+            h.decision.wait = 0;
+        }
+        // A walk-only errand pickup whose walk cannot complete must not die at
+        // activation: the routing pass replans the trip with every mode before
+        // anything cancels (PI-COMPAT-P1.2, pre-fallback HIGH-1 behaviour).
+        // cancel_route drops the trip silently; reset_dest leaves it for the
+        // replan.
+        let (world, resources) = ctx.g.world_res();
+        routing_update_system(world, resources);
+        let h = &ctx.g.world.humans[human];
+        assert_eq!(h.router.target_dest, Some(dest));
+        assert_eq!(h.router.cur_dest, None);
+
+        // The routing pass picks the reset destination up next tick and plans
+        // it again: the walk-only tail stays unvalidated at plan time on
+        // purpose (7a80679a), so the trip returns as [WalkTo] and the retry
+        // self-heals at activation.
+        let (world, resources) = ctx.g.world_res();
+        routing_changed_system(world, resources);
+        let h = &ctx.g.world.humans[human];
+        assert_eq!(h.router.target_dest, Some(dest));
+        assert_eq!(h.router.cur_dest, Some(dest));
+        assert!(
+            matches!(h.router.steps.as_slice(), [RoutingStep::WalkTo(pos)] if *pos == destination),
+            "{:?}",
+            h.router.steps
+        );
+    }
+
+    #[test]
     fn perf6_a_waiting_driver_checks_its_road_again_only_after_a_lane_change() {
         let (mut ctx, human, car, destination) = traffic1_stranded_driver();
         // A connector between both roads makes the destination reachable by car.
@@ -5761,3 +5806,4 @@ mod tests {
         assert!(costs.pending.is_empty());
     }
 }
+
