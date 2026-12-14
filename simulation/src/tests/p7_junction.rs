@@ -5747,13 +5747,16 @@ fn dense_irrelevant_queue_does_not_shut_down_a_configured_junction() {
     };
     let rules =
         JunctionRules::new(vec![(west_road, ApproachRole::Stop)], Vec::new()).unwrap();
-    ctx.g.map_mut().install_junction_rules(junction, rules);
-    // Without an explicit policy the cross resolves to Lights, and a Lights
-    // junction is not "configured" for admission at all — the crowd would be
-    // irrelevant by construction.
+    // Pin the policy BEFORE installing the rules: `check_junction_edit`
+    // rejects every intersection update with `ConnectionError::Stale` once a
+    // rule set exists, and `update_intersection` swallows that error, so a
+    // pin applied afterwards silently leaves the cross on Auto — which
+    // resolves to Lights here, and a Lights junction is not "configured" for
+    // admission at all (no entry checks, the crowd irrelevant by design).
     ctx.g
         .map_mut()
         .update_intersection(junction, |inter| inter.light_policy = LightPolicy::StopSigns);
+    ctx.g.map_mut().install_junction_rules(junction, rules);
     let house = ctx.build_house_near(vec3(160.0, 260.0, 0.0).xy());
     ctx.g
         .write::<crate::souls::residence::Residences>()
