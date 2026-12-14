@@ -3142,3 +3142,28 @@ pub(crate) fn dbg_crew_state(sim: &Simulation, site: BuildingID, depot: &Garbage
         })
         .collect()
 }
+
+#[cfg(test)]
+pub(crate) fn dbg_staffing(sim: &Simulation, site: BuildingID) -> (bool, usize, Vec<(bool, bool, bool)>) {
+    let map = sim.map();
+    let infos = sim.read::<BuildingInfos>();
+    let world = sim.world();
+    let active = map.get(site).and_then(|b| active_business(b, &infos, world));
+    let company = active.map(|ab| ab.company);
+    let filled = active.map_or(0, |ab| ab.filled);
+    let workers: Vec<_> = company
+        .and_then(|c| world.companies.get(c))
+        .map_or_else(Vec::new, |c| c.workers.0.clone());
+    let state = workers
+        .iter()
+        .map(|&id| {
+            let h = sim.get(id);
+            (
+                h.is_some(),
+                h.map_or(false, |h| h.location == Location::Building(site)),
+                h.and_then(|h| h.work).is_some_and(|w| w.workplace == site),
+            )
+        })
+        .collect();
+    (active.is_some(), filled, state)
+}

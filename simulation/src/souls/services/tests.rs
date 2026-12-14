@@ -9,7 +9,7 @@
 #![cfg(test)]
 
 use crate::map::{BuildingID, BuildingKind, LanePatternBuilder, ProjectFilter};
-use crate::services::garbage::{self as garbage_service, dbg_crew_state, GarbageDepot, GarbageFleet, WasteBook};
+use crate::services::garbage::{self as garbage_service, dbg_crew_state, dbg_staffing, GarbageDepot, GarbageFleet, WasteBook};
 use crate::services::health::{self as health_service, HealthFleet};
 use crate::souls::desire::{Work, WorkKind};
 use crate::souls::goods_company::company_soul;
@@ -326,7 +326,8 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
             let depot_ref = fleet.depot(depot);
             let map = test.g.map();
             diag.push(format!(
-                "hour={hour} units={:?} req={:?} stored={:?} pickups={} unserved={} nets={:?}/{:?} blocker={:?} roster={:?} attempts={:?} bays={:?} crew={:?}",
+                "hour={hour} house_alive={} units={:?} req={:?} stored={:?} pickups={} unserved={} nets={:?}/{:?} blocker={:?} roster={:?} attempts={:?} bays={:?} staffing={:?} crew={:?}",
+                test.g.map().get(house).is_some(),
                 waste.dbg_site(house).map(|site| site.units_q8),
                 waste
                     .dbg_site(house)
@@ -341,6 +342,7 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
                 depot_ref.map(|depot| depot.dbg_roster()),
                 fleet.dbg_attempts(),
                 depot_ref.map(|depot| depot.dbg_bays()),
+                dbg_staffing(&test.g, depot),
                 depot_ref.map(|d| dbg_crew_state(&test.g, depot, d)),
             ));
         }
