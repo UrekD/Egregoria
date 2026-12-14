@@ -1066,6 +1066,16 @@ fn routing_changed(
                     ParkingReserveError::NoSpotFoundAfterSearch,
                 ))
             } else {
+                // A deferred search must suspend before `steps_to` reserves a curb. Suspending
+                // afterwards would drop the plan without freeing the serialized spot, draining
+                // the street one trip at a time.
+                if let Some(pending) = parking_budget
+                    .as_mut()
+                    .and_then(|budget| budget.suspend(dest, router.personal_car))
+                {
+                    suspend_property_route(id, h, &mut driveways.properties, pending);
+                    return;
+                }
                 router.steps_to(
                     pos,
                     parking,
@@ -1390,6 +1400,24 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                     }
                     if properties.is_moving(car) {
                         return;
+                    }
+                    // A reroute that can no longer reach the reserved bay strands the
+                    // driver: the drive step never completes while the queued parking
+                    // step keeps the arrival claim alive. Propagate the failed reroute.
+                    if actor.it.is_wait_for_reroute().is_some() {
+                        let stranded = match actor.it.target() {
+                            Some(ItineraryTarget::DirectedLane(lane, offset)) => DirectedEndpoint {
+                                lane,
+                                offset_cm: (offset * 100.0) as u32,
+                            }
+                            .transform(map)
+                            .is_none_or(|target| !can_drive(map, actor.trans.pos, target.pos)),
+                            _ => true,
+                        };
+                        if stranded {
+                            h.router.reset_dest();
+                            return;
+                        }
                     }
                     if let Some(target) = held.filter(|target| {
                         actor.it.target()
@@ -2033,7 +2061,18 @@ fn can_drive(map: &Map, from: Vec3, to: Vec3) -> bool {
     CAN_DRIVE_CHECKS.set(CAN_DRIVE_CHECKS.get() + 1);
     let nearest = |pos| PathKind::Vehicle.nearest_lane(map, pos);
     match (nearest(from), nearest(to)) {
-        // Same-lane trips may only need a local path.
+        // Same-lane trips may only need a local path — unless the target sits behind the
+        // car: driving backwards along a lane needs a loop, which only a cyclic component
+        // of the lane's component proves.
+        (Some(start), Some(end)) if start == end => match (
+            directed_at(map, from, start),
+            directed_at(map, to, end),
+        ) {
+            (Some(a), Some(b)) if b.offset_cm < a.offset_cm => {
+                map.driving_component(start).is_some()
+            }
+            _ => true,
+        },
         (Some(start), Some(end)) => can_drive_to_lane(map, start, end),
         _ => false,
     }
@@ -3903,6 +3942,212 @@ mod tests {
             ctx.tick_fast();
         }
         assert!(ctx.g.world.vehicles[car].vehicle.state.is_parked());
+    }
+
+    /// HOTFIX-0161-D item 2: on a one-way street without a return loop, the curb bays near
+    /// the destination lie behind the car against the flow. Driving there would strand the
+    /// car in its lane, so the owner walks, the car stays parked and no bay is held.
+    #[test]
+    fn traffic1_a_bay_behind_the_car_on_a_one_way_street_is_walked_to() {
+        use crate::map::{LanePatternBuilder, ProjectFilter};
+        let mut ctx = TestCtx::new();
+        {
+            let mut map = ctx.g.map_mut();
+            let from = map.project(vec3(100.0, 100.0, 0.0), 0.0, ProjectFilter::ALL);
+            let to = map.project(vec3(900.0, 100.0, 0.0), 0.0, ProjectFilter::ALL);
+            let pattern = LanePatternBuilder::new().one_way(true).build();
+            map.make_connection(from, to, None, &pattern)
+                .expect("the one-way street connects");
+        }
+        let house = ctx.build_house_near(vec2(650.0, 100.0));
+        let human = spawn_human(&mut ctx.g, house).unwrap();
+        let car = crate::transportation::spawn_parked_vehicle(
+            &mut ctx.g,
+            VehicleKind::Car,
+            vec3(600.0, 100.0, 0.0),
+        )
+        .unwrap();
+        let destination = RouteFixture::sidewalk_at(&ctx, vec3(300.0, 100.0, 0.0));
+        let start = RouteFixture::sidewalk_at(&ctx, vec3(650.0, 100.0, 0.0));
+        let h = &mut ctx.g.world.humans[human];
+        h.location = Location::Outside;
+        h.trans.pos = start;
+        h.router = Router::new(Some(car));
+
+        let reserved = Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap();
+        let steps = traffic1_plan(&mut ctx, human, destination);
+        assert!(
+            !mse_drives(&steps),
+            "the plan drives to a bay the car cannot reach: {steps:?}"
+        );
+        assert!(
+            matches!(steps.as_slice(), [RoutingStep::WalkTo(end)] if *end == destination),
+            "{steps:?}"
+        );
+        assert_eq!(
+            Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap(),
+            reserved,
+            "no bay is held for an unreachable trip"
+        );
+        for _ in 0..50 {
+            ctx.tick_fast();
+        }
+        assert!(ctx.g.world.vehicles[car].vehicle.state.is_parked());
+    }
+
+    /// HOTFIX-0161-D item 2: same-lane trips obey the lane direction. Forward travel needs no
+    /// proof; a bay behind the car needs a loop the one-way street does not have.
+    #[test]
+    fn can_drive_checks_directions_on_the_same_lane() {
+        use crate::map::{LanePatternBuilder, MapProject, ProjectKind};
+        let mut map = Map::empty();
+        let a = map.add_intersection(vec3(0.0, 0.0, 0.0));
+        let b = map.add_intersection(vec3(200.0, 0.0, 0.0));
+        let project = |id| MapProject {
+            pos: map.intersections[id].pos,
+            kind: ProjectKind::Intersection(id),
+        };
+        let road = map
+            .make_connection(
+                project(a),
+                project(b),
+                None,
+                &LanePatternBuilder::new().one_way(true).build(),
+            )
+            .unwrap()
+            .1;
+        let lane = map.roads[road]
+            .lanes_iter()
+            .find(|&(_, kind)| kind == LaneKind::Driving)
+            .unwrap()
+            .0;
+        let flat = map.lanes[lane].points.flatten();
+        let pos = |along: f32| {
+            let p = flat.point_along(along);
+            vec3(p.x, p.y, 0.0)
+        };
+        assert!(can_drive(&map, pos(30.0), pos(80.0)), "forward travel drives");
+        assert!(
+            !can_drive(&map, pos(80.0), pos(30.0)),
+            "a bay behind the car on a one-way lane needs a loop"
+        );
+        assert!(can_drive(&map, pos(80.0), pos(80.0)), "staying put drives");
+    }
+
+    /// HOTFIX-D item 3: removing the only middle road while the released property plan
+    /// drives must not strand the driver. DriveProperty propagates the failed reroute,
+    /// cancels the arrival and recovers the occupied car, like the DriveTo reachability
+    /// check does. Both endpoints and the pedestrian network on the kept roads survive.
+    #[test]
+    fn traffic1_a_road_edit_mid_drive_recovers_the_property_driver() {
+        use crate::world_command::WorldCommand;
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(400.0, 100.0, 0.0)]);
+        ctx.build_roads(&[vec3(400.0, 100.0, 0.0), vec3(700.0, 100.0, 0.0)]);
+        ctx.build_roads(&[vec3(700.0, 100.0, 0.0), vec3(1000.0, 100.0, 0.0)]);
+        // Spurs keep both endpoint intersections alive when the middle road goes,
+        // so the edit cannot cascade into a network-wide replan.
+        ctx.build_roads(&[vec3(400.0, 100.0, 0.0), vec3(400.0, 160.0, 0.0)]);
+        ctx.build_roads(&[vec3(700.0, 100.0, 0.0), vec3(700.0, 160.0, 0.0)]);
+        let middle = {
+            let map = ctx.g.map();
+            let lane = map
+                .nearest_lane(vec3(550.0, 100.0, 0.0), LaneKind::Driving, Some(32.0))
+                .unwrap();
+            map.lanes()[lane].parent
+        };
+        let (first, third) = {
+            let map = ctx.g.map();
+            let lane = map
+                .nearest_lane(vec3(200.0, 100.0, 0.0), LaneKind::Driving, Some(32.0))
+                .unwrap();
+            let first = map.lanes()[lane].parent;
+            let lane = map
+                .nearest_lane(vec3(900.0, 100.0, 0.0), LaneKind::Driving, Some(32.0))
+                .unwrap();
+            let third = map.lanes()[lane].parent;
+            (first, third)
+        };
+        let lot = {
+            let map = ctx.g.map();
+            map.lots()
+                .values()
+                .filter(|lot| !crate::map::Lot::footprint_obstructed(&map, lot.shape, false))
+                .min_by_key(|lot| lot.shape.center().distance2(vec2(200.0, 135.0)) as i32)
+                .unwrap()
+                .id
+        };
+        let house = ctx
+            .g
+            .place_zoned_growable(
+                lot,
+                crate::map::ZoneCell {
+                    kind: crate::map::ZoneKind::Residential,
+                    density: crate::map::Density::Low,
+                },
+            )
+            .unwrap()
+            .building;
+        let human = spawn_human(&mut ctx.g, house).unwrap();
+        let car = crate::map::building_parking::spawn_at_home(&mut ctx.g, house, human)
+            .or_else(|| ctx.g.world.humans[human].router.personal_car)
+            .expect("the house has a driveway slot");
+        ctx.g.world.humans[human].router = Router::new(Some(car));
+        let destination = RouteFixture::sidewalk_at(&ctx, vec3(950.0, 100.0, 0.0));
+        mse_spend_search(&mut ctx, human, car, destination);
+        let steps = mse_plan(&mut ctx, human, destination).0;
+        assert!(mse_drives(&steps), "{steps:?}");
+        ctx.g.world.humans[human].router.steps = steps;
+        // Run until the plan is released and the car drives it on the first road.
+        let driving = (0..6_000).any(|_| {
+            parkfix_tick(&mut ctx, human);
+            let h = &ctx.g.world.humans[human];
+            matches!(h.router.cur_step(), Some(RoutingStep::DriveProperty(_, None, _)))
+                && ctx.g.world.vehicles[car].speed.0 > 0.5
+                && (280.0..395.0).contains(&ctx.g.world.vehicles[car].trans.pos.x)
+        });
+        assert!(driving, "the trip never drove its property plan");
+        ctx.g
+            .apply_commands([&WorldCommand::MapRemoveRoad(middle)]);
+        assert!(ctx.g.map().get(middle).is_none());
+        assert!(ctx.g.map().get(first).is_some(), "the origin road must survive");
+        assert!(ctx.g.map().get(third).is_some(), "the destination road must survive");
+        // The stranded drive step must end: cancel the arrival and recover.
+        let mut resolved_at = None;
+        for i in 0..3_000 {
+            parkfix_tick(&mut ctx, human);
+            if !matches!(
+                ctx.g.world.humans[human].router.cur_step(),
+                Some(RoutingStep::DriveProperty(..))
+            ) {
+                resolved_at = Some(i);
+                break;
+            }
+        }
+        assert!(
+            resolved_at.is_some(),
+            "the road edit stranded the driver: {:?} {:?}",
+            ctx.g.world.humans[human].router.cur_step(),
+            ctx.g.world.vehicles[car].vehicle.state,
+        );
+        // A drive that can no longer complete must not keep its arrival hold.
+        let held_released = (0..1_000).any(|_| {
+            parkfix_tick(&mut ctx, human);
+            ctx.g
+                .read::<DrivewayTraffic>()
+                .properties
+                .held_access(car)
+                .is_none()
+        });
+        assert!(
+            held_released,
+            "the cancelled drive still holds its arrival: {:?} {:?}",
+            ctx.g
+                .read::<DrivewayTraffic>()
+                .properties
+                .held_access(car),
+            ctx.g.world.vehicles[car].vehicle.state,
+        );
     }
 
     fn traffic1_stranded_driver() -> (TestCtx, HumanID, VehicleID, Vec3) {
