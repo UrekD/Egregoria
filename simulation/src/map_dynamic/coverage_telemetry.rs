@@ -483,8 +483,21 @@ pub fn clinic_estimates(
         return BTreeMap::new();
     }
     // One allocation pass: every household's onset stream is charged once, to
-    // the nearest clinic whose catchment covers it (ties to the ascending
-    // BuildingID), so overlapping catchments conserve the served population.
+    // the clinic that would actually receive it (the shared receiving rule:
+    // nearest catchment clinic with a vacant bed, ties ascending BuildingID),
+    // so overlapping catchments conserve the served population and a full
+    // clinic is never charged admissions it cannot honour (round-3 item 1).
+    let cases = sim.read::<crate::health::Conditions>();
+    let cares: BTreeMap<BuildingID, CareServiceSpec> = clinics
+        .iter()
+        .map(|(clinic, _, _, care)| (*clinic, *care))
+        .collect();
+    let points: Vec<(BuildingID, geom::Vec3, f32)> = clinics
+        .iter()
+        .map(|(clinic, door, radius, _)| {
+            (*clinic, geom::Vec3::new(door.x, door.y, 0.0), *radius)
+        })
+        .collect();
     let mut pop: BTreeMap<BuildingID, u32> = BTreeMap::new();
     let mut overflowed: BTreeMap<BuildingID, u32> = BTreeMap::new();
     let mut lambda_bed: BTreeMap<BuildingID, u64> = BTreeMap::new();
@@ -504,15 +517,15 @@ pub fn clinic_estimates(
             continue;
         }
         let center = building.obb.center();
-        let mut candidates: Vec<(f32, BuildingID)> = Vec::new();
-        for (clinic, door, radius, _) in &clinics {
-            let distance = door.distance(center);
-            if distance <= *radius {
-                candidates.push((distance, *clinic));
-            }
-        }
-        candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let Some(&(_, clinic)) = candidates.first() else {
+        let origin = geom::Vec3::new(center.x, center.y, 0.0);
+        let admits = |clinic: BuildingID| {
+            cares
+                .get(&clinic)
+                .is_some_and(|spec| cases.available_bed(clinic, *spec))
+        };
+        let Some(clinic) =
+            crate::services::health::receiving_clinic(origin, &points, &admits)
+        else {
             continue;
         };
         let pollution = environment.pollution_at(center).clamp(0.0, 100.0) as u64;
@@ -585,7 +598,9 @@ pub fn clinic_estimate(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClinicEstimate {
     pub clinic: BuildingID,
-    /// Residents whose home is allocated to this clinic (nearest catchment wins).
+    /// Residents whose home is allocated to this clinic as the receiving
+    /// clinic (nearest catchment clinic with a vacant bed; ties ascending
+    /// BuildingID).
     pub catchment_pop: u32,
     /// Of those residents, how many live in a home reporting waste overflow.
     pub overflowed_pop: u32,

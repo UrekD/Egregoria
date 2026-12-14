@@ -395,6 +395,146 @@ fn s0_clinic_catchment_gates_both_streams() {
     assert!(inside.transport_minutes >= 1);
 }
 
+/// A two-clinic city for walk-in attribution: one road, a near clinic at
+/// x=195, a far clinic at x=285, and a home at x=230 inside both catchments
+/// and nearer the near clinic.
+fn two_clinic_city(
+) -> (
+    TestCtx,
+    crate::map::BuildingID,
+    crate::map::BuildingID,
+    crate::map::BuildingID,
+    crate::map::RoadID,
+) {
+    let mut test = TestCtx::new_fast();
+    let before: BTreeSet<_> = test.g.map().roads().keys().collect();
+    test.build_roads(&[geom::vec3(85.0, 115.0, 0.0), geom::vec3(390.0, 115.0, 0.0)]);
+    let road = test
+        .g
+        .map()
+        .roads()
+        .keys()
+        .find(|r| !before.contains(r))
+        .expect("fixture road");
+    let near = place_company(&mut test, "clinic", vec2(195.0, 145.0), road);
+    let far = place_company(&mut test, "clinic", vec2(285.0, 145.0), road);
+    let lot = fixture_lot(&test, road, vec2(230.0, 115.0));
+    let home = fixture_house(&mut test, lot);
+    let resident = crate::souls::human::spawn_human(&mut test.g, home).expect("resident");
+    test.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .add_resident(home, SoulID::Human(resident));
+    (test, near, far, home, road)
+}
+
+fn fixture_lot(test: &TestCtx, road: crate::map::RoadID, aim: geom::Vec2) -> crate::map::LotID {
+    test.g
+        .map()
+        .lots()
+        .values()
+        .filter(|lot| lot.parent == road)
+        .min_by(|a, b| {
+            a.shape
+                .center()
+                .distance2(aim)
+                .total_cmp(&b.shape.center().distance2(aim))
+        })
+        .expect("the fixture road must offer lots")
+        .id
+}
+
+fn fixture_house(test: &mut TestCtx, lot: crate::map::LotID) -> BuildingID {
+    let b = test.g.map_mut().build_house(lot).expect("lot must take a house");
+    test.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .insert(b);
+    crate::souls::residence::on_house_built(&test.g, b);
+    b
+}
+
+/// Fill every bed of a fixture clinic through the real admission path, using
+/// the fixture home as the holders' temporary address so they never count as
+/// catchment sites themselves.
+fn occupy_all_beds(
+    test: &mut TestCtx,
+    clinic: crate::map::BuildingID,
+    home: crate::map::BuildingID,
+) {
+    use crate::souls::services::health::{
+        clinic_spec, occupy_fixture_bed, BedRef, CaseOrigin, Conditions, Severity,
+    };
+    let spec = clinic_spec(test.g.map().get(clinic).unwrap()).unwrap().2;
+    for slot in 0..spec.beds {
+        let holder = crate::souls::human::spawn_human(&mut test.g, home).expect("bed holder");
+        Conditions::register_case(
+            &test.g,
+            holder,
+            Severity::Mild,
+            CaseOrigin::Illness { site: home },
+        );
+        occupy_fixture_bed(&mut test.g, holder, BedRef { clinic, slot });
+    }
+}
+
+/// Round-3 item 1: walk-in attribution. Telemetry charges the clinic that
+/// would actually receive the patient — the nearest catchment clinic with a
+/// vacant bed — never merely the nearest clinic when it is full.
+#[test]
+fn s0_clinic_estimates_charge_the_receiving_clinic() {
+    use crate::souls::services::health::{clinic_spec, Conditions};
+    let (mut test, near, far, home, _road) = two_clinic_city();
+    occupy_all_beds(&mut test, near, home);
+
+    let near_spec = clinic_spec(test.g.map().get(near).unwrap()).unwrap().2;
+    assert!(
+        test.g
+            .read::<Conditions>()
+            .available_bed(near, near_spec)
+            .is_none(),
+        "the fixture clinic must be full"
+    );
+
+    let near_est = crate::map_dynamic::coverage_telemetry::clinic_estimate(&test.g, near, 10)
+        .unwrap();
+    let far_est = crate::map_dynamic::coverage_telemetry::clinic_estimate(&test.g, far, 10)
+        .unwrap();
+    assert_eq!(
+        near_est.catchment_pop,
+        0,
+        "a full clinic must not be charged walk-ins it cannot admit"
+    );
+    assert_eq!(near_est.lambda_bed_micro, 0);
+    assert_eq!(far_est.catchment_pop, 1, "the vacant receiving clinic is charged");
+    assert!(far_est.lambda_bed_micro > 0);
+}
+
+/// Round-3 item 1: severe requests and completed ambulance transports count
+/// separately; a raised request without a completed transport counts only as
+/// a request.
+#[test]
+fn s0_severe_request_counts_until_a_transport_completes() {
+    use crate::souls::services::health::{
+        occupy_fixture_bed, BedRef, CaseOrigin, Conditions, Severity,
+    };
+    let (mut test, _near, far, home, _road) = two_clinic_city();
+    let person = crate::souls::human::spawn_human(&mut test.g, home).expect("second resident");
+    Conditions::register_case(
+        &test.g,
+        person,
+        Severity::Severe,
+        CaseOrigin::Illness { site: home },
+    );
+    let streams = test.g.read::<Conditions>().health_streams();
+    assert_eq!(streams.severe_requests, 1);
+    assert_eq!(streams.transports_completed, 0);
+
+    // A walk-in admission (bed present, no trip) is still not a transport.
+    occupy_fixture_bed(&mut test.g, person, BedRef { clinic: far, slot: 0 });
+    let streams = test.g.read::<Conditions>().health_streams();
+    assert_eq!(streams.severe_requests, 1);
+    assert_eq!(streams.transports_completed, 0);
+}
+
 /// §8/identity: an occupancy-only change (resident added) refreshes the
 /// crew-complete cache but keeps the cached network distances.
 #[test]
