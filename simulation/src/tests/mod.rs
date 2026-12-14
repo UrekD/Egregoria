@@ -13,13 +13,15 @@ use std::sync::{Mutex, Once};
 
 mod citymap_bootstrap;
 mod construction_history;
+mod infill_render;
 mod lifecycle;
 mod ms_kernel;
+mod p12_e1_regional;
 mod p1_fix2;
 mod p2_services;
 mod p2abc_fix;
-mod p3a_transit;
 mod p3_spine;
+mod p3a_transit;
 mod p5_bridge;
 mod p5_core_loop;
 mod p5_placement;
@@ -29,7 +31,6 @@ mod p7_parking_stage;
 mod p7_road_edit;
 mod p8_resume;
 pub(crate) mod p9_fire;
-mod p12_e1_regional;
 pub(crate) mod p9_staff;
 mod p9b_closure;
 mod pathpark_growables;
@@ -39,9 +40,9 @@ mod pathpark_playfix2;
 mod pathpark_playfix3;
 mod pathpark_resume;
 mod pathpark_walk;
-mod roadtools2;
 mod population_scale;
 mod removed_props;
+mod roadtools2;
 mod test_iso;
 mod tram_a0;
 mod vehicles;
@@ -844,7 +845,13 @@ fn w0_water_rejects_alternating_terrain_links_before_profiling() {
     let mut terrain = Environment::new(80, 1);
     terrain.terrain_apply(
         AABB::new_ll_ur(vec2(0.0, 0.0), vec2(40_959.0, 511.0)),
-        |point| if (point.x as u32 / 16) % 2 == 0 { 12.0 } else { 0.0 },
+        |point| {
+            if (point.x as u32 / 16) % 2 == 0 {
+                12.0
+            } else {
+                0.0
+            }
+        },
     );
     terrain.set_sea_level(Some(-100)).unwrap();
     assert!(!terrain.strict_water_siting());
@@ -907,7 +914,10 @@ fn w0_water_profile_samples_are_shared_by_indexed_links() {
         sim.read::<CommandOutcomes>().link_outcomes(0),
         &[
             (0, Ok(())),
-            (1, Err(("MapMakeMultipleConnections", Rejection::WaterWorkLimit))),
+            (
+                1,
+                Err(("MapMakeMultipleConnections", Rejection::WaterWorkLimit))
+            ),
             (2, Ok(())),
         ]
     );
@@ -916,7 +926,9 @@ fn w0_water_profile_samples_are_shared_by_indexed_links() {
 
 #[test]
 fn w0_water_profile_samples_include_split_road_rebuilds() {
-    use crate::map::{Environment, LaneKind, LanePattern, Map, MapProject, WaterEdit, ROAD_Z_OFFSET};
+    use crate::map::{
+        Environment, LaneKind, LanePattern, Map, MapProject, WaterEdit, ROAD_Z_OFFSET,
+    };
     use crate::world_command::{CommandOutcomes, Rejection};
     use geom::vec3;
 
@@ -1139,7 +1151,10 @@ fn zones2_stock_registry_accepts_mixed_use_paint() {
             })
         );
     }
-    assert_eq!(sim.read::<crate::Replay>().command_count(), replay_before + 2);
+    assert_eq!(
+        sim.read::<crate::Replay>().command_count(),
+        replay_before + 2
+    );
 }
 
 #[test]
@@ -1418,7 +1433,9 @@ fn zones2_profiled_business_slots_and_closure_are_authoritative() {
     };
     assert!(lifecycle::close_business(&mut test.g, company));
     assert_eq!(
-        test.g.read::<crate::map_dynamic::ParkingManagement>().bay_owner(bay),
+        test.g
+            .read::<crate::map_dynamic::ParkingManagement>()
+            .bay_owner(bay),
         None,
     );
     assert!(!lifecycle::close_business(&mut test.g, company));
@@ -1793,8 +1810,8 @@ mod land_ownership;
 mod tiles_fix_regressions {
     use super::init_test_simulation;
     use crate::map::{
-        BuildingKind, LandMode, LandTileId, LanePatternBuilder, Map, MapProject, WaterEdit,
-        Zone, ZoneGrid, ZoneKind,
+        BuildingKind, LandMode, LandTileId, LanePatternBuilder, Map, MapProject, WaterEdit, Zone,
+        ZoneGrid, ZoneKind,
     };
     use crate::world_command::{CommandOutcomes, Rejection};
     use crate::{
@@ -1952,7 +1969,10 @@ mod tiles_fix_regressions {
             ];
             for command in commands {
                 let bytes = Bincode::encode(&command).unwrap();
-                assert_eq!(Bincode::decode::<WorldCommand>(&bytes).is_ok(), count == 256);
+                assert_eq!(
+                    Bincode::decode::<WorldCommand>(&bytes).is_ok(),
+                    count == 256
+                );
                 let json = JSON::encode(&command).unwrap();
                 assert_eq!(JSON::decode::<WorldCommand>(&json).is_ok(), count == 256);
                 assert_eq!(command.wire_error().is_none(), count == 256);
@@ -1984,7 +2004,8 @@ mod tiles_fix_regressions {
             map.update_zone(building, zone.clone()).unwrap();
             building
         };
-        let root = std::env::temp_dir().join(format!("egregoria-tiles-zone-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("egregoria-tiles-zone-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let slot = SlotId::new("tiles_zone").unwrap();
         sim.save_to_slot(&root, &slot, SnapshotRevision::new(1))

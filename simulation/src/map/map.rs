@@ -1,6 +1,9 @@
 use super::height_override::{ConstructionCut, CutHeights};
 use super::terrain::TERRAIN_CHUNK_RESOLUTION;
+use crate::map::blocks::Block;
 use crate::map::electricity_cache::ElectricityCache;
+use crate::map::infill::voids::{Cell, ExistingTree, Raster, RASTER_MAX_CELLS};
+use crate::map::junction_deck::junction_deck;
 use crate::map::pathfinding::WalkingRoutes;
 use crate::map::reachability::DrivingReachability;
 use crate::map::{
@@ -188,7 +191,11 @@ pub(crate) struct PreparedGrowable {
 
 impl PreparedSpecialBuilding {
     pub(crate) fn fire_frontage(&self) -> (Option<RoadID>, Vec3, OBB) {
-        (self.building.connected_road(), self.building.door(), self.shape)
+        (
+            self.building.connected_road(),
+            self.building.door(),
+            self.shape,
+        )
     }
 }
 
@@ -424,7 +431,158 @@ pub struct RenderMap {
     parking_pavement: BTreeMap<BuildingID, Vec<[Vec3; 2]>>,
 }
 
+/// Presentation inputs for one block face's infill raster (INFILL-1): the occupancy raster
+/// with every obstruction marked, the curb runs as consecutive point pairs, and the existing
+/// trees inside the face's AABB. Pure void composition (INFILL-2) consumes this plus a zone
+/// sampler; nothing here reads zones or writes simulation state.
+pub struct BlockRaster {
+    pub raster: Raster,
+    pub curb_runs: Vec<(Vec2, Vec2)>,
+    pub trees: Vec<ExistingTree>,
+}
+
 impl RenderMap {
+    /// The infill raster of one block face: exterior, holes, lots, buildings, service aprons,
+    /// non-own road boldlines, junction decks and wet cells inside the curb, all marked on a
+    /// world-axis 1 m raster covering the face's AABB.
+    ///
+    /// Returns `None` when the face's rounded raster extent exceeds [`RASTER_MAX_CELLS`] cells:
+    /// the dimensions are checked before any allocation and the skip is logged (INFILL-1, H6).
+    pub fn render_block_raster(&self, block: &Block) -> Option<BlockRaster> {
+        let Some(mut raster) = Raster::covering_bounded(
+            Vec2::X,
+            block.aabb.ll,
+            block.aabb.ur,
+            Cell::Free,
+            RASTER_MAX_CELLS,
+        ) else {
+            log::debug!(
+                "infill: block face {:?} exceeds the raster cell cap, skipped",
+                block.aabb
+            );
+            return None;
+        };
+        // Exterior: outside the curb or inside a hole (the parcel rule).
+        raster.mark_outside(&block.curb);
+        for hole in &block.holes {
+            raster.mark_inside(hole);
+        }
+        // Lots and buildings: exact cell-OBB intersection, never centre-only (H2).
+        let bounds = OBB::from(&block.aabb);
+        let mut lot_ids: BTreeSet<LotID> = BTreeSet::new();
+        let mut building_ids: BTreeSet<BuildingID> = BTreeSet::new();
+        for kind in self
+            .map
+            .spatial_map
+            .query(bounds, ProjectFilter::LOT | ProjectFilter::BUILDING)
+        {
+            match kind {
+                ProjectKind::Lot(id) => {
+                    lot_ids.insert(id);
+                }
+                ProjectKind::Building(id) => {
+                    building_ids.insert(id);
+                }
+                _ => {}
+            }
+        }
+        for id in lot_ids {
+            if let Some(lot) = self.map.lots.get(id) {
+                raster.mark_obb(&lot.shape);
+            }
+        }
+        for id in building_ids {
+            if let Some(building) = self.map.buildings.get(id) {
+                raster.mark_obb(&building.obb);
+            }
+        }
+        // Service aprons: indexed separately, so an apron whose building lies outside the
+        // query above is still found (H1/H6).
+        let mut budget = usize::MAX;
+        let _ = self
+            .map
+            .service_frontage_index
+            .visit(block.aabb, &mut budget, |_, aprons| {
+                for apron in aprons {
+                    raster.mark_obb(apron);
+                }
+                false
+            });
+        // Roads: every non-own road whose boldline touches the face, as an exact stroke (a
+        // cell counts when its square comes within the radius of the centreline).
+        let own: BTreeSet<RoadID> = block.edges.iter().map(|edge| edge.road).collect();
+        let mut near: BTreeSet<RoadID> = BTreeSet::new();
+        for kind in self.map.spatial_map.query(bounds, ProjectFilter::ROAD) {
+            if let ProjectKind::Road(id) = kind {
+                near.insert(id);
+            }
+        }
+        for id in near.difference(&own) {
+            if let Some(road) = self.map.roads.get(*id) {
+                let bold = road.boldline();
+                raster.mark_stroke(bold.line.as_slice(), bold.radius);
+            }
+        }
+        // Junction decks: the project index keys intersections by their bounding circle, which
+        // can hide a deck that reaches the face, so the query is expanded by more than the
+        // largest deck reach (interface cap 50 m plus spline and sidewalk margins).
+        const DECK_QUERY_MARGIN_M: f32 = 110.0;
+        let mut junctions: BTreeSet<IntersectionID> = BTreeSet::new();
+        for kind in self
+            .map
+            .spatial_map
+            .query(bounds.expand(DECK_QUERY_MARGIN_M), ProjectFilter::INTER)
+        {
+            if let ProjectKind::Intersection(id) = kind {
+                junctions.insert(id);
+            }
+        }
+        for id in junctions {
+            raster.mark_inside(&junction_deck(&self.map, id));
+        }
+        // Wet cells inside the curb.
+        let environment = &self.map.environment;
+        for j in 0..raster.h as i32 {
+            for i in 0..raster.w as i32 {
+                if raster.get(i, j).is_void() {
+                    let p = raster.center(i, j);
+                    if block.curb.contains(p) && environment.is_water(p) {
+                        raster.set(i, j, Cell::Occupied);
+                    }
+                }
+            }
+        }
+        // Curb runs and existing trees.
+        let curb_runs: Vec<(Vec2, Vec2)> = block
+            .curb
+            .0
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| (p, block.curb.0[(i + 1) % block.curb.0.len()]))
+            .collect();
+        let mut trees: Vec<ExistingTree> = environment
+            .trees
+            .query_aabb(block.aabb.ll, block.aabb.ur)
+            .filter_map(|(handle, _)| {
+                environment.trees.get(handle).map(|(_, tree)| ExistingTree {
+                    pos: tree.pos,
+                    size: tree.size,
+                })
+            })
+            .collect();
+        // The tree grid's scan order must not leak into void composition.
+        trees.sort_by(|a, b| {
+            a.pos
+                .x
+                .total_cmp(&b.pos.x)
+                .then(a.pos.y.total_cmp(&b.pos.y))
+        });
+        Some(BlockRaster {
+            raster,
+            curb_runs,
+            trees,
+        })
+    }
     pub fn matches_pick_source(&self, map: &Map) -> bool {
         self.map.identity() == map.identity()
             && self.map.directed_route_revision() == map.directed_route_revision()
@@ -663,6 +821,7 @@ impl Map {
                 lots: self.lots.clone(),
                 spatial_map: self.spatial_map.clone(),
                 environment: self.environment.clone(),
+                service_frontage_index: self.service_frontage_index.clone(),
                 ruins: self.ruins.clone(),
                 identity: self.identity,
                 walking_topology_generation: self.walking_topology_generation,
@@ -1042,7 +1201,11 @@ impl Map {
         self.junction_rules.len()
     }
 
-    fn check_junction_edit(&self, id: IntersectionID, changes_geometry: bool) -> Result<(), ConnectionError> {
+    fn check_junction_edit(
+        &self,
+        id: IntersectionID,
+        changes_geometry: bool,
+    ) -> Result<(), ConnectionError> {
         if !self.has_junction_rules() && self.active_service_frontages.is_empty() {
             return Ok(());
         }
@@ -1050,7 +1213,12 @@ impl Map {
         if junction.roads.len() > 128 {
             return Err(ConnectionError::WorkLimit);
         }
-        if changes_geometry && junction.roads.iter().any(|&road| self.active_service_road(road)) {
+        if changes_geometry
+            && junction
+                .roads
+                .iter()
+                .any(|&road| self.active_service_road(road))
+        {
             return Err(ConnectionError::OccupiedServiceAccess);
         }
         if self.junction_rules(id).is_some()
@@ -1154,7 +1322,8 @@ impl Map {
             self.intersections[id].apply_turn_mask(Some(&rules));
             self.rebuild_tram_conflicts(id);
             if self.garbage_access_tracking {
-                self.changed_garbage_access.insert(AccessDependency::Junction(id));
+                self.changed_garbage_access
+                    .insert(AccessDependency::Junction(id));
             }
         }
         if rules.is_empty() {
@@ -1197,8 +1366,7 @@ impl Map {
             }
             rules.validate(self, *id).map_err(|_| invalid())?;
             let mut geometry = crate::world_command::PrepareBudget::for_preview(280_000);
-            super::road_edit::reserve_junction(self, *id, &mut geometry)
-                .map_err(|_| invalid())?;
+            super::road_edit::reserve_junction(self, *id, &mut geometry).map_err(|_| invalid())?;
             let mut budget = crate::world_command::PrepareBudget::for_preview(16_384);
             rules
                 .check_rail_sweeps(self, *id, &mut budget)
@@ -1207,7 +1375,8 @@ impl Map {
         for (id, rules) in state.rules {
             self.intersections[id].apply_turn_mask(Some(&rules));
             if self.garbage_access_tracking {
-                self.changed_garbage_access.insert(AccessDependency::Junction(id));
+                self.changed_garbage_access
+                    .insert(AccessDependency::Junction(id));
             }
             self.junction_rules.insert(id, rules);
             self.rebuild_tram_conflicts(id);
@@ -1230,7 +1399,9 @@ impl Map {
             }
             for turn in rules.forbidden() {
                 for id in [turn.src, turn.dst] {
-                    let lane = self.get(id).ok_or(super::LandDenial::RequiresMutableAccess)?;
+                    let lane = self
+                        .get(id)
+                        .ok_or(super::LandDenial::RequiresMutableAccess)?;
                     self.mutable_object(lane.parent.into())?;
                 }
             }
@@ -1335,11 +1506,13 @@ impl Map {
     pub(crate) fn commit_intersection_policy(&mut self, next: Intersection) {
         let id = next.id;
         let inter = &self.intersections[id];
-        if next.light_policy != inter.light_policy && self.junction_has_tram(id)
+        if next.light_policy != inter.light_policy
+            && self.junction_has_tram(id)
             && self.equivalent_junction_signal(id, next.turn_policy, next.light_policy)
         {
             self.intersections[id].light_policy = next.light_policy;
-            self.subscribers.dispatch(UpdateType::Road, &self.intersections[id]);
+            self.subscribers
+                .dispatch(UpdateType::Road, &self.intersections[id]);
             return;
         }
         if next.turn_policy.roundabout == inter.turn_policy.roundabout
@@ -1351,7 +1524,8 @@ impl Map {
             self.intersections[id] = next;
             self.refresh_junction_paths(id, true);
             self.driving_graph_changed();
-            self.subscribers.dispatch(UpdateType::Road, &self.intersections[id]);
+            self.subscribers
+                .dispatch(UpdateType::Road, &self.intersections[id]);
         } else {
             queue_construction_cut(
                 &mut self.pending_construction_cuts,
@@ -1379,8 +1553,14 @@ impl Map {
             }
             let mut projected = joint.clone();
             projected.light_policy = light;
-            super::traffic_control::validate_tram_policy(&projected, &self.roads, self.junction_rules(id)).is_ok()
-                && light.resolve_at(joint, &self.roads) == joint.light_policy.resolve_at(joint, &self.roads)
+            super::traffic_control::validate_tram_policy(
+                &projected,
+                &self.roads,
+                self.junction_rules(id),
+            )
+            .is_ok()
+                && light.resolve_at(joint, &self.roads)
+                    == joint.light_policy.resolve_at(joint, &self.roads)
         })
     }
 
@@ -1486,8 +1666,10 @@ impl Map {
             .map_err(|error| Rejection::water_connection_error(error.into()))?;
         let same_level = |z: f32| (target.pos.z - z).abs() <= 2.5;
         let touches = |other: &geom::Polygon| {
-            polygon.intersects(other) || polygon.segments().any(|a|
-                other.segments().any(|b| a.intersects(&b)))
+            polygon.intersects(other)
+                || polygon
+                    .segments()
+                    .any(|a| other.segments().any(|b| a.intersects(&b)))
         };
         let mut clearance = PlacementClearance::default();
         for hit in self
@@ -1621,7 +1803,8 @@ impl Map {
         &self,
         src: IntersectionID,
     ) -> Result<(), ConnectionError> {
-        self.stage_remove_intersection(src, &mut WaterTopologyWork::new()).map(|_| ())
+        self.stage_remove_intersection(src, &mut WaterTopologyWork::new())
+            .map(|_| ())
     }
 
     pub(crate) fn stage_remove_intersection(
@@ -1644,8 +1827,10 @@ impl Map {
             || self.land_ownership.is_tiled()
             || self.intersections[src].roads.iter().any(|&road| {
                 self.get(road).is_some_and(|road| {
-                    self.beside_working_ring(road.src) || self.beside_working_ring(road.dst)
-                        || self.junction_has_tram(road.src) || self.junction_has_tram(road.dst)
+                    self.beside_working_ring(road.src)
+                        || self.beside_working_ring(road.dst)
+                        || self.junction_has_tram(road.src)
+                        || self.junction_has_tram(road.dst)
                 })
             })
         {
@@ -1705,18 +1890,17 @@ impl Map {
         remaining: &mut usize,
     ) -> Result<(), super::LandDenial> {
         let building = self.get(id).ok_or(super::LandDenial::ForbiddenOperation)?;
-        super::spend_water_work(remaining, 1 + building.zone.as_ref().map_or(0, |zone| zone.poly.len()))
-            .map_err(|_| super::LandDenial::WorkLimit)?;
-        self.authorize_land_effects(super::PreparedEffects::Building(id))?;
-        self.authorize_projected_construction_cuts(
-            &BTreeSet::from([id.into()]),
-            &[],
+        super::spend_water_work(
             remaining,
+            1 + building.zone.as_ref().map_or(0, |zone| zone.poly.len()),
         )
-        .map_err(|error| match error {
-            WaterEditError::LandDenied(reason) => reason,
-            _ => super::LandDenial::WorkLimit,
-        })
+        .map_err(|_| super::LandDenial::WorkLimit)?;
+        self.authorize_land_effects(super::PreparedEffects::Building(id))?;
+        self.authorize_projected_construction_cuts(&BTreeSet::from([id.into()]), &[], remaining)
+            .map_err(|error| match error {
+                WaterEditError::LandDenied(reason) => reason,
+                _ => super::LandDenial::WorkLimit,
+            })
     }
 
     pub(crate) fn prepare_building_removal(
@@ -1734,9 +1918,14 @@ impl Map {
         remaining: &mut usize,
     ) -> Result<(), crate::souls::demolition::ClearanceBlocker> {
         use crate::souls::demolition::ClearanceBlocker;
-        let building = self.get(id).ok_or(ClearanceBlocker::Land(super::LandDenial::ForbiddenOperation))?;
-        super::spend_water_work(remaining, 1 + building.zone.as_ref().map_or(0, |zone| zone.poly.len()))
-            .map_err(|_| ClearanceBlocker::WorkLimit)?;
+        let building = self.get(id).ok_or(ClearanceBlocker::Land(
+            super::LandDenial::ForbiddenOperation,
+        ))?;
+        super::spend_water_work(
+            remaining,
+            1 + building.zone.as_ref().map_or(0, |zone| zone.poly.len()),
+        )
+        .map_err(|_| ClearanceBlocker::WorkLimit)?;
         self.authorize_land_effects(super::PreparedEffects::Building(id))
             .map_err(ClearanceBlocker::Land)?;
         if !Building::dry_footprint(&self.environment, &building.obb, building.zone.as_ref()) {
@@ -1780,7 +1969,8 @@ impl Map {
         if let Some(disconnected) = &mut self.disconnected_homes {
             disconnected.remove(&id);
         }
-        self.fire_cohorts.remove(&crate::souls::events::cohort_key(id));
+        self.fire_cohorts
+            .remove(&crate::souls::events::cohort_key(id));
         self.service_site_observer.removed(id);
         self.water_services.building_removed(&self.environment, id);
         self.electricity.remove_object(id);
@@ -1873,7 +2063,6 @@ impl Map {
         }
     }
 
-
     pub fn remove_building(&mut self, b: BuildingID) -> Option<Building> {
         self.authorize_building_removal(b).ok()?;
         self.clear_prepared_building(b)
@@ -1902,7 +2091,8 @@ impl Map {
         if self.ruins.remove(&id) {
             self.update_ruin_land_value(b.obb.center(), false);
         }
-        self.fire_cohorts.remove(&crate::souls::events::cohort_key(id));
+        self.fire_cohorts
+            .remove(&crate::souls::events::cohort_key(id));
         self.service_site_observer.removed(id);
         if matches!(b.kind, BuildingKind::ParkingLot { .. }) {
             self.surface_lot_count -= 1;
@@ -2434,14 +2624,24 @@ impl Map {
         if pattern.has_tram() {
             let allowance = work.remaining.min(16_384);
             let mut budget = crate::world_command::PrepareBudget::for_preview(allowance);
-            let result = self.authorize_roundabout_islands(&prepared.preview.deck, pattern.width(), &mut budget);
+            let result = self.authorize_roundabout_islands(
+                &prepared.preview.deck,
+                pattern.width(),
+                &mut budget,
+            );
             work.remaining -= allowance - *budget.road_work_remaining();
             match result {
-                Err(ConnectionError::RoundaboutRailConflict) => return Err(ConnectionError::RoundaboutTrackConflict),
+                Err(ConnectionError::RoundaboutRailConflict) => {
+                    return Err(ConnectionError::RoundaboutTrackConflict)
+                }
                 other => other?,
             }
         }
-        self.authorize_service_frontage(&prepared.preview.deck, pattern.width(), &mut work.remaining)?;
+        self.authorize_service_frontage(
+            &prepared.preview.deck,
+            pattern.width(),
+            &mut work.remaining,
+        )?;
         Ok((profile_samples, Some(prepared)))
     }
 
@@ -2533,7 +2733,11 @@ impl Map {
         work.profile_samples += profile_samples;
         let prepared = prepared?;
         for leg in &prepared.legs {
-            self.authorize_service_frontage(&leg.preview.deck, pattern.width(), &mut work.remaining)?;
+            self.authorize_service_frontage(
+                &leg.preview.deck,
+                pattern.width(),
+                &mut work.remaining,
+            )?;
         }
         Ok(prepared)
     }
@@ -2545,8 +2749,12 @@ impl Map {
         work: &mut usize,
     ) -> Result<(), ConnectionError> {
         for &key @ (_, site, _) in &self.active_service_frontages {
-            let Some(building) = self.get(site) else { continue };
-            let Some(frontages) = self.service_frontage_index.shapes.get(&key) else { continue };
+            let Some(building) = self.get(site) else {
+                continue;
+            };
+            let Some(frontages) = self.service_frontage_index.shapes.get(&key) else {
+                continue;
+            };
             for &shape in frontages {
                 spend_water_work(work, 1)?;
                 let envelope = shape.expand(width * 0.5);
@@ -2580,15 +2788,18 @@ impl Map {
     }
 
     pub(crate) fn junction_has_tram(&self, id: IntersectionID) -> bool {
-        self.has_tram_tracks() && self.get(id).is_some_and(|junction| {
-            super::turn_policy::tram_arm_count(junction, &self.roads) != 0
-        })
+        self.has_tram_tracks()
+            && self.get(id).is_some_and(|junction| {
+                super::turn_policy::tram_arm_count(junction, &self.roads) != 0
+            })
     }
 
     pub(super) fn count_tram_roads(&mut self) {
-        self.tram_road_count = self.roads.values().filter(|road| {
-            road.lanes_iter().any(|(_, kind)| kind.is_tram())
-        }).count();
+        self.tram_road_count = self
+            .roads
+            .values()
+            .filter(|road| road.lanes_iter().any(|(_, kind)| kind.is_tram()))
+            .count();
     }
 
     pub(super) fn rebuild_tram_lanes(&mut self) {
@@ -2599,19 +2810,25 @@ impl Map {
             .collect();
     }
 
-    fn tram_edit_needs_projection(&self, endpoints: [ProjectKind; 2], pattern: &LanePattern) -> bool {
-        self.has_tram_tracks() && (pattern.lanes().any(|(k, _, _)| k.is_rail())
-            || endpoints.into_iter().any(|endpoint| match endpoint {
-                ProjectKind::Road(id) => self.get(id).is_some_and(|road| {
-                    [road.src, road.dst].into_iter().any(|id| {
-                        super::turn_policy::tram_arm_count(&self.intersections[id], &self.roads) != 0
-                    })
-                }),
-                ProjectKind::Intersection(id) => self.get(id).is_some_and(|junction| {
-                    super::turn_policy::tram_arm_count(junction, &self.roads) != 0
-                }),
-                _ => false,
-            }))
+    fn tram_edit_needs_projection(
+        &self,
+        endpoints: [ProjectKind; 2],
+        pattern: &LanePattern,
+    ) -> bool {
+        self.has_tram_tracks()
+            && (pattern.lanes().any(|(k, _, _)| k.is_rail())
+                || endpoints.into_iter().any(|endpoint| match endpoint {
+                    ProjectKind::Road(id) => self.get(id).is_some_and(|road| {
+                        [road.src, road.dst].into_iter().any(|id| {
+                            super::turn_policy::tram_arm_count(&self.intersections[id], &self.roads)
+                                != 0
+                        })
+                    }),
+                    ProjectKind::Intersection(id) => self.get(id).is_some_and(|junction| {
+                        super::turn_policy::tram_arm_count(junction, &self.roads) != 0
+                    }),
+                    _ => false,
+                }))
     }
 
     pub(crate) fn checks_rail_sweeps(&self, pattern: &LanePattern) -> bool {
@@ -2769,10 +2986,7 @@ impl Map {
     ) -> Result<ConnectedRoad, ConnectionError> {
         if !pattern.is_walking_path() {
             self.check_connection_junctions(from, to)?;
-        } else if prepared
-            .as_ref()
-            .is_none_or(|edit| edit.walking.is_none())
-        {
+        } else if prepared.as_ref().is_none_or(|edit| edit.walking.is_none()) {
             return Err(ConnectionError::InvalidEndpoint);
         }
         if prepared.is_none() && self.land_ownership.is_tiled() {
@@ -3050,7 +3264,10 @@ impl Map {
     pub fn update_zone(&mut self, id: BuildingID, zone: Zone) -> Option<()> {
         let zone = zone.normalized()?;
         self.authorize_zone_change(id, &zone).ok()?;
-        let b = self.buildings.get_mut(id).filter(|building| building.kind != BuildingKind::SiteRemnant)?;
+        let b = self
+            .buildings
+            .get_mut(id)
+            .filter(|building| building.kind != BuildingKind::SiteRemnant)?;
         if !Building::dry_footprint(&self.environment, &b.obb, Some(&zone)) {
             return None;
         }
@@ -3131,7 +3348,8 @@ impl Map {
         building.connected_road = Some(road);
         self.roads[road].connected_buildings.push(site);
         self.electricity.add_edge(site, road);
-        self.water_services.building_changed(&self.environment, &self.roads, building);
+        self.water_services
+            .building_changed(&self.environment, &self.roads, building);
         self.subscribers.dispatch(UpdateType::Building, building);
     }
 
@@ -3377,12 +3595,14 @@ impl Map {
                     self.get(id).map_or(1, |joint| 128 * joint.roads.len())
                 }
                 ProjectKind::Building(id) => {
-                    if !force && self.get(id).is_some_and(|building| {
-                        matches!(building.kind, BuildingKind::ParkingLot { .. })
-                            && self
-                                .surface_lot_footprint(id)
-                                .is_some_and(|placed| placed.same_paving(pad))
-                    }) {
+                    if !force
+                        && self.get(id).is_some_and(|building| {
+                            matches!(building.kind, BuildingKind::ParkingLot { .. })
+                                && self
+                                    .surface_lot_footprint(id)
+                                    .is_some_and(|placed| placed.same_paving(pad))
+                        })
+                    {
                         return Err(Rejection::StaleRoadQuote);
                     }
                     2
@@ -3931,7 +4151,8 @@ impl Map {
     }
 
     pub(crate) fn prepare_remove_road(&self, road_id: RoadID) -> Result<(), ConnectionError> {
-        self.stage_remove_road(road_id, &mut WaterTopologyWork::new()).map(|_| ())
+        self.stage_remove_road(road_id, &mut WaterTopologyWork::new())
+            .map(|_| ())
     }
 
     pub(crate) fn stage_remove_road(
@@ -4082,7 +4303,8 @@ impl Map {
             self.electricity.pipe_building_changed(building_id);
             if let Some(disconnected) = &mut self.disconnected_homes {
                 if building.has_residential_use() {
-                    disconnected.insert(building_id, Some(home_search_cell(building.door_pos.xy())));
+                    disconnected
+                        .insert(building_id, Some(home_search_cell(building.door_pos.xy())));
                 }
             }
             self.water_services
@@ -4186,7 +4408,11 @@ impl Map {
     }
 
     pub(super) fn remove_lane(&mut self, id: LaneID) {
-        if self.lanes.remove(id).is_some_and(|lane| lane.kind.is_tram()) {
+        if self
+            .lanes
+            .remove(id)
+            .is_some_and(|lane| lane.kind.is_tram())
+        {
             self.tram_lanes.remove(&id);
         }
     }
@@ -4301,9 +4527,17 @@ impl Map {
             let junction = &self.intersections[id];
             let mut work = super::MAX_WATER_BATCH_WORK;
             let turns: Vec<_> = junction.turns().collect();
-            super::turn_policy::tram_conflicts(junction, &self.lanes, &self.roads, &turns, &mut work)
-                .inspect_err(|error| log::error!("Could not derive tram conflicts at {id:?}: {error:?}"))
-                .ok()
+            super::turn_policy::tram_conflicts(
+                junction,
+                &self.lanes,
+                &self.roads,
+                &turns,
+                &mut work,
+            )
+            .inspect_err(|error| {
+                log::error!("Could not derive tram conflicts at {id:?}: {error:?}")
+            })
+            .ok()
         } else {
             None
         };
@@ -4312,7 +4546,8 @@ impl Map {
     pub(super) fn refresh_junction_paths(&mut self, id: IntersectionID, update_signals: bool) {
         let walking = self.walking_turns(id);
         if self.garbage_access_tracking {
-            self.changed_garbage_access.insert(AccessDependency::Junction(id));
+            self.changed_garbage_access
+                .insert(AccessDependency::Junction(id));
         }
         self.intersections[id].update_turns(&self.lanes, &self.roads);
         if self.junction_has_tram(id) {
@@ -4647,9 +4882,12 @@ impl Map {
                 );
                 self.subscribers.dispatch(UpdateType::Road, road);
                 if self.garbage_access_tracking {
-                    self.changed_garbage_access.insert(AccessDependency::Frontage(road_id));
-                    self.changed_garbage_access.extend(road.lanes_iter()
-                        .map(|(lane, _)| AccessDependency::Lane(lane)));
+                    self.changed_garbage_access
+                        .insert(AccessDependency::Frontage(road_id));
+                    self.changed_garbage_access.extend(
+                        road.lanes_iter()
+                            .map(|(lane, _)| AccessDependency::Lane(lane)),
+                    );
                 }
                 let lanes = self.lanes.edit(road.lanes_iter().map(|(id, _)| id));
                 road.update_lanes(lanes, &mut self.parking, &self.environment);
@@ -4923,7 +5161,9 @@ impl Map {
             let mut local = WaterTopologyWork::new();
             let work = match work {
                 Some(work) => work,
-                None if (at_ring || track) && !self.land_ownership.is_tiled() && !check_water => &mut local,
+                None if (at_ring || track) && !self.land_ownership.is_tiled() && !check_water => {
+                    &mut local
+                }
                 None => return Err(ConnectionError::WorkLimit),
             };
             let (frontage, effects) = super::prepare_merge(
@@ -5027,8 +5267,11 @@ impl Map {
         self.clean_reassigned_lots(rejected_lots);
         let new_r = &self.roads[new_id];
         for &id in &new_r.connected_buildings {
-            self.water_services
-                .building_changed(&self.environment, &self.roads, &self.buildings[id]);
+            self.water_services.building_changed(
+                &self.environment,
+                &self.roads,
+                &self.buildings[id],
+            );
         }
 
         if self.land_ownership.is_tiled() {
@@ -5159,7 +5402,8 @@ impl Map {
         // cached home door to rescan on the next demand sample.
         self.invalidate_lane_routes();
         if self.garbage_access_tracking {
-            self.changed_garbage_access.insert(AccessDependency::Frontage(rid));
+            self.changed_garbage_access
+                .insert(AccessDependency::Frontage(rid));
         }
         self.flag_service_frontages_near(
             self.roads[rid]
@@ -5364,7 +5608,12 @@ impl Map {
             return 0.0;
         }
         let cell = Self::ruin_cell(at);
-        self.ruin_land_value.get(&cell).copied().unwrap_or(0).min(1600) as f32 / 100.0
+        self.ruin_land_value
+            .get(&cell)
+            .copied()
+            .unwrap_or(0)
+            .min(1600) as f32
+            / 100.0
     }
 
     fn ruin_cell(at: Vec2) -> (i32, i32) {
@@ -5385,7 +5634,10 @@ impl Map {
                 if add {
                     *self.ruin_land_value.entry(cell).or_default() += contribution;
                 } else {
-                    let value = self.ruin_land_value.get_mut(&cell).expect("existing ruin contribution");
+                    let value = self
+                        .ruin_land_value
+                        .get_mut(&cell)
+                        .expect("existing ruin contribution");
                     *value -= contribution;
                     if *value == 0 {
                         self.ruin_land_value.remove(&cell);
@@ -5398,7 +5650,8 @@ impl Map {
     fn index_fire_candidate(&mut self, id: BuildingID) {
         self.service_site_observer.inserted(&self.buildings[id]);
         if crate::souls::events::can_burn(self.buildings[id].kind) {
-            self.fire_cohorts.insert(crate::souls::events::cohort_key(id));
+            self.fire_cohorts
+                .insert(crate::souls::events::cohort_key(id));
         }
     }
 
@@ -5510,7 +5763,10 @@ impl Map {
         self.building_overlaps_at(obb).next().is_some() || self.service_apron_overlaps(&obb)
     }
 
-    fn check_tram_building(&self, building: &Building) -> Result<(), crate::world_command::Rejection> {
+    fn check_tram_building(
+        &self,
+        building: &Building,
+    ) -> Result<(), crate::world_command::Rejection> {
         if !self.has_tram_tracks() {
             return Ok(());
         }
@@ -5546,11 +5802,7 @@ impl Map {
             })
     }
 
-    pub(crate) fn guard_service_frontage(
-        &mut self,
-        key: ServiceFrontage,
-        shapes: [OBB; 2],
-    ) {
+    pub(crate) fn guard_service_frontage(&mut self, key: ServiceFrontage, shapes: [OBB; 2]) {
         let (road, site, _) = key;
         self.service_frontage_index.insert(key, shapes);
         self.service_frontages
@@ -5593,9 +5845,13 @@ impl Map {
 
     fn flag_garbage_road(&mut self, road: RoadID) {
         if self.garbage_access_tracking {
-            self.changed_garbage_access.insert(AccessDependency::Frontage(road));
-            self.changed_garbage_access.extend(self.roads[road].lanes_iter()
-                .map(|(lane, _)| AccessDependency::Lane(lane)));
+            self.changed_garbage_access
+                .insert(AccessDependency::Frontage(road));
+            self.changed_garbage_access.extend(
+                self.roads[road]
+                    .lanes_iter()
+                    .map(|(lane, _)| AccessDependency::Lane(lane)),
+            );
         }
     }
 
@@ -5606,7 +5862,8 @@ impl Map {
             .visit(bounds, &mut remaining, |(road, _, _), _| {
                 self.changed_service_roads.insert(road);
                 if self.garbage_access_tracking {
-                    self.changed_garbage_access.insert(AccessDependency::Frontage(road));
+                    self.changed_garbage_access
+                        .insert(AccessDependency::Frontage(road));
                 }
                 false
             });
@@ -5665,7 +5922,12 @@ impl Map {
     }
 
     pub(crate) fn apron_spots(&self, lane: LaneID) -> impl Iterator<Item = ParkingSpotID> + '_ {
-        self.parking.lane_spots.get(lane).into_iter().flatten().copied()
+        self.parking
+            .lane_spots
+            .get(lane)
+            .into_iter()
+            .flatten()
+            .copied()
     }
 
     pub fn parking_to_drive(&self, spot: ParkingSpotID) -> Option<LaneID> {
@@ -6034,5 +6296,183 @@ impl MapObj for LotID {
     type Obj = Lot;
     fn get(self, map: &Map) -> Option<&Lot> {
         map.lots.get(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::blocks::BlockIndex;
+    use crate::map::terrain::Tree;
+    use crate::map::LanePatternBuilder;
+    use geom::{vec2, vec3};
+
+    /// A square block of `pitch` per side around (100, 100), built from four intersections
+    /// and four roads. With `clear_lots`, the auto-generated frontage lots are removed so the
+    /// fixture starts empty (the INFILL-1 raster then sees only what a test plants).
+    fn square_block(pitch: f32, clear_lots: bool) -> (Map, [IntersectionID; 4], Vec<RoadID>) {
+        let mut map = Map::empty();
+        assert!(map.install_environment(Environment::new(1, 1)));
+        let pattern = LanePatternBuilder::default().build();
+        let c = |dx, dy| vec3(100.0 + dx * pitch, 100.0 + dy * pitch, 0.0);
+        let corners = [
+            map.add_intersection(c(-0.5, -0.5)),
+            map.add_intersection(c(0.5, -0.5)),
+            map.add_intersection(c(0.5, 0.5)),
+            map.add_intersection(c(-0.5, 0.5)),
+        ];
+        let roads = [
+            map.connect(corners[0], corners[1], &pattern, RoadSegmentKind::Straight)
+                .unwrap(),
+            map.connect(corners[1], corners[2], &pattern, RoadSegmentKind::Straight)
+                .unwrap(),
+            map.connect(corners[2], corners[3], &pattern, RoadSegmentKind::Straight)
+                .unwrap(),
+            map.connect(corners[3], corners[0], &pattern, RoadSegmentKind::Straight)
+                .unwrap(),
+        ];
+        map.finalize_import(&corners, &roads);
+        if clear_lots {
+            let generated: Vec<_> = map.lots.keys().collect();
+            for &id in &generated {
+                map.remove_lot_record(id);
+            }
+            map.spatial_map.remove_lots(generated);
+        }
+        (map, corners, roads.to_vec())
+    }
+
+    /// The single face of a one-block map.
+    fn sole_face(map: &Map) -> Block {
+        let index = BlockIndex::rebuild(map);
+        assert_eq!(index.len(), 1, "the fixture is one block");
+        let face = index.blocks().next().unwrap().1.clone();
+        face
+    }
+
+    #[test]
+    fn block_raster_marks_lots_and_leaves_the_interior_free() {
+        let (map, _, _) = square_block(120.0, false);
+        let block = sole_face(&map);
+        let rendered = map.render_snapshot().render_block_raster(&block).unwrap();
+        // Every frontage lot inside the curb is marked at its centre.
+        let mut marked = 0;
+        for lot in map.lots.values() {
+            let centre = lot.shape.center();
+            if block.curb.contains(centre) {
+                assert_eq!(
+                    rendered.raster.get_at(centre),
+                    Cell::Occupied,
+                    "lot at {centre:?} must be marked"
+                );
+                marked += 1;
+            }
+        }
+        assert!(marked > 0, "the fixture generates frontage lots");
+        // The interior stays free: no lot, deck, stroke or water reaches it.
+        assert_eq!(rendered.raster.get_at(vec2(100.0, 100.0)), Cell::Free);
+    }
+
+    #[test]
+    fn block_raster_finds_an_apron_whose_building_is_outside_the_query() {
+        // H1/H6: the apron index is queried separately, so a building that the lot/building
+        // query never returns cannot hide its apron.
+        let (mut map, _, roads) = square_block(120.0, true);
+        let mut sites: HopSlotMap<BuildingID, ()> = HopSlotMap::with_key();
+        let site = sites.insert(());
+        let apron = OBB::new(vec2(100.0, 100.0), Vec2::X, 12.0, 12.0);
+        let far = OBB::new(vec2(900.0, 900.0), Vec2::X, 12.0, 12.0);
+        map.guard_service_frontage((roads[0], site, 0), [apron, far]);
+        let block = sole_face(&map);
+        let rendered = map.render_snapshot().render_block_raster(&block).unwrap();
+        // Nothing else occupies the interior (lots cleared, dry, decks far away): only the
+        // apron can mark it.
+        assert_eq!(
+            rendered.raster.get_at(vec2(100.0, 100.0)),
+            Cell::Occupied,
+            "the apron must be marked even though its building is outside the query"
+        );
+    }
+
+    #[test]
+    fn block_raster_composes_junction_decks() {
+        let (map, corners, _) = square_block(120.0, true);
+        let block = sole_face(&map);
+        // Every corner carries a deck polygon of its own.
+        for &corner in &corners {
+            assert!(
+                junction_deck(&map, corner).0.len() >= 3,
+                "the corner deck must exist"
+            );
+        }
+        let rendered = map.render_snapshot().render_block_raster(&block).unwrap();
+        // Independently compose the same face: exterior + holes + decks. With lots cleared,
+        // no aprons, only own roads and dry ground, this is exactly what the renderer must
+        // produce — cell by cell.
+        let mut expected = Raster::covering_bounded(
+            Vec2::X,
+            block.aabb.ll,
+            block.aabb.ur,
+            Cell::Free,
+            RASTER_MAX_CELLS,
+        )
+        .unwrap();
+        expected.mark_outside(&block.curb);
+        for &corner in &corners {
+            expected.mark_inside(&junction_deck(&map, corner));
+        }
+        for j in 0..rendered.raster.h as i32 {
+            for i in 0..rendered.raster.w as i32 {
+                assert_eq!(
+                    rendered.raster.get(i, j),
+                    expected.get(i, j),
+                    "cell ({i},{j}) deviates from exterior + decks"
+                );
+            }
+        }
+        // The interior stays free: no deck reaches the middle of a 120 m block.
+        assert_eq!(rendered.raster.get_at(vec2(100.0, 100.0)), Cell::Free);
+    }
+
+    #[test]
+    fn block_raster_skips_faces_over_the_cell_cap() {
+        // H6: the rounded dimensions are checked before allocation; a huge face is skipped.
+        let (small, _, _) = square_block(120.0, true);
+        let block = sole_face(&small);
+        assert!(small
+            .render_snapshot()
+            .render_block_raster(&block)
+            .is_some());
+        let (big, _, _) = square_block(250.0, true);
+        let block = sole_face(&big);
+        assert!(
+            big.render_snapshot().render_block_raster(&block).is_none(),
+            "250 x 250 m exceeds the {RASTER_MAX_CELLS} cell cap"
+        );
+    }
+
+    #[test]
+    fn block_raster_returns_curb_runs_and_trees() {
+        let (mut map, _, _) = square_block(120.0, true);
+        let pos = vec2(100.0, 100.0);
+        map.environment_mut_for_test().trees.insert(
+            pos,
+            Tree {
+                pos,
+                size: 1.0,
+                col: 0.5,
+                dir: Vec2::X,
+            },
+        );
+        let block = sole_face(&map);
+        let rendered = map.render_snapshot().render_block_raster(&block).unwrap();
+        // Curb runs: consecutive pairs, closed.
+        assert_eq!(rendered.curb_runs.len(), block.curb.0.len());
+        assert_eq!(rendered.curb_runs.last().unwrap().1, block.curb.0[0]);
+        for (a, b) in &rendered.curb_runs {
+            assert!(block.curb.0.contains(a) && block.curb.0.contains(b));
+        }
+        // Trees: the existing tree inside the face, sorted out of grid scan order.
+        assert_eq!(rendered.trees, vec![ExistingTree { pos, size: 1.0 }]);
     }
 }
