@@ -155,6 +155,7 @@ mod tests {
     };
     use crate::tests::TestCtx;
     use crate::world_command::WorldCommand;
+    use crate::Simulation;
     use geom::{vec2, vec3, PolyLine3, Vec2, OBB};
     use prototypes::{Density, ZoneKind};
 
@@ -443,6 +444,46 @@ mod tests {
         assert!(
             yard.take_updated_chunks().next().is_some(),
             "a lot layout change must dirty the yard subscribers"
+        );
+    }
+
+    /// A paint-only undo/redo restores zone cells without touching the map;
+    /// the committed-yard vote changes with the cells, so the Yard
+    /// subscribers must be notified in both directions (PI-LOTFILL-R2-f item
+    /// 4). Without the notify the plates stay stale until an unrelated
+    /// snapshot dispatch.
+    #[test]
+    fn paint_undo_and_redo_notify_yard_subscribers() {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(400.0, 100.0, 0.0)]);
+        let lot = ctx.g.map().lots().values().next().unwrap().clone();
+        let mut yard = ctx.g.map().subscribers.subscribe(UpdateType::Yard);
+
+        let tracked = |sim: &mut Simulation, commands: Vec<WorldCommand>| {
+            let mut batch = crate::world_command::WorldCommands::from(commands);
+            batch.track_construction(sim);
+            sim.apply_commands(batch.iter());
+        };
+        tracked(
+            &mut ctx.g,
+            vec![WorldCommand::ZonePaint {
+                area: lot.shape,
+                kind: Some(ZoneKind::Residential),
+                density: Density::Low,
+            }],
+        );
+        yard.take_updated_chunks().count();
+
+        tracked(&mut ctx.g, vec![WorldCommand::UndoConstruction]);
+        assert!(
+            yard.take_updated_chunks().next().is_some(),
+            "painting undo must notify Yard subscribers about the restored cells"
+        );
+
+        tracked(&mut ctx.g, vec![WorldCommand::RedoConstruction]);
+        assert!(
+            yard.take_updated_chunks().next().is_some(),
+            "painting redo must notify Yard subscribers about the restored cells"
         );
     }
 }
