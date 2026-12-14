@@ -174,6 +174,7 @@ fn tool_properties(uiw: &UiWorld, sim: &Simulation, yakui_width: f32) -> bool {
                         }
                     });
                 });
+                crate::gui::roadbuild::road_replacement_controls(sim, uiw);
                 let selected = *uiw.read::<Tool>();
                 match selected {
                     Tool::Footpath => crate::gui::footpath::properties(uiw),
