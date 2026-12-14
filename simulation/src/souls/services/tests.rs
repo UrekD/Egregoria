@@ -247,14 +247,16 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
     crate::souls::residence::on_house_built(&mut test.g, house);
     spawn_human(&mut test.g, house).unwrap();
     // Hand-staff the depot company so the commissioned trucks have a crew,
-    // exactly as a legacy roster would provide.
+    // exactly as a legacy roster would provide: one worker per roster seat
+    // (vehicles x crew_per_trip x shift_count = 6), so whichever shift the
+    // 48-hour window crosses, the active shift's bay crew is seated.
     let Some(SoulID::GoodsCompany(company)) =
         test.g.read::<crate::map_dynamic::BuildingInfos>().owner(depot)
     else {
         panic!("missing depot company");
     };
     let mut crew = Vec::new();
-    for worker in 0..2 {
+    for worker in 0..6 {
         let house = test.build_house_near(vec2(245. + 25. * worker as f32, 435.));
         let human = spawn_human(&mut test.g, house).unwrap();
         test.g.world.edit_human(human, |human| {
@@ -296,10 +298,9 @@ fn p9b_1c_legacy_city_collects_and_keeps_ambulances_for_forty_eight_hours() {
     // services-only step can never do. The calendar rides along, rotating
     // service deadlines and depot shifts on its own.
     //
-    // Start mid-shift-0 (04:00): the two hand-staffed crew seat into the
-    // depot's shift-0 roster slots, so shift 0 must be the active shift for
-    // them to count as the bay crew. Off-shift they walk home and the depot
-    // reports a staffing blocker instead of dispatching.
+    // Start at 04:00. Every roster seat is hand-staffed above, so the bay
+    // crew check finds a seated, on-site crew in the active shift at any hour
+    // of the 48-hour window; the start time only pins the calendar phase.
     *test.g.write::<GameTime>() = GameTime::new(Tick(4 * prototypes::TICKS_PER_HOUR));
     // Seed the house past the pickup threshold with a dispatchable request.
     // Resident-driven accrual alone cannot cross the ten-unit threshold within
