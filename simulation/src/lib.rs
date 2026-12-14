@@ -31,6 +31,7 @@ use std::io::{Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::ptr::addr_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 use utils::rand_provider::RandProvider;
@@ -1840,36 +1841,147 @@ impl Simulation {
         self.save_snapshot_and_replay(save_name);
     }
 
-    /// Saves through the usual snapshot and replay paths and reports snapshot success.
-    pub fn save_snapshot_and_replay(&self, save_name: &str) -> bool {
+    /// Saves through the usual snapshot and replay paths and reports the
+    /// publication outcome; only [`SaveOutcome::Refused`] leaves the
+    /// previous save untouched.
+    pub fn save_snapshot_and_replay(&self, save_name: &str) -> SaveOutcome {
+        self.save_snapshot_and_replay_with_limit(save_name, MAX_SNAPSHOT_BYTES)
+    }
+
+    /// [Self::save_snapshot_and_replay] with an explicit capture limit.
+    pub fn save_snapshot_and_replay_with_limit(
+        &self,
+        save_name: &str,
+        limit: usize,
+    ) -> SaveOutcome {
         if self.read::<Replay>().migrated_city() {
             let zip = CompressedBincode::filename(save_name);
             let bc = Bincode::filename(save_name);
             match open_snapshot(&zip, &bc) {
                 Ok((file, kind, _)) => {
                     if !current_snapshot_file(file, kind).unwrap_or(false) {
-                        log::error!("Save the migrated city to a new slot to preserve the original");
-                        return false;
+                        log::error!(
+                            "Save the migrated city to a new slot to preserve the original"
+                        );
+                        return SaveOutcome::Refused;
                     }
                 }
                 Err(SaveLoadError::NotFound) => {}
                 Err(error) => {
                     log::error!("Could not check the original snapshot: {error}");
-                    return false;
+                    return SaveOutcome::Refused;
                 }
             }
         }
-        if CompressedBincode::save(self, save_name).is_none() {
-            return false;
-        }
+        // Every save stamps a fresh revision so the published snapshot and
+        // its replay sidecar always agree; a stale sidecar never matches.
+        let revision = Self::fresh_snapshot_revision();
+        let encoded = self
+            .capture_slot_with_limit(revision, limit)
+            .and_then(|capture| capture.encode_with_limit(limit));
+        let encoded = match encoded {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                log::error!("Save {save_name} refused: {error}; the previous save is unchanged");
+                return SaveOutcome::Refused;
+            }
+        };
         let replay = self.read::<Replay>();
         let name = format!("{save_name}_replay");
-        if replay.enabled {
-            saveload::JSONPretty::save(&*replay, &name);
-        } else if let Err(error) = remove_replay(&ReplayJson::filename(&name)) {
-            log::error!("Could not remove replay {name}: {error}");
+        let sidecar = if replay.enabled {
+            let mut bytes = Vec::new();
+            match ReplayJson::write_sidecar(&replay.exportable(), revision, &mut bytes) {
+                Ok(()) => Some(bytes),
+                Err(error) => {
+                    log::error!("Save {save_name} refused: replay export failed: {error}; the previous save is unchanged");
+                    return SaveOutcome::Refused;
+                }
+            }
+        } else {
+            None
+        };
+        let zip = CompressedBincode::filename(save_name);
+        let sidecar_path = ReplayJson::filename(&name);
+        // Gate the save on the previous replay being fully readable, before
+        // anything is replaced or removed: an unreadable sidecar aborts here
+        // while every artifact is still the previous save. Only a missing
+        // (NotFound) previous replay may proceed without it; this covers the
+        // recording-off deletion path too.
+        if let Err(error) = std::fs::read(&sidecar_path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::error!(
+                    "Save {save_name} refused: previous replay {name} unreadable: {error}; nothing was replaced"
+                );
+                return SaveOutcome::Refused;
+            }
         }
-        true
+        // Publish the sidecar before the snapshot: a failed sidecar write
+        // must not leave the new snapshot paired with a stale replay while
+        // claiming the previous save is unchanged. A rename that succeeded
+        // is never rolled back: a post-rename durability failure keeps the
+        // new files visible and reports uncertain durability; only a
+        // pre-rename failure leaves the previous save untouched.
+        let mut uncertain = false;
+        if let Some(bytes) = &sidecar {
+            match saveload::write_atomic(&sidecar_path, bytes) {
+                Ok(()) => {}
+                Err(saveload::AtomicWriteError::PostCommitDurability(error)) => {
+                    uncertain = true;
+                    log::warn!(
+                        "Replay {name} was replaced but its durability is uncertain: {error}"
+                    );
+                }
+                Err(error) => {
+                    log::error!("Could not publish replay {name}: {error}; nothing was replaced");
+                    return SaveOutcome::Refused;
+                }
+            }
+        }
+        match saveload::write_atomic(&zip, &encoded.into_snapshot_bytes()) {
+            Ok(()) => {}
+            Err(saveload::AtomicWriteError::PostCommitDurability(error)) => {
+                log::warn!(
+                    "Save {save_name} was replaced but its durability is uncertain: {error}"
+                );
+                return SaveOutcome::SavedDurabilityUncertain;
+            }
+            Err(error) => {
+                if uncertain {
+                    // The sidecar rename committed: it stays visible (never
+                    // roll back a committed rename) even though the snapshot
+                    // was refused before its own rename.
+                    log::error!(
+                        "Could not publish save {save_name}: {error}; the replay sidecar was already replaced and stays visible"
+                    );
+                    return SaveOutcome::PartiallySaved;
+                }
+                log::error!("Could not publish save {save_name}: {error}; nothing was replaced");
+                return SaveOutcome::Refused;
+            }
+        }
+        if sidecar.is_none() {
+            if let Err(error) = remove_replay(&sidecar_path) {
+                log::error!("Could not remove replay {name}: {error}");
+            }
+        }
+        if uncertain {
+            SaveOutcome::SavedDurabilityUncertain
+        } else {
+            SaveOutcome::Saved
+        }
+    }
+
+    /// A fresh, non-zero snapshot revision for every save: time entropy
+    /// mixed with a per-process sequence, so two saves never share a
+    /// revision even on a coarse clock.
+    fn fresh_snapshot_revision() -> SnapshotRevision {
+        static SAVE_REVISION_SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| u128::from(elapsed.as_nanos()))
+            .unwrap_or(0);
+        let seq = u128::from(SAVE_REVISION_SEQ.fetch_add(1, Ordering::SeqCst) & 0xFFFFF);
+        SnapshotRevision::new((nanos << 20) | seq)
     }
 
     pub fn pos<E: WorldTransform>(&self, id: E) -> Option<Vec3> {
@@ -2171,6 +2283,32 @@ fn deserialize_save_header<'de, D: Deserializer<'de>>(
         )));
     }
     Ok(header)
+}
+
+/// The publication outcome of a disk save. Only [`SaveOutcome::Refused`]
+/// guarantees the previous save is intact.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// Both artifacts were replaced and synced: the save is durable.
+    Saved,
+    /// The renames succeeded but a final directory sync failed: the new pair
+    /// is visible on disk and its crash durability is uncertain. A committed
+    /// rename is never rolled back.
+    SavedDurabilityUncertain,
+    /// The replay sidecar was replaced but the snapshot was refused before
+    /// its rename: the pair on disk is inconsistent (new replay, old
+    /// snapshot) until the next save; nothing is rolled back.
+    PartiallySaved,
+    /// Refused before any replacement: the previous save is intact.
+    Refused,
+}
+
+impl SaveOutcome {
+    /// True when the save was published, durably or not: callers must not
+    /// claim the previous save is unchanged.
+    pub fn is_saved(&self) -> bool {
+        !matches!(self, SaveOutcome::Refused)
+    }
 }
 
 #[derive(Debug)]

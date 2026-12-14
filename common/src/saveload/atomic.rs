@@ -3,10 +3,27 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "test-seams")]
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 const MAX_STAGING_ATTEMPTS: usize = 1024;
 static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only fault injection, compiled only with the `test-seams` feature:
+/// consulted after a successful rename and before the destination directory
+/// is synced. When the callback returns `Err`, the replacement stays visible
+/// and the write reports [`AtomicWriteError::PostCommitDurability`] — the
+/// crash-durability failure mode of an already-committed replacement.
+#[cfg(feature = "test-seams")]
+pub fn set_directory_sync_fault(
+    fault: Option<Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync + 'static>>,
+) {
+    *DIRECTORY_SYNC_FAULT.lock().unwrap() = fault;
+}
+#[cfg(feature = "test-seams")]
+static DIRECTORY_SYNC_FAULT: Mutex<Option<Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>>> =
+    Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Durability {
@@ -81,6 +98,13 @@ pub(super) fn write_staged(
     }
 
     if durable {
+        #[cfg(feature = "test-seams")]
+        {
+            let fault = DIRECTORY_SYNC_FAULT.lock().unwrap().clone();
+            if let Some(fault) = fault {
+                fault(path).map_err(AtomicWriteError::PostCommitDurability)?;
+            }
+        }
         sync_directory(parent).map_err(AtomicWriteError::PostCommitDurability)?;
     }
     Ok(())

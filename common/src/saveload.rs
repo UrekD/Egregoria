@@ -11,6 +11,8 @@ mod atomic;
 mod slots;
 
 pub use atomic::{sweep_stale_tmp, write_atomic, AtomicWriteError};
+#[cfg(feature = "test-seams")]
+pub use atomic::set_directory_sync_fault;
 use atomic::{write_staged, Durability};
 
 /// Stream a durable replacement into a buffered file beside the destination.

@@ -35,5 +35,6 @@ diff = "0.1.13"
 
 
 [dev-dependencies]
+common = { path = "../common", features = ["test-seams"] }
 easybench = "1.1.0"
 quickcheck = "1.0.3"

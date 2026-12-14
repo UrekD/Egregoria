@@ -82,7 +82,10 @@ fn main() {
         }
 
         if last_saved.elapsed().as_secs() > opt.autosave {
-            w.save_to_disk("world");
+            match w.save_snapshot_and_replay("world") {
+                simulation::SaveOutcome::Saved => {}
+                outcome => log::warn!("autosave incomplete: {outcome:?}"),
+            }
             last_saved = Instant::now();
         }
 
