@@ -542,7 +542,6 @@ pub struct Router {
     pub last_error: Option<RouterError>,
     pub trip_start: Option<Tick>,
     #[inspect(skip)]
-    #[serde(skip)]
     trip_origin: Option<Destination>,
     #[inspect(skip)]
     pub(crate) trip_mode: TripProgress,
@@ -2210,12 +2209,6 @@ impl Router {
         self.trip_start.and(self.trip_origin)
     }
 
-    pub(crate) fn restore_trip_origin(&mut self, origin: Destination) {
-        if self.trip_start.is_some() {
-            self.trip_origin = Some(origin);
-        }
-    }
-
     /// `can_drive` for a car that keeps waiting for a route, evaluated again only when its
     /// inputs change: the nearest lanes and their reachability are fixed between lane edits.
     fn can_drive_cached(&mut self, map: &Map, from: Vec3, to: Vec3) -> bool {
@@ -3667,11 +3660,14 @@ mod tests {
 
         let bytes = Bincode::encode(&ctx.g).unwrap();
         let saved: crate::SimulationDeser = Bincode::decode(&bytes).unwrap();
+        // PI-COMPAT-P1.2 item 2: trip_origin is persisted inline with the
+        // router; the legacy optional side-section join is retired. Dropping
+        // a stale section from the snapshot must not lose the origin.
         let mut legacy: crate::SimulationDeser = Bincode::decode(&bytes).unwrap();
         legacy.res.remove("trip_origins");
         let legacy = legacy.into_sim().unwrap();
         assert_eq!(legacy.get(human).unwrap().router.trip_start, Some(Tick(5)));
-        assert_eq!(legacy.get(human).unwrap().router.trip_origin(), None);
+        assert_eq!(legacy.get(human).unwrap().router.trip_origin(), Some(origin));
 
         let restored = saved.into_sim().unwrap();
         let citizen = restored.get(human).unwrap();

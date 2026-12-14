@@ -431,7 +431,6 @@ fn p8_tram_map_stock_tape_hashes() {
         ("transit", 3643630093150755263),
         ("transit_stats", 3093949403449305588),
         ("transport_grid", 9137033585548243277),
-        ("trip_origins", 956286968014291186),
         ("trip_stats", 6662973804773207269),
         ("utility_flow", 1912573936028582372),
         ("utility_water_sample", 1912573936028582372),
