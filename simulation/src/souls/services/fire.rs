@@ -5,7 +5,7 @@ use common::saveload::{Bincode, DecodeLimits, Encoder};
 use geom::{Shape, Vec2, Vec3};
 use ordered_float::OrderedFloat;
 use prototypes::{
-    try_prototype, FireServiceSpec, GameTime, Money, RecTimeInterval, ServiceID, ServiceKind, Tick, TICKS_PER_HOUR, TICKS_PER_MINUTE,
+    game_secs_to_ticks, try_prototype, FireServiceSpec, GameTime, Money, RecTimeInterval, ServiceID, ServiceKind, Tick, TICKS_PER_DAY, TICKS_PER_HOUR, TICKS_PER_MINUTE,
 };
 use serde::{Deserialize, Serialize};
 
@@ -185,6 +185,10 @@ struct Station {
     overtime_ticks: u64,
     returned: u64,
     recovered: u64,
+    /// Last pass that credited standby overtime (None until the first
+    /// credited pass). Each pass credits the elapsed time since this stamp,
+    /// so extra roster passes cannot inflate the total (P1.1 item 3).
+    standby_credit: Option<Tick>,
 }
 
 const WIRE_SEATS: usize = 8;
@@ -247,6 +251,7 @@ impl<'de> Deserialize<'de> for Station {
             overtime_ticks: wire.overtime_ticks,
             returned: wire.returned,
             recovered: wire.recovered,
+            standby_credit: None,
         })
     }
 }
@@ -2227,6 +2232,7 @@ fn install_station(sim: &Simulation, site: BuildingID, units: Vec<Unit>) {
                 overtime_ticks: 0,
                 returned: 0,
                 recovered: 0,
+                standby_credit: None,
             }
         )
         .is_none());
@@ -2827,6 +2833,23 @@ fn incoming_crew(seat: usize, spec: &FireServiceSpec) -> Option<std::ops::Range<
 /// pair still commuting keeps coverage alive. The hold never runs past the
 /// replacement's own shift end, and its minutes account as overtime because
 /// they fall outside the official window.
+/// The tick at which a seat's standby window opened: its official
+/// turnover, `8 * 3600` seconds past the shift start, most recent
+/// occurrence at or before `now`. A pure function of the saved roster
+/// and clock, so every pass credits the same elapsed total (P1.1 item 3).
+fn standby_window_open(seat_start: i32, now: Tick) -> Tick {
+    // daysec(t) = ((t + 8h) mod DAY) * SECONDS_PER_MINUTE / TICKS_PER_MINUTE;
+    // invert for the window target and track the latest matching tick.
+    let target = (seat_start + 8 * 3600).rem_euclid(24 * 3600) as u64;
+    // Reduce to the day phase BEFORE subtracting the 8-hour offset: unsigned
+    // wrapping before reduction shifts the phase by 2^64 mod DAY, opening the
+    // window hours off (HOTFIX-J item 3).
+    let phase = ((game_secs_to_ticks(target) as i64) - (8 * TICKS_PER_HOUR) as i64)
+        .rem_euclid(TICKS_PER_DAY as i64) as u64;
+    let r = now.0 % TICKS_PER_DAY;
+    Tick(now.0 - (r + TICKS_PER_DAY - phase) % TICKS_PER_DAY)
+}
+
 fn holding_over(
     seat: usize,
     spec: &FireServiceSpec,
@@ -3019,7 +3042,6 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
                 *seat = None;
             }
         }
-        let mut standby_hold = false;
         for index in 0..station.roster.len() {
             if station.roster[index].is_none() {
                 station.roster[index] = hired.pop_first();
@@ -3031,9 +3053,21 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
                     holding_over(index, &spec, &station.roster, sim, site, &daytime);
                 // Standby overtime: a held-over seat whose crew is idle (not
                 // out on a call) keeps earning the minutes past its official
-                // turnover while it waits for the replacement pair.
+                // turnover while it waits for the replacement pair. The
+                // credit is the ELAPSED standby time since the seat's window
+                // opened, recomputed from the saved roster and clock, so a
+                // checkpoint continuation credits exactly what the
+                // uninterrupted run credits; separate holds sum instead of
+                // competing through a maximum (P1.1 item 3).
                 if hold && !on_a_call(station, id) {
-                    standby_hold = true;
+                    let per_shift = spec.shift_seats() / usize::from(spec.shift_count);
+                    let seat_start = ((index / per_shift) * 8 * 3600) as i32;
+                    let open = standby_window_open(seat_start, now);
+                    let since = station
+                        .standby_credit
+                        .map_or(open, |prev| prev.max(open));
+                    station.overtime_ticks += now.0.saturating_sub(since.0);
+                    station.standby_credit = Some(now);
                 }
                 set_worker_shift(
                     &mut sim.world.humans,
@@ -3045,9 +3079,6 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
                     },
                 );
             }
-        }
-        if standby_hold {
-            station.overtime_ticks += TICKS_PER_MINUTE;
         }
         if previous != station.roster {
             fleet.request_alarm_wakes();
@@ -6428,6 +6459,7 @@ mod tests {
                         roster: roster.to_vec(),
                         overtime_ticks: 0,
                         returned: 0,
+                        standby_credit: None,
                         recovered: 0,
                     },
                 );
@@ -6670,6 +6702,7 @@ mod tests {
                         roster: vec![None; 8],
                         overtime_ticks: 0,
                         returned: 0,
+                        standby_credit: None,
                         recovered: 0,
                     },
                 );
