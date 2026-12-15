@@ -772,3 +772,45 @@ mod legacy_tests {
         assert_eq!(restored.world().trains.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod consist_spacing_tests {
+    use super::*;
+
+    // Coupled cars touch: each member starts exactly where the previous one ends, and the
+    // spacing comes from the per-prototype length — not from a shared GLB size (freight and
+    // passenger wagons share wagon_box.glb; the three EMU units share theirs).
+    #[test]
+    fn mixed_consist_and_emu_spacing_follow_prototype_lengths() {
+        drop(crate::tests::TestCtx::new_fast());
+        let loco = RollingStockID::new("locomotive");
+        let freight = RollingStockID::new("freight-wagon");
+        let passenger = RollingStockID::new("passenger-wagon");
+        let mix: Vec<(f32, f32)> =
+            wagons_loco_dists_lengths(&[loco, freight, passenger, freight]).collect();
+        assert_eq!(
+            mix,
+            vec![(0.0, 20.0), (20.0, 15.0), (35.0, 15.0), (50.0, 15.0)],
+            "mixed consist spacing must follow the prototype lengths"
+        );
+
+        let emu: Vec<(f32, f32)> = wagons_loco_dists_lengths(&[
+            RollingStockID::new("passenger-emu-front"),
+            RollingStockID::new("passenger-emu-middle"),
+            RollingStockID::new("passenger-emu-rear"),
+        ])
+        .collect();
+        let starts: Vec<f32> = emu.iter().map(|&(dist, _)| dist).collect();
+        let lengths: Vec<f32> = emu.iter().map(|&(_, length)| length).collect();
+        assert!(
+            lengths.iter().all(|&length| (length - 25.3).abs() < 1e-4),
+            "EMU lengths {lengths:?}"
+        );
+        assert!(
+            starts[0].abs() < 1e-4
+                && (starts[1] - 25.3).abs() < 1e-3
+                && (starts[2] - 50.6).abs() < 1e-3,
+            "EMU starts {starts:?}"
+        );
+    }
+}

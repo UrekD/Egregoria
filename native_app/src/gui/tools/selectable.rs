@@ -2133,7 +2133,9 @@ pub(crate) mod tests {
         let mut input = InputMap::default();
         let mut picker = VehiclePicker::default();
         picker.load_pick_meshes(test_assets());
-        for (&stock, offset) in stock.iter().skip(1).zip([8.0, 13.5]) {
+        for (&stock, offset) in stock.iter().skip(1).zip([7.0, 12.0]) {
+            // Each offset sits just inside its own model's end (wagon_box ±7.5 m, EMU ±12.64 m)
+            // so the probe lands on the stock it names rather than a neighbouring wagon.
             let wagon = sim
                 .world()
                 .wagons
@@ -2150,7 +2152,42 @@ pub(crate) mod tests {
         }
     }
 
-    fn assert_rail_end_pick(stock: &str, visible_end: Vec3) {
+    #[test]
+    fn every_rolling_stock_pick_bound_matches_its_prototype_length() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let assets = test_assets();
+        let mut checked = 0;
+        for stock in RollingStockPrototype::iter() {
+            let RenderAsset::Mesh { path } = &stock.asset else {
+                continue;
+            };
+            let bounds = PickMesh::load(assets, path)
+                .unwrap_or_else(|| panic!("{:?}: cannot load {path:?}", stock.id))
+                .bounds;
+            // The model runs along +X (the frontage); its rendered length tracks the simulation
+            // length so the pickable end and the visible end agree, centred on the wagon origin.
+            let length = bounds.ur.x - bounds.ll.x;
+            assert!(
+                (length - stock.length).abs() < 0.1,
+                "{:?}: model length {length} vs prototype {:?}",
+                stock.id,
+                stock.length,
+            );
+            assert!(
+                (bounds.ll.x + bounds.ur.x).abs() < 0.1,
+                "{:?}: model is not centred on its origin: {bounds:?}",
+                stock.id,
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 6, "every rolling stock prototype has a mesh bound");
+    }
+
+    /// Picks the rendered end of a single-wagon train from `visible_end` (a point on the model,
+    /// just inside its end) and asserts a point `beyond_end` (just past the model's end) lands on
+    /// nothing, so the probe tracks the real mesh bounds instead of a stale length.
+    fn assert_rail_end_pick(stock: &str, visible_end: Vec3, beyond_end: Vec3) {
         let sim = rail_pick_fixture(&[RollingStockID::new(stock)]);
         let (part, wagon) = sim.world().wagons.iter().next().unwrap();
         let train = wagon.itfollower.leader;
@@ -2167,6 +2204,15 @@ pub(crate) mod tests {
         assert_eq!(
             picker.pick(&sim, &input).map(|hit| (hit.entity, hit.part)),
             Some((train.into(), part.into())),
+            "{stock}: the rendered end is pickable",
+        );
+        let world_beyond =
+            center + forward * beyond_end.x + left * beyond_end.y + up * beyond_end.z;
+        input.ray = Some(Ray3::new(world_beyond + up * 18.0, -up));
+        assert_ne!(
+            picker.pick(&sim, &input).map(|hit| (hit.entity, hit.part)),
+            Some((train.into(), part.into())),
+            "{stock}: just past the rendered end is not the wagon",
         );
     }
 
@@ -2297,12 +2343,22 @@ pub(crate) mod tests {
 
     #[test]
     fn vehicle_destination_round2_picks_the_rendered_locomotive_end() {
-        assert_rail_end_pick("locomotive", vec3(8.6806, 0.4852, 0.5674));
+        // locomotive_diesel spans x -10..10: probe just inside its nose and just past it.
+        assert_rail_end_pick(
+            "locomotive",
+            vec3(9.4, 0.4852, 0.5674),
+            vec3(10.6, 0.4852, 0.5674),
+        );
     }
 
     #[test]
     fn vehicle_destination_round2_picks_the_rendered_freight_wagon_end() {
-        assert_rail_end_pick("freight-wagon", vec3(8.6246, -0.4852, 0.5674));
+        // wagon_box spans x -7.5..7.5 (a 15 m wagon): the old 8.62 probe fell outside it.
+        assert_rail_end_pick(
+            "freight-wagon",
+            vec3(7.0, -0.4852, 0.5674),
+            vec3(8.1, -0.4852, 0.5674),
+        );
     }
 
     #[test]
@@ -2315,7 +2371,9 @@ pub(crate) mod tests {
         });
         let mut map = map_with_buildings(dry_environment(), Buildings::default());
         let center = vec2(100.0, 120.0);
-        let footprint = OBB::new(center, Vec2::X, 100.0, 38.0);
+        // The 30 m trading model is wider than the lot it stands on, so it overhangs every edge;
+        // a car parked in that overhang is hidden by the model and stops being pickable.
+        let footprint = OBB::new(center, Vec2::X, 16.0, 16.0);
         let kind = BuildingKind::ExternalTrading;
         let building = map
             .build_special_building(
@@ -2328,9 +2386,18 @@ pub(crate) mod tests {
                 None,
             )
             .unwrap();
-        let overhang = center + footprint.axis()[0].normalize() * 40.0;
-        assert!(!footprint.contains(overhang));
-        let position = overhang.z(map.get(building).unwrap().height);
+        let height = map.get(building).unwrap().height;
+        // A point on the model's roof 6.7 m above its base, well inside its 30 m footprint but
+        // outside the 16 m lot. Placed in the instanced-mesh shader's frame — the frame
+        // `instance_ray` inverts — because `Transform::project`'s rotate-up frame mirrors it
+        // across the frontage, which would park the car beside the roof instead of under it.
+        let forward = instance_dir(&footprint).expect("a non-degenerate lot has a frontage");
+        let left = (-forward.perp_up())
+            .try_normalize()
+            .expect("a frontage has a left");
+        let overhang = center.z(height) + forward * 10.0 + left * 10.0;
+        assert!(!footprint.contains(overhang.xy()));
+        let position = overhang;
         ctx.sim.insert(map);
         let car = spawn_driving_vehicle(&mut ctx.sim, VehicleKind::Car, Transform::new(position))
             .unwrap();
@@ -2346,11 +2413,11 @@ pub(crate) mod tests {
             Some(car.into())
         );
         picker.load_pick_meshes(test_assets());
-        let local_ray = Ray3::new(vec3(40.0, 0.0, 24.0), -Vec3::Z);
+        let local_ray = Ray3::new(vec3(10.0, 10.0, 24.0), -Vec3::Z);
         let roof = picker.building_meshes[&kind]
             .depth(local_ray, 0.0..=24.0)
             .unwrap();
-        assert!((24.0 - roof - 4.6521).abs() < 0.01);
+        assert!((24.0 - roof - 6.7012).abs() < 0.01, "roof depth {roof}");
         assert!(picker.pick(&ctx.sim, &input).is_none());
         drop(picker);
         drop(input);
