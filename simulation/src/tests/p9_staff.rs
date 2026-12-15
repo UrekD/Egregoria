@@ -149,7 +149,11 @@ fn crew_home(test: &TestCtx, station: BuildingID) -> usize {
         .crew
         .into_iter()
         .flatten()
-        .filter(|&id| test.g.get(id).is_some_and(|human| human.location == Location::Building(station)))
+        .filter(|&id| {
+            test.g
+                .get(id)
+                .is_some_and(|human| human.location == Location::Building(station))
+        })
         .count()
 }
 
@@ -166,7 +170,9 @@ fn p9b_staff_unreachable_worker_is_not_seated() {
         let home = map.get(island).unwrap();
         let station_road = map.get(station).unwrap().connected_road;
         assert!(
-            home.door_pos.y > 200.0 && home.door_pos.y < 300.0 && home.connected_road != station_road,
+            home.door_pos.y > 200.0
+                && home.door_pos.y < 300.0
+                && home.connected_road != station_road,
             "the island house stands at {:?} on {:?}",
             home.door_pos,
             home.connected_road
@@ -179,7 +185,10 @@ fn p9b_staff_unreachable_worker_is_not_seated() {
         let home = test.build_house_near(vec2(x, 435.0));
         crew.push(seat_worker(&mut test, station, home));
     }
-    assert!(stranded < crew[0], "the fixture must offer the stranded worker first");
+    assert!(
+        stranded < crew[0],
+        "the fixture must offer the stranded worker first"
+    );
     let mut workers = vec![stranded];
     workers.extend(&crew);
     test.g.world.companies[company].workers.0 = workers;
@@ -203,7 +212,10 @@ fn p9b_staff_stock_station_keeps_two_trucks_and_fourteen_seats() {
     let view = service_station(&test.g, station).unwrap();
     // v0.16 stock: two bays, three shifts of two crews of two, plus relief seats.
     assert_eq!((view.crew.len(), view.units.len()), (14, 2));
-    assert_eq!(GoodsCompanyID::new("fire-station").prototype().n_workers, 14);
+    assert_eq!(
+        GoodsCompanyID::new("fire-station").prototype().n_workers,
+        14
+    );
 }
 
 #[test]
@@ -218,7 +230,11 @@ fn p9b_staff_roster_and_trucks_follow_the_prototype() {
     let view = service_station(&test.g, station).unwrap();
     // Three shifts of two crews of two, plus the two relief seats.
     assert_eq!(view.crew.len(), 14);
-    assert_eq!(view.units.len(), 2, "the frontage has room for a second bay");
+    assert_eq!(
+        view.units.len(),
+        2,
+        "the frontage has room for a second bay"
+    );
     assert_ne!(view.units[0].truck, view.units[1].truck);
     assert_eq!((view.vehicles_home(), view.vehicles_out()), (2, 0));
 }
@@ -237,7 +253,10 @@ fn p9b_staff_station_stays_manned_while_one_crew_is_out() {
         crew,
     } = two_crew_station();
     test.tick_fast();
-    assert_eq!(service_station(&test.g, station).unwrap().crew[..4], crew.iter().map(|&id| Some(id)).collect::<Vec<_>>()[..]);
+    assert_eq!(
+        service_station(&test.g, station).unwrap().crew[..4],
+        crew.iter().map(|&id| Some(id)).collect::<Vec<_>>()[..]
+    );
     let target = house_on_loop(&mut test, 121.0);
     assert!(offer_fixture_fire(&test.g, target));
     let mut out = false;
@@ -279,8 +298,10 @@ fn p9b_staff_two_simultaneous_fires_both_get_a_truck() {
     let mut trucks = None;
     for _ in 0..40_000 {
         test.tick_fast();
-        let (Some(a), Some(b)) = (fire_incident(&test.g, first), fire_incident(&test.g, second))
-        else {
+        let (Some(a), Some(b)) = (
+            fire_incident(&test.g, first),
+            fire_incident(&test.g, second),
+        ) else {
             continue;
         };
         let fleet = test.g.read::<FireFleet>();
@@ -306,7 +327,10 @@ fn p9b_staff_two_simultaneous_fires_both_get_a_truck() {
     let view = service_station(&test.g, station).unwrap();
     assert_eq!(view.returned, 2, "phases {:?}", view.units);
     assert_eq!(view.vehicles_out(), 0);
-    assert!(view.units.iter().all(|unit| unit.phase != Some(ServiceTripPhase::Working)));
+    assert!(view
+        .units
+        .iter()
+        .all(|unit| unit.phase != Some(ServiceTripPhase::Working)));
     let _ = elapsed_tick(&test.g);
 }
 
@@ -388,7 +412,8 @@ fn p9b_staff_patrol_keeps_a_truck_and_crew_home_and_leaves_a_mark() {
     } = two_crew_station_with(true);
     house_on_loop(&mut test, 121.0);
     assert!(
-        tick_until(&mut test, 20_000, |test| patrol_unit(test, station).is_some()),
+        tick_until(&mut test, 20_000, |test| patrol_unit(test, station)
+            .is_some()),
         "no patrol started"
     );
     let stop = {
@@ -396,7 +421,10 @@ fn p9b_staff_patrol_keeps_a_truck_and_crew_home_and_leaves_a_mark() {
         let patrolling: Vec<_> = view.units.iter().filter(|unit| unit.patrol).collect();
         assert_eq!(patrolling.len(), 1);
         assert_eq!((view.vehicles_home(), view.vehicles_out()), (1, 1));
-        assert_eq!((view.crews_home, view.crews_out, view.open_calls), (1, 1, 0));
+        assert_eq!(
+            (view.crews_home, view.crews_out, view.open_calls),
+            (1, 1, 0)
+        );
         patrolling[0].incident.unwrap()
     };
     let stop_at = test.g.map().get(stop).unwrap().door_pos.xy();
@@ -408,7 +436,10 @@ fn p9b_staff_patrol_keeps_a_truck_and_crew_home_and_leaves_a_mark() {
                 return true;
             };
             seen_outbound |= phase == ServiceTripPhase::Outbound;
-            assert!(crew_home(test, station) >= 2, "the station emptied in {phase:?}");
+            assert!(
+                crew_home(test, station) >= 2,
+                "the station emptied in {phase:?}"
+            );
             let now = elapsed_tick(&test.g);
             mark = mark.max(test.g.read::<FireFleet>().patrol_prevention(stop_at, now));
             false
@@ -455,8 +486,10 @@ fn recall_patrol_in(phase: ServiceTripPhase) -> (TestCtx, BuildingID) {
     assert!(offer_fixture_fire(&test.g, second));
     let mut responses = None;
     assert!(tick_until(&mut test, 6_000, |test| {
-        let (Some(a), Some(b)) = (fire_incident(&test.g, first), fire_incident(&test.g, second))
-        else {
+        let (Some(a), Some(b)) = (
+            fire_incident(&test.g, first),
+            fire_incident(&test.g, second),
+        ) else {
             return false;
         };
         let fleet = test.g.read::<FireFleet>();
@@ -501,9 +534,18 @@ macro_rules! patrol_yields {
     };
 }
 
-patrol_yields!(p9b_staff_patrol_yields_to_a_call, ServiceTripPhase::Outbound);
-patrol_yields!(p9b_staff_patrol_yields_to_a_call_while_boarding, ServiceTripPhase::Boarding);
-patrol_yields!(p9b_staff_patrol_yields_to_a_call_while_returning, ServiceTripPhase::Returning);
+patrol_yields!(
+    p9b_staff_patrol_yields_to_a_call,
+    ServiceTripPhase::Outbound
+);
+patrol_yields!(
+    p9b_staff_patrol_yields_to_a_call_while_boarding,
+    ServiceTripPhase::Boarding
+);
+patrol_yields!(
+    p9b_staff_patrol_yields_to_a_call_while_returning,
+    ServiceTripPhase::Returning
+);
 
 #[test]
 fn p9b_staff_reload_after_a_recalled_patrol_resumes_both_trucks() {
@@ -666,7 +708,8 @@ fn p9b_staff_a_patrol_never_empties_a_single_crew_station() {
     assert_eq!(view.units.len(), 2, "the fixture must offer a second bay");
     assert_eq!(crew_home(&test, station), 2, "the crew must be on duty");
     assert!(
-        !tick_until(&mut test, 20_000, |test| patrol_unit(test, station).is_some()),
+        !tick_until(&mut test, 20_000, |test| patrol_unit(test, station)
+            .is_some()),
         "the patrol took the station's only crew"
     );
     let target = house_on_loop(&mut test, 330.0);

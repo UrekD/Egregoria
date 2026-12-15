@@ -24,10 +24,10 @@ fn pane_hash(id: u32, floor_id: u32, bucket: u32) -> f32 {
 /// Zero by day, on meshes without `_WINDOW` (the all-zero fallback) and on non-glass
 /// vertices: `_WINDOW` is (0, 1] with 0 = not glass, so the lit test must keep the
 /// `window > 0` guard, never an occupancy test alone.
-fn window_emissive(attrs: vec4<f32>, _wpos: vec3<f32>, sun: vec3<f32>, time: f32) -> vec3<f32> {
+fn window_emissive(attrs: vec4<f32>, occ: f32, _wpos: vec3<f32>, sun: vec3<f32>, time: f32) -> vec3<f32> {
     // Night factor from the sun altitude: 1 deep at night, 0 in the day, fading at dusk.
     let night: f32 = 1.0 - smoothstep(-0.05, 0.15, sun.z);
-    if (attrs.x <= 0.0 || night <= 0.0) {
+    if (attrs.x <= 0.0 || occ <= 0.0 || night <= 0.0) {
         return vec3(0.0);
     }
 
@@ -45,7 +45,7 @@ fn window_emissive(attrs: vec4<f32>, _wpos: vec3<f32>, sun: vec3<f32>, time: f32
 
     let h = pane_hash(pane_id, floor_id, bucket);
     // Occupancy grows with the night: a few panes at dusk, most deep at night.
-    let occupancy: f32 = 0.65 * night;
+    let occupancy: f32 = 0.65 * night * occ;
     if (h >= occupancy) {
         return vec3(0.0);
     }

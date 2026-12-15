@@ -748,12 +748,16 @@ fn a_surface_lot_keeps_all_its_entrances_indexed_when_its_street_is_split() {
         .unwrap();
     let building = ctx.g.map().parking_lot_building(lot).unwrap();
     let anchors = |ctx: &TestCtx| {
-        let BuildingParkingKind::SurfaceLot(draft) =
-            ctx.g.building_parking(building).unwrap().kind
+        let BuildingParkingKind::SurfaceLot(draft) = ctx.g.building_parking(building).unwrap().kind
         else {
             unreachable!()
         };
-        draft.mouths.iter().flatten().map(|m| m.at).collect::<Vec<_>>()
+        draft
+            .mouths
+            .iter()
+            .flatten()
+            .map(|m| m.at)
+            .collect::<Vec<_>>()
     };
     let before = anchors(&ctx);
     assert_eq!(before.len(), 2);
@@ -776,11 +780,17 @@ fn a_surface_lot_keeps_all_its_entrances_indexed_when_its_street_is_split() {
     let after = anchors(&ctx);
     assert_eq!(after.len(), 2);
     assert!(
-        after.iter().zip(&before).any(|(new, old)| new.road != old.road),
+        after
+            .iter()
+            .zip(&before)
+            .any(|(new, old)| new.road != old.road),
         "the split did not move the lot onto the new roads"
     );
     for at in &after {
-        assert!(indexed(&ctx, *at), "entrance {at:?} is not indexed after the split");
+        assert!(
+            indexed(&ctx, *at),
+            "entrance {at:?} is not indexed after the split"
+        );
     }
     for at in &before {
         assert!(
@@ -1179,7 +1189,9 @@ fn a_road_command_far_outside_the_map_is_refused_before_it_is_walked() {
     assert_eq!(off_map.wire_error(), None);
     assert_eq!(
         off_map.check_access(&ctx.g),
-        Err(Rejection::WaterConnection(crate::map::ConnectionError::OutOfBounds)),
+        Err(Rejection::WaterConnection(
+            crate::map::ConnectionError::OutOfBounds
+        )),
         "a link beyond this map was walked"
     );
     let elbow = WorldCommand::MapMakeConnection {
@@ -1188,13 +1200,19 @@ fn a_road_command_far_outside_the_map_is_refused_before_it_is_walked() {
         inter: Some(vec2(1.0e12, 5.0)),
         pat: LanePatternBuilder::new().build(),
     };
-    assert_eq!(elbow.wire_error(), Some(Ok(Rejection::InvalidCommandEncoding)));
+    assert_eq!(
+        elbow.wire_error(),
+        Some(Ok(Rejection::InvalidCommandEncoding))
+    );
     let path = WorldCommand::MapMakeWalkingPath {
         from: attach(&ctx, 150., 103.),
         to: ground(&ctx, 150., 160.),
         control: Some([i32::MAX, 0]),
     };
-    assert_eq!(path.wire_error(), Some(Ok(Rejection::InvalidCommandEncoding)));
+    assert_eq!(
+        path.wire_error(),
+        Some(Ok(Rejection::InvalidCommandEncoding))
+    );
 }
 
 #[test]
@@ -1206,7 +1224,10 @@ fn a_long_road_command_pays_for_the_pieces_it_walks() {
         inter: None,
         pat: LanePatternBuilder::new().build(),
     };
-    let sites = ctx.g.read::<crate::transportation::DrivewayTraffic>().site_count();
+    let sites = ctx
+        .g
+        .read::<crate::transportation::DrivewayTraffic>()
+        .site_count();
     assert!(sites > 0);
     // 380 m is 48 pieces of 8 m, each one asking every site: the first charge is the
     // per-command one, so a budget of two commands' worth is spent by the pieces.
@@ -1217,7 +1238,10 @@ fn a_long_road_command_pays_for_the_pieces_it_walks() {
     );
     let mut budget = sites * 200;
     command.guard_driveways(&ctx.g, &mut budget).unwrap();
-    assert!(budget < sites * 200 - sites * 48 + 1, "the pieces were not charged: {budget}");
+    assert!(
+        budget < sites * 200 - sites * 48 + 1,
+        "the pieces were not charged: {budget}"
+    );
 }
 
 #[test]
@@ -1322,7 +1346,9 @@ fn the_driveway_guard_pays_for_crossing_detection() {
     };
     assert_eq!(
         off_map.guard_driveways(&ctx.g, &mut 1),
-        Err(Rejection::WaterConnection(crate::map::ConnectionError::OutOfBounds))
+        Err(Rejection::WaterConnection(
+            crate::map::ConnectionError::OutOfBounds
+        ))
     );
 }
 
@@ -1347,8 +1373,7 @@ fn a_car_left_off_the_road_is_unparked_before_a_property_trip() {
         ctx.tick_fast();
         let actor = &ctx.g.world.vehicles[car];
         assert!(
-            !matches!(actor.vehicle.state, VehicleState::ParkedOffRoad)
-                || actor.it.is_missing(),
+            !matches!(actor.vehicle.state, VehicleState::ParkedOffRoad) || actor.it.is_missing(),
             "a parked car was given a route"
         );
     }

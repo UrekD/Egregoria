@@ -1267,10 +1267,11 @@ fn lots_ux_only_traffic_inside_the_lot_needs_force() {
     ));
     let preview = ctx.g.preview_surface_lot(lot, true).unwrap();
     assert!(preview.clearance.moving_cars.contains(&car));
-    let mut batch = crate::world_command::WorldCommands::from(vec![WorldCommand::MapForceParkingLot {
-        draft: lot,
-        quote: preview.quote,
-    }]);
+    let mut batch =
+        crate::world_command::WorldCommands::from(vec![WorldCommand::MapForceParkingLot {
+            draft: lot,
+            quote: preview.quote,
+        }]);
     batch.track_construction(&ctx.g);
     ctx.g.apply_commands(batch.iter());
     assert!(ctx

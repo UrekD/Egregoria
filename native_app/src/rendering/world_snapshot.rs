@@ -247,7 +247,9 @@ impl SnapshotSource {
             self.fire_trucks.reset();
         }
         if let Some(input) = capture.capture(&map, |map| {
-            map.render_snapshot().with_parking_pavement(sim.parking_pavement_snapshot())
+            map.render_snapshot()
+                .with_parking_pavement(sim.parking_pavement_snapshot())
+                .with_occupancy(simulation::souls::residence::window_occupancy(sim))
         }) {
             if let Some(pending) = &mut self.pending_map {
                 pending.merge(input);
@@ -543,6 +545,7 @@ impl ActorSample {
             pos: previous.pose.pos.lerp(self.pose.pos, fraction),
             dir: previous.pose.dir.lerp(self.pose.dir, fraction),
             tint: self.pose.tint,
+            occ: 0.0,
         }
     }
 }
@@ -613,6 +616,7 @@ impl EntitySamples {
                         pos: p.trans.pos.up(0.5 + 0.4 * p.pedestrian.walk_anim.cos()),
                         dir: p.trans.dir.xy().z0(),
                         tint: LinearColor::WHITE,
+                        occ: 0.0,
                     },
                     leader: None,
                     parked: false,
@@ -657,6 +661,7 @@ impl EntitySamples {
                                     pos: pose.pos,
                                     dir: pose.dir,
                                     tint,
+                                    occ: 0.0,
                                 },
                                 leader: None,
                                 parked: v.vehicle.state.is_parked(),
@@ -673,6 +678,7 @@ impl EntitySamples {
                     pos: v.trans.pos,
                     dir: v.trans.dir,
                     tint,
+                    occ: 0.0,
                 },
                 leader: None,
                 parked: v.vehicle.state.is_parked(),
@@ -686,6 +692,7 @@ impl EntitySamples {
                     pos: wagon.trans.pos,
                     dir: wagon.trans.dir,
                     tint: LinearColor::WHITE,
+                    occ: 0.0,
                 },
                 leader: Some(wagon.itfollower.leader),
                 parked: false,

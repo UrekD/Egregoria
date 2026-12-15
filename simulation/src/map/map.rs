@@ -422,6 +422,9 @@ pub enum UtilityProofStatus {
 pub struct RenderMap {
     map: Map,
     parking_pavement: BTreeMap<BuildingID, Vec<[Vec3; 2]>>,
+    /// Night window-light occupancy multiplier per building (0 = dark,
+    /// 1 = fully occupied). Empty means "unknown" and renders dark.
+    occupancy: BTreeMap<BuildingID, f32>,
 }
 
 impl RenderMap {
@@ -445,6 +448,16 @@ impl RenderMap {
         self.parking_pavement
             .get(&building)
             .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn with_occupancy(mut self, occupancy: BTreeMap<BuildingID, f32>) -> Self {
+        self.occupancy = occupancy;
+        self
+    }
+
+    /// Night window-light occupancy multiplier for `building`; 0.0 when unknown.
+    pub fn occupancy(&self, building: BuildingID) -> f32 {
+        self.occupancy.get(&building).copied().unwrap_or(0.0)
     }
 
     pub fn is_ruined(&self, id: BuildingID) -> bool {
@@ -670,6 +683,7 @@ impl Map {
                 ..Self::empty()
             },
             parking_pavement: BTreeMap::new(),
+            occupancy: BTreeMap::new(),
         }
     }
 

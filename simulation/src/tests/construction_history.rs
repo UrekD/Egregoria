@@ -906,8 +906,7 @@ fn construction_history_reports_an_undo_queued_with_a_new_edit() {
 #[test]
 fn construction_history_move_uses_shared_work_before_authorizing_source() {
     use crate::map::{
-        GatewayRole, LandDenial, LandOwnership, OwnedTileRect, ProtectedRoot,
-        TileExtent,
+        GatewayRole, LandDenial, LandOwnership, OwnedTileRect, ProtectedRoot, TileExtent,
     };
     use crate::world_command::PrepareBudget;
 

@@ -906,9 +906,7 @@ mod homebound {
 
     fn carry(fx: &mut Fixture) {
         fx.ctx.g.world.edit_human(fx.human, |h| {
-            h.household
-                .carried
-                .insert(ItemID::new("groceries"), 3);
+            h.household.carried.insert(ItemID::new("groceries"), 3);
         });
     }
 
@@ -954,8 +952,14 @@ mod homebound {
             h.household.homebound_until.is_none(),
             "the trip kept its deadline"
         );
-        assert!(h.router.target_dest.is_none(), "the trip toward a closed home went on");
-        assert!(h.household.next_deposit > 0, "a retry is scheduled, not an immediate one");
+        assert!(
+            h.router.target_dest.is_none(),
+            "the trip toward a closed home went on"
+        );
+        assert!(
+            h.household.next_deposit > 0,
+            "a retry is scheduled, not an immediate one"
+        );
     }
 
     #[test]
@@ -1570,7 +1574,12 @@ mod staged {
         };
         assert!(town.ctx.g.world.companies[id].workers.0.is_empty());
         assert!(residents.iter().all(|id| {
-            !town.ctx.g.read::<crate::economy::jobtiers::JobTiers>().assign.contains_key(id)
+            !town
+                .ctx
+                .g
+                .read::<crate::economy::jobtiers::JobTiers>()
+                .assign
+                .contains_key(id)
         }));
 
         budget(&town.ctx.g, 4, 1);
@@ -1874,7 +1883,12 @@ mod staged {
             let trades = {
                 let (world, resources) = town.ctx.g.world_res();
                 let mut market = resources.write::<Market>();
-                market.prepare_legacy_job_matches(world, resources, ItemID::new("job-opening"), tick)
+                market.prepare_legacy_job_matches(
+                    world,
+                    resources,
+                    ItemID::new("job-opening"),
+                    tick,
+                )
             };
             let hired = trades
                 .iter()

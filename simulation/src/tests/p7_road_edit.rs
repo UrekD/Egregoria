@@ -752,7 +752,10 @@ fn p7_edit_speed_accepts_a_separated_protected_deck() {
     }
     sim.map_mut().install_land_ownership(
         LandOwnership::tiled(
-            TileExtent { width: 4, height: 4 },
+            TileExtent {
+                width: 4,
+                height: 4,
+            },
             OwnedTileRect {
                 origin: LandTileId { x: 1, y: 1 },
                 width: 2,
@@ -961,7 +964,10 @@ fn p7_reassigning_frontage_updates_replacement_work() {
         work.remaining
     };
     let before = available(&map);
-    let lots = map.lots.iter().filter_map(|(id, lot)| (lot.parent == affected).then_some(id))
+    let lots = map
+        .lots
+        .iter()
+        .filter_map(|(id, lot)| (lot.parent == affected).then_some(id))
         .collect::<Vec<_>>();
     assert!(!lots.is_empty());
     for lot in lots {

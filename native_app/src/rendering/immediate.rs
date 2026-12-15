@@ -277,6 +277,7 @@ impl ImmediateDraw {
                         pos,
                         dir,
                         tint: color.a(1.0),
+                        occ: 0.0,
                     });
                 }
             }

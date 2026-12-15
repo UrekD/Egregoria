@@ -22,8 +22,13 @@ fn p11_wide_mixed_batch_replays_the_base_partial_build() {
         seed: 6042,
         ..SimulationOptions::LEGACY
     });
-    let projects = [(120.0, 360.0), (220.0, 360.0), (120.0, 540.0), (220.0, 540.0)]
-        .map(|(x, y)| MapProject::ground(vec3(x, y, 0.0)));
+    let projects = [
+        (120.0, 360.0),
+        (220.0, 360.0),
+        (120.0, 540.0),
+        (220.0, 540.0),
+    ]
+    .map(|(x, y)| MapProject::ground(vec3(x, y, 0.0)));
     let invalid = crate::map::LanePattern {
         lanes_forward: vec![(LaneKind::Walking, 1.4)],
         lanes_backward: vec![(LaneKind::Walking, 0.0)],

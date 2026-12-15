@@ -4,11 +4,12 @@ use super::{
 use crate::map::terrain::CELL_SIZE;
 use crate::map::{
     deck_triangles, footprint_tiles, grade_fits, prepare_water_providers, CrossingWork,
-    DeckTriangle, ExistingJunctionCrossing, Lot, LotLayout, PreparedWaterEdit, PreparedWaterProviders,
-    Road, RoadID, TerrainChunkID, UpdateType, WaterDirtyChunks, WaterEdit, WaterEditError,
-    WaterEditOutcome, WaterFootprint, WaterProviderImpact, WaterTileCoord, ZoneCellCoord, ZoneGrid,
-    FRONTAGE_HEIGHT_TOLERANCE_M, MAX_DECK_TILE_TESTS, MAX_LOT_SIZE, MAX_SLOPE, MAX_WATER_BATCH_WORK,
-    MIN_LOT_SIZE, ROAD_Z_OFFSET, UNIFORM_LOT_SIZE, WATER_BRIDGE_CLEARANCE,
+    DeckTriangle, ExistingJunctionCrossing, Lot, LotLayout, PreparedWaterEdit,
+    PreparedWaterProviders, Road, RoadID, TerrainChunkID, UpdateType, WaterDirtyChunks, WaterEdit,
+    WaterEditError, WaterEditOutcome, WaterFootprint, WaterProviderImpact, WaterTileCoord,
+    ZoneCellCoord, ZoneGrid, FRONTAGE_HEIGHT_TOLERANCE_M, MAX_DECK_TILE_TESTS, MAX_LOT_SIZE,
+    MAX_SLOPE, MAX_WATER_BATCH_WORK, MIN_LOT_SIZE, ROAD_Z_OFFSET, UNIFORM_LOT_SIZE,
+    WATER_BRIDGE_CLEARANCE,
 };
 use flat_spatial::grid::GridHandle;
 use flat_spatial::AABBGrid;
@@ -160,7 +161,10 @@ impl Map {
                     if footprint.overlaps_tile(tile)
                         && prepared.water_at_tile(&self.environment, tile).is_some()
                     {
-                        return Err(WaterEditError::OccupiedFootprint { object: site.into(), tile });
+                        return Err(WaterEditError::OccupiedFootprint {
+                            object: site.into(),
+                            tile,
+                        });
                     }
                 }
             }

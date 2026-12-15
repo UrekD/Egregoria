@@ -264,5 +264,8 @@ fn s5b_capability_resolves_registered_goods_companies_by_name() {
         Some(BuildCapability::Prototype(ServiceID::new("clinic").into()))
     );
     assert_eq!(BuildCapability::prototype_from_name("bread"), None);
-    assert_eq!(BuildCapability::prototype_from_name("missing-warehouse"), None);
+    assert_eq!(
+        BuildCapability::prototype_from_name("missing-warehouse"),
+        None
+    );
 }

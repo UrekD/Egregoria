@@ -499,6 +499,37 @@ pub fn has_power(map: &Map, electricity: &ElectricityFlow, building: BuildingID)
     power_status(map, electricity, building) == PowerStatus::Available
 }
 
+/// Night window-light occupancy per building (NIGHT-OCC): a deterministic,
+/// identity-neutral proxy from existing sim state — abandoned and unpowered
+/// buildings stay dark; developed residential counts as fully occupied;
+/// staffed goods-company businesses count as half. No new saved fields.
+pub fn window_occupancy(sim: &Simulation) -> BTreeMap<BuildingID, f32> {
+    let map = sim.map();
+    let power = sim.read::<ElectricityFlow>();
+    let infos = sim.read::<BuildingInfos>();
+    let mut out = BTreeMap::new();
+    for building in map.buildings().values() {
+        if building.is_abandoned_growable() {
+            continue;
+        }
+        if !has_power(&map, &power, building.id) {
+            continue;
+        }
+        if building.has_residential_use() {
+            if building.development().is_some() {
+                out.insert(building.id, 1.0);
+            }
+            continue;
+        }
+        if let Some(business) = crate::map_dynamic::active_business(building, &infos, sim.world()) {
+            if business.filled > 0 {
+                out.insert(building.id, 0.5);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Requirement {
     pub name: &'static str,

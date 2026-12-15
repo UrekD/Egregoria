@@ -198,7 +198,9 @@ fn p4a_integrated_loader_preserves_p6_golden_city() {
         Simulation::load_replay_from_slot(&root.0, &id),
         Err(SaveLoadError::IncompatibleReplay { version }) if version == "0.11.1"
     ));
-    let saved = loaded.encode_slot(SnapshotRevision::new(0x12345679)).unwrap();
+    let saved = loaded
+        .encode_slot(SnapshotRevision::new(0x12345679))
+        .unwrap();
     let header = Simulation::compressed_snapshot_header(&saved.snapshot).unwrap();
     assert_eq!(header.version, crate::VERSION);
 }
@@ -440,7 +442,10 @@ fn v0_14_0_slot_with_an_undersized_ring_and_a_car_on_it_loads_as_an_ordinary_jun
             .collect();
         assert_eq!(rings.len(), 1);
         let junction = rings[0];
-        assert!(junction.roundabout_geometry().is_none(), "the undersized ring kept its geometry");
+        assert!(
+            junction.roundabout_geometry().is_none(),
+            "the undersized ring kept its geometry"
+        );
         assert!(!junction.is_roundabout());
         assert!(junction.turn_policy.roundabout.is_none());
         assert!(!map.is_yield_roundabout(junction.id));
@@ -452,9 +457,17 @@ fn v0_14_0_slot_with_an_undersized_ring_and_a_car_on_it_loads_as_an_ordinary_jun
         let points = &junction.raw_turn(turn).expect("the turn exists").points;
         // The cached waypoints and the position are on the turn the load built.
         let off = |point: geom::Vec3| points.project(point).distance(point);
-        assert!(off(car.trans.pos) < 0.1, "the car is {} m off its turn", off(car.trans.pos));
+        assert!(
+            off(car.trans.pos) < 0.1,
+            "the car is {} m off its turn",
+            off(car.trans.pos)
+        );
         for &point in car.it.local_path() {
-            assert!(off(point) < 0.1, "a waypoint is {} m off its turn", off(point));
+            assert!(
+                off(point) < 0.1,
+                "a waypoint is {} m off its turn",
+                off(point)
+            );
         }
         (junction.id, turn)
     };
@@ -510,14 +523,19 @@ fn p7_snapshot_loads_p6_slot_with_recorded_replay() {
     drop(replay);
     let original_snapshot = fs::read(&paths.zip).unwrap();
     let original_replay = fs::read(&paths.replay).unwrap();
-    assert!(city.save_to_slot(&root.0, &id, SnapshotRevision::new(2)).is_err());
+    assert!(city
+        .save_to_slot(&root.0, &id, SnapshotRevision::new(2))
+        .is_err());
     let migrated = SlotId::new("migrated").unwrap();
-    let cancelled = city.encode_slot(SnapshotRevision::new(2)).unwrap()
+    let cancelled = city
+        .encode_slot(SnapshotRevision::new(2))
+        .unwrap()
         .publish_with_gate(&root.0, &migrated, || None::<()>);
     assert!(cancelled.is_none());
     assert_eq!(fs::read(&paths.zip).unwrap(), original_snapshot);
     assert_eq!(fs::read(&paths.replay).unwrap(), original_replay);
-    city.save_to_slot(&root.0, &migrated, SnapshotRevision::new(3)).unwrap();
+    city.save_to_slot(&root.0, &migrated, SnapshotRevision::new(3))
+        .unwrap();
     let reopened = Simulation::load_from_slot(&root.0, &migrated).unwrap();
     assert!(reopened.read::<Replay>().migrated_city());
     assert_eq!(reopened.hashes(), city.hashes());
@@ -641,7 +659,8 @@ fn population_scale_snapshot_reloads_compact_authored_town_after_lot_layout_chan
     let root = TestRoot::new();
     let id = SlotId::new("authored-town").unwrap();
     assert!(matches!(
-        city.save_to_slot(&root.0, &id, SnapshotRevision::new(91)).unwrap(),
+        city.save_to_slot(&root.0, &id, SnapshotRevision::new(91))
+            .unwrap(),
         SavePhase::Complete
     ));
     let restored = Simulation::load_from_slot(&root.0, &id).unwrap();
@@ -872,13 +891,18 @@ fn s5b_deliver_load_survives_slot_round_trip() {
     let mut restored = Simulation::load_from_slot(&root.0, &id).unwrap();
     assert_eq!(restored.hashes(), test.g.hashes());
     let decision = &restored.get(driver).unwrap().decision.kind;
-    assert!(matches!(decision, HumanDecisionKind::MultiStack(steps) if matches!(
-        steps.as_slice(),
-        [HumanDecisionKind::DeliverLoad { destination: saved_destination, load: saved_load }]
-            if *saved_destination == destination && *saved_load == load
-    )));
+    assert!(
+        matches!(decision, HumanDecisionKind::MultiStack(steps) if matches!(
+            steps.as_slice(),
+            [HumanDecisionKind::DeliverLoad { destination: saved_destination, load: saved_load }]
+                if *saved_destination == destination && *saved_load == load
+        ))
+    );
 
-    assert!(crate::souls::lifecycle::remove_site(&mut restored, destination));
+    assert!(crate::souls::lifecycle::remove_site(
+        &mut restored,
+        destination
+    ));
     assert!(matches!(
         restored.get(driver).unwrap().decision.kind,
         HumanDecisionKind::Yield

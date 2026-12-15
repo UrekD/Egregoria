@@ -166,6 +166,7 @@ fn create_shown(gfx: &mut GfxContext, _state: &State, inspected: Inspected) -> S
                             pos: Vec3::x(i as f32 * size * 2.0),
                             dir: Vec3::X,
                             tint: LinearColor::WHITE,
+                            occ: 0.0,
                         });
 
                         meshes.push(unwrap_cont!(b.build(gfx)));
