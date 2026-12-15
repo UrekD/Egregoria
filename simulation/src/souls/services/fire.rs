@@ -4850,6 +4850,24 @@ fn validate_released_scene(apron: &FireApronPreview) -> Result<(), &'static str>
     Ok(())
 }
 
+/// P1.1: the along-lane corridor exception in [`validate_apron`] belongs to
+/// roadside stops only — a stop whose apron envelope hugs its frontage lane.
+/// An ordinary pull-off or station bay spreads a long envelope across the
+/// road edge and must keep its sweeps inside their envelope. Derive the flag
+/// from the apron shape so no caller can widen the exception by passing
+/// `true`.
+fn is_roadside_stop(apron: &FireApronPreview) -> bool {
+    let dir = apron.bay.dir.xy().normalize();
+    let mut min = f32::MAX;
+    let mut max = f32::MIN;
+    for corner in apron.envelope.corners {
+        let along = corner.dot(dir);
+        min = min.min(along);
+        max = max.max(along);
+    }
+    max - min <= 30.0
+}
+
 fn collect_apron(
     map: &Map,
     claims: &mut ClaimSet,
@@ -4860,7 +4878,7 @@ fn collect_apron(
     active: bool,
     pending_edit: bool,
 ) -> Result<(), &'static str> {
-    validate_apron(map, apron, pending_edit, true)?;
+    validate_apron(map, apron, pending_edit, is_roadside_stop(apron))?;
     for &spot in &apron.parking_displacements {
         claims
             .curb(spot, owner, wire_owner)
@@ -5171,7 +5189,7 @@ impl FireFleet {
             {
                 return false;
             }
-            validate_apron(&map, &search.scene, false, true).is_err()
+            validate_apron(&map, &search.scene, false, is_roadside_stop(&search.scene)).is_err()
                 || search.stations.iter().any(invalid_candidate)
                 || search
                     .search
@@ -8181,6 +8199,159 @@ mod tests {
             format!("{isolated:?}"),
             format!("{isolated_retry:?}"),
             "the isolated-street failure must be stable"
+        );
+    }
+
+    /// P1.1 item 3 (ported from hotfix-0161-j): standby overtime sums the
+    /// elapsed time of separate holds. The first credit is the elapsed time
+    /// since the window opened; a second, later hold ADDS its own elapsed
+    /// time — a maximum of cumulative overtime and window age would stall at
+    /// the first window's total.
+    #[test]
+    fn p11_two_holds_sum_their_elapsed_standby_overtime() {
+        use crate::souls::events::remove_incident;
+        use crate::world_command::WorldCommand;
+
+        let (mut test, station, target, crew) = staffed_fire_at_alarm();
+        // No call to answer: the crew stays idle at the station.
+        remove_incident(&test.g, target);
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            let roster = &mut fleet.stations.get_mut(&station).unwrap().roster;
+            roster[0] = Some(crew[0]);
+            roster[1] = Some(crew[1]);
+        }
+        // 08:05 — five minutes past the overnight turnover; no replacement
+        // pair has arrived, so the seat holds over while idle.
+        test.g.apply_commands([&WorldCommand::SetGameTime(
+            prototypes::GameTime::new(Tick(5 * prototypes::TICKS_PER_MINUTE)),
+        )]);
+        let overtime = |g: &Simulation| g.read::<FireFleet>().stations[&station].overtime_ticks;
+        staffing_changed(&test.g, station);
+        test.tick_fast();
+        let start = test.g.get_tick();
+        let base = overtime(&test.g);
+        assert!(
+            base > 0,
+            "the first pass credits the elapsed standby time ({base})"
+        );
+        for _ in 0..5 * prototypes::TICKS_PER_MINUTE {
+            test.tick_fast();
+        }
+        staffing_changed(&test.g, station);
+        test.tick_fast();
+        let end = test.g.get_tick();
+        let first_hold = overtime(&test.g);
+        assert_eq!(
+            first_hold - base,
+            end - start,
+            "the first hold credits its full elapsed time"
+        );
+        // Window two, next morning: a separate hold must ADD its own elapsed
+        // time; a maximum of cumulative overtime and window age stalls.
+        test.g.apply_commands([&WorldCommand::SetGameTime(
+            prototypes::GameTime::new(Tick(
+                5 * prototypes::TICKS_PER_MINUTE + prototypes::TICKS_PER_DAY,
+            )),
+        )]);
+        let before_second = overtime(&test.g);
+        staffing_changed(&test.g, station);
+        test.tick_fast();
+        for _ in 0..5 * prototypes::TICKS_PER_MINUTE {
+            test.tick_fast();
+        }
+        staffing_changed(&test.g, station);
+        test.tick_fast();
+        let second_hold = overtime(&test.g) - before_second;
+        assert!(
+            second_hold >= 5 * prototypes::TICKS_PER_MINUTE,
+            "a separate hold sums its own elapsed time, not a maximum ({second_hold})"
+        );
+    }
+
+    /// P1.1 item 2: the along-lane corridor exception is derived from the
+    /// apron shape — a compact roadside envelope hugs its frontage lane, an
+    /// ordinary pull-off or station bay spreads a long envelope across the
+    /// road edge. Ordinary scenes and station bays never qualify, and an
+    /// ordinary sweep overrun beyond every bound stays rejected.
+    #[test]
+    fn p11_corridor_exception_is_derived_from_the_apron() {
+        use crate::tests::p9_fire::dense_street_fire;
+
+        // A dense-street roadside stop derives the roadside flag.
+        let (mut test, station, _target, _crew) = dense_street_fire();
+        let mut roadside = None;
+        for _ in 0..28_000 {
+            test.tick_fast();
+            roadside = test
+                .g
+                .read::<FireFleet>()
+                .stations[&station]
+                .units[0]
+                .trip
+                .as_ref()
+                .filter(|trip| trip.phase == ServiceTripPhase::Parking)
+                .map(|trip| is_roadside_stop(&trip.scene));
+            if roadside.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            roadside,
+            Some(true),
+            "a roadside stop's derived corridor flag must be true"
+        );
+
+        // A sparse-street scene apron is an ordinary pull-off: never roadside.
+        let (mut test, station, _target, _crew) = staffed_fire_at_alarm();
+        let mut ordinary = None;
+        for _ in 0..28_000 {
+            test.tick_fast();
+            ordinary = test
+                .g
+                .read::<FireFleet>()
+                .stations[&station]
+                .units[0]
+                .trip
+                .as_ref()
+                .filter(|trip| trip.phase == ServiceTripPhase::Parking)
+                .map(|trip| {
+                    let scene = trip.scene.clone();
+                    (is_roadside_stop(&scene), scene)
+                });
+            if ordinary.is_some() {
+                break;
+            }
+        }
+        let (flag, scene) = ordinary.expect("the scene response never reaches Parking");
+        assert_eq!(
+            flag, false,
+            "an ordinary scene apron never qualifies for the corridor exception"
+        );
+        let rejected = {
+            let map = test.g.map();
+            let lane = map.get(scene.arrival.lane).expect("frontage lane");
+            let entry = scene.arrival.offset_cm as f32 / 100.0;
+            let mut bad = scene;
+            bad.arrival_sweep[8] = lane.points.point_along(entry - 10.0);
+            validate_apron(&map, &bad, false, is_roadside_stop(&bad)).is_err()
+        };
+        assert!(
+            rejected,
+            "an ordinary scene sweep overrun beyond every bound must be rejected"
+        );
+
+        // A station bay never qualifies either.
+        let (test, station) = fire_station_on_parking_loop();
+        let apron = test
+            .g
+            .read::<FireFleet>()
+            .stations[&station]
+            .apron()
+            .clone();
+        assert!(
+            !is_roadside_stop(&apron),
+            "a station bay never qualifies for the corridor exception"
         );
     }
 
