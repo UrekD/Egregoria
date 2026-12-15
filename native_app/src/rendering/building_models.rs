@@ -79,6 +79,13 @@ fn density(name: &str) -> Option<Density> {
     })
 }
 
+/// A corner or row variant that may only be placed on a lot whose frontage it was modelled for.
+/// Selection here knows zone, density and footprint but not which street edges a lot fronts, so
+/// these are held back from ordinary lots until frontage-aware selection exists.
+fn is_frontage_dependent(name: &str) -> bool {
+    name.contains("_corner_") || name.contains("_row_")
+}
+
 /// SplitMix64's finalizer: the same lot gets the same model in every session and every build.
 pub(crate) fn mix(key: u64) -> u64 {
     let mut bits = key.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -115,6 +122,9 @@ impl BuildingModels {
             let [name, zone, dens, width, depth, height, sha, noprops] = fields[..] else {
                 return Err(at("expected 8 fields"));
             };
+            if is_frontage_dependent(name) {
+                continue;
+            }
             let is_sha =
                 |sha: &str| sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit());
             if !is_sha(sha) {
@@ -445,6 +455,27 @@ tower\toffice\thigh\t30\t30\t40
         .unwrap();
         let files: Vec<_> = models.models().iter().map(|m| m.file.as_str()).collect();
         assert_eq!(files, ["buildings/baked.glb", "buildings/yard.noprops.glb"]);
+    }
+
+    #[test]
+    fn frontage_dependent_variants_are_held_back_from_ordinary_lots() {
+        // Corner and row variants need selection that knows which street edges a lot fronts;
+        // until then they must never be handed to an ordinary lot, even though they parse.
+        let text = format!(
+            "shop\tcommercial\tlow\t20\t20\t7\t{SHA}\t-\n\
+             commercial_corner_20x20_s01\tcommercial\tlow\t20\t20\t7\t{SHA}\t-\n\
+             residential_row_8x20\tresidential\tlow\t8\t20\t9\t{SHA}\t-\n"
+        );
+        let models = BuildingModels::parse(&text).unwrap();
+        let files: Vec<_> = models.models().iter().map(|m| m.file.as_str()).collect();
+        assert_eq!(files, ["buildings/shop.glb"]);
+        assert!(models
+            .select(ZoneKind::Commercial, Density::Low, 20.0, 20.0, 1.0, 0)
+            .is_some());
+        // Nothing else fronts a residential lot here, so the row variant is not placed either.
+        assert!(models
+            .select(ZoneKind::Residential, Density::Low, 20.0, 20.0, 1.0, 0)
+            .is_none());
     }
 
     #[test]
