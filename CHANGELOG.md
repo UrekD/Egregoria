@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.16.2
+
+Changes since v0.16.1.
+
+### Fixed
+- Windows packaged builds start again: the prototype loader no longer puts the Windows verbatim path prefix (`\\?\...`) into Lua's `package.path`, so `require("items")` finds `base_mod/items.lua` instead of expanding the prefix's `?`.
+
+### Saves and replays
+City saves from v0.12.0 through v0.16.1 load unchanged; the save format version and command protocol are unchanged.
+
 ## v0.16.1
 
 Changes since v0.16.0.
