@@ -26,12 +26,42 @@ pub unsafe fn load_prototypes(base: &str) -> Result<(), PrototypeLoadError> {
 
     l.globals()
         .get::<_, Table>("package")?
-        .set("path", base.clone() + "base_mod/?.lua")?;
+        .set("path", lua_package_path(&base))?;
 
     load_prototypes_str(
         l,
         &common::saveload::load_string(base + "base_mod/data.lua")?,
     )
+}
+
+/// Build a Lua `package.path` template for the prototype directory.
+///
+/// Windows canonical paths can begin with the verbatim prefix `\\?\` (and
+/// `\\?\UNC\`). Lua replaces every `?` in a package path template with the
+/// module name, so that prefix would corrupt `require("items")`. The prefix is
+/// removed for the Lua template only; `data.lua` itself is still read through
+/// the original path, preserving long-path support where the file APIs allow it.
+fn lua_package_path(base: &str) -> String {
+    format!("{}base_mod/?.lua", lua_safe_base(base))
+}
+
+fn lua_safe_base(base: &str) -> String {
+    const FORWARD_UNC: &str = "//?/UNC/";
+    const BACKWARD_UNC: &str = r"\\?\UNC\";
+    const FORWARD_VERBATIM: &str = "//?/";
+    const BACKWARD_VERBATIM: &str = r"\\?\";
+
+    if let Some(rest) = base.strip_prefix(FORWARD_UNC) {
+        format!("//{rest}")
+    } else if let Some(rest) = base.strip_prefix(BACKWARD_UNC) {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = base.strip_prefix(FORWARD_VERBATIM) {
+        rest.to_owned()
+    } else if let Some(rest) = base.strip_prefix(BACKWARD_VERBATIM) {
+        rest.to_owned()
+    } else {
+        base.to_owned()
+    }
 }
 
 unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadError> {
@@ -212,6 +242,45 @@ impl Prototypes {
     /// Registry encoding used by v0.15 saves before the v0.16 service changes.
     pub fn pre_tram_fingerprint(&self) -> u64 {
         self.pre_tram_fingerprint
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_path_strips_windows_verbatim_drive_prefix() {
+        assert_eq!(
+            lua_package_path(r"\\?\C:\Users\urekd\Downloads\windows (2)\"),
+            r"C:\Users\urekd\Downloads\windows (2)\base_mod/?.lua"
+        );
+    }
+
+    #[test]
+    fn package_path_strips_forward_slash_verbatim_prefix() {
+        assert_eq!(
+            lua_package_path("//?/C:/Users/urekd/Downloads/windows (2)/"),
+            "C:/Users/urekd/Downloads/windows (2)/base_mod/?.lua"
+        );
+    }
+
+    #[test]
+    fn package_path_converts_verbatim_unc_back_to_unc() {
+        assert_eq!(
+            lua_package_path("//?/UNC/server/share/egregoria/"),
+            "//server/share/egregoria/base_mod/?.lua"
+        );
+        assert_eq!(
+            lua_package_path(r"\\?\UNC\server\share\egregoria\"),
+            r"\\server\share\egregoria\base_mod/?.lua"
+        );
+    }
+
+    #[test]
+    fn package_path_leaves_ordinary_bases_alone() {
+        assert_eq!(lua_package_path("./"), "./base_mod/?.lua");
+        assert_eq!(lua_package_path("../"), "../base_mod/?.lua");
     }
 }
 
