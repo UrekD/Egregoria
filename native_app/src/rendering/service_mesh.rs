@@ -1,6 +1,9 @@
 use geom::{Vec3, OBB};
 use prototypes::{GoodsCompanyPrototype, RenderAsset};
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 // Service prototype name -> model under `assets/models`.
 //
@@ -38,6 +41,40 @@ pub fn render_asset(descr: &GoodsCompanyPrototype) -> Cow<'_, RenderAsset> {
 /// use this one function.
 pub fn instance_dir(obb: &OBB) -> Option<Vec3> {
     Some(obb.axis()[0].try_normalize()?.z0())
+}
+
+/// How far a mesh sits from its lot centre so a model smaller than its lot hugs the lot's
+/// road-side edge instead of floating in the middle of the site: the model's -Y (street) side
+/// then lands on the lot edge nearest the road. `model_depth` is the mesh's extent along its
+/// local Y; a model at least as deep as the lot keeps the lot centre (an overhang would hang off
+/// the back otherwise). The lot's depth axis (`axis()[1]`) points away from the road, so the
+/// offset is never larger than half the slack. Instancing, picking and the placement ghost all
+/// offset by this one function, so they stay aligned.
+pub fn frontage_offset(obb: &OBB, model_depth: f32) -> Vec3 {
+    let depth = obb.axis()[1];
+    let Some(normal) = depth.try_normalize() else {
+        return Vec3::ZERO;
+    };
+    let shift = ((model_depth - depth.mag()) * 0.5).min(0.0);
+    normal.z0() * shift
+}
+
+/// The mesh's local-Y extent, parsed once per process and cached: the placement ghost redraws
+/// every frame and GLB parsing is far too slow for that. The renderer and the picker read the
+/// same extent from the meshes they already hold.
+pub fn model_depth(assets: &Path, file: &str) -> Option<f32> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<f32>>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(HashMap::default()))
+        .lock()
+        .ok()?;
+    if let Some(depth) = cache.get(file) {
+        return *depth;
+    }
+    let depth = crate::gui::selectable::PickMesh::load(assets, Path::new(file))
+        .map(|mesh| mesh.bounds.ur.y - mesh.bounds.ll.y);
+    cache.insert(file.to_string(), depth);
+    depth
 }
 
 #[cfg(test)]
@@ -120,5 +157,27 @@ mod tests {
     #[test]
     fn degenerate_lot_has_no_instance_dir() {
         assert!(instance_dir(&OBB::new(Vec2::ZERO, Vec2::X, 20.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn frontage_offset_hugs_the_road_side_edge() {
+        // A snapped lot's depth axis points away from the road. An 80 m mesh on a 165 m site
+        // (the coal plant) shifts 42.5 m towards the road, whatever way the lot faces.
+        for outward in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y, vec2(0.6, 0.8)] {
+            let lot = OBB::new(vec2(100.0, 50.0), outward, 165.0, 165.0);
+            let offset = frontage_offset(&lot, 80.0);
+            assert!(
+                (offset.xy().mag() - 42.5).abs() < 1e-3 && offset.xy().dot(-outward) > 0.0,
+                "{outward:?}: {offset:?}"
+            );
+            // Models at least as deep as the lot keep the lot centre.
+            assert_eq!(frontage_offset(&lot, 165.0).xy(), Vec2::ZERO);
+            assert_eq!(frontage_offset(&lot, 200.0).xy(), Vec2::ZERO);
+        }
+        // A degenerate lot has no depth axis: no offset.
+        assert_eq!(
+            frontage_offset(&OBB::new(Vec2::ZERO, Vec2::X, 0.0, 20.0), 80.0).xy(),
+            Vec2::ZERO
+        );
     }
 }

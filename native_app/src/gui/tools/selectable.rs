@@ -4,7 +4,7 @@ use crate::gui::{InspectedBuilding, InspectedEntity, InspectedRoad, Tool};
 use crate::inputmap::{InputAction, InputMap, SurfaceHits, SurfaceProjection};
 use crate::rendering::building_models::{placement, BuildingModels};
 use crate::rendering::immediate::ImmediateDraw;
-use crate::rendering::service_mesh::{instance_dir, render_asset};
+use crate::rendering::service_mesh::{frontage_offset, instance_dir, render_asset};
 use crate::rendering::vehicle_mesh::{fire_trucks, scaled_bounds, vehicle_model, VEHICLE_ACTORS};
 use crate::rendering::world_snapshot::{
     tram_section_bounds, tram_section_poses, ActorKind, ViewStamp,
@@ -739,10 +739,11 @@ impl VehiclePicker {
         if building.development().is_none() {
             if let Some(mesh) = self.building_meshes.get(&building.kind) {
                 let center = building.obb.center().z(building.height);
-                return Some((
-                    Transform::new_dir(center, instance_dir(&building.obb)?),
-                    mesh,
-                ));
+                // A mesh smaller than its lot hugs the lot's road-side edge, as the renderer
+                // and the placement ghost place it.
+                let pos =
+                    center + frontage_offset(&building.obb, mesh.bounds.ur.y - mesh.bounds.ll.y);
+                return Some((Transform::new_dir(pos, instance_dir(&building.obb)?), mesh));
             }
         }
         let placed = placement(BuildingModels::get(), building)?;

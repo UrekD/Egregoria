@@ -2,7 +2,7 @@ use crate::gui::notifications::command_message;
 use crate::gui::{ErrorTooltip, PendingPlacement, PlacementPreview, PotentialCommands, Tool};
 use crate::inputmap::{InputAction, InputMap, UnitInput};
 use crate::rendering::immediate::{ImmediateDraw, ImmediateSound};
-use crate::rendering::service_mesh::instance_dir;
+use crate::rendering::service_mesh::{frontage_offset, instance_dir, model_depth};
 use crate::uiworld::UiWorld;
 use engine::AudioKind;
 use geom::{Degrees, Intersect, Vec2, Vec3, OBB};
@@ -18,6 +18,7 @@ use simulation::map::{
 use simulation::world_command::{CommandOutcomes, Rejection, WorldCommand};
 use simulation::Simulation;
 use std::borrow::Cow;
+use std::path::Path;
 use std::task::Poll;
 
 const MP_PLACEMENT_TIMEOUT_FRAMES: u64 = 300;
@@ -262,9 +263,15 @@ fn specialbuilding_input(sim: &Simulation, uiworld: &UiWorld, is_local: impl FnO
 
         match asset {
             RenderAsset::Mesh { path } => {
+                // A mesh smaller than its lot hugs the lot's road-side edge, as the renderer
+                // and the picker place it.
+                let pos = obb.center().z(height)
+                    + model_depth(Path::new("assets"), &path.to_string_lossy())
+                        .map(|depth| frontage_offset(&obb, depth))
+                        .unwrap_or(Vec3::ZERO);
                 draw.mesh(
                     path.to_string_lossy().to_string(),
-                    obb.center().z(height),
+                    pos,
                     instance_dir(&obb).unwrap_or(Vec3::X),
                 )
                 .color(col);

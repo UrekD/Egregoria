@@ -6,7 +6,7 @@ use crate::rendering::building_props::{
 };
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::placeholder_color::placeholder_color;
-use crate::rendering::service_mesh::{instance_dir, render_asset};
+use crate::rendering::service_mesh::{frontage_offset, instance_dir, render_asset};
 use crate::rendering::world_snapshot::TransitStopMarker;
 use crate::rendering::MapRenderOptions;
 use crate::rendering::{BUILDING_LOD2_DISTANCE, BUILDING_LOD_DISTANCE};
@@ -245,6 +245,9 @@ struct MapBuilders {
     power_marker_heights: FastMap<BuildingKind, f32>,
     buildsprites: FastMap<BuildingKind, SpriteBatchBuilder<false>>,
     buildmeshes: FastMap<BuildingKind, InstancedMeshBuilder<false>>,
+    /// The local-Y extent of each built mesh, so a model smaller than its lot can hug the
+    /// road-side edge (see `frontage_offset`).
+    building_model_depths: FastMap<BuildingKind, f32>,
     /// The zoned lots' generated models: this chunk's instances by model, and the builders of
     /// the models loaded so far (a model is read when a chunk first places it).
     model_instances: FastMap<usize, Vec<MeshInstance>>,
@@ -1581,6 +1584,7 @@ impl MapMeshHandler {
 
         let mut buildsprites = FastMap::default();
         let mut buildmeshes = FastMap::default();
+        let mut building_model_depths = FastMap::default();
         let mut zonemeshes = FastMap::default();
 
         let mut roof_icons = FastMap::default();
@@ -1645,6 +1649,9 @@ impl MapMeshHandler {
                     BUILDING_LOD2_DISTANCE,
                 ])),
             );
+            if let Some(bounds) = m.lods.first().map(|lod| lod.aabb3) {
+                building_model_depths.insert(bkind, bounds.ur.y - bounds.ll.y);
+            }
         }
 
         for descr in GoodsCompanyPrototype::iter() {
@@ -1713,6 +1720,7 @@ impl MapMeshHandler {
             mesh_map: MeshBuilder::new(gfx.tess_material),
             houses_mesh: MeshBuilder::new(houses_mat),
             buildmeshes,
+            building_model_depths,
             model_instances: FastMap::default(),
             model_builders: FastMap::default(),
             model_props: FastMap::default(),
@@ -2272,12 +2280,19 @@ impl MapBuilders {
                 };
                 x.push(c.z(sprite_z + 0.1), dir.z0(), LinearColor::WHITE, scale);
             } else if let Some(x) = self.buildmeshes.get_mut(&building.kind) {
-                let pos = building.obb.center().z(building.height);
                 // A degenerate lot has no frontage: no mesh, and its marker would be sized from
                 // the same zero-length axes, so it is skipped with the rest.
                 let Some(dir) = instance_dir(&building.obb) else {
                     continue;
                 };
+                // A mesh smaller than its lot hugs the lot's road-side edge, as the ghost and
+                // the picker place it.
+                let pos = building.obb.center().z(building.height)
+                    + self
+                        .building_model_depths
+                        .get(&building.kind)
+                        .map(|depth| frontage_offset(&building.obb, *depth))
+                        .unwrap_or(Vec3::ZERO);
 
                 x.instances.push(MeshInstance {
                     pos,
