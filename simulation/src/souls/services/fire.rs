@@ -496,6 +496,9 @@ pub struct FireFleet {
 }
 
 type AlarmKey = (Tick, BuildingID, u64);
+/// Wire form of the persisted roadside lane cursors (P1.1): their own
+/// optional resource, so snapshots without the entry still decode.
+pub(crate) type LaneProgressWire = BTreeMap<AlarmKey, usize>;
 /// A station and the index of one of its trucks.
 type UnitKey = (BuildingID, u8);
 type StationScanCursor = ((i32, i32), Option<BuildingID>);
@@ -511,9 +514,8 @@ struct FireMaintenance {
     alarm_wake_cursor: Option<Option<AlarmKey>>,
     alarm_wakes: BTreeMap<AlarmKey, Tick>,
     station_scan_after: BTreeMap<AlarmKey, StationScanCursor>,
-    /// Roadside lane cursors of the live alarms (P1.1): alarm progress that
-    /// a save/reload continuation must keep.
-    roadside_lanes: BTreeMap<AlarmKey, usize>,
+    /// Roadside lane cursors are persisted as the optional
+    /// `fire_lane_progress` resource (P1.1), not inside this wire.
     epoch_changed: bool,
     wake_overrides: BTreeMap<BuildingID, Tick>,
 }
@@ -527,7 +529,6 @@ impl FireMaintenance {
             && self.alarm_wake_cursor.is_none()
             && self.alarm_wakes.is_empty()
             && self.station_scan_after.is_empty()
-            && self.roadside_lanes.is_empty()
             && !self.epoch_changed
             && self.wake_overrides.is_empty()
     }
@@ -1073,12 +1074,6 @@ impl FireFleet {
                 .map(|(&key, &last)| (key, last))
                 .collect(),
             station_scan_after: fleet.station_scan_after.clone(),
-            roadside_lanes: fleet
-                .roadside_lane
-                .iter()
-                .filter(|(key, _)| fleet.alarms.contains_key(key))
-                .map(|(key, &lanes)| (*key, lanes))
-                .collect(),
             epoch_changed: !fleet.alarms.is_empty()
                 && fleet.routes.graph != Some(access_revision(&map)),
             wake_overrides: fleet
@@ -1142,10 +1137,6 @@ impl FireFleet {
                 .station_scan_after
                 .keys()
                 .any(|key| !fleet.alarms.contains_key(key))
-            || state
-                .roadside_lanes
-                .keys()
-                .any(|key| !fleet.alarms.contains_key(key))
             || ranks.iter().any(|(key, &(distance, _))| {
                 !fleet.alarms.contains_key(key) || !distance.is_finite() || distance < 0.0
             })
@@ -1163,7 +1154,6 @@ impl FireFleet {
         fleet.alarm_wake_cursor = state.alarm_wake_cursor;
         fleet.alarm_wakes = state.alarm_wakes;
         fleet.station_scan_after = state.station_scan_after;
-        fleet.roadside_lane = state.roadside_lanes;
         fleet.station_scan_rank = ranks;
         fleet.epoch_changed = state.epoch_changed;
         fleet.maintenance_loaded = true;
@@ -1172,6 +1162,35 @@ impl FireFleet {
         fleet
             .wake_overrides
             .extend(state.wake_overrides.into_iter().map(|(site, due)| ((site, 0), due)));
+        Ok(())
+    }
+
+    /// P1.1: the roadside lane cursor is alarm progress, persisted as its own
+    /// optional resource. Snapshots without the entry decode as no cursors,
+    /// and a world without cursors hashes nothing for it.
+    pub(crate) fn save_lane_progress(
+        sim: &Simulation,
+        mut output: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let fleet = sim.read::<Self>();
+        let wire: LaneProgressWire = fleet
+            .roadside_lane
+            .iter()
+            .filter(|(key, _)| fleet.alarms.contains_key(key))
+            .map(|(key, &lanes)| (*key, lanes))
+            .collect();
+        Bincode::encode_writer(&wire, &mut output)
+    }
+
+    pub(crate) fn load_lane_progress(sim: &mut Simulation, data: &[u8]) -> std::io::Result<()> {
+        let wire: LaneProgressWire = Bincode::decode(data)?;
+        let kept: LaneProgressWire = {
+            let fleet = sim.read::<Self>();
+            wire.into_iter()
+                .filter(|(key, _)| fleet.alarms.contains_key(key))
+                .collect()
+        };
+        sim.write::<Self>().roadside_lane = kept;
         Ok(())
     }
 
@@ -3669,6 +3688,13 @@ fn prepare_trip(
                     if reason == AccessError::WorkLimit {
                         budget.geometry.0 = 0;
                     }
+                    // The cursor walked lanes that no longer form a sequence
+                    // (the stop ahead became eligible again, or the walked
+                    // lanes changed kind): restart from the first eligible
+                    // lane instead of skipping past the whole frontage (P1.1).
+                    if reason == AccessError::NoReturnLoop && skip > 0 {
+                        sim.write::<FireFleet>().roadside_lane.remove(&key);
+                    }
                     FireResponseBlocker::SceneAccess(reason)
                 }),
             })?;
@@ -3700,12 +3726,11 @@ fn prepare_trip(
             // A previously preferred crew became unavailable while the search yielded.
             fleet.station_scan_rank.remove(&key);
         }
-        // A lane whose round trip cannot complete is tried once; the next
-        // attempt walks to the next eligible lane in stable frontage order.
-        // A deferred scan (no candidate this batch) is no lane failure: its
-        // cursor survives until a lane is actually exhausted or a stop is
-        // found.
-        if result == Err(AccessError::NoReturnLoop) {
+        // A lane whose candidates were all consumed without a round trip is
+        // exhausted: the next attempt walks the next eligible lane in stable
+        // frontage order (P1.1). A yielded scan, a work limit or a staffing
+        // change is a deferral: its cursor survives untouched.
+        if result.is_ok() && search.best.is_none() {
             *fleet.roadside_lane.entry(key).or_insert(0) += 1;
         } else if search.best.is_some() {
             fleet.roadside_lane.remove(&key);
@@ -3872,12 +3897,6 @@ impl DispatchSearch {
             // No station can take the call right now: deferral, not a lane
             // failure (P1.1) — the lane cursor must not advance.
             return Err(AccessError::WorkLimit);
-        }
-        if tried && self.best.is_none() {
-            // Every candidate was consumed without a round trip: the stop is
-            // exhausted, not deferred (P1.1). The caller advances the lane
-            // cursor instead of retrying the first inaccessible stop.
-            return Err(AccessError::NoReturnLoop);
         }
         Ok(())
     }
