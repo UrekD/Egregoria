@@ -18,7 +18,7 @@ use crate::{ParCommandBuffer, Simulation};
 
 use super::{elapsed_ticks, BusRun, LineID, Router, StopID, Transit};
 
-pub(crate) const MAX_PASSENGER_STOCK: usize = 8;
+pub(crate) const MAX_PASSENGER_STOCK: usize = 12;
 pub(super) const MAX_RAIL_PLATFORMS: usize = 1_024;
 pub(super) const MAX_RAIL_LINES: usize = 256;
 const MAX_RAIL_RUNS: usize = MAX_RAIL_LINES * 10;

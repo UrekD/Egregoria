@@ -44,6 +44,7 @@ mod pathpark_resume;
 mod pathpark_walk;
 mod roadtools2;
 mod population_scale;
+mod rail_consist_cap;
 mod removed_props;
 mod test_iso;
 mod tram_a0;
