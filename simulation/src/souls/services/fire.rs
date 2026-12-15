@@ -268,6 +268,9 @@ struct StationExtension {
         deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_EXTRA_UNITS>"
     )]
     units: Vec<UnitExtension>,
+    /// Standby-overtime credit stamp; travels in the optional trailer so
+    /// pre-trailer snapshots decode with the field absent (P1.1 item 3).
+    standby_credit: Option<Tick>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -281,6 +284,7 @@ struct UnitExtension {
 struct StationExtensionRef<'a> {
     roster_tail: &'a [Option<HumanID>],
     units: Vec<UnitExtensionRef<'a>>,
+    standby_credit: Option<Tick>,
 }
 
 #[derive(Serialize)]
@@ -951,7 +955,11 @@ impl FireFleet {
         let stations: BTreeMap<_, _> = fleet
             .stations
             .iter()
-            .filter(|(_, station)| station.units.len() > 1 || station.roster.len() > WIRE_SEATS)
+            .filter(|(_, station)| {
+                station.units.len() > 1
+                    || station.roster.len() > WIRE_SEATS
+                    || station.standby_credit.is_some()
+            })
             .map(|(&site, station)| {
                 let units = station.units[1..]
                     .iter()
@@ -971,6 +979,7 @@ impl FireFleet {
                     StationExtensionRef {
                         roster_tail: tail,
                         units,
+                        standby_credit: station.standby_credit,
                     },
                 )
             })
@@ -1016,6 +1025,7 @@ impl FireFleet {
                 return Err(invalid("duplicate fire station extension"));
             }
             station.roster.extend(extension.roster_tail);
+            station.standby_credit = extension.standby_credit;
             for extension in extension.units {
                 let index = station.units.len() as u8;
                 if extension.current_route {
