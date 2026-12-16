@@ -2051,6 +2051,20 @@ mod tests {
     use crate::world_command::WorldCommand;
     use common::saveload::{Bincode, Encoder};
 
+    /// The fleet-spec gate and the decode bound must agree on the cap: a
+    /// 12-vehicle passenger consist clears it, a 13th vehicle does not.
+    #[test]
+    fn fleet_spec_pins_the_consist_cap_at_twelve() {
+        crate::tests::init_test_simulation();
+        let mut consist = vec![RollingStockID::new("locomotive")];
+        for _ in 1..12 {
+            consist.push(RollingStockID::new("passenger-wagon"));
+        }
+        assert!(fleet_spec(&consist).is_some());
+        consist.push(RollingStockID::new("passenger-wagon"));
+        assert!(fleet_spec(&consist).is_none());
+    }
+
     fn passenger_rail_loop() -> (Simulation, LineID) {
         use crate::map::LanePatternBuilder;
         use crate::world_command::WorldCommand;
