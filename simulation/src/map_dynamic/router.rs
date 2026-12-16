@@ -3210,8 +3210,20 @@ impl Router {
             }) {
                 if self.personal_car == Some(car) && !can_drive(map, parked.trans.pos, parking_pos)
                 {
-                    // The car cannot reach the destination: leave it parked and walk.
+                    // The car cannot reach the destination: leave it parked and
+                    // walk, but only when that walk exists (v0.17 H follow-up):
+                    // validate from the vehicle EXIT position, the same fallback
+                    // the GetOutVehicle step uses (a driveway gate can shift the
+                    // executed exit; gates are unknown at plan time, so this is
+                    // the conservative share). An unchecked walk strands the
+                    // resident with "path not found" instead of failing the plan.
+                    let exit = parked.trans.pos + parked.trans.dir.cross(Vec3::Z) * 2.0;
+                    let walk_exists =
+                        Itinerary::route(now, exit, obj, map, PathKind::Pedestrian).is_some();
                     parking.free(spot_resa);
+                    if !walk_exists {
+                        return Err(RouterError::NoWalkingRoute);
+                    }
                     steps.push(RoutingStep::GetOutVehicle(car));
                     steps.push(RoutingStep::WalkTo(obj));
                     return Ok(());
@@ -5032,11 +5044,45 @@ mod tests {
         assert!(ctx.g.world.vehicles[car].vehicle.state.is_parked());
         let reserved = Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap();
         let steps = traffic1_plan(&mut ctx, human, destination);
-        assert!(
-            matches!(steps.as_slice(), [RoutingStep::WalkTo(end), RoutingStep::GetOutVehicle(out)]
-                if *end == destination && *out == car),
-            "{steps:?}"
+        // v0.17 H follow-up: the parked-occupant fallback validates the walk
+        // from the vehicle exit position; in this geometry (two parallel roads,
+        // no connector) even that walk does not exist, so the plan fails
+        // instead of stranding the resident with "path not found".
+        assert!(steps.is_empty(), "{steps:?}");
+        assert_eq!(
+            Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap(),
+            reserved,
+            "the spot reserved near the destination was released"
         );
+    }
+
+    /// v0.17 H follow-up: the parked-occupant fallback validates the walk from
+    /// the vehicle exit position; when even that walk does not exist the plan
+    /// must fail (mirror: finalsim_an_owner_in_a_parked_car_walks_to_an_unreachable_destination
+    /// pins the walk-exists direction).
+    #[test]
+    fn finalsim_an_owner_in_a_parked_car_with_no_walk_fails_the_plan() {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(900.0, 100.0, 0.0)]);
+        ctx.build_roads(&[vec3(100.0, 400.0, 0.0), vec3(900.0, 400.0, 0.0)]);
+        let house = ctx.build_house_near(vec2(300.0, 100.0));
+        let human = spawn_human(&mut ctx.g, house).unwrap();
+        let car = crate::transportation::spawn_parked_vehicle(
+            &mut ctx.g,
+            VehicleKind::Car,
+            vec3(300.0, 100.0, 0.0),
+        )
+        .unwrap();
+        let destination = RouteFixture::sidewalk_at(&ctx, vec3(500.0, 400.0, 0.0));
+        let h = &mut ctx.g.world.humans[human];
+        h.location = Location::Vehicle(car);
+        if let Some(collider) = h.collider.take() {
+            ctx.g.write::<TransportGrid>().remove_maintain(collider.0);
+        }
+        assert!(ctx.g.world.vehicles[car].vehicle.state.is_parked());
+        let reserved = Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap();
+        let steps = traffic1_plan(&mut ctx, human, destination);
+        assert!(steps.is_empty(), "{steps:?}");
         assert_eq!(
             Bincode::encode(&*ctx.g.read::<ParkingManagement>()).unwrap(),
             reserved,
