@@ -606,9 +606,28 @@ fn recover_held_response(
         }
     }
     let station = service_station(&ctx.sim, district.station).ok_or("lost recovered station")?;
-    if station.recovered != 1 || station.phase.is_some() || ctx.sim.hashes() != reopened.hashes() {
+    let live_hashes = ctx.sim.hashes();
+    let resumed_hashes = reopened.hashes();
+    if station.recovered != 1 || station.phase.is_some() || live_hashes != resumed_hashes {
+        // Name the diverging systems: an opaque whole-state mismatch hid
+        // which subsystem drifted apart after a checkpoint continuation.
+        let differing: Vec<String> = live_hashes
+            .iter()
+            .filter(|(name, hash)| resumed_hashes.get(name.as_str()) != Some(hash))
+            .map(|(name, hash)| {
+                format!(
+                    "{name}: {:016x} vs {}",
+                    hash,
+                    resumed_hashes
+                        .get(name.as_str())
+                        .map(|h| format!("{:016x}", h))
+                        .unwrap_or_else(|| "missing".into())
+                )
+            })
+            .collect();
         return Err(format!(
-            "truck recovery or checkpoint continuation failed: {station:?}"
+            "truck recovery or checkpoint continuation failed: {station:?}; differing systems: {}",
+            differing.join(", ")
         ));
     }
     ctx.sample("held_then_recovered");
