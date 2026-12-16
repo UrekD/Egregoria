@@ -277,7 +277,10 @@ fn idle_line_does_not_make_a_cut_off_destination_reachable() {
     // Scheduled but never driven: no vehicle, no run.
     {
         let mut transit = test.g.write::<Transit>();
-        transit.lines[line].target_vehicles = 0;
+        // v0.17 H follow-up: keep the fleet target POSITIVE so this isolates
+        // the live-run requirement - a scheduled line without vehicles/runs
+        // must not make the cut-off destination reachable.
+        transit.lines[line].target_vehicles = 1;
         assert!(transit.runs.is_empty());
     }
     let reaches = |test: &TestCtx| {
