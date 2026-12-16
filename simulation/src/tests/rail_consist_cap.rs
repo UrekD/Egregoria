@@ -39,8 +39,13 @@ fn rail_line_rejects_consists_over_the_cap() {
 #[test]
 fn rail_line_accepts_consists_within_the_cap() {
     let mut test = TestCtx::new_fast();
-    create_line(&mut test, 10);
+    // n = the cap exactly (12), so the accepted/rejected pair pins the cap
+    // instead of a range below it.
+    create_line(&mut test, 12);
     let last = test.g.read::<CommandOutcomes>().last.to_vec();
-    assert_ne!(last, [("TransitCreateRailLine", Rejection::InvalidCommandEncoding)]);
+    assert_ne!(
+        last,
+        [("TransitCreateRailLine", Rejection::InvalidCommandEncoding)]
+    );
     assert_ne!(last, [("TransitCreateRailLine", Rejection::InvalidTrain)]);
 }
