@@ -5058,8 +5058,8 @@ mod tests {
 
     /// v0.17 H follow-up: the parked-occupant fallback validates the walk from
     /// the vehicle exit position; when even that walk does not exist the plan
-    /// must fail (mirror: finalsim_an_owner_in_a_parked_car_walks_to_an_unreachable_destination
-    /// pins the walk-exists direction).
+    /// must fail. The walk-exists direction is unpinned: current fixtures
+    /// cannot produce can_drive=false together with a live pedestrian walk.
     #[test]
     fn finalsim_an_owner_in_a_parked_car_with_no_walk_fails_the_plan() {
         let mut ctx = TestCtx::new();
@@ -5076,6 +5076,7 @@ mod tests {
         let destination = RouteFixture::sidewalk_at(&ctx, vec3(500.0, 400.0, 0.0));
         let h = &mut ctx.g.world.humans[human];
         h.location = Location::Vehicle(car);
+        h.router = Router::new(Some(car));
         if let Some(collider) = h.collider.take() {
             ctx.g.write::<TransportGrid>().remove_maintain(collider.0);
         }
