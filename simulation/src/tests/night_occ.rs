@@ -53,3 +53,39 @@ fn night_occ_snapshot_carries_occupancy() {
         0.0
     );
 }
+
+/// Positive pin for the business branch: a staffed goods company (powered, open)
+/// reports half occupancy. Regression guard for the insert in window_occupancy.
+#[test]
+fn night_occ_staffed_goods_company_is_half_lit() {
+    use crate::souls::goods_company::company_soul;
+    use crate::{HumanID, SoulID};
+
+    let mut test = TestCtx::new_fast();
+    let proto = GoodsCompanyID::new("coal-power-plant").prototype();
+    test.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(300.0, 100.0, 0.0)]);
+    let road = test.g.map().roads().keys().next().unwrap();
+    let building = test
+        .g
+        .map_mut()
+        .build_special_building(
+            &OBB::new(vec2(200.0, 125.0), Vec2::Y, 20.0, 20.0),
+            BuildingKind::GoodsCompany(proto.id),
+            proto.bgen,
+            None,
+            Some(road),
+        )
+        .unwrap();
+    test.g.write::<crate::map_dynamic::BuildingInfos>().insert(building);
+    let Some(SoulID::GoodsCompany(company)) = company_soul(&mut test.g, building, proto.id) else {
+        panic!("expected a company");
+    };
+    test.g.world.companies[company].workers.0 = vec![HumanID::default(); 6];
+    let (world, resources) = test.g.world_res();
+    crate::map_dynamic::refresh_electricity_flow_system(world, resources);
+    assert_eq!(
+        window_occupancy(&test.g).get(&building).copied(),
+        Some(0.5),
+        "a staffed goods company must light its windows"
+    );
+}
