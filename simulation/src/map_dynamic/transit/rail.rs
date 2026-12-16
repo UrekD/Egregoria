@@ -2633,6 +2633,65 @@ mod tests {
         assert_eq!(sim.read::<crate::economy::Government>().money, money);
     }
 
+    /// Save/snapshot boundary at the new cap: a saved passenger line with
+    /// exactly MAX_PASSENGER_STOCK wagons validates, one wagon more trips the
+    /// "Oversized saved passenger consist" guard.
+    #[test]
+    fn saved_consist_at_and_over_the_cap_validate() {
+        crate::tests::init_test_simulation();
+        let (mut sim, line) = passenger_rail_loop();
+        let consist: Vec<_> = std::iter::once(RollingStockID::new("locomotive"))
+            .chain((1..MAX_PASSENGER_STOCK).map(|_| RollingStockID::new("passenger-wagon")))
+            .collect();
+        let (seats, _, upkeep) = fleet_spec(&consist).unwrap();
+        {
+            let mut rail = sim.write::<RailTransit>();
+            let config = rail.lines.get_mut(&line).unwrap();
+            config.consist = consist.clone();
+            config.capacity = seats;
+            config.daily_upkeep = upkeep;
+        }
+        let train = start_train(&mut sim, line);
+        let at_cap = sim
+            .world()
+            .wagons
+            .values()
+            .filter(|w| w.itfollower.leader == train)
+            .count();
+        assert_eq!(at_cap, MAX_PASSENGER_STOCK);
+        assert!(validate_rail_snapshot(&sim).is_ok());
+
+        let follower = {
+            let mut found = None;
+            for (id, w) in sim.world().wagons.iter() {
+                if w.itfollower.leader == train {
+                    found = Some(id);
+                    break;
+                }
+            }
+            found.unwrap()
+        };
+        let src = sim.world().wagons.get(follower).unwrap();
+        let extra = crate::world::WagonEnt {
+            trans: src.trans,
+            speed: src.speed.clone(),
+            wagon: crate::transportation::train::RailWagon {
+                kind: src.wagon.kind,
+                rolling_stock: src.wagon.rolling_stock,
+            },
+            itfollower: crate::map_dynamic::ItineraryFollower {
+                leader: src.itfollower.leader,
+                head: src.itfollower.head,
+                tail: src.itfollower.tail,
+            },
+        };
+        sim.world.wagons.insert(extra);
+        assert!(matches!(
+            validate_rail_snapshot(&sim),
+            Err("Oversized saved passenger consist")
+        ));
+    }
+
     #[test]
     fn p12_b1_fix_rail_departure_survives_held_save_and_does_not_repeat() {
         use crate::info_views::traffic::PassengerRun;
