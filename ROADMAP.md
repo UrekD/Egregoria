@@ -6,7 +6,7 @@ where the game is today and what comes next. For the full history of every relea
 [CHANGELOG.md](CHANGELOG.md); for the milestone-by-milestone development history with screenshots
 see [docs/MILESTONES.md](docs/MILESTONES.md).
 
-## Where the game is today — v0.16.1 (Done)
+## Where the game is today — v0.16.2 (Done)
 
 - **Corner and terrace buildings.** A lot that faces two streets draws a corner building turned
   toward both frontages, and a medium-density residential lot whose frontage fits exactly by the
@@ -27,8 +27,6 @@ see [docs/MILESTONES.md](docs/MILESTONES.md).
   instead of failing as a whole. (Done)
 - **Multiplayer fixes.** A rejected map import no longer stalls the replay, peer calendar edits stay
   local, and clean disconnects happen on connection close. (Done)
-- **Legacy fleet cleanup.** Cities saved with v0.14.x or v0.15.x reconcile legacy garbage fleets and
-  ambulances on load. (Done)
 - **Rail and transit fixes.** Trains scan the lane right after a switch for occupancy even at the
   edge of the braking distance, and transit trip planning keeps an impossible walk impossible
   instead of treating an unreachable stop as walkable. (Done)
@@ -42,7 +40,7 @@ see [docs/MILESTONES.md](docs/MILESTONES.md).
 - **Known limits, stated plainly.** Automatic infill decoration (fences and similar pieces between
   roads and lots) is not drawn in any city yet, and trip planning measures the cost of walking,
   driving and transit but does not yet rank a single trip across all three modes. Both are scheduled
-  for v0.17. (Not done in v0.16.1)
+  for v0.17. (Not done in v0.16.2)
 
 ## Release plan
 
