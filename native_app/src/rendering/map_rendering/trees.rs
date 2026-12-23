@@ -45,6 +45,7 @@ impl TreesRender {
                     pos: tree.pos.z(environment.height(tree.pos).unwrap_or_default()),
                     dir: tree.dir.z0() * tree.size * 0.2,
                     tint: ((1.0 - tree.size * 0.05) * tree.col * LinearColor::WHITE).a(1.0),
+                    occ: 0.0,
                 });
             });
         self.staged.insert(chunkid, self.tree_builder.build(gfx));

@@ -591,13 +591,18 @@ fn pathpark_property_departure_finds_reachable_curb_for_opposite_sidewalk() {
     });
     assert!(
         (0..16_000).any(|_| {
-            ctx.g.world.edit_human(human, |person| person.decision.wait = u8::MAX);
+            ctx.g
+                .world
+                .edit_human(human, |person| person.decision.wait = u8::MAX);
             ctx.tick_fast();
             let person = &ctx.g.world.humans[human];
             person.location == Location::Outside
                 && matches!(person.router.cur_step(),
                     Some(RoutingStep::WalkProperty(target, _)) if *target == destination)
-                && matches!(ctx.g.world.vehicles[car].vehicle.state, VehicleState::Parked(_))
+                && matches!(
+                    ctx.g.world.vehicles[car].vehicle.state,
+                    VehicleState::Parked(_)
+                )
         }),
         "driver at {:?}, car {:?}, parking error {:?}",
         ctx.g.world.humans[human].trans.pos,
@@ -702,7 +707,10 @@ fn pathpark_property_departure_uses_distant_street_bays_when_nearby_supply_is_cl
             }
         }
         let mut work = 1_024;
-        assert!(!parking.property_curb_candidates(&map, door, &mut work).1.is_empty());
+        assert!(!parking
+            .property_curb_candidates(&map, door, &mut work)
+            .1
+            .is_empty());
     }
     ctx.g.world.edit_human(human, |h| {
         h.router.go_to(Destination::Outside(door));
@@ -1464,7 +1472,10 @@ fn pathpark_wave3_accepts_parent_snapshot_and_uses_new_protocol() {
         saved.res.remove(name);
     }
     let registry = prototypes::prototypes().pathpark_fingerprint();
-    saved.res.insert("prototype_registry".into(), Bincode::encode(&registry).unwrap());
+    saved.res.insert(
+        "prototype_registry".into(),
+        Bincode::encode(&registry).unwrap(),
+    );
     saved.res.insert(
         "replay".into(),
         br#"{"version":"0.12.0+commands.4","enabled":false,"commands":[]}"#.to_vec(),
@@ -1950,7 +1961,10 @@ fn pathpark_fu_surface_lot_denies_junction_removal_that_takes_or_reclips_its_fro
     let (frontage, neighbor) = surface_lot_beside_neighbor(&mut ctx, &pat);
     let (frontage_end, neighbor_end) = {
         let map = ctx.g.map();
-        (map.get(frontage).unwrap().dst, map.get(neighbor).unwrap().dst)
+        (
+            map.get(frontage).unwrap().dst,
+            map.get(neighbor).unwrap().dst,
+        )
     };
     let before = ctx.g.hashes();
     // The junction that joins the lot's frontage to the neighbouring road
@@ -2309,7 +2323,10 @@ fn grid_building_sites(n: usize) -> Vec<geom::Vec2> {
         for x in 0..n - 1 {
             for along in [15., 38., 62., 85.] {
                 for side in [-30., 30.] {
-                    let site = vec2(100. + 100. * x as f32 + along, 100. + 100. * y as f32 + side);
+                    let site = vec2(
+                        100. + 100. * x as f32 + along,
+                        100. + 100. * y as f32 + side,
+                    );
                     if chord.project(site).distance(site) > 110. {
                         sites.push(site);
                     }
@@ -2395,7 +2412,10 @@ fn pathpark_fu_reversal_in_a_connected_city_is_not_charged_per_company() {
         Ok(()),
         "spent {spent} against {baseline} with no companies"
     );
-    assert!(spent <= baseline + 5_000, "spent {spent} against {baseline}");
+    assert!(
+        spent <= baseline + 5_000,
+        "spent {spent} against {baseline}"
+    );
 }
 
 #[test]
@@ -2670,7 +2690,10 @@ fn pathpark_fu_unrelated_companies_do_not_spend_a_real_cut_check() {
         Err(Rejection::BusyConflict),
         "spent {spent} against {baseline} without the unrelated companies"
     );
-    assert!(spent <= baseline + 5_000, "spent {spent} against {baseline}");
+    assert!(
+        spent <= baseline + 5_000,
+        "spent {spent} against {baseline}"
+    );
 }
 
 fn surface_lot_draft(
@@ -2879,10 +2902,11 @@ fn pathpark_fu_surface_lot_reload_has_headroom_for_crowding_added_after_placemen
     for x in [200., 270., 340.] {
         let draft = surface_lot_draft(&ctx.g.map(), vec3(x, 115., 0.), 2);
         let (quote, _) = ctx.g.quote_surface_lot(draft).unwrap();
-        ctx.g.apply_commands([&crate::world_command::WorldCommand::MapPlaceParkingLot {
-            draft,
-            quote,
-        }]);
+        ctx.g
+            .apply_commands([&crate::world_command::WorldCommand::MapPlaceParkingLot {
+                draft,
+                quote,
+            }]);
     }
     let lots = ctx.g.map().surface_lot_count;
     assert_eq!(lots, 3);

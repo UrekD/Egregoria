@@ -366,7 +366,9 @@ fn land_ownership_protected_roads_buildings_and_transit_are_immutable() {
         WorldCommand::MapRemoveIntersection(src),
         WorldCommand::MapStartDemolition {
             site: building,
-            quote: crate::souls::demolition::demolition_quote(&sim, building).unwrap().quote,
+            quote: crate::souls::demolition::demolition_quote(&sim, building)
+                .unwrap()
+                .quote,
         },
         WorldCommand::MapMakeConnection {
             from: MapProject {

@@ -156,7 +156,10 @@ fn p2_spine_school_alone_does_not_advance_residence() {
         p2d_residence_check(&mut test.g, hour);
     }
     let after = Bincode::encode(&*test.g.read::<residence::Residences>()).unwrap();
-    assert_ne!(after, before, "the hourly checks should record residence state");
+    assert_ne!(
+        after, before,
+        "the hourly checks should record residence state"
+    );
     assert_eq!(
         test.g.read::<residence::Residences>().by_building[&house].level,
         1
@@ -771,8 +774,7 @@ fn p2d_l2_requires_power_water_sewage_and_school() {
             fixture.test.g.world.companies[company].workers.0.clear();
         }
         if unmet == "retail" {
-            fixture
-                .test.remove_fixture_building(fixture.retailer);
+            fixture.test.remove_fixture_building(fixture.retailer);
             let workplace = fixture.test.g.world.companies[fixture.plant].comp.building;
             for human in fixture.test.g.world.humans.values_mut() {
                 human.work = Some(Work::new(workplace, WorkKind::Worker, 0.0));
@@ -893,7 +895,8 @@ fn p9_coverage_does_not_suppress_an_active_fire() {
     p2d_fire_at(&mut test.g, 2);
     assert_eq!(fire_incident(&test.g, house).unwrap().damage, 60);
     let fires = test.g.read::<Fires>();
-    assert!(fires.events_since(0)
+    assert!(fires
+        .events_since(0)
         .filter(|event| event.building == house)
         .all(|event| event.kind == FireEventKind::Ignited));
 }
@@ -918,14 +921,19 @@ fn p9_an_unattended_fire_leaves_an_occupied_site() {
         assert_eq!(map.get(house).unwrap().obb.corners, before);
         assert_eq!(map.lots().len(), lots);
         assert!(events::fire_incident(sim, house).is_none());
-        assert_eq!(demolition_status(sim, house).unwrap().cause, SiteRemnantCause::Fire);
+        assert_eq!(
+            demolition_status(sim, house).unwrap().cause,
+            SiteRemnantCause::Fire
+        );
         assert_eq!(sim.world.humans[resident].home.house, replacement);
     }
 }
 
 #[test]
 fn p9_paid_demolition_waits_for_fire_and_only_charges_once() {
-    use crate::souls::demolition::{demolition_quote, demolition_status, demolition_update, DemolitionPhase};
+    use crate::souls::demolition::{
+        demolition_quote, demolition_status, demolition_update, DemolitionPhase,
+    };
 
     let (mut test, house, _) = p2d_house();
     p2d_force_ignite(&mut test.g, house);
@@ -936,11 +944,23 @@ fn p9_paid_demolition_waits_for_fire_and_only_charges_once() {
     test.g.apply_commands([&start, &start]);
     {
         let outcomes = test.g.read::<crate::world_command::CommandOutcomes>();
-        assert_eq!(outcomes.demolition(0).unwrap().unwrap().charged, quote.price);
-        assert_eq!(outcomes.demolition(1).unwrap().unwrap().charged, prototypes::Money::ZERO);
+        assert_eq!(
+            outcomes.demolition(0).unwrap().unwrap().charged,
+            quote.price
+        );
+        assert_eq!(
+            outcomes.demolition(1).unwrap().unwrap().charged,
+            prototypes::Money::ZERO
+        );
     }
-    assert_eq!(test.g.read::<Government>().money, original_balance - quote.price);
-    assert_eq!(demolition_status(&test.g, house).unwrap().phase, Some(DemolitionPhase::WaitingForFire));
+    assert_eq!(
+        test.g.read::<Government>().money,
+        original_balance - quote.price
+    );
+    assert_eq!(
+        demolition_status(&test.g, house).unwrap().phase,
+        Some(DemolitionPhase::WaitingForFire)
+    );
     assert!(events::fire_incident(&test.g, house).is_some());
 
     p2d_fire_at(&mut test.g, 3);
@@ -948,14 +968,21 @@ fn p9_paid_demolition_waits_for_fire_and_only_charges_once() {
     let work_start = test.g.get_tick();
     assert!(work_start > now);
     let mut city: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
-    assert_eq!(demolition_status(&city, house).unwrap().phase, Some(DemolitionPhase::Working));
-    city.write::<GameTime>().tick.0 = work_start + u64::from(quote.minutes) * prototypes::TICKS_PER_MINUTE - 1;
+    assert_eq!(
+        demolition_status(&city, house).unwrap().phase,
+        Some(DemolitionPhase::Working)
+    );
+    city.write::<GameTime>().tick.0 =
+        work_start + u64::from(quote.minutes) * prototypes::TICKS_PER_MINUTE - 1;
     demolition_update(&mut city);
     assert!(city.map().get(house).is_some());
     city.write::<GameTime>().tick.0 += 1;
     demolition_update(&mut city);
     assert!(city.map().get(house).is_none());
-    assert_eq!(city.read::<Government>().money, original_balance - quote.price);
+    assert_eq!(
+        city.read::<Government>().money,
+        original_balance - quote.price
+    );
 }
 
 #[test]
@@ -974,10 +1001,13 @@ fn p9_demolition_rejects_stale_quotes_and_legacy_removal() {
     assert!(test.g.map().get(house).unwrap().has_residential_use());
     assert_eq!(test.g.read::<Government>().money, initial);
     let outcomes = test.g.read::<CommandOutcomes>();
-    assert_eq!(outcomes.last, [
-        ("MapStartDemolition", Rejection::StaleDemolitionQuote),
-        ("MapRemoveBuilding", Rejection::LegacyBuildingRemoval),
-    ]);
+    assert_eq!(
+        outcomes.last,
+        [
+            ("MapStartDemolition", Rejection::StaleDemolitionQuote),
+            ("MapRemoveBuilding", Rejection::LegacyBuildingRemoval),
+        ]
+    );
 }
 
 #[test]
@@ -1004,9 +1034,15 @@ fn pfc_fire_lifetime_ignores_game_time_jumps() {
         assert!(fire_incident(&resumed, house).is_some());
         resumed.tick(&mut schedule, []);
         assert!(fire_incident(&resumed, house).is_none());
-        assert_eq!(resumed.map().get(house).unwrap().kind, BuildingKind::SiteRemnant);
+        assert_eq!(
+            resumed.map().get(house).unwrap().kind,
+            BuildingKind::SiteRemnant
+        );
         let fires = resumed.read::<Fires>();
-        let history: Vec<_> = fires.events_since(0).filter(|event| event.building == house).collect();
+        let history: Vec<_> = fires
+            .events_since(0)
+            .filter(|event| event.building == house)
+            .collect();
         assert_eq!(history[0].kind, FireEventKind::Ignited);
         assert_eq!(history[1].kind, FireEventKind::Collapsed);
         assert_eq!(history[1].tick.0 - history[0].tick.0, lifetime);
@@ -1024,7 +1060,9 @@ fn pfc_fire_dispatch_runs_once_in_an_elapsed_hour() {
         name: "events_update",
     }));
     // Calendar jumps do not advance the cohort.
-    test.apply(&[WorldCommand::SetGameTime(GameTime::new(Tick(20 * TICKS_PER_HOUR)))]);
+    test.apply(&[WorldCommand::SetGameTime(GameTime::new(Tick(
+        20 * TICKS_PER_HOUR,
+    )))]);
     for _ in 0..TICKS_PER_HOUR + u64::from(cohort) * prototypes::TICKS_PER_MINUTE {
         test.g.tick(&mut schedule, []);
     }
@@ -1252,7 +1290,9 @@ fn p2d_fire_rng_is_independent_of_unrelated_spawns_and_calendar_time() {
     spawn_human(&mut expanded, extra_house).unwrap();
     let shift = 20 * TICKS_PER_HOUR + 1;
     let shifted_start = expanded.get_tick() + shift;
-    expanded.apply_commands([&WorldCommand::SetGameTime(GameTime::new(Tick(shifted_start)))]);
+    expanded.apply_commands([&WorldCommand::SetGameTime(GameTime::new(Tick(
+        shifted_start,
+    )))]);
 
     let mut ignitions = 0;
     for minute in 60..600_060 {
@@ -1262,8 +1302,12 @@ fn p2d_fire_rng_is_independent_of_unrelated_spawns_and_calendar_time() {
         original.g.write::<GameTime>().tick.0 = tick;
         events::events_update(&mut expanded);
         events::events_update(&mut original.g);
-        let ignited = events::fire_incident(&original.g, house).map(|incident| incident.offered_tick);
-        assert_eq!(events::fire_incident(&expanded, house).map(|incident| incident.offered_tick), ignited);
+        let ignited =
+            events::fire_incident(&original.g, house).map(|incident| incident.offered_tick);
+        assert_eq!(
+            events::fire_incident(&expanded, house).map(|incident| incident.offered_tick),
+            ignited
+        );
         if ignited.is_some() {
             remove_incident(&original.g, house);
             remove_incident(&expanded, house);
@@ -1271,7 +1315,10 @@ fn p2d_fire_rng_is_independent_of_unrelated_spawns_and_calendar_time() {
         }
         remove_incident(&expanded, extra_house);
     }
-    assert_eq!(original.g.read::<ServiceIncidents>().counters.site_hours, 10_000);
+    assert_eq!(
+        original.g.read::<ServiceIncidents>().counters.site_hours,
+        10_000
+    );
     assert!(ignitions > 0, "test must exercise a natural ignition");
 }
 

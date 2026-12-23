@@ -294,7 +294,8 @@ fn tram_a0_migrates_embedded_recordings() {
             Simulation::decode_replay_sidecar(&bytes, None),
             Err(SaveLoadError::IncompatibleReplay { .. })
         ));
-        let decoded = ReplayJson::decode_snapshot(&recording(prototypes::prototypes().fingerprint()));
+        let decoded =
+            ReplayJson::decode_snapshot(&recording(prototypes::prototypes().fingerprint()));
         if version == "0.15.0+commands.8" {
             // H2 (INT-B): master's pre-roof acceptance block keeps v0.15.0
             // commands.8 dev replays loading with their recording discarded.
@@ -346,8 +347,13 @@ fn tram_a0_released_slots_discard_active_recordings_and_continue() {
         let plain = crate::decompress_snapshot(bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
         let (header, payload) = crate::snapshot_header(&plain).unwrap();
         assert_eq!(header.version, release);
-        assert_eq!(header.registry, Some(SnapshotSchema::PreTram.registry().unwrap()));
-        assert!(SnapshotSchema::Current.check_registry(header.registry).is_err());
+        assert_eq!(
+            header.registry,
+            Some(SnapshotSchema::PreTram.registry().unwrap())
+        );
+        assert!(SnapshotSchema::Current
+            .check_registry(header.registry)
+            .is_err());
         let snapshot: SimulationDeser = Bincode::decode(payload).unwrap();
         for name in ["passenger_tram", "mode_costs", "removed_props"] {
             assert!(!snapshot.res.contains_key(name), "{release}: {name}");
@@ -378,7 +384,9 @@ fn tram_a0_released_slots_discard_active_recordings_and_continue() {
         }
         assert_eq!(sim.get_tick(), tick + 16, "{release}");
         assert_eq!(sim.map().roads().len(), roads, "{release}");
-        assert!(!sim.read::<crate::souls::demography::Demography>().is_active());
+        assert!(!sim
+            .read::<crate::souls::demography::Demography>()
+            .is_active());
         assert!(!sim.read::<crate::economy::jobtiers::JobTiers>().indexed);
         assert_migrated(&sim, true);
     }

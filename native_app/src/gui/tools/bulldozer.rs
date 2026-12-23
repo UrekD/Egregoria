@@ -1462,6 +1462,7 @@ mod tests {
                 pos: Vec3::ZERO,
                 dir: Vec3::X,
                 tint: LinearColor::WHITE,
+                occ: 0.0,
             },
             local: geom::AABB3::default(),
             aabb: geom::AABB3::default(),

@@ -20,12 +20,19 @@ pub struct MeshInstance {
     pub pos: Vec3,
     pub dir: Vec3,
     pub tint: LinearColor,
+    /// Night window-light occupancy multiplier (0..=1); 0 keeps windows dark.
+    pub occ: f32,
 }
 
 u8slice_impl!(MeshInstance);
 
-const ATTRS: &[VertexAttribute] =
-    &wgpu::vertex_attr_array![5 => Float32x3, 6 => Float32x3, 7 => Float32x4];
+const ATTRS: &[VertexAttribute] = &wgpu::vertex_attr_array![
+    5 => Float32x3,
+    6 => Float32x3,
+    7 => Float32x4,
+    // Instance step only: night window-light occupancy.
+    9 => Float32,
+];
 
 impl MeshInstance {
     pub(crate) const fn desc() -> VertexBufferLayout<'static> {
@@ -100,6 +107,7 @@ pub fn bucket_by_lod(
             pos: Vec3::ZERO,
             dir: Vec3::X,
             tint: LinearColor::WHITE,
+            occ: 0.0,
         }),
     );
     for instance in instances {
@@ -417,6 +425,7 @@ mod tests {
             pos: Vec3::new(x, 0.0, 0.0),
             dir: Vec3::X,
             tint: LinearColor::WHITE,
+            occ: 0.0,
         }
     }
 

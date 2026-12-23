@@ -106,6 +106,7 @@ impl DemoElement for Terrain {
                 pos,
                 dir: Vec3::X * 20.0,
                 tint: LinearColor::WHITE,
+                occ: 0.0,
             });
         }
         if let Some(pos) = self.plane_hitpos {
@@ -113,6 +114,7 @@ impl DemoElement for Terrain {
                 pos,
                 dir: Vec3::X * 10.0,
                 tint: LinearColor::RED,
+                occ: 0.0,
             });
         }
 

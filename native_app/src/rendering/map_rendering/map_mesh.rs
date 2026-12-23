@@ -3341,6 +3341,7 @@ impl MapBuilders {
                             pos: placed.pos,
                             dir: placed.dir,
                             tint: placed.tint,
+                            occ: map.occupancy(building.id),
                         });
                     if let Some(points) = &self.model_builders[&placed.model].props {
                         let (props, counts) = building_props::place(
@@ -3399,7 +3400,7 @@ impl MapBuilders {
                 }
             }
             if !placeholder {
-                self.zone_mesh(building);
+                self.zone_mesh(building, map.occupancy(building.id));
                 self.houses_mesh(building);
             }
 
@@ -3427,6 +3428,7 @@ impl MapBuilders {
                     pos,
                     dir,
                     tint: LinearColor::WHITE,
+                    occ: map.occupancy(building.id),
                 });
             } else if !power_zone
                 && !matches!(
@@ -3557,7 +3559,7 @@ impl MapBuilders {
         building.height + height
     }
 
-    fn zone_mesh(&mut self, building: &Building) {
+    fn zone_mesh(&mut self, building: &Building, occ: f32) {
         let Some(bzone) = &building.zone else {
             return;
         };
@@ -3615,6 +3617,7 @@ impl MapBuilders {
                     pos: pos.z(building.height),
                     dir: principal_axis.perpendicular().z0(),
                     tint: LinearColor::WHITE,
+                    occ,
                 });
             }
         }

@@ -37,7 +37,10 @@ fn p1_fix2_player_house_restores_lot_after_reload() {
         residence::residence_update(&mut test.g);
     }
     let after = Bincode::encode(&*test.g.read::<residence::Residences>()).unwrap();
-    assert_ne!(after, before, "the hourly checks should record residence state");
+    assert_ne!(
+        after, before,
+        "the hourly checks should record residence state"
+    );
     assert!(!test.g.read::<residence::Residences>().is_abandoned(house));
     test.remove_fixture_building(house);
     let map = test.g.map();

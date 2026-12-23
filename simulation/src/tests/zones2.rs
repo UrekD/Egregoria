@@ -209,9 +209,13 @@ fn zones2_acceptance_same_parcel_value_changes_the_tower_capacity() {
         high_value.read::<EnvGrid>().land_value_sample(neighbor),
         Some(0)
     );
-    let initial_value =
-        |sim: &Simulation| sim.read::<EnvGrid>()
-            .initial_lot_value(&sim.map(), &parcel, &sim.read::<crate::garbage::WasteBook>());
+    let initial_value = |sim: &Simulation| {
+        sim.read::<EnvGrid>().initial_lot_value(
+            &sim.map(),
+            &parcel,
+            &sim.read::<crate::garbage::WasteBook>(),
+        )
+    };
     assert_eq!(
         (initial_value(&low_value), initial_value(&high_value)),
         (30, 72)
@@ -472,12 +476,20 @@ fn zones2_acceptance_replay_reconstructs_growth_and_bulldozing() {
         kind: None,
         density: Density::Low,
     };
-    let quote = crate::souls::demolition::demolition_quote(&sim, building).unwrap().quote;
-    let demolish = WorldCommand::MapStartDemolition { site: building, quote };
+    let quote = crate::souls::demolition::demolition_quote(&sim, building)
+        .unwrap()
+        .quote;
+    let demolish = WorldCommand::MapStartDemolition {
+        site: building,
+        quote,
+    };
     sim.tick(&mut sched, [&erase, &demolish]);
     resumed.tick(&mut resumed_sched, [&erase, &demolish]);
     assert_eq!(resumed.hashes(), sim.hashes(), "first step after resume");
-    assert_eq!(sim.map().get(building).unwrap().kind, crate::map::BuildingKind::SiteRemnant);
+    assert_eq!(
+        sim.map().get(building).unwrap().kind,
+        crate::map::BuildingKind::SiteRemnant
+    );
     for _ in 1..(u64::from(quote.minutes) * prototypes::TICKS_PER_MINUTE) {
         sim.tick(&mut sched, []);
         resumed.tick(&mut resumed_sched, []);
@@ -544,8 +556,13 @@ fn zones2_acceptance_replay_reconstructs_growth_and_bulldozing() {
     }
     assert_eq!(sim.hashes(), resumed.hashes());
     assert!(sim.map().is_ruined(regrown));
-    let quote = crate::souls::demolition::demolition_quote(&sim, regrown).unwrap().quote;
-    let clear = WorldCommand::MapStartDemolition { site: regrown, quote };
+    let quote = crate::souls::demolition::demolition_quote(&sim, regrown)
+        .unwrap()
+        .quote;
+    let clear = WorldCommand::MapStartDemolition {
+        site: regrown,
+        quote,
+    };
     sim.apply_commands([&clear]);
     resumed.apply_commands([&clear]);
     for _ in 0..u64::from(quote.minutes) * prototypes::TICKS_PER_MINUTE {
@@ -666,7 +683,10 @@ fn zones2_save_and_replay_reject_a_different_prototype_registry() {
     unsafe { crate::init::load_prototypes() };
     let error = header.check_compatibility().unwrap_err();
     assert!(matches!(error, SaveLoadError::PrototypeRegistry));
-    assert_eq!(error.to_string(), "Save or replay requires a different prototype registry");
+    assert_eq!(
+        error.to_string(),
+        "Save or replay requires a different prototype registry"
+    );
     assert!(matches!(
         Simulation::load_from_slot(&root.0, &id),
         Err(SaveLoadError::PrototypeRegistry)
@@ -696,7 +716,10 @@ fn zones2_refuses_pre_fingerprint_snapshot() {
     };
     fs::write(&path, Bincode::encode(&payload).unwrap()).unwrap();
     let header = Simulation::read_slot_snapshot_header(&path, SnapshotKind::Bc).unwrap();
-    assert!(matches!(header.check_compatibility(), Err(SaveLoadError::PrototypeRegistry)));
+    assert!(matches!(
+        header.check_compatibility(),
+        Err(SaveLoadError::PrototypeRegistry)
+    ));
     assert!(matches!(
         Simulation::load_from_slot(&root.0, &id),
         Err(SaveLoadError::PrototypeRegistry)
@@ -707,8 +730,11 @@ fn zones2_refuses_pre_fingerprint_snapshot() {
         version: crate::VERSION.into(),
         revision: SnapshotRevision::new(1),
     };
-    fs::write(&path, Bincode::encode(&(slot_header(crate::SLOT_SNAPSHOT_MAGIC), &payload)).unwrap())
-        .unwrap();
+    fs::write(
+        &path,
+        Bincode::encode(&(slot_header(crate::SLOT_SNAPSHOT_MAGIC), &payload)).unwrap(),
+    )
+    .unwrap();
     assert!(matches!(
         Simulation::load_from_slot(&root.0, &id),
         Err(SaveLoadError::PrototypeRegistry)
@@ -736,7 +762,11 @@ fn zones2_refuses_pre_fingerprint_replay() {
     let mut replay = Simulation::load_replay_from_slot(&root.0, &id).unwrap();
     replay.registry = None;
     let path = slot_paths(&root.0, &id).unwrap().replay;
-    fs::write(&path, crate::ReplayJson::encode_sidecar(&replay, revision).unwrap()).unwrap();
+    fs::write(
+        &path,
+        crate::ReplayJson::encode_sidecar(&replay, revision).unwrap(),
+    )
+    .unwrap();
 
     assert!(matches!(
         Simulation::load_replay_from_slot(&root.0, &id),
@@ -744,7 +774,10 @@ fn zones2_refuses_pre_fingerprint_replay() {
     ));
     let error = Simulation::try_from_replay(replay).err().unwrap();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-    assert_eq!(error.to_string(), SaveLoadError::PrototypeRegistry.to_string());
+    assert_eq!(
+        error.to_string(),
+        SaveLoadError::PrototypeRegistry.to_string()
+    );
 }
 
 #[test]

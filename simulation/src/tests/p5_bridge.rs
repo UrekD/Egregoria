@@ -845,8 +845,7 @@ fn w2a_fix2_dry_shallow_merge_previews_the_surviving_clip() {
     let mut map = Map::empty();
     assert!(map.install_environment(terrain));
     let pattern = LanePatternBuilder::default().build();
-    let [from, joint, far] = [96.0, 256.0, 432.0]
-        .map(|x| MapProject::ground(vec3(x, 128.0, 4.0)));
+    let [from, joint, far] = [96.0, 256.0, 432.0].map(|x| MapProject::ground(vec3(x, 128.0, 4.0)));
     let (joint_id, _) = map.make_connection(far, joint, None, &pattern).unwrap();
     let joint = MapProject {
         kind: ProjectKind::Intersection(joint_id),
@@ -899,7 +898,9 @@ fn w2a_fix2_dense_diagonal_lot_clearance_shares_the_connection_budget() {
         ground(64.0, 64.0),
         ground(4832.0, 4832.0),
     ];
-    let (_, parent) = map.make_connection(parent_start, parent_end, None, &pattern).unwrap();
+    let (_, parent) = map
+        .make_connection(parent_start, parent_end, None, &pattern)
+        .unwrap();
     let sparse = map.preview_connection(from, to, None, &pattern).unwrap();
     for y in (96..4800).step_by(24) {
         for x in (96..4800).step_by(24) {

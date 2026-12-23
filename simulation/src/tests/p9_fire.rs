@@ -60,8 +60,14 @@ fn p9b_1a_legacy_pathpark_and_moving_fire_resume_and_resave() {
     // The pair projects the same running town to the two released layouts.
     // The original moving-fire capture supplies the frozen route trailer.
     let fixtures: [(&str, &[u8]); 2] = [
-        ("0.14.1", include_bytes!("fixtures/p9b-v0141-pathpark-moving.bc")),
-        ("0.14.0", include_bytes!("fixtures/p9b-v0140-pathpark-moving.bc")),
+        (
+            "0.14.1",
+            include_bytes!("fixtures/p9b-v0141-pathpark-moving.bc"),
+        ),
+        (
+            "0.14.0",
+            include_bytes!("fixtures/p9b-v0140-pathpark-moving.bc"),
+        ),
     ];
     for (version, bytes) in fixtures {
         let snapshot: SimulationDeser = Bincode::decode(bytes).unwrap();
@@ -69,28 +75,48 @@ fn p9b_1a_legacy_pathpark_and_moving_fire_resume_and_resave() {
         assert!(snapshot.res["property_parking"].len() > 4);
         assert!(snapshot.res["surface_lots"].len() > 7);
         assert!(snapshot.res["driveway_traffic"].len() > 3);
-        assert!(Bincode::decode::<Simulation>(bytes).is_err(), "wire needs current schema");
+        assert!(
+            Bincode::decode::<Simulation>(bytes).is_err(),
+            "wire needs current schema"
+        );
         let mut city = Simulation::decode_snapshot(bytes).unwrap();
         assert!(city.read::<Replay>().obsolete_recording_discarded());
-        assert!(city.world.vehicles.values().any(|car| {
-            car.it.driveway_phase() == Some(DrivewayPhase::Entering)
-        }));
-        assert!(city.world.vehicles.values().any(|car| {
-            matches!(car.vehicle.state, VehicleState::Parked(_))
-        }));
+        assert!(city
+            .world
+            .vehicles
+            .values()
+            .any(|car| { car.it.driveway_phase() == Some(DrivewayPhase::Entering) }));
+        assert!(city
+            .world
+            .vehicles
+            .values()
+            .any(|car| { matches!(car.vehicle.state, VehicleState::Parked(_)) }));
         assert!(city.read::<FireFleet>().station_ids().any(|site| {
             let station = service_station(&city, site).unwrap();
-            matches!(station.phase, Some(ServiceTripPhase::Outbound | ServiceTripPhase::Returning))
-                && city.world.vehicles[station.truck].speed.0 > 0.0
+            matches!(
+                station.phase,
+                Some(ServiceTripPhase::Outbound | ServiceTripPhase::Returning)
+            ) && city.world.vehicles[station.truck].speed.0 > 0.0
         }));
 
         let current: SimulationDeser = Bincode::decode(&Bincode::encode(&city).unwrap()).unwrap();
-        assert_eq!(current.res["service_incidents"], snapshot.res["service_incidents"]);
-        assert!(crate::NEW_SERVICE_RESOURCES.iter().all(|&name| current.res.contains_key(name)));
-        assert!(current.schema().is_ok_and(|schema| schema == crate::SnapshotSchema::Current));
+        assert_eq!(
+            current.res["service_incidents"],
+            snapshot.res["service_incidents"]
+        );
+        assert!(crate::NEW_SERVICE_RESOURCES
+            .iter()
+            .all(|&name| current.res.contains_key(name)));
+        assert!(current
+            .schema()
+            .is_ok_and(|schema| schema == crate::SnapshotSchema::Current));
 
         let mut schedule = Simulation::schedule();
-        let ticks = if cfg!(debug_assertions) { 240 } else { prototypes::TICKS_PER_DAY };
+        let ticks = if cfg!(debug_assertions) {
+            240
+        } else {
+            prototypes::TICKS_PER_DAY
+        };
         for _ in 0..ticks {
             city.tick(&mut schedule, []);
         }
@@ -440,7 +466,12 @@ pub(crate) fn load_legacy_fire_prototypes() {
     );
 }
 
-pub(crate) fn staffed_fire_at_alarm() -> (TestCtx, crate::map::BuildingID, crate::map::BuildingID, Vec<crate::HumanID>) {
+pub(crate) fn staffed_fire_at_alarm() -> (
+    TestCtx,
+    crate::map::BuildingID,
+    crate::map::BuildingID,
+    Vec<crate::HumanID>,
+) {
     staffed_fire_at_alarm_in(1)
 }
 
@@ -543,7 +574,12 @@ pub(crate) fn staff_fire_for_alarm(
     (test, station, target, crew)
 }
 
-fn staffed_fire_at_boarding() -> (TestCtx, crate::map::BuildingID, crate::map::BuildingID, Vec<crate::HumanID>) {
+fn staffed_fire_at_boarding() -> (
+    TestCtx,
+    crate::map::BuildingID,
+    crate::map::BuildingID,
+    Vec<crate::HumanID>,
+) {
     use crate::souls::service_dispatch::{service_station, ServiceTripPhase};
 
     let (mut test, station, target, crew) = staffed_fire_at_alarm();
@@ -564,7 +600,10 @@ fn p9_station_closure_waits_for_the_crew_to_return_to_the_door() {
     use crate::souls::demolition::{demolition_quote, demolition_status, start_demolition};
     use crate::souls::service_dispatch::{service_station, ServiceTripPhase};
 
-    for phase in [ServiceTripPhase::WalkingToTruck, ServiceTripPhase::LeavingTruck] {
+    for phase in [
+        ServiceTripPhase::WalkingToTruck,
+        ServiceTripPhase::LeavingTruck,
+    ] {
         let (mut test, station, _, _) = staffed_fire_at_boarding();
         for _ in 0..28_000 {
             if service_station(&test.g, station).unwrap().phase == Some(phase) {
@@ -572,7 +611,10 @@ fn p9_station_closure_waits_for_the_crew_to_return_to_the_door() {
             }
             test.tick_fast();
         }
-        assert_eq!(service_station(&test.g, station).unwrap().phase, Some(phase));
+        assert_eq!(
+            service_station(&test.g, station).unwrap().phase,
+            Some(phase)
+        );
         let quote = demolition_quote(&test.g, station).unwrap().quote;
         let mut work = crate::map::MAX_WATER_BATCH_WORK;
         start_demolition(&mut test.g, station, quote, &mut work).unwrap();
@@ -583,7 +625,12 @@ fn p9_station_closure_waits_for_the_crew_to_return_to_the_door() {
         for _ in 0..28_000 {
             if let Some(view) = service_station(&test.g, station) {
                 if view.phase.is_some() {
-                    assert_eq!(demolition_status(&test.g, station).unwrap().progress_percent, 0);
+                    assert_eq!(
+                        demolition_status(&test.g, station)
+                            .unwrap()
+                            .progress_percent,
+                        0
+                    );
                 }
             } else {
                 break;
@@ -591,7 +638,10 @@ fn p9_station_closure_waits_for_the_crew_to_return_to_the_door() {
             test.tick_fast();
             restored.tick(&mut schedule, []);
         }
-        assert!(test.g.map().get(station).is_none(), "clearance stuck in {phase:?}");
+        assert!(
+            test.g.map().get(station).is_none(),
+            "clearance stuck in {phase:?}"
+        );
         assert_eq!(test.g.hashes(), restored.hashes());
     }
 }
@@ -607,12 +657,19 @@ fn p9_working_requires_both_responders_at_the_door() {
         }
         test.tick_fast();
     }
-    assert_eq!(service_station(&test.g, station).unwrap().phase, Some(ServiceTripPhase::Working));
-    test.g.world.edit_human(crew[0], |human| human.trans.pos.y += 5.0);
+    assert_eq!(
+        service_station(&test.g, station).unwrap().phase,
+        Some(ServiceTripPhase::Working)
+    );
+    test.g
+        .world
+        .edit_human(crew[0], |human| human.trans.pos.y += 5.0);
     // The events pass wakes the trip after movement has already run this tick.
     let incident = fire_incident(&test.g, target).unwrap().id;
     let now = crate::souls::events::elapsed_tick(&test.g);
-    test.g.write::<FireFleet>().wake_working_response(incident, now);
+    test.g
+        .write::<FireFleet>()
+        .wake_working_response(incident, now);
     let bytes = Bincode::encode(&test.g).unwrap();
     let mut restored: Simulation = Bincode::decode(&bytes).unwrap();
     let mut legacy: SimulationDeser = Bincode::decode(&bytes).unwrap();
@@ -633,9 +690,12 @@ fn p9_working_requires_both_responders_at_the_door() {
     }
     assert_eq!(restored.hashes(), test.g.hashes());
     assert_eq!(legacy.hashes(), test.g.hashes());
-    assert!(!test.g.read::<Fires>().events_since(0).any(|event|
-        event.building == target && event.kind == crate::souls::events::FireEventKind::Extinguished
-    ));
+    assert!(!test
+        .g
+        .read::<Fires>()
+        .events_since(0)
+        .any(|event| event.building == target
+            && event.kind == crate::souls::events::FireEventKind::Extinguished));
 }
 
 #[test]
@@ -793,7 +853,7 @@ fn p9_staffed_truck_suppresses_and_returns_after_saved_boarding() {
 /// carry the dispatch. The target sits at x=121 on the y=95 circuit.
 pub(crate) fn dense_street_fire() -> (TestCtx, crate::map::BuildingID, crate::map::BuildingID) {
     use crate::BuildingKind;
-    use geom::{OBB, Vec2};
+    use geom::{Vec2, OBB};
     use prototypes::BuildingGen;
 
     let (mut test, station, target, _crew) = staffed_fire_at_alarm();
@@ -916,7 +976,10 @@ fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
         "truck not on the road by +4000 ticks; t0={t0}, events={events:?}"
     );
     assert!(arrived.is_some(), "truck never arrived; events={events:?}");
-    assert!(returned, "trip never returned; blocker={blocker:?}, events={events:?}");
+    assert!(
+        returned,
+        "trip never returned; blocker={blocker:?}, events={events:?}"
+    );
     assert!(
         test.g.map().get(target).is_some(),
         "the burning house was lost before the truck arrived"
@@ -932,7 +995,11 @@ fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
         steps += 1;
         assert!(steps < 28_000, "the reopened response never returned");
     }
-    assert_eq!(restored.hashes(), expected, "the reopened response diverged");
+    assert_eq!(
+        restored.hashes(),
+        expected,
+        "the reopened response diverged"
+    );
 
     // Suppression: the truck extinguished the fire.
     use crate::souls::events::FireEventKind;
@@ -943,8 +1010,7 @@ fn p9_hotfix_161j_dense_street_fire_is_dispatched_to_a_temporary_stop() {
         "no suppression event; events={events:?}"
     );
     assert!(
-        test
-            .g
+        test.g
             .read::<Fires>()
             .events_since(0)
             .any(|event| event.building == target && event.kind == FireEventKind::Extinguished),
@@ -1034,8 +1100,7 @@ fn p9_hotfix_161j_f3_released_scene_survives_road_removal_and_reload() {
     // corridor-failure repro of the f2 bug needs a door-directly-alongside
     // fixture whose sweep leans on the lane corridor; this guards the
     // released-scene load path end to end against any live-map re-check.)
-    test.g
-        .apply_commands([&WorldCommand::MapRemoveRoad(road)]);
+    test.g.apply_commands([&WorldCommand::MapRemoveRoad(road)]);
     assert!(
         test.g.map().roads().values().all(|r| r.id != road),
         "the scene road was not removed; blocker={blocker:?}"
@@ -1151,7 +1216,10 @@ fn p9_retrofit_rejects_a_changed_quote_before_reserving_the_curb() {
     assert_eq!(test.g.read::<Government>().money, balance - valid.price);
     let commissioned = service_station(&test.g, retrofit).unwrap();
     assert!(!commissioned.units.is_empty());
-    assert_eq!(test.g.world.vehicles.len(), vehicles_before + commissioned.units.len());
+    assert_eq!(
+        test.g.world.vehicles.len(),
+        vehicles_before + commissioned.units.len()
+    );
 }
 
 #[test]
@@ -1200,14 +1268,25 @@ fn p9_idle_station_does_not_lock_a_frontage_removal() {
 
 #[test]
 fn p9_route_search_resumes_a_metered_frontier_across_save() {
-    use crate::souls::service_access::{drive_route, preview_fire_apron, AccessBudget, AccessError, DriveSearch};
+    use crate::souls::service_access::{
+        drive_route, preview_fire_apron, AccessBudget, AccessError, DriveSearch,
+    };
 
     let (test, station) = fire_station_on_parking_loop();
     let apron = preview_fire_apron(&test.g, station).unwrap();
     let map = test.g.map();
-    let expected = drive_route(&map, apron.departure, apron.arrival, &mut AccessBudget(4096)).unwrap();
+    let expected = drive_route(
+        &map,
+        apron.departure,
+        apron.arrival,
+        &mut AccessBudget(4096),
+    )
+    .unwrap();
     let mut search = DriveSearch::new(apron.departure, apron.arrival);
-    assert_eq!(search.advance(&map, &mut AccessBudget(1)), Err(AccessError::WorkLimit));
+    assert_eq!(
+        search.advance(&map, &mut AccessBudget(1)),
+        Err(AccessError::WorkLimit)
+    );
     let mut search: DriveSearch = Bincode::decode(&Bincode::encode(&search).unwrap()).unwrap();
     for _ in 0..1024 {
         match search.advance(&map, &mut AccessBudget(1)) {
@@ -1238,7 +1317,10 @@ fn p9_scenario_fire_rules_are_local_and_survive_reload() {
     rules.apply(&mut benchmark).unwrap();
     let restored: Simulation = Bincode::decode(&Bincode::encode(&benchmark).unwrap()).unwrap();
     assert_eq!(*restored.read::<FireScenarioRules>(), rules);
-    assert_eq!(*ordinary.g.read::<FireScenarioRules>(), FireScenarioRules::default());
+    assert_eq!(
+        *ordinary.g.read::<FireScenarioRules>(),
+        FireScenarioRules::default()
+    );
 }
 
 #[test]
@@ -1249,20 +1331,28 @@ fn p9_snapshot_rejects_an_ordinary_vehicle_on_a_claimed_service_curb() {
 
     let (mut test, station) = fire_station_on_parking_loop();
     let apron = preview_fire_apron(&test.g, station).unwrap();
-    let spot = *apron.parking_displacements.first().expect("fixture displaces a curb space");
+    let spot = *apron
+        .parking_displacements
+        .first()
+        .expect("fixture displaces a curb space");
     let reservation = Bincode::decode(&Bincode::encode(&spot).unwrap()).unwrap();
     let car = spawn_driving_vehicle(
         &mut test.g,
         VehicleKind::Car,
         Transform::new_dir(apron.bay.pos + Vec3::X * 20.0, Vec3::X),
-    ).unwrap();
+    )
+    .unwrap();
     test.g.world.vehicles[car].vehicle.state = VehicleState::ReturningToDepot {
         spot: reservation,
         stopped_ticks: 0,
     };
     let snapshot = Bincode::encode(&test.g).unwrap();
-    let error = Bincode::decode::<Simulation>(&snapshot).err().expect("ambiguous curb ownership");
-    assert!(error.to_string().contains("service curb conflicts with ordinary parking"));
+    let error = Bincode::decode::<Simulation>(&snapshot)
+        .err()
+        .expect("ambiguous curb ownership");
+    assert!(error
+        .to_string()
+        .contains("service curb conflicts with ordinary parking"));
 }
 
 #[test]
@@ -1281,4 +1371,3 @@ fn p9_base_ignition_risk_stays_inside_the_soak_band() {
         "base ignition rate {per_1000_site_days:.3} per 1,000 site-days leaves the soak band"
     );
 }
-

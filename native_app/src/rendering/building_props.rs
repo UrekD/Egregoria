@@ -266,6 +266,7 @@ pub fn place(
                 pos: pos + offset.z(point.pos.z * scale),
                 dir: (facing * (scale * point.scale)).z0(),
                 tint,
+                occ: 0.0,
             },
         });
     }
@@ -1210,6 +1211,7 @@ mod tests {
             pos: vec3(10.0, 10.0, 1.0),
             dir: vec3(0.0, 2.0, 0.0),
             tint: LinearColor::WHITE,
+            occ: 0.0,
         };
         let aabb = world_aabb(&instance, &local);
         // Its length now runs along Y (4 m) and its width along -X (2 m).
@@ -1231,6 +1233,7 @@ mod tests {
             pos,
             dir: Vec3::X,
             tint: LinearColor::WHITE,
+            occ: 0.0,
         };
         PropPick {
             building,

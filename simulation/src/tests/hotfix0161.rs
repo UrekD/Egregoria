@@ -21,9 +21,7 @@ use crate::map_dynamic::{Transit, WalkingReach};
 use crate::souls::desire::{Work, WorkKind};
 use crate::souls::human::spawn_human;
 use crate::tests::TestCtx;
-use crate::transportation::{
-    spawn_driving_vehicle, spawn_parked_vehicle, Location, VehicleKind,
-};
+use crate::transportation::{spawn_driving_vehicle, spawn_parked_vehicle, Location, VehicleKind};
 use crate::world_command::WorldCommand;
 use crate::SoulID;
 
@@ -40,7 +38,9 @@ fn street() -> (TestCtx, crate::HumanID, map::BuildingID) {
         let mut m = test.g.map_mut();
         let upper = m.project(vec3(250.0, 100.0, 0.0), 0.0, ProjectFilter::ALL);
         let lower = m.project(vec3(250.0, 50.0, 0.0), 0.0, ProjectFilter::ALL);
-        let pattern = crate::map::LanePatternBuilder::new().sidewalks(false).build();
+        let pattern = crate::map::LanePatternBuilder::new()
+            .sidewalks(false)
+            .build();
         m.make_connection(upper, lower, None, &pattern);
     }
     let home = test.build_house_near(vec2(155.0, 122.0));
@@ -82,15 +82,15 @@ fn set_car(test: &mut TestCtx, id: crate::HumanID, want: bool) {
 }
 
 /// A shop on the fixture street, `at` on either side of the road.
-fn business_at(
-    test: &mut TestCtx,
-    at: Vec2,
-    name: &str,
-) -> (map::BuildingID, SoulID) {
+fn business_at(test: &mut TestCtx, at: Vec2, name: &str) -> (map::BuildingID, SoulID) {
     let ProjectKind::Road(road) = test
         .g
         .map()
-        .project(geom::vec3(at.x, frontage_y(at), 0.0), 2.0, ProjectFilter::ROAD)
+        .project(
+            geom::vec3(at.x, frontage_y(at), 0.0),
+            2.0,
+            ProjectFilter::ROAD,
+        )
         .kind
     else {
         panic!("missing frontage on the fixture street");
@@ -110,7 +110,11 @@ fn business_at(
         .unwrap();
     crate::souls::growth::on_growable_placed(&test.g, building, kind);
     crate::souls::add_souls_to_empty_buildings(&mut test.g);
-    let seller = test.g.read::<crate::map_dynamic::BuildingInfos>().owner(building).unwrap();
+    let seller = test
+        .g
+        .read::<crate::map_dynamic::BuildingInfos>()
+        .owner(building)
+        .unwrap();
     (building, seller)
 }
 
@@ -119,7 +123,11 @@ fn park_at(test: &mut TestCtx, at: Vec2) -> map::BuildingID {
     let ProjectKind::Road(road) = test
         .g
         .map()
-        .project(geom::vec3(at.x, frontage_y(at), 0.0), 2.0, ProjectFilter::ROAD)
+        .project(
+            geom::vec3(at.x, frontage_y(at), 0.0),
+            2.0,
+            ProjectFilter::ROAD,
+        )
         .kind
     else {
         panic!("missing frontage on the fixture street");
@@ -139,8 +147,10 @@ fn park_at(test: &mut TestCtx, at: Vec2) -> map::BuildingID {
         .unwrap();
     crate::souls::growth::on_growable_placed(&test.g, building, kind);
     crate::souls::add_souls_to_empty_buildings(&mut test.g);
-    let Some(SoulID::GoodsCompany(company)) =
-        test.g.read::<crate::map_dynamic::BuildingInfos>().owner(building)
+    let Some(SoulID::GoodsCompany(company)) = test
+        .g
+        .read::<crate::map_dynamic::BuildingInfos>()
+        .owner(building)
     else {
         panic!("the park has no company");
     };
@@ -183,9 +193,15 @@ fn line_across(test: &mut TestCtx) -> crate::map_dynamic::transit::LineID {
     }
     let (_, north_pos, north_dir) = north.expect("the upper street has no north driving lane");
     let (_, south_pos, south_dir) = south.expect("the lower street has no north driving lane");
-    test.apply(&[WorldCommand::TransitAddStop { pos: north_pos, dir: north_dir }]);
+    test.apply(&[WorldCommand::TransitAddStop {
+        pos: north_pos,
+        dir: north_dir,
+    }]);
     let north_id = test.g.read::<Transit>().stops.keys().next().unwrap();
-    test.apply(&[WorldCommand::TransitAddStop { pos: south_pos, dir: south_dir }]);
+    test.apply(&[WorldCommand::TransitAddStop {
+        pos: south_pos,
+        dir: south_dir,
+    }]);
     let south_id = {
         let transit = test.g.read::<Transit>();
         transit
@@ -194,7 +210,9 @@ fn line_across(test: &mut TestCtx) -> crate::map_dynamic::transit::LineID {
             .find(|id| *id != north_id)
             .expect("the south stop was not created")
     };
-    test.apply(&[WorldCommand::TransitCreateLine { stops: vec![north_id, south_id] }]);
+    test.apply(&[WorldCommand::TransitCreateLine {
+        stops: vec![north_id, south_id],
+    }]);
     test.g.read::<Transit>().lines.keys().next().unwrap()
 }
 
@@ -206,7 +224,10 @@ fn bus_on(test: &mut TestCtx, line: crate::map_dynamic::transit::LineID) -> crat
     let bus = spawn_driving_vehicle(
         &mut test.g,
         VehicleKind::Bus,
-        geom::Transform { pos: stop.berth, dir: stop.dir.z0() },
+        geom::Transform {
+            pos: stop.berth,
+            dir: stop.dir.z0(),
+        },
     )
     .unwrap();
     let now = crate::map_dynamic::transit::elapsed_ticks(&test.g.resources);

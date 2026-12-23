@@ -22,7 +22,8 @@ fn vert(@location(0) in_pos: vec3<f32>,
         @location(5) in_instance_pos: vec3<f32>,
         @location(6) in_instance_dir: vec3<f32>,
         @location(7) in_instance_tint: vec4<f32>,
-        @location(8) in_attrs: vec4<f32>) -> VertexOutput {
+        @location(8) in_attrs: vec4<f32>,
+        @location(9) in_occ: f32) -> VertexOutput {
     let s: f32 = length(in_instance_dir);
     let x: vec3<f32> = in_instance_dir / s;
     let y: vec3<f32> = normalize(vec3(-x.y, x.x, 0.0)); // Z up
@@ -34,7 +35,7 @@ fn vert(@location(0) in_pos: vec3<f32>,
 
     let position: vec4<f32> = global.proj * vec4(off, 1.0);
     let out_color = in_instance_tint * in_color;
-    let emissive = window_emissive(in_attrs, off, global.sun, global.time);
+    let emissive = window_emissive(in_attrs, in_occ, off, global.sun, global.time);
 
     return VertexOutput(out_color, normal, tangent, off, in_uv, emissive, position);
 }

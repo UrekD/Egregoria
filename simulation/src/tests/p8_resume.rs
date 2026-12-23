@@ -54,7 +54,9 @@ fn eight_stop_loop() -> (TestCtx, LineID, BuildingID, BuildingID) {
     ctx.apply(&add_stops);
     let stops: Vec<_> = ctx.g.read::<Transit>().stops.keys().collect();
     assert_eq!(stops.len(), 8);
-    ctx.apply(&[WorldCommand::TransitCreateLine { stops: stops.clone() }]);
+    ctx.apply(&[WorldCommand::TransitCreateLine {
+        stops: stops.clone(),
+    }]);
     let line = ctx.g.read::<Transit>().lines.keys().next().unwrap();
     for index in [0, 4] {
         let stop = ctx.g.read::<Transit>().stops[stops[index]].clone();
@@ -108,7 +110,8 @@ fn loop_with_eight_stops() -> (TestCtx, LineID, HumanID) {
 }
 
 fn assert_same_trajectory(live: &mut Simulation, resumed: &mut Simulation, ticks: usize) {
-    let (mut live_schedule, mut resumed_schedule) = (Simulation::schedule(), Simulation::schedule());
+    let (mut live_schedule, mut resumed_schedule) =
+        (Simulation::schedule(), Simulation::schedule());
     assert_eq!(live.hashes(), resumed.hashes());
     for tick in 0..ticks {
         live.tick(&mut live_schedule, []);
@@ -119,7 +122,10 @@ fn assert_same_trajectory(live: &mut Simulation, resumed: &mut Simulation, ticks
             .filter(|(name, hash)| resumed_hashes.get(*name) != Some(hash))
             .map(|(name, _)| name.as_str())
             .collect();
-        assert!(differing.is_empty(), "{differing:?} diverged {tick} ticks after resume");
+        assert!(
+            differing.is_empty(),
+            "{differing:?} diverged {tick} ticks after resume"
+        );
     }
 }
 
@@ -135,7 +141,10 @@ fn p8_resume_saved_passenger_search_like_the_uninterrupted_run() {
             break;
         }
     }
-    assert!(deferred_at.is_some(), "no passenger search was ever deferred");
+    assert!(
+        deferred_at.is_some(),
+        "no passenger search was ever deferred"
+    );
     let mut resumed: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
     assert_eq!(resumed.read::<JourneyStats>().pending_with_work(), 1);
     assert_same_trajectory(&mut ctx.g, &mut resumed, 600);
@@ -167,7 +176,10 @@ fn p8_resume_pending_trip_times_out_into_a_plain_route() {
         ctx.tick_fast();
         let now = transit::elapsed_ticks(ctx.g.world_res().1);
         let age = ctx.g.read::<JourneyStats>().oldest_pending_age(now);
-        assert!(age <= transit::PENDING_DEADLINE_TICKS, "a search stayed pending for {age} ticks");
+        assert!(
+            age <= transit::PENDING_DEADLINE_TICKS,
+            "a search stayed pending for {age} ticks"
+        );
     }
     assert_eq!(ctx.g.read::<JourneyStats>().pending_searches(), 0);
     assert!(
@@ -212,8 +224,16 @@ fn p8_resume_a_budget_for_one_search_serves_the_oldest_whatever_its_entity_order
     let fingerprint = |ctx: &TestCtx, human| ctx.g.read::<JourneyStats>().search_fingerprint(human);
     let (first_before, second_before) = (fingerprint(&ctx, first), fingerprint(&ctx, second));
     ctx.tick_fast();
-    assert_ne!(fingerprint(&ctx, second), second_before, "the oldest search did not advance");
-    assert_eq!(fingerprint(&ctx, first), first_before, "a younger search took the oldest one's work");
+    assert_ne!(
+        fingerprint(&ctx, second),
+        second_before,
+        "the oldest search did not advance"
+    );
+    assert_eq!(
+        fingerprint(&ctx, first),
+        first_before,
+        "a younger search took the oldest one's work"
+    );
 }
 
 #[test]
@@ -240,7 +260,11 @@ fn p8_resume_a_new_request_gets_the_share_no_waiting_trip_can_use() {
     // Nothing waits, so the share kept back for waiting trips has no taker.
     // Four units must buy the new request more than the one unit it left a
     // quarter for: the single unit of a budget of one.
-    assert_ne!(first_slice(4), first_slice(1), "the new request never got the unused share");
+    assert_ne!(
+        first_slice(4),
+        first_slice(1),
+        "the new request never got the unused share"
+    );
 }
 
 #[test]

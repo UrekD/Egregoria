@@ -21,6 +21,6 @@ fn vert(@location(0) in_position: vec3<f32>,
         @location(4) in_tangent: vec4<f32>,
         @location(8) in_attrs: vec4<f32>) -> VertexOutput {
     let position = global.proj * vec4(in_position, 1.0);
-    let emissive = window_emissive(in_attrs, in_position, global.sun, global.time);
+    let emissive = window_emissive(in_attrs, 1.0, in_position, global.sun, global.time);
     return VertexOutput(in_color, in_normal, in_tangent, in_position, in_uv, emissive, position);
 }
