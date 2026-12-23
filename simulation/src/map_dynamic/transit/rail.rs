@@ -18,7 +18,7 @@ use crate::{ParCommandBuffer, Simulation};
 
 use super::{elapsed_ticks, BusRun, LineID, Router, StopID, Transit};
 
-pub(crate) const MAX_PASSENGER_STOCK: usize = 8;
+pub(crate) const MAX_PASSENGER_STOCK: usize = 12;
 pub(super) const MAX_RAIL_PLATFORMS: usize = 1_024;
 pub(super) const MAX_RAIL_LINES: usize = 256;
 const MAX_RAIL_RUNS: usize = MAX_RAIL_LINES * 10;
@@ -2051,6 +2051,20 @@ mod tests {
     use crate::world_command::WorldCommand;
     use common::saveload::{Bincode, Encoder};
 
+    /// The fleet-spec gate and the decode bound must agree on the cap: a
+    /// 12-vehicle passenger consist clears it, a 13th vehicle does not.
+    #[test]
+    fn fleet_spec_pins_the_consist_cap_at_twelve() {
+        crate::tests::init_test_simulation();
+        let mut consist = vec![RollingStockID::new("locomotive")];
+        for _ in 1..12 {
+            consist.push(RollingStockID::new("passenger-wagon"));
+        }
+        assert!(fleet_spec(&consist).is_some());
+        consist.push(RollingStockID::new("passenger-wagon"));
+        assert!(fleet_spec(&consist).is_none());
+    }
+
     fn passenger_rail_loop() -> (Simulation, LineID) {
         use crate::map::LanePatternBuilder;
         use crate::world_command::WorldCommand;
@@ -2617,6 +2631,65 @@ mod tests {
             "a line suspended this tick must not buy a train"
         );
         assert_eq!(sim.read::<crate::economy::Government>().money, money);
+    }
+
+    /// Save/snapshot boundary at the new cap: a saved passenger line with
+    /// exactly MAX_PASSENGER_STOCK wagons validates, one wagon more trips the
+    /// "Oversized saved passenger consist" guard.
+    #[test]
+    fn saved_consist_at_and_over_the_cap_validate() {
+        crate::tests::init_test_simulation();
+        let (mut sim, line) = passenger_rail_loop();
+        let consist: Vec<_> = std::iter::once(RollingStockID::new("locomotive"))
+            .chain((1..MAX_PASSENGER_STOCK).map(|_| RollingStockID::new("passenger-wagon")))
+            .collect();
+        let (seats, _, upkeep) = fleet_spec(&consist).unwrap();
+        {
+            let mut rail = sim.write::<RailTransit>();
+            let config = rail.lines.get_mut(&line).unwrap();
+            config.consist = consist.clone();
+            config.capacity = seats;
+            config.daily_upkeep = upkeep;
+        }
+        let train = start_train(&mut sim, line);
+        let at_cap = sim
+            .world()
+            .wagons
+            .values()
+            .filter(|w| w.itfollower.leader == train)
+            .count();
+        assert_eq!(at_cap, MAX_PASSENGER_STOCK);
+        assert!(validate_rail_snapshot(&sim).is_ok());
+
+        let follower = {
+            let mut found = None;
+            for (id, w) in sim.world().wagons.iter() {
+                if w.itfollower.leader == train {
+                    found = Some(id);
+                    break;
+                }
+            }
+            found.unwrap()
+        };
+        let src = sim.world().wagons.get(follower).unwrap();
+        let extra = crate::world::WagonEnt {
+            trans: src.trans,
+            speed: src.speed.clone(),
+            wagon: crate::transportation::train::RailWagon {
+                kind: src.wagon.kind,
+                rolling_stock: src.wagon.rolling_stock,
+            },
+            itfollower: crate::map_dynamic::ItineraryFollower {
+                leader: src.itfollower.leader,
+                head: src.itfollower.head,
+                tail: src.itfollower.tail,
+            },
+        };
+        sim.world.wagons.insert(extra);
+        assert!(matches!(
+            validate_rail_snapshot(&sim),
+            Err("Oversized saved passenger consist")
+        ));
     }
 
     #[test]
