@@ -8369,14 +8369,14 @@ mod tests {
             scene.departure.offset_cm > scene.arrival.offset_cm,
             "the dispatched anchors must stay strictly ordered"
         );
-        validate_released_scene(&scene)
+        validate_apron(&test.g.map(), &scene, false, is_roadside_stop(&scene))
             .expect("the dispatched scene must survive save/reload");
         // The rule that aborted city loads must still reject the collapsed
         // pair the acceptance check now skips.
         let mut collapsed = scene;
         collapsed.departure.offset_cm = collapsed.arrival.offset_cm;
         assert!(
-            validate_released_scene(&collapsed).is_err(),
+            validate_apron(&test.g.map(), &collapsed, false, is_roadside_stop(&collapsed)).is_err(),
             "a collapsed anchor pair must be rejected on reload"
         );
     }
