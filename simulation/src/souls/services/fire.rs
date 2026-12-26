@@ -4535,10 +4535,7 @@ fn step_trip(
             }
         }
         Parking | Docking => {
-            // HOTFIX-J item 1: a dropped scene flags its trip failed while the
-            // truck still sits in the parking phase. Clear the parking target
-            // and walk home on a fresh route instead of waiting on the bay the
-            // load no longer trusts.
+            // A crew loss can abort parking while the truck is still on the road.
             if trip.phase == ServiceTripPhase::Parking && trip.failed {
                 let current = recovery
                     .as_ref()
@@ -4580,6 +4577,12 @@ fn step_trip(
                         &mut work.route,
                     );
                     if ok {
+                        // A deferred route still owns the parking manoeuvre.
+                        // Once driving home, leave the truck free to claim docking.
+                        sim.read::<ClaimRegistry>()
+                            .write()
+                            .unwrap()
+                            .release_sweep(truck, owner);
                         release_scene(sim, unit_key, trip);
                         transition(trip, now, Returning);
                     }
@@ -5754,6 +5757,81 @@ mod tests {
             }
             assert_eq!(restored.hashes(), test.g.hashes(), "{cut:?}");
         }
+    }
+
+    fn reach_phase(test: &mut crate::tests::TestCtx, station: BuildingID, phase: ServiceTripPhase) {
+        for _ in 0..28_000 {
+            if service_station(&test.g, station).unwrap().phase == Some(phase) {
+                return;
+            }
+            test.tick_fast();
+        }
+        panic!("never reached {phase:?}");
+    }
+
+    #[test]
+    fn fire2_aborted_parking_releases_sweep_before_docking() {
+        use crate::souls::events::{offer_fixture_fire, remove_incident};
+
+        let (mut test, station, target, crew) = dense_street_fire();
+        reach_phase(&mut test, station, ServiceTripPhase::Parking);
+        let truck = test.g.read::<FireFleet>().stations[&station].units[0].truck;
+        let claimed = |sim: &Simulation| {
+            sim.read::<ClaimRegistry>()
+                .read()
+                .unwrap()
+                .sweeps()
+                .any(|(id, _)| id == truck)
+        };
+        assert!(claimed(&test.g));
+        test.g
+            .read::<crate::ParCommandBuffer<crate::HumanEnt>>()
+            .kill(crew[0]);
+        crate::utils::scheduler::drain_commands(&mut test.g);
+        remove_incident(&test.g, target);
+        reach_phase(&mut test, station, ServiceTripPhase::Returning);
+        let home = test.build_house_near(vec2(330.0, 435.0));
+        let replacement = seat_worker(&mut test, station, home);
+        let Some(crate::SoulID::GoodsCompany(company)) =
+            test.g.read::<BuildingInfos>().owner(station)
+        else {
+            panic!("missing station company");
+        };
+        test.g.world.companies[company].workers.0 = vec![crew[1], replacement];
+        crate::tests::reseat(&test.g);
+        staffing_changed(&test.g, station);
+        let mut resumed = Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert!(!claimed(&resumed));
+        assert_eq!(claimed(&test.g), claimed(&resumed));
+
+        let mut schedule = Simulation::schedule();
+        let mut docking = false;
+        for _ in 0..28_000 {
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+            let phase = service_station(&test.g, station).unwrap().phase;
+            docking |= phase == Some(ServiceTripPhase::Docking);
+            if phase.is_none() {
+                break;
+            }
+        }
+        assert!(docking);
+        assert_eq!(test.g.read::<FireFleet>().stations[&station].recovered, 1);
+        assert_eq!(test.g.hashes(), resumed.hashes());
+        assert!(offer_fixture_fire(&test.g, target));
+        assert!(offer_fixture_fire(&resumed, target));
+        for _ in 0..2_000 {
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+            if service_station(&test.g, station).unwrap().phase.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            service_station(&test.g, station).unwrap().phase,
+            Some(ServiceTripPhase::Boarding)
+        );
+        assert_eq!(test.g.hashes(), resumed.hashes());
     }
 
     #[test]
