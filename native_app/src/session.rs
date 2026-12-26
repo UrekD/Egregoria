@@ -1742,12 +1742,21 @@ mod p4_fix_ac_tests {
     #[test]
     fn p4_fix_final_continue_checks_the_dormant_snapshot_revision() {
         let uiw = ui_with_camera();
-        let sim = Simulation::new(false);
+        // The second publication must replace a city the restart reader can
+        // open. A terrain-free test world is deliberately ineligible.
+        let sim = Simulation::new_with_options(simulation::SimulationOptions {
+            terrain_size: 1,
+            save_replay: false,
+            ..simulation::SimulationOptions::LEGACY
+        });
         let root = std::env::temp_dir().join(format!("p4-fix-final-continue-{}", random_seed()));
         std::fs::create_dir(&root).unwrap();
         let slot = SlotId::new("city").unwrap();
         sim.save_to_slot(&root, &slot, SnapshotRevision::new(1))
             .unwrap();
+        let (reopened, header) = Simulation::load_revisioned_slot(&root, &slot).unwrap();
+        assert_eq!(header.revision, Some(SnapshotRevision::new(1)));
+        assert_eq!(reopened.hashes(), sim.hashes());
         let listed = discover_slots(&root).unwrap().pop().unwrap().0;
         uiw.write::<SessionState>()
             .set_snapshot_slot(Some(slot.clone()));
@@ -1759,6 +1768,9 @@ mod p4_fix_ac_tests {
 
         sim.save_to_slot(&root, &slot, SnapshotRevision::new(2))
             .unwrap();
+        let (reopened, header) = Simulation::load_revisioned_slot(&root, &slot).unwrap();
+        assert_eq!(header.revision, Some(SnapshotRevision::new(2)));
+        assert_eq!(reopened.hashes(), sim.hashes());
         let replacement = discover_slots(&root).unwrap().pop().unwrap().0;
         assert!(matches!(
             Simulation::validate_listed_snapshot(&root, &listed),
