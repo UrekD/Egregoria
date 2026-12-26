@@ -531,6 +531,37 @@ impl PropertyBudget {
     }
 }
 
+/// Keep the departure point with the active journey. An employer may
+/// also be recorded before departure or during a stay at work.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+enum TripContext {
+    #[default]
+    None,
+    Employer(CompanyID),
+    Travelling {
+        origin: Destination,
+        employer: Option<CompanyID>,
+    },
+}
+
+impl TripContext {
+    fn employer(self) -> Option<CompanyID> {
+        match self {
+            Self::None => None,
+            Self::Employer(id) => Some(id),
+            Self::Travelling { employer, .. } => employer,
+        }
+    }
+
+    fn set_employer(&mut self, value: Option<CompanyID>) {
+        if let Self::Travelling { employer, .. } = self {
+            *employer = value;
+        } else {
+            *self = value.map_or(Self::None, Self::Employer);
+        }
+    }
+}
+
 #[derive(Inspect, Serialize, Deserialize)]
 pub struct Router {
     steps: Vec<RoutingStep>,
@@ -542,18 +573,15 @@ pub struct Router {
     pub last_error: Option<RouterError>,
     pub trip_start: Option<Tick>,
     #[inspect(skip)]
-    trip_origin: Option<Destination>,
-    #[inspect(skip)]
     pub(crate) trip_mode: TripProgress,
     pub(crate) walk_only_pickup: bool,
     replan_at_alight: bool,
     #[serde(default)]
     #[inspect(skip)]
     pub trip_purpose: TripPurpose,
-    // Employer for a commute, or for the current stay after attending work.
     #[inspect(skip)]
     #[serde(default)]
-    trip_employer: Option<CompanyID>,
+    trip_context: TripContext,
     #[inspect(skip)]
     #[serde(skip)]
     transit_walks: Option<Box<[Option<ValidatedWalk>; 3]>>,
@@ -881,7 +909,7 @@ fn routing_changed(
                 if h.location == Location::Building(build) {
                     router.cur_dest = router.target_dest;
                     router.last_error = None;
-                    router.trip_employer = None;
+                    router.trip_context.set_employer(None);
                     on_cancel(router);
                     return;
                 }
@@ -892,16 +920,20 @@ fn routing_changed(
         if router.trip_start.is_none() {
             if router.trip_purpose == TripPurpose::Home {
                 let employer = return_home_employer(h, dest, resources);
-                h.router.trip_employer = employer;
+                h.router.trip_context.set_employer(employer);
             }
             h.router.trip_start = Some(elapsed_ticks(resources));
-            h.router.trip_origin = Some(match h.location {
+            let origin = match h.location {
                 Location::Building(building) => Destination::Building(building),
                 Location::Vehicle(vehicle) => Destination::Outside(
                     world.vehicles.get(vehicle).map_or(h.trans.pos, |v| v.trans.pos),
                 ),
                 _ => Destination::Outside(h.trans.pos),
-            });
+            };
+            h.router.trip_context = TripContext::Travelling {
+                origin,
+                employer: h.router.trip_context.employer(),
+            };
         }
         let router = &mut h.router;
 
@@ -1300,7 +1332,7 @@ fn return_home_employer(
         return None;
     }
     let work = human.work.as_ref()?;
-    let employer = human.router.trip_employer?;
+    let employer = human.router.trip_context.employer()?;
     (human.location == Location::Building(work.workplace)
         && work.employer.is_none_or(|assigned| assigned == employer)
         && resources.read::<BuildingInfos>().owner(work.workplace)
@@ -1774,7 +1806,7 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                         .write::<BuildingInfos>()
                         .get_in(build, SoulID::Human(body));
                     walk_inside(body, h, cbuf_human);
-                    h.router.trip_employer = None;
+                    h.router.trip_context.set_employer(None);
                     match h.router.trip_purpose {
                         TripPurpose::Work => h.attend_work_for(
                             &resources.read::<prototypes::GameTime>(),
@@ -2185,10 +2217,9 @@ impl Router {
             cur_dest: None,
             last_error: None,
             trip_start: None,
-            trip_origin: None,
             trip_mode: TripProgress::Walk,
             trip_purpose: TripPurpose::Other,
-            trip_employer: None,
+            trip_context: TripContext::None,
             walk_only_pickup: false,
             replan_at_alight: false,
             transit_walks: None,
@@ -2237,7 +2268,16 @@ impl Router {
     }
 
     pub fn trip_origin(&self) -> Option<Destination> {
-        self.trip_start.and(self.trip_origin)
+        match self.trip_context {
+            TripContext::Travelling { origin, .. } => Some(origin),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clear_trip_origin(&mut self) {
+        if let TripContext::Travelling { employer, .. } = self.trip_context {
+            self.trip_context = employer.map_or(TripContext::None, TripContext::Employer);
+        }
     }
 
     /// `can_drive` for a car that keeps waiting for a route, evaluated again only when its
@@ -2396,7 +2436,7 @@ impl Router {
     pub(crate) fn cancel_at_alight(&mut self) {
         on_cancel(self);
         self.target_dest = None;
-        self.trip_employer = None;
+        self.trip_context.set_employer(None);
         self.defer_replan();
     }
 
@@ -2505,7 +2545,7 @@ impl Router {
 
     pub fn is_returning_home_from_work(&self, employer: CompanyID, home: BuildingID) -> bool {
         self.trip_purpose == TripPurpose::Home
-            && self.trip_employer == Some(employer)
+            && self.trip_context.employer() == Some(employer)
             && self.target_dest == Some(Destination::Building(home))
             && self.cur_dest == self.target_dest
             && self.last_error.is_none()
@@ -2515,7 +2555,7 @@ impl Router {
     pub(crate) fn commutes_for(&self, employer: CompanyID) -> bool {
         self.target_dest.is_some()
             && self.trip_purpose == TripPurpose::Work
-            && self.trip_employer == Some(employer)
+            && self.trip_context.employer() == Some(employer)
     }
 
     #[cfg(test)]
@@ -2617,7 +2657,7 @@ impl Router {
         self.clear_steps(parking);
         self.cur_dest = None;
         self.target_dest = None;
-        self.trip_employer = None;
+        self.trip_context.set_employer(None);
         if !matches!(self.last_error, Some(RouterError::NoWalkingRoute)) {
             self.last_error = None;
         }
@@ -2656,7 +2696,7 @@ impl Router {
                 self.cur_dest = None;
             }
         }
-        self.trip_employer = None;
+        self.trip_context.set_employer(None);
         self.last_error = None;
         self.replan_at_alight = true;
     }
@@ -2704,22 +2744,22 @@ impl Router {
             return !self.has_route_step();
         }
         let arrived = self.go_to_for(dest, TripPurpose::Work);
-        self.trip_employer = employer;
+        self.trip_context.set_employer(employer);
         arrived
     }
 
     pub(crate) fn record_work_stay(&mut self, employer: CompanyID) {
-        self.trip_employer = Some(employer);
+        self.trip_context.set_employer(Some(employer));
     }
 
     pub(crate) fn go_home(&mut self, home: BuildingID) -> bool {
-        let stay_employer = self.trip_employer.filter(|_| {
+        let stay_employer = self.trip_context.employer().filter(|_| {
             self.trip_start.is_none()
                 && matches!(self.trip_purpose, TripPurpose::Other | TripPurpose::Work)
         });
         let arrived = self.go_to_for(Destination::Building(home), TripPurpose::Home);
         if stay_employer.is_some() {
-            self.trip_employer = stay_employer;
+            self.trip_context.set_employer(stay_employer);
         }
         arrived
     }
@@ -2730,7 +2770,7 @@ impl Router {
                 && matches!(purpose, TripPurpose::Home | TripPurpose::Work)
             {
                 self.trip_purpose = purpose;
-                self.trip_employer = None;
+                self.trip_context.set_employer(None);
             }
             return self.cur_dest == Some(dest) && self.steps.is_empty() && self.cur_step.is_none();
         }
@@ -2739,7 +2779,7 @@ impl Router {
         }
         self.target_dest = Some(dest);
         self.trip_purpose = purpose;
-        self.trip_employer = None;
+        self.trip_context.set_employer(None);
         if matches!(self.last_error, Some(RouterError::NoWalkingRoute)) {
             self.last_error = None;
         }
@@ -3685,7 +3725,10 @@ mod tests {
         ctx.g.world.edit_human(human, |citizen| {
             citizen.location = Location::Vehicle(car);
             citizen.router.trip_start = Some(Tick(5));
-            citizen.router.trip_origin = Some(origin);
+            citizen.router.trip_context = TripContext::Travelling {
+                origin,
+                employer: None,
+            };
             citizen.router.target_dest = Some(Destination::Outside(workplace));
             citizen.router.trip_purpose = TripPurpose::Work;
         });
