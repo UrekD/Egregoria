@@ -2878,21 +2878,13 @@ fn holding_over(
     })
 }
 
-/// The tick at which a seat's standby window opened: its official
-/// turnover, `8 * 3600` seconds past the shift start, most recent
-/// occurrence at or before `now`. A pure function of the saved roster
-/// and clock, so every pass credits the same elapsed total.
-fn standby_window_open(seat_start: i32, now: Tick) -> Tick {
-    // daysec(t) = ((t + 8h) mod DAY) * SECONDS_PER_MINUTE / TICKS_PER_MINUTE;
-    // invert for the window target and track the latest matching tick.
-    let target = (seat_start + 8 * 3600).rem_euclid(24 * 3600) as u64;
-    // Reduce to the day phase BEFORE subtracting the 8-hour offset: unsigned
-    // wrapping before reduction shifts the phase by 2^64 mod DAY, opening the
-    // window hours off (HOTFIX-J item 3).
-    let phase = ((game_secs_to_ticks(target) as i64) - (8 * TICKS_PER_HOUR) as i64)
-        .rem_euclid(TICKS_PER_DAY as i64) as u64;
-    let r = now.0 % TICKS_PER_DAY;
-    Tick(now.0 - (r + TICKS_PER_DAY - phase) % TICKS_PER_DAY)
+/// The roster follows the calendar, while stamps use elapsed simulation
+/// ticks. Convert only the age of this window between the two clocks.
+fn standby_window_open(seat_start: i32, calendar: Tick, now: Tick) -> Tick {
+    let turnover = (seat_start + 8 * 3600).rem_euclid(24 * 3600) as u64;
+    let phase = (game_secs_to_ticks(turnover) + TICKS_PER_DAY - 8 * TICKS_PER_HOUR) % TICKS_PER_DAY;
+    let age = (calendar.0 % TICKS_PER_DAY + TICKS_PER_DAY - phase) % TICKS_PER_DAY;
+    Tick(now.0.saturating_sub(age))
 }
 
 /// True when a crew member is out on a call, so their hold-over minutes are
@@ -2985,7 +2977,10 @@ pub(crate) fn staffing_changed(sim: &Simulation, site: BuildingID) {
 }
 
 fn update_rosters(sim: &mut Simulation, now: Tick) {
-    let daytime = sim.resources.read::<GameTime>().daytime;
+    let (calendar, daytime) = {
+        let time = sim.resources.read::<GameTime>();
+        (time.tick, time.daytime)
+    };
     let mut fleet = sim.resources.write::<FireFleet>();
     let map = sim.resources.read::<Map>();
     let infos = sim.resources.read::<BuildingInfos>();
@@ -3081,7 +3076,7 @@ fn update_rosters(sim: &mut Simulation, now: Tick) {
                     // inflate nor reset the total.
                     let per_shift = spec.shift_seats() / usize::from(spec.shift_count);
                     let seat_start = ((index / per_shift) * 8 * 3600) as i32;
-                    let open = standby_window_open(seat_start, now);
+                    let open = standby_window_open(seat_start, calendar, now);
                     let since = station
                         .standby_credit
                         .map_or(open, |prev| prev.max(open));
@@ -8578,6 +8573,50 @@ mod tests {
             let bare = FireFleet::load(&bytes[..bytes.len() - tail.len()]).unwrap();
             assert_eq!(bare.stations[&site].standby_credit, None);
         });
+    }
+
+    #[test]
+    fn p11_midnight_standby_resumes_once_per_elapsed_tick() {
+        use crate::world_command::WorldCommand;
+
+        let (mut test, site, target, crew) = staffed_fire_at_alarm();
+        crate::souls::events::remove_incident(&test.g, target);
+        let evening = fire_spec(&test.g.map(), site).unwrap().shift_seats() * 2 / 3;
+        {
+            let mut fleet = test.g.write::<FireFleet>();
+            let roster = &mut fleet.stations.get_mut(&site).unwrap().roster;
+            roster[evening..evening + 2].copy_from_slice(&[Some(crew[0]), Some(crew[1])]);
+        }
+        let midnight = 16 * TICKS_PER_HOUR;
+        test.g
+            .apply_commands([&WorldCommand::SetGameTime(GameTime::new(Tick(
+                midnight - 3,
+            )))]);
+        let credit = |sim: &Simulation| sim.read::<FireFleet>().stations[&site].overtime_ticks;
+        let pass = |sim: &mut Simulation| {
+            staffing_changed(sim, site);
+            let now = elapsed_tick(sim);
+            update_rosters(sim, now);
+        };
+        pass(&mut test.g);
+        let before = credit(&test.g);
+        let mut resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        let mut schedule = Simulation::schedule();
+        for _ in 0..10 {
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+            pass(&mut test.g);
+            pass(&mut resumed);
+            assert_eq!(
+                credit(&test.g) - before,
+                test.g.get_tick().saturating_sub(midnight)
+            );
+            assert_eq!(credit(&resumed), credit(&test.g));
+            if test.g.get_tick() == midnight + 2 {
+                resumed = Bincode::decode(&Bincode::encode(&resumed).unwrap()).unwrap();
+            }
+        }
+        assert_eq!(test.g.hashes(), resumed.hashes());
     }
 
     /// HOTFIX-J review: an early arrival needs no hold-over. The morning pair,
