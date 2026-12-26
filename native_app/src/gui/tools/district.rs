@@ -226,13 +226,29 @@ fn draw_districts(
     if cache.as_ref().is_none_or(|overlay| overlay.key != key) {
         *cache = Some(DistrictOverlay::build(key, districts, env));
     }
-    let mut draw = uiw.write::<ImmediateDraw>();
-    for &(area, z, color) in &cache.as_ref().unwrap().fills {
-        draw.obb(area, z).color(color);
+    cache
+        .as_ref()
+        .unwrap()
+        .draw(&mut uiw.write::<ImmediateDraw>());
+}
+
+pub(crate) fn reuse_overlay(uiw: &UiWorld) {
+    let gui = uiw.read::<GuiState>();
+    let panel = &gui.windows.districts;
+    if panel.open || *uiw.read::<Tool>() == Tool::District {
+        if let Some(overlay) = &panel.tool.overlay {
+            overlay.draw(&mut uiw.write::<ImmediateDraw>());
+        }
     }
 }
 
 impl DistrictOverlay {
+    fn draw(&self, draw: &mut ImmediateDraw) {
+        for &(area, z, color) in &self.fills {
+            draw.obb(area, z).color(color);
+        }
+    }
+
     fn build(key: OverlayKey, districts: &Districts, env: &Environment) -> Self {
         let mut fills = Vec::new();
         let m = DISTRICT_CELL_M;
@@ -690,6 +706,39 @@ mod tests {
             .collect();
         assert_eq!(colors.len(), 2);
         assert_ne!(colors[0].r, colors[1].r);
+    }
+
+    #[test]
+    fn district_overlay_survives_consecutive_drawable_blocked_frames() {
+        let (uiw, sim) = fixture();
+        let id = DistrictID(0);
+        {
+            let mut districts = sim.write::<Districts>();
+            districts.defs.insert(id, district(DistrictState::Active));
+            districts.cells.insert((1, 1), id);
+        }
+        uiw.write::<GuiState>().windows.districts.open = true;
+        update(&sim, &uiw);
+        assert_eq!(uiw.read::<ImmediateDraw>().orders.len(), 1);
+        uiw.write::<crate::uiworld::SaveLoadState>()
+            .authoring_blocked = true;
+        set_pointer(&uiw, 48., true);
+        for (active, open, drawable, expected) in [
+            (false, true, true, 1),
+            (false, true, true, 1),
+            (true, false, true, 1),
+            (true, false, true, 1),
+            (true, false, false, 0),
+            (false, false, true, 0),
+        ] {
+            *uiw.write::<Tool>() = if active { Tool::District } else { Tool::Hand };
+            uiw.write::<GuiState>().windows.districts.open = open;
+            uiw.write::<ImmediateDraw>().orders.clear();
+            crate::game_loop::blocked_frame_zoning_reuse(&uiw, drawable);
+            assert_eq!(uiw.read::<ImmediateDraw>().orders.len(), expected);
+            assert!(uiw.read::<GuiState>().windows.districts.tool.drag.is_none());
+            assert!(uiw.commands().is_empty());
+        }
     }
 
     #[test]

@@ -676,14 +676,13 @@ fn can_present_owned(available: bool, live_widgets: bool) -> bool {
     available && !live_widgets
 }
 
-/// The blocked-frame zoning hook of the input dispatch: a command batch is in
-/// flight, so input is deferred elsewhere and the zoning display must keep
-/// drawing the retained frame. Shared by the production dispatch and the
-/// state-level regression test; disabling it makes the drag-survival coverage
-/// assertion fail.
+/// Reissue retained tool overlays without dispatching input or advancing previews.
 pub(crate) fn blocked_frame_zoning_reuse(uiw: &UiWorld, world_draw: bool) {
     if uiw.zoning_display_reuse(world_draw) {
         MapRenderer::reuse_zoning_overlay();
+    }
+    if world_draw && !uiw.can_author() {
+        gui::district::reuse_overlay(uiw);
     }
 }
 
@@ -1219,10 +1218,6 @@ impl State {
             self.invalidate_hand_click(&sample);
             if !self.uiw.can_author() {
                 self.defer_world_input(sample);
-                // The zoning display must not depend on permission to issue the
-                // next command. While a batch is in flight keep drawing the last
-                // frame so painted areas do not blink; never redispatch input,
-                // advance the brush or preview unsubmitted motion.
                 blocked_frame_zoning_reuse(&self.uiw, world_draw);
             } else {
                 let deferred = self.deferred_input.pop_front();
