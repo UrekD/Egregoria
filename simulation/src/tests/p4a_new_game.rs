@@ -269,3 +269,17 @@ fn s5b_capability_resolves_registered_goods_companies_by_name() {
         None
     );
 }
+
+#[test]
+fn flat_seed_five_tree_jitter_at_chunk_edge() {
+    drop(super::TestCtx::new());
+    let sim = Simulation::new_game(&NewGameOptions {
+        preset: MapPreset::Flat,
+        seed: 5,
+        terrain_chunks: 16,
+        persons_per_agent: 8,
+        ..options()
+    })
+    .unwrap();
+    assert_eq!(sim.map().environment().size(), (16, 16));
+}
