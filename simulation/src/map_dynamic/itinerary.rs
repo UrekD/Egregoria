@@ -1,6 +1,6 @@
 use crate::map::{
     IntersectionID, Lane, LaneID, Map, PathKind, Pathfinder, RoadID, RouteSearch, Traversable,
-    TraverseDirection, TraverseKind,
+    TraverseDirection, TraverseKind, TurnID,
 };
 use crate::map_dynamic::transit::elapsed_ticks;
 use crate::map_dynamic::ParkingManagement;
@@ -200,6 +200,7 @@ pub enum ItineraryKind {
         kind: PathKind,
         target: ItineraryTarget,
         wait_ticks: u16,
+        rejected: Option<TurnID>,
     },
     PedestrianEgress(PedestrianEgress),
     Driveway(crate::transportation::DrivewayPhase),
@@ -241,6 +242,12 @@ enum SavedItineraryKind<R> {
     },
     PedestrianEgress(PedestrianEgress, RoadApproach),
     Driveway(crate::transportation::DrivewayPhase),
+    RejectedExit {
+        target: ItineraryTarget,
+        wait_ticks: u16,
+        previous: Option<RoadID>,
+        turn: TurnID,
+    },
 }
 
 impl Serialize for Itinerary {
@@ -255,9 +262,21 @@ impl Serialize for Itinerary {
                 approach => Saved::TrackedRoute(route, kind, approach),
             },
             ItineraryKind::WaitForReroute {
+                target,
+                wait_ticks,
+                rejected: Some(turn),
+                ..
+            } => Saved::RejectedExit {
+                target,
+                wait_ticks,
+                previous: self.road_approach.last_road(),
+                turn,
+            },
+            ItineraryKind::WaitForReroute {
                 kind,
                 target,
                 wait_ticks,
+                rejected: None,
             } => match self.road_approach.last_road() {
                 Some(previous) => Saved::TrackedRetry {
                     kind,
@@ -305,7 +324,17 @@ impl<'de> Deserialize<'de> for Itinerary {
                 kind,
                 target,
                 wait_ticks,
+                rejected: None,
             },
+            Saved::RejectedExit { target, wait_ticks, previous, turn } => {
+                road_approach = RoadApproach::Tracking(previous);
+                ItineraryKind::WaitForReroute {
+                    kind: PathKind::Vehicle,
+                    target,
+                    wait_ticks,
+                    rejected: Some(turn),
+                }
+            }
             Saved::TrackedRoute(route, kind, approach) => {
                 road_approach = approach;
                 ItineraryKind::Route(route, kind)
@@ -321,6 +350,7 @@ impl<'de> Deserialize<'de> for Itinerary {
                     kind,
                     target,
                     wait_ticks,
+                    rejected: None,
                 }
             }
             Saved::Driveway(phase) => {
@@ -604,6 +634,7 @@ pub(crate) fn reroute_batch_kernel(
             kind: kind @ PathKind::Vehicle,
             target,
             wait_ticks: 0,
+            rejected: None,
         } = vehicle.it.kind
         {
             let key = RerouteKey::new(kind, vehicle.trans.pos, target);
@@ -720,6 +751,13 @@ impl Itinerary {
         }
     }
 
+    pub(crate) fn rejected_exit(&self) -> Option<TurnID> {
+        match self.kind {
+            ItineraryKind::WaitForReroute { rejected, .. } => rejected,
+            _ => None,
+        }
+    }
+
     pub fn is_wait_for_reroute(&self) -> Option<u16> {
         if let ItineraryKind::WaitForReroute { wait_ticks, .. } = self.kind {
             Some(wait_ticks)
@@ -789,6 +827,7 @@ impl Itinerary {
                 kind,
                 target,
                 wait_ticks: 0,
+                rejected: None,
             },
             ..Self::default()
         }
@@ -945,6 +984,32 @@ impl Itinerary {
 
         let start_lane = pathkind.nearest_lane(map, start)?;
         Self::route_from(tick, start, start_lane, target, map, pathkind)
+    }
+
+    fn route_around_exit(
+        tick: Tick,
+        start: Vec3,
+        target: ItineraryTarget,
+        map: &Map,
+        turn: TurnID,
+        length: f32,
+    ) -> Option<Self> {
+        let path = |cur, end: LaneID| {
+            let offset = match target {
+                ItineraryTarget::DirectedLane(_, offset) => offset,
+                ItineraryTarget::Position(pos) => distance_on_path(&map.get(end)?.points, pos),
+            };
+            crate::map::driving_detour(map, tick, cur, turn, end, offset, length)
+        };
+        let mut detour =
+            Self::route_from_using(start, turn.src, target, map, PathKind::Vehicle, path)?;
+        // A rejected vehicle is already on the approach. Drop the synthetic
+        // 3.5 m lead-in so it cannot overshoot the mouth and inflate the
+        // distance to the hold point. Same-lane routes have no lead-in.
+        if !detour.get_route()?.reversed_route.is_empty() {
+            detour.reversed_local_path.pop();
+        }
+        Some(detour)
     }
 
     fn route_from(
@@ -1478,6 +1543,11 @@ impl Itinerary {
                                             active.live_target(map, kind),
                                             self.road_approach,
                                         );
+                                        if let ItineraryKind::WaitForReroute {
+                                            kind: PathKind::Vehicle, ref mut rejected, ..
+                                        } = self.kind {
+                                            *rejected = boundary.controlled_turn();
+                                        }
                                     }
                                 }
                                 admission.hold = Some(reason);
@@ -1556,10 +1626,15 @@ impl Itinerary {
             kind,
             target,
             ref mut wait_ticks,
+            ref mut rejected,
         } = self.kind
         {
             if *wait_ticks > 0 {
                 *wait_ticks -= 1;
+                // After a full backoff, edits may have made this exit usable.
+                if *wait_ticks == 0 {
+                    *rejected = None;
+                }
                 return position;
             }
             let mut next = unwrap_or!(route(position, target, kind), {
@@ -2079,7 +2154,7 @@ impl Itinerary {
 
     fn prepare_egress(&mut self, map: &Map, position: Vec3, tick: u64) -> bool {
         let retry = match self.kind {
-            ItineraryKind::WaitForReroute { kind: PathKind::Pedestrian, target, wait_ticks } => {
+            ItineraryKind::WaitForReroute { kind: PathKind::Pedestrian, target, wait_ticks, .. } => {
                 Some((target, wait_ticks))
             }
             ItineraryKind::PedestrianEgress(egress) => egress.retry,
@@ -2167,6 +2242,7 @@ impl Itinerary {
                 kind: PathKind::Pedestrian,
                 target,
                 wait_ticks,
+                rejected: None,
             };
         } else {
             *self = Itinerary::NONE;
@@ -3042,6 +3118,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 true
             },
         );
+        let rejected = it.rejected_exit();
         *pos = it.update_guarded::<DRIVEWAYS>(
             *pos,
             speed * DELTA,
@@ -3050,6 +3127,12 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             |start, target, kind| {
                 if truck.is_some_and(|truck| claims.owns_vehicle(truck)) {
                     return None;
+                }
+                // A failed detour is specific to this approach and body size.
+                // Bypass both the batch and the shared endpoint failure cache.
+                if let Some(turn) = rejected.filter(|turn| map.get(turn.src).is_some()) {
+                    let length = user?.half_extent * 2.0;
+                    return Itinerary::route_around_exit(time.tick, start, target, map, turn, length);
                 }
                 let prepared = match user {
                     Some(MovingOwner {

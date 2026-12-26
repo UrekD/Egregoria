@@ -918,7 +918,16 @@ impl DriveSearch {
         map: &Map,
         work: &mut AccessBudget,
     ) -> Result<(u64, Vec<Traversable>), AccessError> {
-        self.advance_route(map, work, false)
+        self.advance_route(map, work, false, None)
+    }
+
+    pub(super) fn advance_avoiding(
+        &mut self,
+        map: &Map,
+        work: &mut AccessBudget,
+        rejected: Option<TurnID>,
+    ) -> Result<(u64, Vec<Traversable>), AccessError> {
+        self.advance_route(map, work, false, rejected)
     }
 
     pub(super) fn advance_measured(
@@ -926,7 +935,7 @@ impl DriveSearch {
         map: &Map,
         work: &mut AccessBudget,
     ) -> Result<(u64, f32, Vec<Traversable>), AccessError> {
-        let (ms, reversed) = self.advance_route(map, work, true)?;
+        let (ms, reversed) = self.advance_route(map, work, true, None)?;
         let start = self.from.offset_cm as f32 / 100.0;
         let end = self.to.offset_cm as f32 / 100.0;
         let metres = if reversed.is_empty() {
@@ -954,6 +963,7 @@ impl DriveSearch {
         map: &Map,
         work: &mut AccessBudget,
         measure_distance: bool,
+        rejected: Option<TurnID>,
     ) -> Result<(u64, Vec<Traversable>), AccessError> {
         let start = map.get(self.from.lane).ok_or(AccessError::NoReturnLoop)?;
         let end = map.get(self.to.lane).ok_or(AccessError::NoReturnLoop)?;
@@ -1018,7 +1028,9 @@ impl DriveSearch {
                 };
                 work.charge(1)?;
                 self.scan = Some((ms, (id, first), index + 1));
-                if turn.id.src != id || turn.id.bidirectional || turn.kind != TurnKind::Driving {
+                if turn.id.src != id || turn.id.bidirectional || turn.kind != TurnKind::Driving
+                    || rejected == Some(turn.id)
+                {
                     continue;
                 }
                 let Some(next) = map
@@ -1032,6 +1044,11 @@ impl DriveSearch {
                 } else {
                     next.points.length()
                 };
+                if !crate::transportation::junction_admission::feasible_exit(
+                    map, next, distance, next.id == self.to.lane, VehicleKind::Truck.width(),
+                ) {
+                    continue;
+                }
                 let cost = ms
                     .saturating_add(lane_ms(turn.points.length(), speed(lane).min(speed(next))))
                     .saturating_add(lane_ms(distance, speed(next)));

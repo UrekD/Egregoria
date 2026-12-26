@@ -25,7 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::map::{
     Building, BuildingID, BuildingKind, LaneID, LaneKind, Map, RoadID, Traversable, TraverseDirection,
-    TraverseKind, TurnKind,
+    TraverseKind, TurnID, TurnKind,
 };
 use crate::map_dynamic::active_business;
 use crate::map_dynamic::{BuildingInfos, ElectricityFlow, Itinerary, ParkingManagement};
@@ -113,6 +113,8 @@ pub struct WasteCounters {
     pub empty_stops: u64,
     pub pickups: u64,
     pub unserved_unreachable: u64,
+    /// On time, late and dropped for requests whose assigned depot was removed.
+    pub removed_provider_outcomes: [u64; 3],
     pub stop_loss_q8: u128,
     pub truck_loss_q8: u128,
     pub depot_loss_q8: u128,
@@ -302,7 +304,7 @@ impl WasteBook {
     }
 
     fn index_request(&mut self, site: BuildingID, request: PickupRequest) {
-        if !self.claims.contains_key(&site) || !request.outcome_booked {
+        if !request.outcome_booked {
             self.deadlines.insert((request.due_by, site));
         }
         if !self.claims.contains_key(&site) {
@@ -526,6 +528,7 @@ pub struct GarbageTrip {
     #[serde(deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_LIST>")]
     crew: Vec<Option<HumanID>>,
     return_leg: Option<DriveLeg>,
+    recovery_search: Option<Box<RecoverySearch>>,
     movement_deadline: u64,
     unloading_since: Option<u64>,
     unload_deadline: u64,
@@ -533,6 +536,22 @@ pub struct GarbageTrip {
     returning_routed: bool,
     shift: u32,
     crew_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecoverySearch {
+    access_revision: u64,
+    policy_revision: u64,
+    rejected: Option<TurnID>,
+    search: DriveSearch,
+}
+
+impl RecoverySearch {
+    fn current(&self, map: &Map, access_revision: u64) -> bool {
+        // A stop-line edit can change exit clearance without changing the turn mask.
+        self.access_revision == access_revision
+            && self.policy_revision == map.junction_policy_revision()
+    }
 }
 
 impl GarbageTrip {
@@ -588,6 +607,7 @@ impl GarbageTrip {
 #[derive(Serialize, Deserialize)]
 struct PlannedStop {
     claim: StopClaim,
+    truncated: bool,
     leg: DriveLeg,
 }
 
@@ -1445,6 +1465,9 @@ fn book_outcome(
             .and_then(|site| fleet.depots.get_mut(&site))
         {
             depot.book(now, outcome);
+        } else {
+            // Keep the result city-wide without charging an unrelated depot.
+            waste.counters.removed_provider_outcomes[outcome as usize] += 1;
         }
     } else {
         waste.counters.unserved_unreachable += 1;
@@ -1460,23 +1483,20 @@ fn expire_requests(fleet: &mut GarbageFleet, waste: &mut WasteBook, now: u64) {
             break;
         }
         waste.deadlines.pop_first();
-        fleet
-            .routes
-            .discard_request((waste.sites[&site].request.unwrap().overdue_since, site));
-        if waste.claims.contains_key(&site) {
-            let request = waste
-                .sites
-                .get_mut(&site)
-                .unwrap()
-                .request
-                .as_mut()
-                .unwrap();
-            let previous = *request;
-            request.outcome_booked = true;
-            book_outcome(fleet, waste, previous, due, Outcome::Late);
-        } else if let Some(request) = waste.remove_request(site) {
-            book_outcome(fleet, waste, request, due, Outcome::Late);
-        }
+        // A deadline scores service once. It does not cancel collection:
+        // an unclaimed remainder stays indexed, and an in-flight one will
+        // rejoin the same queue on release.
+        let request = waste
+            .sites
+            .get_mut(&site)
+            .unwrap()
+            .request
+            .as_mut()
+            .unwrap();
+        let previous = *request;
+        request.outcome_booked = true;
+        fleet.routes.discard_request((previous.overdue_since, site));
+        book_outcome(fleet, waste, previous, due, Outcome::Late);
     }
 }
 
@@ -1615,7 +1635,11 @@ fn plan_route(
             expires: now + 2 * ticks + dwell,
         };
         from = going.to;
-        stops.push(PlannedStop { claim, leg: going });
+        stops.push(PlannedStop {
+            claim,
+            truncated: planned_q8 < waste.units(site),
+            leg: going,
+        });
         returning = Some((back_ticks, back));
         used += u64::from(planned_q8);
         ticks += dwell;
@@ -1646,7 +1670,7 @@ fn stop_anchor(
 ) -> Option<DirectedLaneAnchor> {
     let request = waste.site(site)?.request?;
     if request.overdue_since != overdue
-        || request.due_by <= now
+        || (request.due_by <= now && !request.outcome_booked)
         || waste.claims.contains_key(&site)
         || stops.iter().any(|stop| stop.claim.site == site)
     {
@@ -1898,6 +1922,7 @@ fn assign(
         stops: item.offer.stops,
         crew: item.crew,
         return_leg: Some(item.offer.returning),
+        recovery_search: None,
         movement_deadline: now + MOTION_TIMEOUT,
         unloading_since: None,
         unload_deadline: 0,
@@ -1931,7 +1956,16 @@ fn release_remaining(
     }
 }
 
-fn current_anchor(map: &Map, vehicle: &crate::VehicleEnt) -> Option<DirectedLaneAnchor> {
+fn current_anchor(
+    map: &Map,
+    vehicle: &crate::VehicleEnt,
+    rejected: Option<TurnID>,
+) -> Option<DirectedLaneAnchor> {
+    if let Some(turn) = rejected {
+        if let Some(anchor) = super::access::current_anchor(map, turn.src, vehicle.trans.pos) {
+            return Some(anchor);
+        }
+    }
     if let Some(traversable) = vehicle.it.get_travers() {
         if let TraverseKind::Lane(lane) = traversable.kind {
             if let Some(anchor) = super::access::current_anchor(map, lane, vehicle.trans.pos) {
@@ -1943,6 +1977,42 @@ fn current_anchor(map: &Map, vehicle: &crate::VehicleEnt) -> Option<DirectedLane
     }
     let lane = map.nearest_lane(vehicle.trans.pos, LaneKind::Driving, Some(2.0))?;
     super::access::current_anchor(map, lane, vehicle.trans.pos)
+}
+
+fn recovery_leg(
+    map: &Map,
+    access_revision: u64,
+    vehicle: &crate::VehicleEnt,
+    to: DirectedLaneAnchor,
+    pending: &mut Option<Box<RecoverySearch>>,
+) -> Result<DriveLeg, AccessError> {
+    let mut work = AccessBudget(ROUTE_WORK);
+    work.charge(1)?;
+    let saved = pending.take().filter(|s| s.current(map, access_revision));
+    // The itinerary's ordinary retry timer can expire while the fleet is searching.
+    let rejected = vehicle
+        .it
+        .rejected_exit()
+        .or_else(|| saved.as_ref()?.rejected);
+    let from = current_anchor(map, vehicle, rejected).ok_or(AccessError::NoReturnLoop)?;
+    let mut state = saved
+        .filter(|s| s.rejected == rejected && s.search.matches(from, to))
+        .unwrap_or_else(|| {
+            Box::new(RecoverySearch {
+                access_revision,
+                policy_revision: map.junction_policy_revision(),
+                rejected,
+                search: DriveSearch::new(from, to),
+            })
+        });
+    match state.search.advance_avoiding(map, &mut work, rejected) {
+        Ok((_, reversed)) => DriveLeg::new(from, to, reversed),
+        Err(AccessError::WorkLimit) => {
+            *pending = Some(state);
+            Err(AccessError::WorkLimit)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn arrived(sim: &Simulation, truck: VehicleID, anchor: DirectedLaneAnchor) -> bool {
@@ -1975,6 +2045,7 @@ fn begin_recovery(
     trip.recover = true;
     trip.returning_routed = false;
     trip.return_leg = None;
+    trip.recovery_search = None;
     trip.wake_at = now;
     if matches!(
         trip.phase,
@@ -2003,7 +2074,8 @@ fn pickup(
     owner: ClaimOwner,
     now: u64,
 ) -> Option<(PickupRequest, Outcome)> {
-    let claim = trip.stops[usize::from(trip.next_stop)].claim;
+    let stop = &trip.stops[usize::from(trip.next_stop)];
+    let claim = stop.claim;
     let take = take_units(waste, trip, spec, claim);
     let result = if take == 0 {
         waste.counters.empty_stops += 1;
@@ -2028,14 +2100,22 @@ fn pickup(
                 waste.update_pile(building, false);
             }
         }
-        waste.remove_request(claim.site).map(|request| {
-            let outcome = if now <= request.due_by {
-                Outcome::OnTime
-            } else {
-                Outcome::Late
-            };
-            (request, outcome)
-        })
+        // A full load can be an exact fit. Once the planned pile is gone,
+        // new production accrues toward a separate request on the next visit.
+        if waste.units(claim.site) == 0
+            || (!stop.truncated && take == u64::from(claim.planned_q8))
+        {
+            waste.remove_request(claim.site).map(|request| {
+                let outcome = if now <= request.due_by {
+                    Outcome::OnTime
+                } else {
+                    Outcome::Late
+                };
+                (request, outcome)
+            })
+        } else {
+            None
+        }
     };
     release_stop(sim, waste, claim, owner);
     trip.next_stop += 1;
@@ -2058,6 +2138,7 @@ fn step_trip(
     truck: VehicleID,
     trip: &mut GarbageTrip,
     unload_bay: Option<u8>,
+    access_revision: u64,
     now: u64,
 ) -> TripStep {
     use ServiceTripPhase::*;
@@ -2080,6 +2161,15 @@ fn step_trip(
             .filter(|stop| now >= stop.claim.expires)
             .count() as u64;
         begin_recovery(sim, waste, trip, owner, now);
+    }
+    // Claimed trucks cannot use the ordinary itinerary retry. Release any
+    // pending pickups and replan from the stopped truck, keeping its cargo.
+    if (trip.phase == Outbound || (trip.phase == Returning && trip.returning_routed))
+        && sim.world.vehicles[truck].it.is_wait_for_reroute().is_some()
+    {
+        begin_recovery(sim, waste, trip, owner, now);
+        // Persist the handoff before the fleet spends its next route budget.
+        return noop;
     }
     if trip.wake_at > now {
         return noop;
@@ -2148,15 +2238,18 @@ fn step_trip(
         }
         Returning if !trip.returning_routed => {
             let next = if trip.recover {
-                let map = sim.map();
-                current_anchor(&map, &sim.world.vehicles[truck]).and_then(|from| {
-                    let mut work = AccessBudget(ROUTE_WORK);
-                    work.charge(1).ok()?;
-                    let (_, reversed) = DriveSearch::new(from, apron.arrival)
-                        .advance(&map, &mut work)
-                        .ok()?;
-                    DriveLeg::new(from, apron.arrival, reversed).ok()
-                })
+                match recovery_leg(
+                    &sim.map(),
+                    access_revision,
+                    &sim.world.vehicles[truck],
+                    apron.arrival,
+                    &mut trip.recovery_search,
+                ) {
+                    Ok(leg) => Some(leg),
+                    // Continue next fleet step. Only a failed route needs the minute backoff.
+                    Err(AccessError::WorkLimit) => return noop,
+                    Err(_) => None,
+                }
             } else {
                 trip.return_leg.take()
             };
@@ -2290,6 +2383,7 @@ fn advance_trips(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut Was
             truck,
             &mut trip,
             unloading,
+            fleet.access_changes.revision,
             now,
         );
         let discarded = depot.storage.overflow_lost - overflow;
@@ -2804,6 +2898,15 @@ impl GarbageFleet {
                     || (trip.phase == LeavingTruck && trip.onboard_q8 != 0)
                     || (trip.phase == Unloading && trip.onboard_q8 == 0)
                     || (trip.returning_routed && (collecting || trip.return_leg.is_none()))
+                    || trip.recovery_search.as_ref().is_some_and(|s| {
+                        trip.phase != Returning
+                            || !trip.recover
+                            || trip.returning_routed
+                            || trip.return_leg.is_some()
+                            || (s.current(&map, self.access_changes.revision)
+                                && (!s.search.matches(s.search.departure(), bay.apron.arrival)
+                                    || !s.search.valid_on(&map)))
+                    })
                     || (!trip.recover
                         && collecting
                         && (trip.return_leg.is_none() || trip.stops.is_empty()))
@@ -2992,7 +3095,14 @@ impl WasteBook {
                         .zip(record.last_pickup)
                         .is_some_and(|(age, at)| age > at)
                     || record.request.is_some_and(|request| {
-                        record.units_q8 < PICKUP_THRESHOLD_Q8
+                        let partial = record
+                            .last_pickup
+                            .zip(record.last_pickup_delay)
+                            .is_some_and(|(at, delay)| {
+                                at.checked_sub(delay) == Some(request.overdue_since)
+                            });
+                        record.units_q8 == 0
+                            || (record.units_q8 < PICKUP_THRESHOLD_Q8 && !partial)
                             || request.overdue_since > now
                             || request.overdue_since.checked_add(2 * COLLECTION_INTERVAL)
                                 != Some(request.due_by)
