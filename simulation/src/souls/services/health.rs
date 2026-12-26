@@ -202,6 +202,18 @@ pub struct Conditions {
     ambulance_waiting: BTreeSet<HumanID>,
     #[serde(skip)]
     pub(super) closing: BTreeMap<BuildingID, ServiceID>,
+    /// S0 read-only stream counters (never serialized): severe requests
+    /// raised versus ambulance transports completed.
+    #[serde(skip)]
+    streams: HealthStreams,
+}
+
+/// S0 read-only stream counters, tracked separately so a severe request
+/// without a completed transport counts only as a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HealthStreams {
+    pub severe_requests: u64,
+    pub transports_completed: u64,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -288,6 +300,11 @@ impl Conditions {
         self.beds.get(&clinic).map_or(0, |beds| beds.owners.len())
     }
 
+    /// S0 read-only stream counters; see [`HealthStreams`].
+    pub fn health_streams(&self) -> HealthStreams {
+        self.streams
+    }
+
     pub fn available_bed(&self, clinic: BuildingID, spec: CareServiceSpec) -> Option<BedRef> {
         let slot = self
             .beds
@@ -362,6 +379,11 @@ impl Conditions {
             return false;
         };
         self.ledger.cases = total;
+        if severity == Severity::Severe {
+            // Round-3 item 1: a severe request raised (however the case
+            // started); completions are counted separately at unload.
+            self.streams.severe_requests += 1;
+        }
         self.write_case(
             person,
             Case {
@@ -750,6 +772,74 @@ fn clinic_at(sim: &Simulation, clinic: BuildingID) -> Option<(geom::Vec3, f32, C
     Some((building.door_pos, radius, spec))
 }
 
+/// Test-only: fill one bed of a fixture clinic (mirrors the health test
+/// module's `occupy_bed`) so walk-in attribution tests can occupy capacity
+/// without driving the full ambulance flow.
+#[cfg(test)]
+pub(crate) fn occupy_fixture_bed(sim: &mut Simulation, person: HumanID, bed: BedRef) {
+    let Location::Building(previous) = sim.world.humans[person].location else {
+        panic!("fixture patient must be indoors");
+    };
+    sim.write::<BuildingInfos>()
+        .get_out(previous, SoulID::Human(person));
+    kernel::enter_building(sim, bed.clinic, person);
+    let spec = clinic_at(sim, bed.clinic).unwrap().2;
+    sim.read::<ClaimRegistry>()
+        .write()
+        .unwrap()
+        .try_claim_all(&[bed.claim()], &[])
+        .unwrap();
+    let mut cases = sim.write::<Conditions>();
+    let case = cases.cases[&person];
+    cases.admit(person, case, bed, spec, elapsed_tick(sim));
+}
+
+pub(crate) struct ClinicCandidate {
+    pub id: BuildingID,
+    door: Vec3,
+    radius: f32,
+    pub care: CareServiceSpec,
+}
+
+fn clinic_candidate(sim: &Simulation, id: BuildingID) -> Option<ClinicCandidate> {
+    let (door, radius, care) = clinic_at(sim, id)?;
+    Some(ClinicCandidate {
+        id,
+        door,
+        radius,
+        care,
+    })
+}
+
+/// The same order as the walk-in cursor in ServiceDemand.
+pub(crate) fn clinic_candidates(sim: &Simulation) -> Vec<ClinicCandidate> {
+    let mut clinics: Vec<_> = sim
+        .map()
+        .buildings()
+        .keys()
+        .filter_map(|id| clinic_candidate(sim, id))
+        .collect();
+    clinics.sort_unstable_by_key(|clinic| clinic.id);
+    clinics
+}
+
+/// First vacancy in cursor order. A live callback supplies the indexed
+/// candidate it may examine this tick. A household estimate can run through
+/// the whole sequence with the same door positions and bed occupancy.
+pub(crate) fn receiving_clinic(
+    origin: Vec3,
+    clinics: &[ClinicCandidate],
+    cases: &Conditions,
+) -> Option<BuildingID> {
+    clinics
+        .iter()
+        .find(|clinic| {
+            origin.distance2(clinic.door) <= clinic.radius * clinic.radius
+                && cases.available_bed(clinic.id, clinic.care).is_some()
+        })
+        .map(|clinic| clinic.id)
+}
+
 fn valid_bed(sim: &Simulation, bed: BedRef) -> bool {
     clinic_at(sim, bed.clinic).is_some_and(|(_, _, spec)| u32::from(bed.slot) < spec.beds)
 }
@@ -1090,9 +1180,7 @@ fn step_waiting(
                     .next_clinic(origin.xy(), case.clinic_after);
                 let vacant = if let Some(clinic) = next {
                     case.clinic_after = Some(clinic);
-                    in_catchment(sim, clinic, origin)
-                        .is_some_and(|spec| cases.available_bed(clinic, spec).is_some())
-                        .then_some(clinic)
+                    receiving_clinic(origin, clinic_candidate(sim, clinic).as_slice(), cases)
                 } else {
                     retry_vacant_clinic(
                         sim,
@@ -1142,6 +1230,7 @@ fn step_waiting(
                     walk.arrived_at = Some(now);
                     walk.progress_at = now;
                     if next == Severity::Severe {
+                        cases.streams.severe_requests += 1;
                         case.walk_in = None;
                         case.clinic_after = None;
                         case.wake = Some(deadline(now, 1));
@@ -1234,8 +1323,8 @@ fn retry_vacant_clinic(
         .retry_clinic(origin.xy(), through?, |clinic| {
             Some(clinic) != exclude
                 && !stalled.is_some_and(|stalled| stalled.contains(&clinic))
-                && in_catchment(sim, clinic, origin)
-                    .is_some_and(|spec| cases.available_bed(clinic, spec).is_some())
+                && receiving_clinic(origin, clinic_candidate(sim, clinic).as_slice(), cases)
+                    .is_some()
         })
 }
 
@@ -2108,6 +2197,20 @@ fn refresh_ambulance_roster(
     }
 }
 
+/// The first workers fill the first shift. Each bay has its own fixed seats.
+fn on_shift_crew(
+    roster: &[HumanID],
+    spec: CareServiceSpec,
+    bay: u8,
+    daytime: prototypes::DayTime,
+) -> Option<&[HumanID]> {
+    let seconds = daytime.daysec() as u64;
+    let shift = ((seconds + 1) * u64::from(spec.shift_count) - 1) / (24 * 3600);
+    let offset =
+        (shift * u64::from(spec.ambulance_bays) + u64::from(bay)) * u64::from(spec.crew_per_trip);
+    roster.get(offset as usize..(offset + u64::from(spec.crew_per_trip)) as usize)
+}
+
 fn available_crew(
     sim: &Simulation,
     roster: &[HumanID],
@@ -2116,14 +2219,8 @@ fn available_crew(
     bay: u8,
     work: &mut AccessBudget,
 ) -> Result<Option<Vec<Option<HumanID>>>, AccessError> {
-    let seconds = sim.read::<prototypes::GameTime>().daytime.daysec() as u64;
-    let shift = ((seconds + 1) * u64::from(spec.shift_count) - 1) / (24 * 3600);
-    let offset =
-        (shift * u64::from(spec.ambulance_bays) + u64::from(bay)) * u64::from(spec.crew_per_trip);
-    // The first workers fill the first shift. Only physically present staff
-    // assigned to this bay's shift participate, including during shift turnover.
-    let Some(crew) = roster.get(offset as usize..(offset + u64::from(spec.crew_per_trip)) as usize)
-    else {
+    let daytime = sim.read::<prototypes::GameTime>().daytime;
+    let Some(crew) = on_shift_crew(roster, spec, bay, daytime) else {
         return Ok(None);
     };
     work.charge(crew.len())?;
@@ -2145,6 +2242,40 @@ fn available_crew(
             .then_some(Some(person))
         })
         .collect())
+}
+
+/// Count each live ambulance with its own complete on-shift crew. Unlike
+/// dispatch, include committed workers even when they are away on a call.
+pub(crate) fn telemetry_crews_complete(sim: &Simulation, clinic: BuildingID) -> u16 {
+    let Ok(fleet) = sim.resources.try_read::<HealthFleet>() else {
+        return 0;
+    };
+    let Some(depot) = fleet.depots.get(&clinic) else {
+        return 0;
+    };
+    let Some((_, _, spec)) = clinic_at(sim, clinic) else {
+        return 0;
+    };
+    let daytime = sim.read::<prototypes::GameTime>().daytime;
+    let cases = sim.read::<Conditions>();
+    let on_duty = |&person: &HumanID| {
+        !cases.is_sick(person)
+            && sim
+                .get(person)
+                .and_then(|human| human.work.as_ref())
+                .is_some_and(|work| work.workplace == clinic)
+    };
+    depot
+        .bays
+        .iter()
+        .enumerate()
+        .filter(|(index, bay)| {
+            bay.vehicle
+                .is_some_and(|vehicle| sim.get(vehicle).is_some())
+                && on_shift_crew(&depot.roster, spec, *index as u8, daytime)
+                    .is_some_and(|crew| crew.iter().all(on_duty))
+        })
+        .count() as u16
 }
 
 type RoutePath = Vec<crate::map::Traversable>;
@@ -2850,8 +2981,11 @@ fn unload_patient(
         return false;
     }
     kernel::enter_building(sim, bed.clinic, patient);
-    sim.write::<Conditions>()
-        .admit(patient, case, bed, spec, now);
+    {
+        let mut cases = sim.write::<Conditions>();
+        cases.admit(patient, case, bed, spec, now);
+        cases.streams.transports_completed += 1;
+    }
     release_keys(sim, vec![patient_key(owner, patient)]);
     trip.patient = None;
     true
@@ -3992,6 +4126,17 @@ mod tests {
         ) {
             return;
         }
+        let (test, clinic, _) = two_bay_clinic();
+        let depot = test.g.read::<HealthFleet>();
+        assert_eq!(depot.depots[&clinic].bays.len(), 2);
+        drop(depot);
+        let resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert!(resumed.read::<HealthFleet>().is_commissioned(clinic));
+        assert_eq!(resumed.read::<HealthFleet>().depots[&clinic].bays.len(), 2);
+        assert_eq!(resumed.hashes(), test.g.hashes());
+    }
+
+    fn two_bay_clinic() -> (TestCtx, BuildingID, CompanyID) {
         let test = TestCtx::new_fast();
         // Every bay of a clinic shares the door's pedestrian corridor, so a
         // multi-bay clinic needs the shared-frontage rule to commission.
@@ -4007,17 +4152,48 @@ mod tests {
             end
             "#,
         );
-        let (test, clinic, _) = ambulance_depot(test, 200.0);
-        let depot = test.g.read::<HealthFleet>();
-        assert_eq!(depot.depots[&clinic].bays.len(), 2);
-        drop(depot);
-        let resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
-        assert!(resumed.read::<HealthFleet>().is_commissioned(clinic));
-        assert_eq!(
-            resumed.read::<HealthFleet>().depots[&clinic].bays.len(),
-            2
-        );
-        assert_eq!(resumed.hashes(), test.g.hashes());
+        ambulance_depot(test, 200.0)
+    }
+
+    #[test]
+    fn s0_ambulance_crews_cannot_pool_across_bays() {
+        if !crate::tests::in_prototype_fixture_process(
+            module_path!(),
+            "s0_ambulance_crews_cannot_pool_across_bays",
+        ) {
+            return;
+        }
+        let (mut test, clinic, company) = two_bay_clinic();
+        let crew = [140., 190., 240., 290.].map(|x| {
+            let home = test.build_house_near(vec2(x, 435.));
+            let person = spawn_human(&mut test.g, home).unwrap();
+            test.g.world.edit_human(person, |human| {
+                human.location = Location::Building(clinic);
+                human.work = Some(Work::new(clinic, WorkKind::Worker, 0.));
+            });
+            set_ambulance_worker(&test.g.resources, clinic, person, true);
+            person
+        });
+        test.g.world.companies[company].workers.0 = crew.to_vec();
+        crate::tests::reseat(&test.g);
+        *test.g.write::<GameTime>() = GameTime::new(Tick(16 * TICKS_PER_HOUR + 1));
+        assert_eq!(telemetry_crews_complete(&test.g, clinic), 2);
+        for (person, remaining) in [(crew[0], 1), (crew[2], 0)] {
+            assert!(Conditions::register_case(
+                &test.g,
+                person,
+                Severity::Mild,
+                CaseOrigin::Illness { site: clinic },
+            ));
+            assert_eq!(telemetry_crews_complete(&test.g, clinic), remaining);
+            if remaining == 1 {
+                // The healthy crew needs its own vehicle, even with another bay live.
+                let key = (clinic, 1);
+                let vehicle = test.g.write::<HealthFleet>().bay_mut(key).vehicle.take();
+                assert_eq!(telemetry_crews_complete(&test.g, clinic), 0);
+                test.g.write::<HealthFleet>().bay_mut(key).vehicle = vehicle;
+            }
+        }
     }
 
     fn ambulance_city() -> (TestCtx, BuildingID, BuildingID, HumanID, [HumanID; 2]) {
@@ -4072,6 +4248,41 @@ mod tests {
         );
         drop(fleet);
         (test, home, clinic, patient, crew)
+    }
+
+    /// S0 fix round (COVERAGE-S0-f): U counts live ambulance bays, not the
+    /// nominal bay count — an uncommissioned bay reports zero complete crews.
+    #[test]
+    fn s0_health_u_counts_live_bays_only() {
+        let (mut test, _home, clinic, _patient, _crew) = ambulance_city();
+        // Clear every bay first: U counts live vehicles, and the fixture may
+        // leave a commissioned ambulance parked.
+        let bays = test.g.read::<HealthFleet>().depots[&clinic].bays.len();
+        for bay in 0..bays as u8 {
+            test.g.write::<HealthFleet>().bay_mut((clinic, bay)).vehicle = None;
+        }
+        assert_eq!(
+            telemetry_crews_complete(&test.g, clinic), 0,
+            "no commissioned ambulance means no crews"
+        );
+        let apron = test
+            .g
+            .read::<HealthFleet>()
+            .depots[&clinic]
+            .bays[0]
+            .apron
+            .clone();
+        let vehicle = spawn_ambulance(&mut test.g, &apron, ambulance_owner((clinic, 0), None));
+        test.g.write::<HealthFleet>().bay_mut((clinic, 0)).vehicle = Some(vehicle);
+        assert_eq!(
+            telemetry_crews_complete(&test.g, clinic), 1,
+            "a commissioned bay with its on-shift crew reports one crew"
+        );
+        test.g.write::<HealthFleet>().bay_mut((clinic, 0)).vehicle = None;
+        assert_eq!(
+            telemetry_crews_complete(&test.g, clinic), 0,
+            "a bay without a live vehicle reports no crews"
+        );
     }
 
     #[test]
@@ -4860,6 +5071,13 @@ mod tests {
             assert_eq!(trip_phase(&city.g, depot), Some(phase));
             cuts.push((phase, reopen(&city.g)));
             if phase == Returning {
+                let streams = city.g.read::<Conditions>().health_streams();
+                assert_eq!(streams.severe_requests, 1);
+                assert_eq!(streams.transports_completed, 1);
+                assert_eq!(
+                    cuts.last().unwrap().1.read::<Conditions>().health_streams(),
+                    HealthStreams::default()
+                );
                 let status = city.g.read::<Conditions>().case(patient).unwrap().status;
                 let CaseStatus::InCare { clinic, bed, until } = status else {
                     panic!("expected treatment after handover: {status:?}");
@@ -6419,6 +6637,69 @@ mod tests {
                 .walk_in_clinic(),
             Some(vacant)
         );
+    }
+
+    #[test]
+    fn s0_clinic_estimate_follows_the_walk_in_cursor_even_when_a_later_clinic_is_closer() {
+        let (mut city, home, patient) = city();
+        let (first, _) = company(&mut city.g, 285., "clinic");
+        let (nearer, _) = company(&mut city.g, 195., "clinic");
+        assert!(first < nearer);
+        let origin = route_position(&city.g, patient);
+        assert!(
+            origin.distance2(clinic_at(&city.g, nearer).unwrap().0)
+                < origin.distance2(clinic_at(&city.g, first).unwrap().0)
+        );
+        assert!(Conditions::register_case(
+            &city.g,
+            patient,
+            Severity::Mild,
+            CaseOrigin::Illness { site: home }
+        ));
+        update(&mut city.g);
+        let target = city
+            .g
+            .read::<Conditions>()
+            .case(patient)
+            .unwrap()
+            .walk_in_clinic();
+        assert_eq!(target, Some(first));
+        let estimates = crate::map_dynamic::coverage_telemetry::clinic_estimates(&city.g, 10);
+        assert_eq!(estimates[&first].catchment_pop, 1);
+        assert_eq!(estimates[&nearer].catchment_pop, 0);
+    }
+
+    #[test]
+    fn s0_full_clinic_advances_only_one_candidate_per_callback() {
+        let (mut city, home, patient) = city();
+        let (first, _) = company(&mut city.g, 195., "clinic");
+        let (second, _) = company(&mut city.g, 245., "clinic");
+        let (last, _) = company(&mut city.g, 295., "clinic");
+        assert!(first < second && second < last);
+        // Only the vacancy index is consulted by the walk-in search.
+        for clinic in [first, second] {
+            let spec = clinic_at(&city.g, clinic).unwrap().2;
+            for slot in 0..spec.beds as u16 {
+                city.g
+                    .write::<Conditions>()
+                    .index_bed(BedRef { clinic, slot }, patient);
+            }
+        }
+        assert!(Conditions::register_case(
+            &city.g,
+            patient,
+            Severity::Mild,
+            CaseOrigin::Illness { site: home }
+        ));
+        for (tick, cursor, target) in [(0, first, first), (1, second, first), (2, last, last)] {
+            set_elapsed(&city.g, Tick(tick));
+            update(&mut city.g);
+            let case = *city.g.read::<Conditions>().case(patient).unwrap();
+            assert_eq!(case.clinic_after, Some(cursor));
+            assert_eq!(case.walk_in_clinic(), Some(target), "callback {tick}");
+        }
+        let estimates = crate::map_dynamic::coverage_telemetry::clinic_estimates(&city.g, 10);
+        assert_eq!(estimates[&last].catchment_pop, 1);
     }
 
     #[test]

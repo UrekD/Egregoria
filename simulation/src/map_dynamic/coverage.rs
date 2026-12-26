@@ -11,6 +11,7 @@ use slotmapd::SecondaryMap;
 use crate::map::{Building, BuildingID, IntersectionID, LaneKind, Map, Road, RoadID};
 use crate::{Simulation, SoulID};
 
+use super::coverage_telemetry::{KindTelemetry, ScanEpoch, ScanFrontier, ScanState};
 use super::{active_business, BuildingInfos, ElectricityFlow};
 
 #[derive(Default, Serialize, Deserialize)]
@@ -24,6 +25,10 @@ pub struct CoverageGrid {
     allocations: BTreeMap<ServiceKind, BTreeMap<BuildingID, ServiceAllocation>>,
     #[serde(skip)]
     display_sources: BTreeMap<ServiceKind, CoverageSources>,
+    // S0 read-only telemetry (SERVICE-COVERAGE r3 §6): never serialized,
+    // never feeds dispatch, land value, or scores.
+    #[serde(skip)]
+    telemetry: BTreeMap<ServiceKind, KindTelemetry>,
 }
 
 struct CoverageSources {
@@ -45,6 +50,23 @@ pub struct ServiceAllocation {
     pub distance_m: f32,
 }
 
+/// Plain-data S0 telemetry summary for the inspector (SERVICE-COVERAGE r3
+/// §13 item 2). Crate-private telemetry types never cross the API boundary.
+#[derive(Clone, Copy, Default)]
+pub struct TelemetrySummary {
+    /// Eligible providers with complete on-shift crews (summed).
+    pub crews_complete: u32,
+    /// Providers tracked for this kind in the last coverage pass.
+    pub providers: u32,
+    /// True when the capacity count is a stand-in (police cars until S3).
+    pub proxy: bool,
+    /// Milli-calls/hour, rounded once per provider. Only a completed fire
+    /// scan with eligible providers can report a rate, including zero.
+    pub calls_per_hour: Option<u32>,
+    /// A fire scan is still measuring routes across coverage passes.
+    pub calculating: bool,
+}
+
 impl CoverageGrid {
     pub fn coverage(&self, building: BuildingID, kind: ServiceKind) -> f32 {
         self.by_kind
@@ -52,6 +74,42 @@ impl CoverageGrid {
             .and_then(|receivers| receivers.get(&building))
             .copied()
             .unwrap_or_default()
+    }
+
+    /// S0 read-only telemetry for one kind (SERVICE-COVERAGE r3 §6).
+    pub(crate) fn kind_telemetry(&self, kind: ServiceKind) -> Option<&KindTelemetry> {
+        self.telemetry.get(&kind)
+    }
+
+    /// Inspector-facing summary of one kind's S0 telemetry (plain data only).
+    pub fn telemetry_summary(&self, kind: ServiceKind) -> Option<TelemetrySummary> {
+        if !matches!(
+            kind,
+            ServiceKind::Fire | ServiceKind::Health | ServiceKind::Police
+        ) {
+            return None;
+        }
+        let entry = self.telemetry.get(&kind)?;
+        let mut summary = TelemetrySummary::default();
+        for capacity in entry.capacity.values() {
+            summary.providers += 1;
+            summary.proxy |= capacity.proxy;
+            if capacity.eligible() {
+                summary.crews_complete += u32::from(capacity.crews_complete);
+            }
+        }
+        if kind == ServiceKind::Fire {
+            summary.calculating = entry.partial();
+            if !summary.calculating {
+                summary.calls_per_hour = entry
+                    .plan
+                    .providers
+                    .values()
+                    .map(|plan| super::coverage_telemetry::milli_calls(plan.lambda_micro))
+                    .reduce(u32::saturating_add);
+            }
+        }
+        Some(summary)
     }
 
     /// Farthest network distance at which this provider allocated any service in the last pass.
@@ -307,8 +365,247 @@ pub fn coverage_update(sim: &mut Simulation) {
             },
         );
     }
+
+    // S0 telemetry: bounded distance measurement cached across refreshes;
+    // crew-complete capacity refreshes every pass, occupancy is recorded.
+    rebuild_telemetry(sim, kind, &providers, &mut grid.telemetry);
+
     let revision = grid.revisions.entry(kind).or_default();
     *revision = revision.wrapping_add(1);
+}
+
+// ---------------------------------------------------------------------------
+// S0 read-only telemetry (SERVICE-COVERAGE r3 §6/§8): bounded per-provider
+// network distances to burnable sites, cached across refreshes. Never feeds
+// dispatch, land value, or scores.
+// ---------------------------------------------------------------------------
+
+/// Share one full traversal per refresh across unfinished stations. A
+/// search queues at most two door endpoints and one exit per directed
+/// road. Rounding up gives every station progress even on a tiny network.
+fn telemetry_scan_work(roads: usize, unfinished: usize) -> usize {
+    roads
+        .saturating_add(1)
+        .saturating_mul(2)
+        .div_ceil(unfinished.max(1))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TELEMETRY_BUDGET_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only: bound one provider's telemetry measurement pass to `budget` pops
+/// so a forced-exhaustion path can be exercised. `None` restores the map budget.
+#[cfg(test)]
+pub(crate) fn set_telemetry_scan_budget(budget: Option<usize>) {
+    TELEMETRY_BUDGET_OVERRIDE.with(|value| value.set(budget));
+}
+
+fn rebuild_telemetry(
+    sim: &Simulation,
+    kind: ServiceKind,
+    providers: &[Provider],
+    telemetry: &mut BTreeMap<ServiceKind, KindTelemetry>,
+) {
+    let map = sim.map();
+    let entry = telemetry.entry(kind).or_default();
+    if kind == ServiceKind::Fire {
+        refresh_responses(&map, entry);
+    }
+    entry.capacity_passes += 1;
+    entry.occupancy = sim.read::<BuildingInfos>().coverage_occupancy_revision();
+    entry.capacity = providers
+        .iter()
+        .filter_map(|provider| {
+            map.get(provider.building).map(|building| {
+                (
+                    provider.building,
+                    super::coverage_telemetry::provider_capacity_for(sim, kind, building),
+                )
+            })
+        })
+        .collect();
+    // Planner output refreshes with the capacity cache (S0 §6); the grid is
+    // write-borrowed here, so the plan reads the entry directly.
+    entry.plan = super::coverage_telemetry::demand_plan_with(sim, kind, entry);
+}
+
+fn refresh_responses(map: &Map, entry: &mut KindTelemetry) {
+    let epoch = ScanEpoch {
+        map: map.identity(),
+        topology: map.directed_route_revision(),
+        buildings: map.buildings_revision(),
+    };
+    if entry.epoch != Some(epoch) {
+        // Drop distances together with their frontiers, even when the last
+        // facility was removed. Minima can only be combined within an epoch.
+        entry.epoch = Some(epoch);
+        entry.response.clear();
+        entry.scan = geometry_providers(map, ServiceKind::Fire)
+            .map(|id| {
+                (
+                    id,
+                    ScanState::Partial {
+                        epoch,
+                        frontier: ScanFrontier::default(),
+                    },
+                )
+            })
+            .collect();
+    }
+    let unfinished = entry
+        .scan
+        .values()
+        .filter(|state| matches!(state, ScanState::Partial { .. }))
+        .count();
+    if unfinished == 0 {
+        return;
+    }
+    let budget = telemetry_scan_work(map.roads().len(), unfinished);
+    #[cfg(test)]
+    let budget = TELEMETRY_BUDGET_OVERRIDE
+        .with(|value| value.get())
+        .unwrap_or(budget);
+    entry.distance_passes += 1;
+    measure_responses(map, entry, budget);
+}
+
+/// Integer road search. Only unfinished stations spend their share of the
+/// pass budget. Reaching a site from its other end can lower its distance.
+fn measure_responses(map: &Map, entry: &mut KindTelemetry, budget_per_provider: usize) {
+    let dm = |metres: f32| (metres * 10.0).ceil().max(0.0) as u32;
+    // Sites: the burnable cohort including empty sites (r3 §4), quantised to
+    // decimetres along/offset from their road before any search runs.
+    let mut sites: BTreeMap<RoadID, Vec<(BuildingID, u32, u32)>> = BTreeMap::new();
+    for (id, building) in map.buildings() {
+        if !crate::souls::events::can_burn(building.kind) || building.is_abandoned_growable() {
+            continue;
+        }
+        let Some(road_id) = building.connected_road else {
+            continue;
+        };
+        let Some(road) = map.get(road_id) else {
+            continue;
+        };
+        let position = RoadPosition::at_door(road, building.door_pos);
+        sites
+            .entry(road_id)
+            .or_default()
+            .push((id, dm(position.along), dm(position.offset)));
+    }
+    let mut directions: SecondaryMap<RoadID, [bool; 2]> =
+        SecondaryMap::with_capacity(map.roads().len());
+    for (road, road_struct) in map.roads() {
+        let dirs = road_directions(map, road_struct, false);
+        if dirs != [false; 2] {
+            directions.insert(road, dirs);
+        }
+    }
+    for (&id, state) in &mut entry.scan {
+        let ScanState::Partial { epoch, frontier } = state else {
+            continue;
+        };
+        let epoch = *epoch;
+        let provider = &map.buildings()[id];
+        let gate_dm = provider
+            .kind
+            .as_goods_company()
+            .and_then(|kind| try_prototype(ServiceID::from(kind)))
+            .and_then(|proto| proto.fire)
+            .map_or(15_000, |fire| u32::from(fire.max_response_m) * 10);
+        let mut record = |site, distance| {
+            if distance > 0 && distance <= gate_dm {
+                entry
+                    .response
+                    .entry((id, site))
+                    .and_modify(|value| *value = (*value).min(distance))
+                    .or_insert(distance);
+            }
+        };
+
+        // An empty frontier is a new scan. A disconnected provider has an
+        // empty result until an edit connects it to a drivable road.
+        if frontier.pending.is_empty() {
+            let Some((road, &[forward, backward])) = provider
+                .connected_road
+                .and_then(|id| Some((map.get(id)?, directions.get(id)?)))
+            else {
+                *state = ScanState::Complete { epoch };
+                continue;
+            };
+            let source = RoadPosition::at_door(road, provider.door_pos);
+            let along = dm(source.along);
+            let offset = dm(source.offset);
+            if let Some(same_road) = sites.get(&road.id) {
+                for &(site, to, end_offset) in same_road {
+                    if (forward && to >= along) || (backward && to <= along) {
+                        record(
+                            site,
+                            offset
+                                .saturating_add(to.abs_diff(along))
+                                .saturating_add(end_offset),
+                        );
+                    }
+                }
+            }
+            let to_end = offset.saturating_add(dm(road.length()).saturating_sub(along));
+            let to_start = offset.saturating_add(along);
+            if forward && to_end <= gate_dm {
+                frontier.pending.push(Reverse((to_end, road.dst)));
+            }
+            if backward && to_start <= gate_dm {
+                frontier.pending.push(Reverse((to_start, road.src)));
+            }
+        }
+        for _ in 0..budget_per_provider {
+            let Some(Reverse((distance, node))) = frontier.pending.pop() else {
+                break;
+            };
+            // Nonnegative edge lengths make the first pop final.
+            if !frontier.visited.insert(node) {
+                continue;
+            }
+            let Some(intersection) = map.intersections().get(node) else {
+                continue;
+            };
+            for &road_id in &intersection.roads {
+                let Some(road) = map.get(road_id) else {
+                    continue;
+                };
+                let Some(&[forward, backward]) = directions.get(road_id) else {
+                    continue;
+                };
+                let forward_ok = road.src == node && forward;
+                let backward_ok = road.dst == node && backward;
+                if !(forward_ok || backward_ok) {
+                    continue;
+                }
+                let road_length_dm = dm(road.length());
+                let other = if forward_ok { road.dst } else { road.src };
+                if let Some(site_list) = sites.get(&road_id) {
+                    for (site, along, offset) in site_list {
+                        let distance = if forward_ok {
+                            distance.saturating_add(*along).saturating_add(*offset)
+                        } else {
+                            distance
+                                .saturating_add(road_length_dm.saturating_sub(*along))
+                                .saturating_add(*offset)
+                        };
+                        record(*site, distance);
+                    }
+                }
+                let exit = distance.saturating_add(road_length_dm);
+                if exit <= gate_dm {
+                    frontier.pending.push(Reverse((exit, other)));
+                }
+            }
+        }
+        if frontier.pending.is_empty() {
+            *state = ScanState::Complete { epoch };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -324,7 +621,10 @@ pub(crate) fn attendance_factor(
     if workers.is_empty() || conditions.is_empty() {
         return 1.0;
     }
-    let absent = workers.iter().filter(|&&worker| conditions.is_sick(worker)).count();
+    let absent = workers
+        .iter()
+        .filter(|&&worker| conditions.is_sick(worker))
+        .count();
     (workers.len() - absent) as f32 / workers.len() as f32
 }
 
@@ -355,6 +655,15 @@ fn active_providers(sim: &Simulation, kind: ServiceKind) -> Vec<Provider> {
             })
         })
         .collect()
+}
+
+/// Scan facilities even before a company starts, or during a blackout.
+/// Only the planner consults active capacity to decide which pairs to use.
+fn geometry_providers(map: &Map, kind: ServiceKind) -> impl Iterator<Item = BuildingID> + '_ {
+    map.buildings().values().filter_map(move |building| {
+        let proto = try_prototype(ServiceID::from(building.kind.as_goods_company()?))?;
+        (proto.service_kind == kind).then_some(building.id)
+    })
 }
 
 fn provider_capacity(
@@ -389,7 +698,9 @@ fn provider_capacity(
     let depot_factor = sim
         .read::<crate::services::garbage::GarbageFleet>()
         .depot(building.id)
-        .map_or(1.0, |depot| f32::from(depot.performance_permille(now)) / 1000.0);
+        .map_or(1.0, |depot| {
+            f32::from(depot.performance_permille(now)) / 1000.0
+        });
     let capacity = proto.capacity as f32
         * productivity
         * attendance_factor(company, &conditions)

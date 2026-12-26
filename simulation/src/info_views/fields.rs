@@ -446,7 +446,7 @@ pub(crate) struct RegionalState {
     retiring_utilities: std::collections::VecDeque<UtilityPublication>,
     address_changes: BTreeSet<BuildingID>,
     address_cells: BTreeMap<(i32, i32), u64>,
-    /// Where each edited address was last seen, for edits reported after it is gone.
+    /// Last known cell of each live address, for edits while the map is borrowed.
     site_cells: BTreeMap<BuildingID, (i32, i32)>,
     /// The latest edit whose position was unknown.
     address_unknown: u64,
@@ -1085,20 +1085,22 @@ pub enum UtilitySiting {
 }
 
 pub(crate) fn regional_address_changed(resources: &Resources, building: BuildingID) {
-    let position = resources
-        .try_read::<Map>()
-        .ok()
-        .and_then(|map| map.get(building).map(|site| site.obb.center()));
+    let position = match resources.try_read::<Map>() {
+        Ok(map) => {
+            // Site removal stamps the old location. Later owner or worker
+            // cleanup cannot change coverage at an already removed site.
+            let Some(site) = map.get(building) else {
+                return;
+            };
+            Some(site.obb.center())
+        }
+        Err(_) => None,
+    };
     record_address_change(resources, building, position);
 }
 
 fn record_address_change(resources: &Resources, building: BuildingID, position: Option<Vec2>) {
-    if !resources
-        .try_read::<super::Observation>()
-        .is_ok_and(|observation| observation.enabled)
-    {
-        return;
-    }
+    // Coverage display samples use this stamp even across observation changes.
     let modes = resources.read::<RegionalModes>().0;
     let mut state = resources.write::<RegionalState>();
     if modes & (1 << RegionalMode::Utilities as u8) != 0 {
@@ -1166,6 +1168,8 @@ pub(crate) fn regional_site_removed(sim: &mut Simulation, building: BuildingID, 
     // sweep owns it once the site is recorded, and no sweep means the caller
     // cancels through `cancel_removed` itself.
     record_address_change(&sim.resources, building, Some(position));
+    // Keep the cell's edit stamp, but retire this generation of the site.
+    sim.write::<RegionalState>().site_cells.remove(&building);
 }
 
 pub(crate) fn regional_owner_removed(
@@ -2023,7 +2027,48 @@ mod tests {
     use crate::tests::TestCtx;
     use geom::{vec2, vec3, OBB};
     use prototypes::{GameTime, TICKS_PER_MINUTE};
+    use slotmapd::KeyData;
     use std::task::Poll;
+
+    /// A coverage sample can predate the start of observation.
+    #[test]
+    fn s0_address_seq_advances_with_observation_off() {
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(1, 41).unwrap();
+        assert!(
+            !sim.info_observation_enabled(),
+            "the fixture keeps observation off"
+        );
+        let site = BuildingID::from(KeyData::from_ffi(999));
+        let before = regional_address_seq(&sim);
+        regional_site_removed(&mut sim, site, vec2(0.0, 0.0));
+        assert_eq!(
+            regional_address_seq(&sim), before + 1,
+            "an address change must advance the stamp with observation off"
+        );
+    }
+
+    #[test]
+    fn s0_removed_sites_leave_only_their_cell_stamp() {
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(1, 41).unwrap();
+        let position = vec2(50., 50.);
+        for generation in 1..=3_u64 {
+            let site = BuildingID::from(KeyData::from_ffi((generation << 32) | 1));
+            record_address_change(&sim.resources, site, Some(position));
+            let before = regional_address_seq(&sim);
+            regional_site_removed(&mut sim, site, position);
+            regional_address_changed(&sim.resources, site);
+            assert!(regional_address_edit_near(&sim, before, position, 1.));
+            assert!(!regional_address_edit_near(
+                &sim,
+                before,
+                vec2(400., 400.),
+                1.
+            ));
+            assert!(sim.read::<RegionalState>().site_cells.is_empty());
+        }
+    }
 
     #[test]
     fn p12_e1_pollution_pages_clear_removed_cells() {

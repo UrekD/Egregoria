@@ -435,7 +435,11 @@ fn p2a_coverage_survives_save_load_with_households_on() {
         LanePatternBuilder::new(),
     );
     let home = house(&sim, road, vec2(330.0, 420.0), 1, 2);
-    sim.write::<Residences>().by_building.get_mut(&home).unwrap().capacity = 20;
+    sim.write::<Residences>()
+        .by_building
+        .get_mut(&home)
+        .unwrap()
+        .capacity = 20;
     let school = company(&mut sim, road, vec2(310.0, 420.0), "school", 0);
     let fire_station = company(&mut sim, road, vec2(290.0, 420.0), "fire-station", 0);
     company(&mut sim, road, vec2(210.0, 420.0), "solar-panel", 0);
