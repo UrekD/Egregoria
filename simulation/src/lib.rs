@@ -2419,7 +2419,8 @@ impl EncodedSlot {
     }
 
     /// Publishes a snapshot followed by its sidecars. The caller coordinates
-    /// publication and deletion of the same slot.
+    /// publication and deletion of the same slot. An existing non-current
+    /// snapshot is preserved; use a fresh slot for that city.
     pub fn publish(self, root: &Path, id: &SlotId) -> Result<SavePhase, SaveLoadError> {
         self.publish_with_gate(root, id, || Some(())).unwrap()
     }
@@ -2448,15 +2449,18 @@ impl EncodedSlot {
                 .get_or_insert_with(|| {
                     guard = acquire.take().unwrap()();
                     guard.as_ref()?;
+                    // Every session honors the same source-preservation rule:
+                    // only a current-format snapshot may be replaced. This also
+                    // covers a source appearing after the caller selected the
+                    // target; inspection errors fail closed under the permit.
                     let preserve_source = || -> io::Result<()> {
-                        if !self.migrated_city {
-                            return Ok(());
-                        }
                         match open_snapshot(&paths.zip, &paths.bc) {
                             Ok((file, kind, _)) => {
                                 if !current_snapshot_file(file, kind).map_err(io::Error::other)? {
-                                    return Err(io::Error::new(io::ErrorKind::AlreadyExists,
-                                        "Save the migrated city to a new slot to preserve the original"));
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::AlreadyExists,
+                                        "Save to a new slot to preserve the existing snapshot",
+                                    ));
                                 }
                             }
                             Err(SaveLoadError::NotFound) => {}
@@ -2464,8 +2468,11 @@ impl EncodedSlot {
                         }
                         Ok(())
                     };
-                    Some(preserve_source().map_err(AtomicWriteError::PreCommit)
-                        .and_then(|_| saveload::write_atomic(&paths.zip, &self.snapshot)))
+                    Some(
+                        preserve_source()
+                            .map_err(AtomicWriteError::PreCommit)
+                            .and_then(|_| saveload::write_atomic(&paths.zip, &self.snapshot)),
+                    )
                 })
                 .as_ref()
                 .is_some_and(Result::is_ok)
