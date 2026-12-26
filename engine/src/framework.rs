@@ -382,7 +382,7 @@ pub fn start<S: State>() {
                 size.width as f32 * 0.8,
                 size.height as f32 * 0.8,
             ))
-            .with_title(format!("Egregoria {}", include_str!("../../VERSION")))
+            .with_title(format!("Egregoria {}", common::saveload::GAME_VERSION))
             .build(&el)
             .expect("Failed to create window");
         let window = Arc::new(window);

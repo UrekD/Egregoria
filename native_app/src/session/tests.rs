@@ -33,116 +33,33 @@ use simulation::world_command::{WorldCommand, WorldCommands};
 use simulation::{AnyEntity, Simulation, SimulationOptions, VehicleID};
 
 #[test]
-fn p9_recorded_p6_snapshot_warns_and_requires_new_slot() {
-    use common::saveload::{Bincode, Encoder};
-
+fn identity_catalog_skips_archived_city_and_allows_another_city() {
     scenarios::ensure_repo_root_cwd();
     crate::init::init();
-    let root = std::env::temp_dir().join(format!("egregoria-p7-recorded-{}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
-    let slot = SlotId::new("old-recording").unwrap();
-    let city = Simulation::new_game_with_replay(&simulation::NewGameOptions {
-        terrain_chunks: 16,
-        seed: 6042,
-        ..simulation::NewGameOptions::default()
-    })
-    .unwrap();
-    // The unwrapped snapshot encodes its version, world and resource payloads in that order.
-    let (_, world, mut resources): (String, simulation::World, BTreeMap<String, Vec<u8>>) =
-        Bincode::decode(&Bincode::encode(&city).unwrap()).unwrap();
-    for name in [
-        "service_incidents",
-        "site_remnants",
-        "fire_fleet",
-        "passenger_journey_stats",
-        "passenger_rail",
-        "passenger_rail_refresh",
-        "passenger_tram",
-        "mode_costs",
-        "removed_props",
-        "closure_sweeps",
-        "service_demand",
-        "fleet_garbage",
-        "fleet_health",
-        "fleet_police",
-        "demography",
-        "job_tiers",
-        "districts",
-        "goals",
-        "demand_p10",
-        "citystats_p10",
-        "income_snapshot",
-    ] {
-        assert!(resources.remove(name).is_some());
-    }
-    let registry = prototypes::prototypes().pre_fire_fingerprint();
-    resources.insert("prototype_registry".into(), Bincode::encode(&registry).unwrap());
-    resources.insert(
-        "replay".into(),
-        format!(r#"{{"version":"0.11.1","enabled":true,"registry":{registry},"commands":[]}}"#)
-            .into_bytes(),
-    );
-    std::fs::write(
-        root.join("old-recording.bc"),
-        Bincode::encode(&("0.11.1", world, resources)).unwrap(),
-    )
-    .unwrap();
-    let loaded = Simulation::load_from_slot(&root, &slot);
-    std::fs::remove_dir_all(root).unwrap();
-    let mut uiw = UiWorld::with_defaults();
-    let camera = Camera::new(vec3(4000.0, 4000.0, 25.0), 1280.0, 720.0);
-    uiw.insert(camera);
-    uiw.insert(OrbitCamera::from_camera(camera));
-    let city = install_world(&uiw, WorldReplacement::Snapshot(loaded.unwrap(), slot), 1);
-    assert_eq!(city.get_tick(), 1);
-    assert!(city.read::<simulation::Replay>().migrated_from_legacy_slot());
-    assert_eq!(uiw.read::<SessionState>().city_name, "old-recording");
-    assert!(uiw.read::<SessionState>().snapshot_slot().is_none());
-    assert!(uiw
-        .read::<SaveLoadState>()
-        .notice
-        .as_ref()
-        .is_some_and(|(_, message)| {
-            message.contains("Save to a new slot") && message.contains("Replay is unavailable")
-        }));
-}
-
-#[test]
-fn item1_migrated_city_can_create_new_save_roundtrip() {
-    scenarios::ensure_repo_root_cwd();
-    crate::init::init();
-    let root = std::env::temp_dir().join(format!("egregoria-item1-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("egregoria-current-{}", random_seed()));
     std::fs::create_dir_all(&root).unwrap();
-
-    // The repo's v0.15.1 recorded slot is a legacy (PreTram) snapshot: loading
-    // it migrates the city and clears the session's slot.
     let source = SlotId::new("lesce").unwrap();
-    let source_zip = root.join(format!("{}.zip", source.as_str()));
+    let source_zip = root.join("lesce.zip");
     let fixture = include_bytes!("../../../simulation/src/tests/fixtures/v0151-recorded-slot.zip");
     std::fs::write(&source_zip, fixture).unwrap();
-    let original = std::fs::read(&source_zip).unwrap();
-
-    let loaded = Simulation::load_from_slot(&root, &source).unwrap();
-    assert!(loaded
-        .read::<simulation::Replay>()
-        .migrated_from_legacy_slot());
-
+    let slots = discover_slots(&root).unwrap();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(
+        slots[0].1.unavailable_reason(),
+        Some("incompatible version")
+    );
+    assert!(continue_slot(&slots).is_none());
+    assert!(matches!(Simulation::load_from_slot(&root, &source),
+        Err(SaveLoadError::Incompatible { version }) if version == "0.15.1"));
+    let fresh = SlotId::new("fresh").unwrap();
+    let loaded = Simulation::new_authored_flat(1, 6042).unwrap();
     let mut uiw = UiWorld::with_defaults();
     let camera = Camera::new(vec3(4000.0, 4000.0, 25.0), 1280.0, 720.0);
     uiw.insert(camera);
     uiw.insert(OrbitCamera::from_camera(camera));
-    let city = install_world(&uiw, WorldReplacement::Snapshot(loaded, source.clone()), 1);
-
-    // The first rendered frame unblocks interaction (see game_loop).
+    let city = install_world(&uiw, WorldReplacement::NewGame(loaded, fresh), 1);
     uiw.write::<SessionState>().interaction_blocked = false;
-
-    // A migrated city has no slot of its own, but it must still be allowed to
-    // create a new save (Save As / autosave / save-and-exit).
-    assert!(uiw.read::<SessionState>().snapshot_slot().is_none());
-    assert!(
-        can_save(&uiw),
-        "migrated city must be able to create a new save"
-    );
+    assert!(can_save(&uiw));
 
     // Edit the city so the round-trip proves the current state is captured.
     let before = city.hashes();
@@ -150,7 +67,7 @@ fn item1_migrated_city_can_create_new_save_roundtrip() {
     let edited = city.hashes();
     assert_ne!(edited, before, "the edit must change the saved state");
 
-    // A migrated city may not overwrite the source slot it was imported from.
+    // A new game cannot overwrite the refused source.
     let revision = snapshot_revision();
     assert!(city.save_to_slot(&root, &source, revision).is_err());
 
@@ -161,7 +78,9 @@ fn item1_migrated_city_can_create_new_save_roundtrip() {
     assert_eq!(saved.hashes(), edited);
 
     // The source slot's bytes are untouched.
-    assert_eq!(std::fs::read(&source_zip).unwrap(), original);
+    assert_eq!(std::fs::read(&source_zip).unwrap(), fixture.as_slice());
+    let slots = discover_slots(&root).unwrap();
+    assert_eq!(continue_slot(&slots).unwrap().id, dest);
 
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -183,10 +102,7 @@ fn item4_fully_legacy_autosave_rotation_allocates_fresh_target() {
         legacy.push((paths.zip, b"legacy-original".to_vec()));
     }
 
-    let session = SessionState {
-        migrated: true,
-        ..Default::default()
-    };
+    let session = SessionState::default();
     let target = autosave_target(&session, 0, &blocked, &root).unwrap();
     assert_eq!(
         target,
@@ -196,7 +112,6 @@ fn item4_fully_legacy_autosave_rotation_allocates_fresh_target() {
 
     // After the first publish, later autosaves reuse the recovery slot.
     let session = SessionState {
-        migrated: true,
         autosave_recovery: Some(SlotId::autosave(3)),
         ..Default::default()
     };
@@ -242,8 +157,7 @@ fn p01_ordinary_autosave_honors_blocked_rotation() {
     std::fs::write(&blocked_paths.zip, b"blocked-original").unwrap();
     let blocked = vec![blocked_slot.clone()];
 
-    // An ordinary (non-migrated) session must honor the same blocklist as a
-    // migrated city and use the next eligible rotation slot.
+    // Use the next eligible rotation slot.
     let session = SessionState::default();
     assert_eq!(
         autosave_target(&session, 0, &blocked, &root).unwrap(),
@@ -277,7 +191,7 @@ fn p01_autosave_target_fails_closed_on_unreadable_existing_snapshot() {
 }
 
 #[test]
-fn item1_f2_loadable_legacy_rotation_slots_stay_protected_before_and_after_adoption() {
+fn identity_archived_autosaves_stay_protected_across_save_as() {
     scenarios::ensure_repo_root_cwd();
     crate::init::init();
     let root = std::env::temp_dir().join(format!("egregoria-item1-f2-{}", std::process::id()));
@@ -290,20 +204,13 @@ fn item1_f2_loadable_legacy_rotation_slots_stay_protected_before_and_after_adopt
         std::fs::write(&paths.zip, fixture).unwrap();
     }
 
-    // Discovery: v0.15.1 is LOAD-compatible, so it never enters a
-    // compatibility-only blocked list.
     let slots = discover_slots(&root).unwrap();
     assert_eq!(slots.len(), 3);
     assert!(slots
         .iter()
-        .all(|(_, status)| *status == SlotCompatibility::Compatible));
-
-    // Overwrite eligibility is tracked separately from load compatibility:
-    // the migration gate refuses to publish over any of the three originals.
-    let mut session = SessionState {
-        migrated: true,
-        ..Default::default()
-    };
+        .all(|(_, status)| *status == SlotCompatibility::Incompatible));
+    assert!(continue_slot(&slots).is_none());
+    let mut session = SessionState::default();
     session.update_slot_catalog(Ok(slots));
     let blocked = autosave_blocklist(&session);
     for n in 0..3u8 {
@@ -319,10 +226,7 @@ fn item1_f2_loadable_legacy_rotation_slots_stay_protected_before_and_after_adopt
         SlotId::autosave(3)
     );
 
-    // Timed autosave publication BEFORE Save As adoption: the loaded migrated
-    // city may publish only into the fresh slot, never over an original.
-    let sim = Simulation::load_from_slot(&root, &SlotId::autosave(0)).unwrap();
-    assert!(sim.read::<simulation::Replay>().migrated_city());
+    let sim = Simulation::new_authored_flat(1, 6042).unwrap();
     assert!(sim
         .encode_slot(snapshot_revision())
         .unwrap()
@@ -333,9 +237,8 @@ fn item1_f2_loadable_legacy_rotation_slots_stay_protected_before_and_after_adopt
         .unwrap()
         .publish(&root, &target)
         .unwrap();
-    // apply_save_result records where the migrated series landed.
+    // Completion remembers the recovery slot.
     let mut session = SessionState {
-        migrated: true,
         autosave_recovery: Some(target.clone()),
         ..Default::default()
     };
@@ -353,8 +256,6 @@ fn item1_f2_loadable_legacy_rotation_slots_stay_protected_before_and_after_adopt
         );
     }
 
-    // AFTER Save As adoption: reloading the adopted city keeps the migration
-    // status, so the next autosave still avoids the legacy rotation.
     let adopted = SlotId::new("adopted-city").unwrap();
     sim.encode_slot(snapshot_revision())
         .unwrap()
@@ -365,11 +266,15 @@ fn item1_f2_loadable_legacy_rotation_slots_stay_protected_before_and_after_adopt
     let camera = Camera::new(vec3(4000.0, 4000.0, 25.0), 1280.0, 720.0);
     uiw.insert(camera);
     uiw.insert(OrbitCamera::from_camera(camera));
-    install_world(&uiw, WorldReplacement::Snapshot(reloaded, adopted), 1);
-    assert!(
-        uiw.read::<SessionState>().migrated,
-        "migration status must persist across Save As"
+    install_world(
+        &uiw,
+        WorldReplacement::Snapshot(reloaded, adopted.clone()),
+        1,
     );
+    let mut state = uiw.write::<SessionState>();
+    assert_eq!(state.snapshot_slot(), Some(&adopted));
+    state.update_slot_catalog(discover_slots(&root));
+    assert_eq!(autosave_blocklist(&state).len(), 3);
     for n in 0..3u8 {
         let paths = saveload::slot_paths(&root, &SlotId::autosave(n)).unwrap();
         assert_eq!(
@@ -394,15 +299,18 @@ fn item2_f2_world_replacement_clears_autosave_recovery() {
         std::fs::write(&paths.zip, fixture).unwrap();
     }
 
-    // First imported city publishes its recovery slot; the session remembers it.
-    let first = Simulation::load_from_slot(&root, &SlotId::autosave(0)).unwrap();
+    // A current city needs recovery outside the protected rotation.
+    let first = Simulation::new_authored_flat(1, 21).unwrap();
     let mut uiw = UiWorld::with_defaults();
     let camera = Camera::new(vec3(4000.0, 4000.0, 25.0), 1280.0, 720.0);
     uiw.insert(camera);
     uiw.insert(OrbitCamera::from_camera(camera));
-    install_world(&uiw, WorldReplacement::Snapshot(first, SlotId::autosave(0)), 1);
+    let sim = install_world(
+        &uiw,
+        WorldReplacement::NewGame(first, SlotId::new("first").unwrap()),
+        1,
+    );
     let recovery = SlotId::autosave(3);
-    let sim = Simulation::load_from_slot(&root, &SlotId::autosave(1)).unwrap();
     sim.encode_slot(snapshot_revision())
         .unwrap()
         .publish(&root, &recovery)
@@ -410,10 +318,13 @@ fn item2_f2_world_replacement_clears_autosave_recovery() {
     let first_bytes = std::fs::read(saveload::slot_paths(&root, &recovery).unwrap().zip).unwrap();
     uiw.write::<SessionState>().autosave_recovery = Some(recovery.clone());
 
-    // A second imported city replaces the world: the first city's recovery
-    // target must not leak into the new session.
-    let second = Simulation::load_from_slot(&root, &SlotId::autosave(2)).unwrap();
-    install_world(&uiw, WorldReplacement::Snapshot(second, SlotId::autosave(2)), 2);
+    // Replacing the city clears its recovery target.
+    let second = Simulation::new_authored_flat(1, 22).unwrap();
+    let sim = install_world(
+        &uiw,
+        WorldReplacement::NewGame(second, SlotId::new("second").unwrap()),
+        2,
+    );
     uiw.write::<SessionState>()
         .update_slot_catalog(Ok(discover_slots(&root).unwrap()));
     let session = uiw.read::<SessionState>();
@@ -424,7 +335,6 @@ fn item2_f2_world_replacement_clears_autosave_recovery() {
     let target = autosave_target(&session, 0, &autosave_blocklist(&session), &root).unwrap();
     assert_ne!(target, recovery, "second city must not target the first city's recovery");
     drop(session);
-    let sim = Simulation::load_from_slot(&root, &SlotId::autosave(0)).unwrap();
     sim.encode_slot(snapshot_revision())
         .unwrap()
         .publish(&root, &target)

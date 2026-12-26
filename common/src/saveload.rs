@@ -566,7 +566,7 @@ impl Bincode {
         Ok(result)
     }
 
-    /// The fire fleet has a legacy resource prefix followed by an optional route trailer.
+    /// Decode a single field while leaving the remaining fields for their own bounded readers.
     pub fn decode_bounded_prefix<T: DeserializeOwned>(bytes: &mut &[u8]) -> Result<T> {
         let remaining = std::cell::Cell::new(*bytes);
         let budget = bounded::Budget {
@@ -829,8 +829,21 @@ impl<'a> WireReader<'a> {
 fn invalid_wire(reason: &'static str) -> WireError {
     io::Error::new(ErrorKind::InvalidData, reason)
 }
+/// The build-time tram gate changes which commands can run. Keep its cities,
+/// recordings and peers separate even when no tram has been placed yet.
+pub const DEV_TRAMS: bool = match option_env!("EGREGORIA_DEV_TRAMS") {
+    Some(value) => matches!(value.as_bytes(), b"1"),
+    None => false,
+};
+
+pub const GAME_VERSION: &str = if DEV_TRAMS {
+    concat!(include_str!("../../VERSION"), "-dev-trams")
+} else {
+    include_str!("../../VERSION")
+};
+
 /// Command compatibility is versioned separately from the snapshot schema.
-pub const COMMAND_PROTOCOL_REVISION: &str = "commands.10";
+pub const COMMAND_PROTOCOL_REVISION: &str = "commands.11";
 
 pub struct CompressedBincode;
 

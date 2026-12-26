@@ -100,10 +100,6 @@ pub struct SessionState {
     pub(crate) world_job_id: u64,
     pub(crate) replay_requested: bool,
     pub(crate) slot_error: Option<String>,
-    /// Set when the active city was imported from a legacy snapshot and has
-    /// no save slot of its own yet. It may still create a new save (Save As,
-    /// autosave, save-and-exit); it must not overwrite the source slot.
-    pub(crate) migrated: bool,
     /// Last successful recovery for this world, cleared on replacement.
     pub(crate) autosave_recovery: Option<SlotId>,
     pub(crate) autosave_revision: Option<SnapshotRevision>,
@@ -412,11 +408,6 @@ pub(crate) fn autosave_target(
         }
         Ok(eligible(id)?.then(|| id.clone()))
     };
-    if session.migrated {
-        if let Some(id) = recovery()? {
-            return Ok(id);
-        }
-    }
     let rotating = SlotId::autosave(index);
     if eligible(&rotating)? {
         return Ok(rotating);
@@ -429,10 +420,8 @@ pub(crate) fn autosave_target(
             return Ok(id);
         }
     }
-    if !session.migrated {
-        if let Some(id) = recovery()? {
-            return Ok(id);
-        }
+    if let Some(id) = recovery()? {
+        return Ok(id);
     }
     for n in 3..=u8::MAX {
         let id = SlotId::autosave(n);
@@ -443,8 +432,8 @@ pub(crate) fn autosave_target(
     Err(AutosaveError::Exhausted)
 }
 
-/// Load-compatible imports also need protection. Inspect only autosaves,
-/// never every manual city on the main thread.
+/// Use the bounded catalog scan and remembered publication refusals. The
+/// selected target is checked again under the publication permit.
 pub(crate) fn autosave_blocklist(state: &SessionState) -> Vec<SlotId> {
     state
         .slots
@@ -455,12 +444,6 @@ pub(crate) fn autosave_blocklist(state: &SessionState) -> Vec<SlotId> {
                     .refused_autosaves
                     .get(&entry.id)
                     .is_some_and(|failed| failed.same_snapshot_as(entry))
-                || (entry.id.is_autosave()
-                    && !simulation::slot_snapshot_is_current_format(
-                        entry.snapshot_path(),
-                        entry.snapshot,
-                    )
-                    .unwrap_or(false))
         })
         .map(|(entry, _)| entry.id.clone())
         .collect()
@@ -916,7 +899,6 @@ pub(crate) fn notify(uiw: &UiWorld, message: impl Into<String>) {
 pub(crate) struct CityProgress {
     tick: u64,
     batch_seq: u64,
-    migrated: bool,
 }
 
 impl CityProgress {
@@ -924,7 +906,6 @@ impl CityProgress {
         Self {
             tick: sim.get_tick(),
             batch_seq: sim.read::<CommandOutcomes>().batch_seq(),
-            migrated: sim.read::<simulation::Replay>().migrated_city(),
         }
     }
 }
@@ -980,7 +961,7 @@ pub fn can_save(uiw: &UiWorld) -> bool {
     let state = uiw.read::<SessionState>();
     playing(uiw)
         && !state.interaction_blocked
-        && (state.snapshot_slot().is_some() || state.migrated)
+        && state.snapshot_slot().is_some()
         && !uiw.read::<SaveLoadState>().is_replaying()
 }
 
@@ -1007,10 +988,6 @@ pub(crate) fn request_departure_when_ready(
 }
 
 pub(crate) fn decide_departure(uiw: &UiWorld, progress: CityProgress, destination: Departure) {
-    if matches!(destination, Departure::ReplayDebug) && progress.migrated {
-        notify(uiw, "Replay is unavailable for this migrated city.");
-        return;
-    }
     let io = uiw.read::<SaveLoadState>();
     let dirty =
         !io.is_replaying() && (io.saved_progress != Some(progress) || !uiw.commands().is_empty());
@@ -1168,7 +1145,7 @@ pub(crate) fn install_world(
     replacement: WorldReplacement,
     generation: u64,
 ) -> Simulation {
-    let (next, mut slot, replay, is_saved, camera) = match replacement {
+    let (next, slot, replay, is_saved, camera) = match replacement {
         WorldReplacement::Snapshot(sim, slot) => (sim, Some(slot), None, true, None),
         WorldReplacement::SnapshotWithCamera(sim, slot, camera) => {
             (sim, Some(slot), None, true, Some(camera))
@@ -1180,21 +1157,10 @@ pub(crate) fn install_world(
     };
 
     let city_name = slot.as_ref().map(ToString::to_string).unwrap_or_default();
-    let replay_state = next.read::<simulation::Replay>();
-    let migrated_from_legacy = replay_state.migrated_from_legacy_slot();
-    // Mirror the publication gate: the simulation protects originals for any
-    // migrated city — including one reloaded from its own adopted slot — so
-    // the session keeps avoiding legacy slots until the city migrates away.
-    let migrated = replay_state.migrated_city();
-    drop(replay_state);
-    if migrated_from_legacy {
-        slot = None;
-    }
     {
         let mut session = uiw.write::<SessionState>();
         session.generation = generation;
         session.city_name = city_name;
-        session.migrated = migrated;
         // A replacement world must not inherit the previous city's recovery
         // target, or a second imported city would overwrite its autosave.
         session.autosave_recovery = None;
@@ -1227,9 +1193,6 @@ pub(crate) fn install_world(
     let hooks = uiw.read::<WorldResetHooks>().0.clone();
     for reset in hooks {
         reset(uiw, generation);
-    }
-    if migrated_from_legacy {
-        notify(uiw, "City migrated. Save to a new slot. Replay is unavailable for this city.");
     }
     next
 }

@@ -617,33 +617,6 @@ pub(super) fn can_serve(
 }
 
 impl RailTransit {
-    pub(crate) fn at_saved_rail_departure(
-        &self,
-        transit: &Transit,
-        run: &PassengerRailRun,
-        train: &TrainEnt,
-    ) -> bool {
-        let Some(line) = transit
-            .lines
-            .get(run.line)
-            .filter(|line| !line.stops.is_empty())
-        else {
-            return false;
-        };
-        let previous = run.next_call.checked_sub(1).unwrap_or(line.stops.len() - 1);
-        let Some(stop) = line.stops.get(previous) else {
-            return false;
-        };
-        let Some((pose, platform)) = self.poses.get(stop).zip(self.platforms.get(stop)) else {
-            return false;
-        };
-        train.trans.pos == pose.berth
-            && train.it.get_travers().is_some_and(|traversal| {
-                traversal.kind == crate::map::TraverseKind::Lane(platform.lane)
-                    && traversal.dir == crate::map::TraverseDirection::Forward
-            })
-    }
-
     /// Whether `train` has riders aboard and stands at the berth of the platform
     /// it is bound for, which no longer has a pose.
     pub(super) fn stands_at_closed_platform(
@@ -3246,77 +3219,27 @@ mod tests {
         assert!(reloads(&sim).is_err(), "an unknown recovering train was accepted");
     }
 
-    /// A snapshot as the stock v0.14.0 build, which had no passenger resources, wrote it.
-    fn stock_pre_passenger_snapshot(keep_passenger_state: bool) -> crate::SimulationDeser {
+    #[test]
+    fn p8_snapshot_requires_current_rail_resources_and_release() {
         let ctx = crate::tests::TestCtx::new_fast();
         let bytes = Bincode::encode(&ctx.g).unwrap();
-        let mut older: crate::SimulationDeser = Bincode::decode(&bytes).unwrap();
-        older.res.remove("passenger_tram").unwrap();
-        // INT-C1: the new service resources postdate v0.14.0 — the stock build
-        // could not have written them, and the legacy schema refuses them.
-        for name in crate::NEW_SERVICE_RESOURCES {
-            older.res.remove(name);
+        for name in [
+            "passenger_rail",
+            "passenger_journey_stats",
+            "passenger_rail_refresh",
+        ] {
+            let mut snapshot: crate::SimulationDeser = Bincode::decode(&bytes).unwrap();
+            snapshot.res.remove(name).unwrap();
+            assert!(matches!(
+                snapshot.into_sim(),
+                Err(crate::SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)
+            ));
         }
-        if !keep_passenger_state {
-            for name in ["passenger_rail", "passenger_journey_stats", "passenger_rail_refresh"] {
-                older.res.remove(name).unwrap();
-            }
-        }
-        for name in crate::HOUSEHOLD_RESOURCES {
-            older.res.remove(name).unwrap();
-        }
-        older._header.version = crate::PRE_PASSENGER_VERSION.to_owned();
-        older.res.insert(
-            "prototype_registry".to_owned(),
-            Bincode::encode(&crate::STOCK_PRE_PASSENGER_REGISTRY).unwrap(),
-        );
-        let mut replay = crate::Replay::default();
-        replay.version = format!("{}+commands.7", crate::PRE_PASSENGER_VERSION);
-        older
-            .res
-            .insert("replay".to_owned(), common::saveload::JSON::encode(&replay).unwrap());
-        older
-    }
-
-    #[test]
-    fn p8_w2_pre_passenger_snapshot_loads_with_empty_passenger_state() {
-        let migrated = stock_pre_passenger_snapshot(false).into_sim().unwrap();
-        assert!(migrated.read::<RailTransit>().lines.is_empty());
-        assert!(migrated.read::<crate::map_dynamic::transit::JourneyStats>().pending_with_work() == 0);
-        assert_eq!(migrated.read::<RailRefresh>().work_in_progress(), (false, false));
-        assert!(migrated.read::<crate::Replay>().migrated_city());
-    }
-
-    #[test]
-    fn p8_pre_passenger_snapshot_rejects_passenger_resources() {
-        // The stock registry never came with passenger state.
+        let mut snapshot: crate::SimulationDeser = Bincode::decode(&bytes).unwrap();
+        snapshot._header.version = "0.14.0".into();
         assert!(matches!(
-            stock_pre_passenger_snapshot(true).into_sim().err(),
-            Some(crate::SaveLoadError::Corrupt { reason, .. })
-                if reason.contains("resource passenger_journey_stats")
-                    || reason.contains("resource passenger_rail")
-        ));
-    }
-
-    #[test]
-    fn p8_pre_passenger_registry_is_the_stock_v0140_registry() {
-        crate::tests::init_test_simulation();
-        assert_eq!(
-            prototypes::prototypes().pre_passenger_fingerprint(),
-            crate::STOCK_PRE_PASSENGER_REGISTRY
-        );
-    }
-
-    #[test]
-    fn p8_snapshot_identity_separates_the_passenger_build_from_stock_v0140() {
-        let ctx = crate::tests::TestCtx::new_fast();
-        let mut dev_build: crate::SimulationDeser = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
-        assert_ne!(dev_build._header.version, crate::PRE_PASSENGER_VERSION);
-        // The passenger build's registry under the stock label is an unreleased dev save.
-        dev_build._header.version = crate::PRE_PASSENGER_VERSION.to_owned();
-        assert!(matches!(
-            dev_build.into_sim().err(),
-            Some(crate::SaveLoadError::PrototypeRegistry)
+            snapshot.into_sim(),
+            Err(crate::SaveLoadError::Incompatible { version }) if version == "0.14.0"
         ));
     }
 

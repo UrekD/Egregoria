@@ -428,6 +428,12 @@ fn release_rejects_legacy_handshakes() {
         "0.14.1+commands.7",
         "0.14.2+commands.7",
         "0.15.0+commands.9",
+        "0.16.0+commands.10",
+        if common::saveload::DEV_TRAMS {
+            "0.17.0+commands.11"
+        } else {
+            "0.17.0-dev-trams+commands.11"
+        },
     ] {
         assert_legacy_handshake_rejected(identity);
     }
@@ -439,7 +445,7 @@ fn assert_legacy_handshake_rejected(floor: &str) {
     use std::net::{Ipv4Addr, TcpListener};
     use std::time::{Duration, Instant};
 
-    let release = include_str!("../../../VERSION");
+    let release = common::saveload::GAME_VERSION;
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()

@@ -1443,47 +1443,21 @@ fn pathpark_wave3_grid_uses_two_rows_and_distinct_road_edges() {
 }
 
 #[test]
-fn pathpark_wave3_accepts_parent_snapshot_and_uses_new_protocol() {
+fn pathpark_wave3_refuses_parent_snapshot_and_uses_new_protocol() {
     use common::saveload::{Bincode, Encoder, COMMAND_PROTOCOL_REVISION};
 
     let original = TestCtx::new().g;
     let current = Bincode::encode(&original).unwrap();
     let mut saved: crate::SimulationDeser = Bincode::decode(&current).unwrap();
     assert_eq!(saved._header.version, crate::VERSION);
-    saved._header.version = crate::PROPERTY_PARKING_VERSION.to_owned();
-    for name in [
-        "surface_lots",
-        "service_incidents",
-        "site_remnants",
-        "fire_fleet",
-        "passenger_journey_stats",
-        "passenger_rail",
-        "passenger_rail_refresh",
-        "passenger_tram",
-    ]
-    .into_iter()
-    .chain(crate::HOUSEHOLD_RESOURCES)
-    {
-        saved.res.remove(name);
-    }
-    // INT-C1: the new service resources postdate the pathpark preview — the
-    // parent build could not have written them.
-    for name in crate::NEW_SERVICE_RESOURCES {
-        saved.res.remove(name);
-    }
-    let registry = prototypes::prototypes().pathpark_fingerprint();
-    saved.res.insert(
-        "prototype_registry".into(),
-        Bincode::encode(&registry).unwrap(),
-    );
-    saved.res.insert(
-        "replay".into(),
-        br#"{"version":"0.12.0+commands.4","enabled":false,"commands":[]}"#.to_vec(),
-    );
-    let restored = saved.into_sim().unwrap();
-    assert_eq!(restored.get_tick(), original.get_tick());
-    assert!(restored.read::<crate::Replay>().migrated_city());
-    assert_eq!(COMMAND_PROTOCOL_REVISION, "commands.10");
+    saved._header.version = "0.12.0+pathpark.2".into();
+    assert!(matches!(
+        saved.into_sim(),
+        Err(crate::SaveLoadError::Incompatible { .. })
+    ));
+    let restored: crate::Simulation = Bincode::decode(&current).unwrap();
+    assert_eq!(restored.hashes(), original.hashes());
+    assert_eq!(COMMAND_PROTOCOL_REVISION, "commands.11");
 }
 
 #[test]

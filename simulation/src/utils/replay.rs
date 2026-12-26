@@ -14,6 +14,7 @@ use std::time::Duration;
 // Captures share the old blocks. Recording after a capture copies at most
 // one partial block. Playback flattens once to keep its borrowed batch API.
 const REPLAY_BLOCK_LEN: usize = 256;
+#[cfg(test)]
 const PRE_ROOF_REPLAY_VERSION: &str = "0.15.0+commands.8";
 
 #[derive(Debug, Clone)]
@@ -171,12 +172,6 @@ pub struct Replay {
     // Always encoded for the same positional reason as `registry`.
     #[serde(default)]
     timeline: Option<ReplayTimeline>,
-    #[serde(skip)]
-    obsolete_recording_discarded: bool,
-    #[serde(default)]
-    migrated_city: bool,
-    #[serde(skip)]
-    migrated_from_legacy_slot: bool,
 }
 
 fn deserialize_replay_commands<'de, D: serde::Deserializer<'de>>(
@@ -225,27 +220,11 @@ impl Default for Replay {
             commands: ReplayCommands::Recording(ReplayLog::default()),
             last_tick_recorded: Tick::default(),
             timeline: None,
-            obsolete_recording_discarded: false,
-            migrated_city: false,
-            migrated_from_legacy_slot: false,
         }
     }
 }
 
 impl Replay {
-    /// Whether loading the city discarded an incompatible embedded recording.
-    pub fn obsolete_recording_discarded(&self) -> bool {
-        self.obsolete_recording_discarded
-    }
-
-    pub fn migrated_city(&self) -> bool {
-        self.migrated_city
-    }
-
-    pub fn migrated_from_legacy_slot(&self) -> bool {
-        self.migrated_from_legacy_slot
-    }
-
     pub(crate) fn check_registry(&self) -> io::Result<()> {
         crate::check_prototype_registry(self.registry).map_err(replay_decode_error)
     }
@@ -292,13 +271,6 @@ impl Replay {
         let scale = options.population_scale().map_err(|error| {
             io::Error::new(io::ErrorKind::InvalidData, format!("Replay Init: {error}"))
         })?;
-        if replay_release(&self.version) == crate::PRE_SCALE_VERSION
-            && scale != PopulationScale::REALISTIC
-        {
-            return Err(invalid_replay(
-                "pre-SCALE replay must use Realistic population",
-            ));
-        }
         Ok(scale)
     }
 
@@ -474,11 +446,6 @@ impl Replay {
         if self.enabled || self.registry.is_some() {
             self.check_registry()?;
         }
-        if self.migrated_city
-            && (self.enabled || self.command_count() != 0 || self.timeline.is_some())
-        {
-            return Err(invalid_replay("migrated city contains an active recording"));
-        }
         Ok(())
     }
 
@@ -504,10 +471,6 @@ pub(crate) fn replay_version() -> String {
     format!("{}+{COMMAND_PROTOCOL_REVISION}", crate::VERSION)
 }
 
-fn replay_release(version: &str) -> &str {
-    version.split_once('+').map_or(version, |(release, _)| release)
-}
-
 pub(crate) fn replay_version_error(version: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -526,18 +489,15 @@ fn replay_corrupt(error: io::Error) -> SaveLoadError {
 }
 
 fn replay_decode_error(error: SaveLoadError) -> io::Error {
-    match error {
-        SaveLoadError::Incompatible { version } | SaveLoadError::IncompatibleReplay { version } => {
-            replay_version_error(&version)
-        }
-        error => io::Error::new(io::ErrorKind::InvalidData, error),
-    }
+    io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
 pub(crate) struct ReplayJson;
 
 #[derive(Deserialize)]
 struct ReplayHeader {
+    #[serde(default)]
+    migrated_city: bool,
     #[serde(default)]
     version: String,
     #[serde(default)]
@@ -557,12 +517,14 @@ impl ReplayHeader {
 
     fn check_version(self) -> Result<Self, SaveLoadError> {
         if self.version != replay_version() {
-            let version = self.version;
-            return Err(if crate::compatible_save_version(replay_release(&version)) {
-                SaveLoadError::IncompatibleReplay { version }
-            } else {
-                SaveLoadError::Incompatible { version }
+            return Err(SaveLoadError::IncompatibleReplay {
+                version: self.version,
             });
+        }
+        if self.migrated_city {
+            return Err(replay_corrupt(invalid_replay(
+                "Unexpected legacy migration marker",
+            )));
         }
         Ok(self)
     }
@@ -577,54 +539,13 @@ impl ReplayJson {
         JSON::encode_writer(replay, output)
     }
 
-    /// Reads the replay resource in a Current snapshot. The pre-roof identity
-    /// `0.15.0+commands.8` is the only legacy exception. Its recording is discarded.
-    /// Standalone replays require the current identity.
     pub(crate) fn decode_snapshot(bytes: &[u8]) -> io::Result<Replay> {
-        let header: ReplayHeader = JSON::decode(bytes)?;
-        if header.version == PRE_ROOF_REPLAY_VERSION {
-            let legacy: LegacySnapshotReplay = JSON::decode(bytes)?;
-            let discarded = legacy.enabled || legacy.commands || legacy.timeline.is_some();
-            if discarded || header.registry.is_some() {
-                crate::check_prototype_registry(header.registry).map_err(replay_decode_error)?;
-            }
-            return Ok(Replay {
-                obsolete_recording_discarded: discarded,
-                migrated_city: discarded,
-                ..Replay::default()
-            });
-        }
-        let header = header.check_version().map_err(replay_decode_error)?;
-        if header.enabled || header.registry.is_some() {
-            crate::check_prototype_registry(header.registry).map_err(replay_decode_error)?;
-        }
-        let replay: Replay = JSON::decode(bytes)?;
-        if replay.migrated_city && (replay.enabled || replay.command_count() != 0 || replay.timeline.is_some()) {
-            return Err(invalid_replay("migrated city contains an active recording"));
-        }
-        Ok(replay)
+        Self::decode(bytes)
     }
 
-    pub(crate) fn decode_legacy_snapshot(
-        bytes: &[u8],
-        schema: crate::SnapshotSchema,
-        snapshot_version: &str,
-    ) -> Result<Replay, SaveLoadError> {
-        let header: ReplayHeader = JSON::decode(bytes).map_err(replay_corrupt)?;
-        if !schema.accepts_legacy_replay(&header.version, snapshot_version) {
-            return Err(SaveLoadError::IncompatibleReplay { version: header.version });
-        }
-        let legacy: LegacySnapshotReplay = JSON::decode(bytes).map_err(replay_corrupt)?;
-        let discarded = legacy.enabled || legacy.commands || legacy.timeline.is_some();
-        if discarded || header.registry.is_some() {
-            schema.check_registry(header.registry)?;
-        }
-        Ok(Replay {
-            obsolete_recording_discarded: discarded,
-            migrated_city: true,
-            migrated_from_legacy_slot: true,
-            ..Replay::default()
-        })
+    pub(crate) fn check_existing_sidecar(input: impl io::Read) -> Result<(), SaveLoadError> {
+        let header: ReplayHeader = JSON::decode_reader(input).map_err(replay_corrupt)?;
+        crate::check_prototype_registry(header.check_version()?.registry)
     }
 
     #[cfg(test)]
@@ -674,35 +595,6 @@ impl ReplayJson {
         replay.recorded_population_scale().map_err(replay_corrupt)?;
         Ok(replay)
     }
-}
-
-#[derive(Deserialize)]
-struct LegacySnapshotReplay {
-    enabled: bool,
-    #[serde(deserialize_with = "contains_legacy_commands")]
-    commands: bool,
-    #[serde(default)]
-    timeline: Option<serde::de::IgnoredAny>,
-}
-
-fn contains_legacy_commands<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<bool, D::Error> {
-    struct Commands;
-    impl<'de> serde::de::Visitor<'de> for Commands {
-        type Value = bool;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a replay command sequence")
-        }
-
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-            let found = seq.next_element::<serde::de::IgnoredAny>()?.is_some();
-            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-            Ok(found)
-        }
-    }
-    deserializer.deserialize_seq(Commands)
 }
 
 impl Encoder for ReplayJson {
@@ -1092,283 +984,50 @@ fn scale_t1_fix_rejects_import_in_replay_constructor() {
 
 #[cfg(test)]
 #[test]
-fn p7_snapshot_discards_active_or_nonempty_p6_replay() {
+fn identity_rejects_archived_replays() {
     crate::tests::init_test_simulation();
-    let registry = crate::STOCK_PRE_FIRE_REGISTRY;
-    let mut replay = Replay {
-        version: crate::PRE_P7_VERSION.to_owned(),
-        enabled: true,
-        registry: Some(registry),
-        ..Replay::default()
-    };
-    let assert_discarded = |replay: &Replay| {
-        let bytes = JSON::encode(replay).unwrap();
-        let restored = ReplayJson::decode_legacy_snapshot(&bytes, crate::SnapshotSchema::P6, crate::PRE_P7_VERSION).unwrap();
-        assert!(restored.obsolete_recording_discarded());
-        assert!(!restored.enabled);
-        assert_eq!(restored.command_count(), 0);
-    };
-    assert_discarded(&replay);
-
-    replay.enabled = false;
-    replay.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
-    assert_discarded(&replay);
-
-    let registry = crate::STOCK_PRE_SCALE_REGISTRY;
-    let obsolete = format!(
-        r#"{{"version":"0.11.0","enabled":true,"registry":{registry},"commands":[[1,{{"Obsolete":[]}}]]}}"#
+    assert_eq!(
+        replay_version(),
+        if common::saveload::DEV_TRAMS {
+            "0.17.0-dev-trams+commands.11"
+        } else {
+            "0.17.0+commands.11"
+        }
     );
-    let obsolete = obsolete.as_bytes();
-    assert!(ReplayJson::decode_legacy_snapshot(obsolete, crate::SnapshotSchema::PreScale, crate::PRE_SCALE_VERSION)
-        .unwrap()
-        .obsolete_recording_discarded());
-    assert!(matches!(
-        ReplayJson::decode_sidecar(obsolete, None),
-        Err(crate::SaveLoadError::IncompatibleReplay { .. })
-    ));
-}
-
-#[cfg(test)]
-#[test]
-fn hotfix_release_rejects_old_replays_and_loads_their_snapshots() {
-    let sim = crate::tests::TestCtx::new().g;
-    let registry = crate::STOCK_PRE_FIRE_REGISTRY;
-    assert_eq!(replay_version(), "0.16.0+commands.10");
-    for release in ["0.12.0", "0.12.9", "0.13.0", "0.13.1"] {
-        let mut prior = Replay {
-            version: format!("{release}+commands.2"),
-            enabled: true,
-            registry: Some(registry),
+    for version in [
+        "0.11.0",
+        "0.11.1",
+        "0.12.0+commands.2",
+        "0.12.9+commands.2",
+        "0.13.0+commands.2",
+        "0.13.1+commands.2",
+        "0.14.0+commands.7",
+        "0.14.1+commands.7",
+        "0.14.2+commands.7",
+        PRE_ROOF_REPLAY_VERSION,
+        "0.15.0+commands.9",
+        "0.15.1+commands.9",
+        "0.16.0+commands.10",
+    ] {
+        let mut replay = Replay {
+            version: version.into(),
+            registry: Some(prototypes::prototypes().fingerprint()),
             ..Replay::default()
         };
-        prior.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
-        let revision = SnapshotRevision::new(1);
-        let bytes = ReplayJson::encode_sidecar(&prior, revision).unwrap();
-        assert!(matches!(
-            ReplayJson::decode_sidecar(&bytes, Some(revision)),
-            Err(SaveLoadError::IncompatibleReplay { version }) if version == prior.version
-        ));
-        let header = crate::RegistrySlotSnapshotHeader {
-            slot: crate::SlotSnapshotHeader {
-                magic: crate::REGISTRY_SLOT_MAGIC,
-                version: release.to_owned(),
-                revision,
-            },
-            registry,
-        };
-        let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
-        for name in [
-            "service_incidents", "site_remnants", "fire_fleet", "driveway_traffic", "property_parking",
-            "surface_lots", "passenger_journey_stats", "passenger_rail", "passenger_rail_refresh", "passenger_tram",
-                "mode_costs", "removed_props",
-        ]
-        .into_iter()
-        .chain(crate::HOUSEHOLD_RESOURCES)
-        .chain(crate::NEW_SERVICE_RESOURCES)
-        {
-            resources.remove(name);
+        replay.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
+        for enabled in [true, false] {
+            replay.enabled = enabled;
+            let revision = SnapshotRevision::new(7);
+            let bytes = ReplayJson::encode_sidecar(&replay, revision).unwrap();
+            assert!(matches!(ReplayJson::decode_sidecar(&bytes, Some(revision)),
+                Err(SaveLoadError::IncompatibleReplay { version: actual }) if actual == version));
+            assert!(ReplayJson::decode_snapshot(&bytes)
+                .unwrap_err()
+                .to_string()
+                .contains(version));
+            assert!(Simulation::try_from_replay(replay.clone()).is_err());
         }
-        resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());
-        resources.insert("replay".to_owned(), bytes);
-        let payload = crate::SimulationSer {
-            header: crate::SaveHeader {
-                version: release.to_owned(),
-            },
-            world: &sim.world,
-            res: resources,
-        };
-        let bytes = common::saveload::CompressedBincode::encode(&(header, payload)).unwrap();
-        let loaded =
-            Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
-        assert_eq!(loaded.get_tick(), sim.get_tick());
-        assert!(loaded.read::<Replay>().obsolete_recording_discarded());
     }
-}
-
-#[cfg(test)]
-#[test]
-fn int_b_f_current_save_keeps_only_the_pre_roof_replay_exception() {
-    let sim = crate::tests::TestCtx::new().g;
-    let mut prior = Replay {
-        version: PRE_ROOF_REPLAY_VERSION.to_owned(),
-        enabled: true,
-        registry: Some(prototypes::prototypes().fingerprint()),
-        ..Replay::default()
-    };
-    prior.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
-    let revision = SnapshotRevision::new(1);
-    let sidecar = ReplayJson::encode_sidecar(&prior, revision).unwrap();
-    assert!(matches!(
-        Simulation::decode_replay_sidecar(&sidecar, Some(revision)),
-        Err(SaveLoadError::IncompatibleReplay { version }) if version == PRE_ROOF_REPLAY_VERSION
-    ));
-    *sim.write::<Replay>() = prior;
-    let bytes = sim.encode_slot(revision).unwrap().into_snapshot_bytes();
-    let loaded = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
-    assert_eq!(loaded.get_tick(), sim.get_tick());
-    {
-        let replay = loaded.read::<Replay>();
-        assert_eq!(replay.version, replay_version());
-        assert!(replay.migrated_city() && replay.obsolete_recording_discarded());
-        assert!(!replay.migrated_from_legacy_slot());
-        assert!(!replay.enabled);
-        assert_eq!(replay.command_count(), 0);
-    }
-
-    for identity in ["0.15.0+commands.9", "0.15.1+commands.9"] {
-        sim.write::<Replay>().version = identity.to_owned();
-        let bytes = sim.encode_slot(revision).unwrap().into_snapshot_bytes();
-        assert!(matches!(
-            Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES),
-            Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(identity)
-        ));
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn v0_15_0_snapshots_load_and_their_replays_are_discarded() {
-    v0_15_x_snapshot_loads_households_off("0.15.0", "0.15.0+commands.9");
-}
-
-#[cfg(test)]
-#[test]
-fn v0_15_0_dev_build_snapshots_with_pre_roof_replays_still_load() {
-    v0_15_x_snapshot_loads_households_off("0.15.0", PRE_ROOF_REPLAY_VERSION);
-}
-
-#[cfg(test)]
-#[test]
-fn v0_15_1_snapshot_loads_as_a_legacy_households_off_city() {
-    v0_15_x_snapshot_loads_households_off("0.15.1", "0.15.1+commands.9");
-}
-
-#[cfg(test)]
-fn v0_15_x_snapshot_loads_households_off(snapshot_version: &str, replay_version: &str) {
-    use common::saveload::Bincode;
-
-    let sim = crate::tests::TestCtx::new().g;
-    let registry = crate::SnapshotSchema::PreTram.registry().unwrap();
-    let mut prior = Replay {
-        version: replay_version.to_owned(),
-        enabled: true,
-        registry: Some(registry),
-        ..Replay::default()
-    };
-    prior.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
-    let revision = SnapshotRevision::new(1);
-    let bytes = ReplayJson::encode_sidecar(&prior, revision).unwrap();
-    assert!(
-        matches!(
-            ReplayJson::decode_sidecar(&bytes, Some(revision)),
-            Err(SaveLoadError::IncompatibleReplay { version }) if version == prior.version
-        ),
-        "standalone replay from v{snapshot_version} should be refused"
-    );
-    let header = crate::RegistrySlotSnapshotHeader {
-        slot: crate::SlotSnapshotHeader {
-            magic: crate::REGISTRY_SLOT_MAGIC,
-            version: snapshot_version.to_owned(),
-            revision,
-        },
-        registry,
-    };
-    let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
-    resources.insert(
-        "prototype_registry".into(),
-        Bincode::encode(&registry).unwrap(),
-    );
-    for name in ["passenger_tram", "mode_costs", "removed_props"]
-        .into_iter()
-        .chain(crate::NEW_SERVICE_RESOURCES)
-        .chain(crate::HOUSEHOLD_RESOURCES)
-    {
-        assert!(resources.remove(name).is_some());
-    }
-    resources.insert("replay".to_owned(), bytes);
-    let payload = crate::SimulationSer {
-        header: crate::SaveHeader {
-            version: snapshot_version.to_owned(),
-        },
-        world: &sim.world,
-        res: resources,
-    };
-    let bytes = common::saveload::CompressedBincode::encode(&(header, payload)).unwrap();
-    let loaded = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
-    assert_eq!(loaded.get_tick(), sim.get_tick());
-    let replay = loaded.read::<Replay>();
-    assert!(replay.obsolete_recording_discarded() && replay.migrated_city() && !replay.enabled);
-    // Households-off: the legacy city runs the pre-P10 matcher and an inert
-    // demography.
-    assert!(!loaded.read::<crate::souls::demography::Demography>().is_active());
-    assert!(!loaded.read::<crate::economy::jobtiers::JobTiers>().indexed);
-}
-
-#[cfg(test)]
-#[test]
-fn pre_passenger_snapshot_of_the_stock_releases_discards_their_recording() {
-    for release in [crate::PRE_PASSENGER_VERSION, "0.14.1", "0.14.2"] {
-        pre_passenger_snapshot_discards_its_recording(release);
-    }
-}
-
-#[cfg(test)]
-fn pre_passenger_snapshot_discards_its_recording(release: &str) {
-    let sim = crate::tests::TestCtx::new().g;
-    let registry = crate::STOCK_PRE_PASSENGER_REGISTRY;
-    assert_ne!(registry, prototypes::prototypes().fingerprint());
-    let mut prior = Replay {
-        version: format!("{release}+commands.7"),
-        enabled: true,
-        registry: Some(registry),
-        ..Replay::default()
-    };
-    prior.push(Tick(INITIAL_TICK), WorldCommand::MapLoadParis);
-    let revision = SnapshotRevision::new(1);
-    let bytes = ReplayJson::encode_sidecar(&prior, revision).unwrap();
-    assert!(
-        matches!(
-            ReplayJson::decode_sidecar(&bytes, Some(revision)),
-            Err(SaveLoadError::IncompatibleReplay { version }) if version == prior.version
-        ),
-        "standalone replay from v{release} should be refused"
-    );
-    let header = crate::RegistrySlotSnapshotHeader {
-        slot: crate::SlotSnapshotHeader {
-            magic: crate::REGISTRY_SLOT_MAGIC,
-            version: release.to_owned(),
-            revision,
-        },
-        registry,
-    };
-    let mut resources = sim.snapshot_resources(true, usize::MAX).unwrap();
-    for name in [
-        "passenger_journey_stats",
-        "passenger_rail",
-        "passenger_rail_refresh",
-        "passenger_tram",
-        "mode_costs", "removed_props",
-    ]
-    .into_iter()
-    .chain(crate::HOUSEHOLD_RESOURCES)
-    .chain(crate::NEW_SERVICE_RESOURCES)
-    {
-        resources.remove(name);
-    }
-    resources.insert("prototype_registry".into(), common::saveload::Bincode::encode(&registry).unwrap());
-    resources.insert("replay".to_owned(), bytes);
-    let payload = crate::SimulationSer {
-        header: crate::SaveHeader {
-            version: release.to_owned(),
-        },
-        world: &sim.world,
-        res: resources,
-    };
-    let bytes = common::saveload::CompressedBincode::encode(&(header, payload)).unwrap();
-    let loaded = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
-    assert_eq!(loaded.get_tick(), sim.get_tick());
-    let replay = loaded.read::<Replay>();
-    assert!(replay.obsolete_recording_discarded() && replay.migrated_city() && !replay.enabled);
 }
 
 #[cfg(test)]
@@ -1396,7 +1055,7 @@ fn p7_replay_rejects_floor_identity_before_decoding_commands() {
         );
         replay
     };
-    let floor = crate::PRE_P7_VERSION;
+    let floor = "0.11.1";
     #[derive(Serialize)]
     struct InvalidPayload<'a> {
         version: &'a str,
@@ -1528,30 +1187,8 @@ fn scalemem_parent_save_upgrade_keeps_the_entrance() {
         building.mesh.faces.push(walkway.clone());
         (door, exterior, walkway, height)
     };
-    let registry = crate::SnapshotSchema::PreTram.registry().unwrap();
-    {
-        let mut replay = sim.write::<Replay>();
-        replay.version = PRE_ROOF_REPLAY_VERSION.to_owned();
-        replay.registry = Some(registry);
-    }
-    let mut snapshot: crate::SimulationDeser = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
-    snapshot._header.version = crate::PRE_TRAM_VERSION.to_owned();
-    snapshot.res.insert(
-        "prototype_registry".into(),
-        Bincode::encode(&registry).unwrap(),
-    );
-    for name in ["passenger_tram", "mode_costs", "removed_props"]
-        .into_iter()
-        .chain(crate::NEW_SERVICE_RESOURCES)
-        .chain(crate::HOUSEHOLD_RESOURCES)
-    {
-        assert!(snapshot.res.remove(name).is_some());
-    }
-    let loaded = snapshot.into_sim().unwrap();
-    let replay = loaded.read::<Replay>();
-    assert!(replay.obsolete_recording_discarded() && replay.migrated_city() && !replay.enabled);
-    assert_eq!(replay.command_count(), 0);
-    drop(replay);
+    let loaded: Simulation = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
+    assert_eq!(loaded.hashes(), sim.hashes());
     let mut map = loaded.map_mut();
     for level in 2..=3 {
         map.scale_house_mesh(id, level - 1, level);

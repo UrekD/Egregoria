@@ -1,5 +1,44 @@
 # Changelog
 
+## v0.17.0
+
+Changes since v0.16.2.
+
+### Added
+- **Districts.** Paint, erase, name and recolor districts. Undo or redo a whole stroke at once. Set taxes by district and see how much each district paid in the last hour.
+- **Road clearance.** See zoning while you place roads, preview which zoned buildings need to go and confirm the full cost. Undo the road and clearance together. Player-placed buildings and services stay protected.
+- **Roundabout conversions.** Turn an existing junction into a roundabout. Check the clearance preview and see what needs to change when space is tight.
+- **Automatic demolition.** Choose whether to clear abandoned buildings automatically in Settings or the bulldozer toolbar. It starts off.
+- **Yards and block interiors.** Yards follow the terrain and leave room for roads, water, entrances and driveways. Turn on Block decorations in Graphics to fill open spaces inside blocks.
+- TODO-MERGE **Lesce Town.** Release downloads include a fresh v0.17.0 edition of Lesce Town.
+
+### Changed
+- Service inspectors show crew availability and estimated call rates. Police capacity is labeled as an estimate. Clinics count complete crews on working ambulances. Fire stations show Calculating while estimates are pending, and missing estimates no longer appear as zero calls.
+- Fire coverage updates when roads or buildings change and reuses measured routes when power returns.
+- The train picker shows the platform length your train needs and the 250 m limit. Active passenger lines must fit every stop when you reopen the city.
+- Large road clearances run faster. Residents move straight to surviving homes when several houses come down together.
+- Moving across a large city frees memory used by yards outside the camera view.
+- Release downloads include the roadmap, changelog, milestone history and screenshots linked from the README.
+
+### Fixed
+- Diagonal roads spare buildings outside the road. Road crews tell you when demolition must finish first. Undo restores upgrade progress, and toolbar Undo and Redo take priority over automatic demolition.
+- Undoing a road split preserves curb parking through a save and reload. Cities with active services can reopen after you redo road clearance.
+- Erasing zoning across a boundary clears stale lot outlines and keeps valid zone colors visible. Yards and block decorations stay visible while you edit elsewhere, with fewer gaps on slopes.
+- Windows go dark during blackouts and light up when power returns. Business windows follow staffing changes.
+- New passenger lines use the train you assembled. An empty selection still gives you the default passenger EMU.
+- TODO-MERGE Busy junctions respect priority and keep traffic moving through crowds. Roundabouts and short roads check for space ahead. Buses and garbage trucks can detour around exits too short to clear safely.
+- TODO-MERGE Full garbage trucks leave unfinished pickups queued for another truck, even after the deadline or a reload. Each request counts once. Fresh waste after a completed pickup gets its own deadline.
+- TODO-MERGE Fire crews can try another roadside stop when the first has no return route, including after a reload. Standby overtime counts elapsed time across midnight and reloads.
+- TODO-MERGE Residents can switch travel modes after a failed walk. Failed trips keep their explanations after a reload. Hiring and shopping access take reachable destinations into account.
+
+### Saves and replays
+
+**Older cities and recordings do not load in v0.17.0.** Their files stay untouched. Start a new city or open another v0.17.0 city. For multiplayer, use the same build as the server. Development builds with trams use separate saves and recordings.
+
+The game checks that your city can reopen every time you save, including the first time. If a new save is too large or cannot be reopened, the previous city stays in place. Manual saves protect another city that took the same name. Autosaves skip protected slots, retry temporary failures and keep recovery saves separate when you switch cities.
+
+Save messages distinguish replay and metadata failures from files that were written but may still be lost after a power failure. Save and Exit waits for you to acknowledge warnings. Servers report files blocking a new world and leave refused saves in place.
+
 ## v0.16.2
 
 Changes since v0.16.1.

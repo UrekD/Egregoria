@@ -1636,10 +1636,6 @@ impl Map {
         &self.environment
     }
 
-    pub(crate) fn has_imported_lane_reserves(&self) -> bool {
-        self.import_lane_reserve
-    }
-
     #[cfg(test)]
     pub(crate) fn environment_mut_for_test(&mut self) -> &mut Environment {
         &mut self.environment
@@ -2276,14 +2272,6 @@ impl Map {
 
     pub fn public_parking_lot(&self, building: BuildingID) -> Option<ParkingLotID> {
         self.surface_lots.by_building.get(&building).copied()
-    }
-
-    pub(crate) fn restore_legacy_parking_lot_ids(&mut self) {
-        for (building, data) in self.buildings.iter() {
-            if matches!(data.kind, BuildingKind::ParkingLot { .. }) {
-                self.surface_lots.insert(building);
-            }
-        }
     }
 
     pub fn remove_building(&mut self, b: BuildingID) -> Option<Building> {

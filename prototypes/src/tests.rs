@@ -68,7 +68,11 @@ fn test_base() {
         }
         let services: Vec<_> = ServicePrototype::iter().collect();
         assert_eq!(services.len(), 8);
-        let (stock_fire, fire_spec) = crate::prototypes().expanded_stock_fire_station().unwrap();
+        let stock_fire = try_prototype(ServiceID::new("fire-station")).unwrap();
+        let fire_spec = stock_fire.fire.unwrap();
+        assert_eq!(stock_fire.n_workers, 14);
+        assert_eq!((fire_spec.bays, fire_spec.crews_per_shift), (2, 2));
+        assert!(!fire_spec.patrol);
         assert_eq!(stock_fire.id, ServiceID::new("fire-station"));
         assert_eq!(stock_fire.n_workers as usize, fire_spec.roster_seats());
         for kind in [

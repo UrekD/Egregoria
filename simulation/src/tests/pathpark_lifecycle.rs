@@ -526,30 +526,23 @@ fn pathpark_snapshot_rejects_vehicle_stage_without_matching_claim() {
 }
 
 #[test]
-fn pathpark_stock_snapshot_imports_without_driveway_resource() {
-    // A stock snapshot predates households and loads as a legacy city.
-    let ctx = TestCtx::new_legacy();
-    let mut stock = super::p9_fire::pre_fire_snapshot(
-        &ctx,
-        r#"{"version":"0.13.1+commands.2","enabled":false,"commands":[]}"#,
-    );
-    stock._header.version = "0.13.1".into();
-    stock.res.remove("driveway_traffic").unwrap();
-    let bytes = Bincode::encode(&crate::SimulationSer {
-        header: stock._header,
-        world: &stock.world,
-        res: stock.res,
-    })
-    .unwrap();
-    let imported = Simulation::decode_snapshot(&bytes).unwrap();
-    assert!(imported.read::<DrivewayTraffic>().is_empty());
-    assert!(imported.read::<crate::Replay>().migrated_city());
-    let mut expected = ctx.g.hashes();
-    let mut actual = imported.hashes();
-    expected.remove("replay");
-    actual.remove("replay");
-    // A stock snapshot carries no lane-graph revision, so only the revision differs.
-    assert!(expected.remove("driveway_traffic").is_some());
-    assert!(actual.remove("driveway_traffic").is_some());
-    assert_eq!(expected, actual);
+fn pathpark_snapshot_requires_driveway_and_parking_resources() {
+    let ctx = TestCtx::new_fast();
+    let bytes = Bincode::encode(&ctx.g).unwrap();
+    for name in ["driveway_traffic", "property_parking", "surface_lots"] {
+        let mut snapshot: crate::SimulationDeser = Bincode::decode(&bytes).unwrap();
+        snapshot.res.remove(name).unwrap();
+        assert!(matches!(snapshot.into_sim(),
+            Err(crate::SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)));
+    }
+    let mut old: crate::SimulationDeser = Bincode::decode(&bytes).unwrap();
+    old._header.version = "0.13.1".into();
+    old.res.remove("driveway_traffic").unwrap();
+    assert!(matches!(
+        old.into_sim(),
+        Err(crate::SaveLoadError::Incompatible { .. })
+    ));
+    let restored: Simulation = Bincode::decode(&bytes).unwrap();
+    assert!(restored.read::<DrivewayTraffic>().is_empty());
+    assert_eq!(restored.hashes(), ctx.g.hashes());
 }

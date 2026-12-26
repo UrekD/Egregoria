@@ -2179,7 +2179,7 @@ mod tiles_fix_regressions {
     }
 
     #[test]
-    fn tiles_fix_reloads_pre_tiles_slot_with_oversized_zone_command() {
+    fn tiles_fix_reloads_current_slot_with_oversized_zone_command() {
         use crate::utils::replay::ReplayJson;
         use crate::{
             RegistrySlotSnapshotHeader, SimulationDeser, SimulationSer, SlotSnapshotHeader,
@@ -2208,19 +2208,6 @@ mod tiles_fix_regressions {
         let mut legacy: SimulationDeser = Bincode::decode(&bytes).unwrap();
         legacy._header.version = crate::VERSION.into();
         legacy.res.remove("land_ownership").unwrap();
-        let opts = *sim.read::<crate::SimulationOptions>();
-        legacy.res.insert(
-            "simoptions".into(),
-            Bincode::encode(&(
-                opts.terrain_size,
-                opts.save_replay,
-                opts.preset,
-                opts.seed,
-                opts.starting_money_bucks,
-                opts.progression,
-            ))
-            .unwrap(),
-        );
         let revision = SnapshotRevision::new(1);
         let bytes = CompressedBincode::encode(&(
             RegistrySlotSnapshotHeader {

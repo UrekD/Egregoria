@@ -15,36 +15,6 @@ use prototypes::TICKS_PER_MINUTE;
 
 use super::{init_test_simulation, TestCtx};
 
-fn mark_legacy(snapshot: &mut SimulationDeser, schema: crate::SnapshotSchema, version: &str) {
-    snapshot._header.version = version.to_owned();
-    snapshot.res.remove("service_incidents");
-    snapshot.res.remove("site_remnants");
-    snapshot.res.remove("fire_fleet");
-    // No older layout has passenger or household resources.
-    for name in [
-        "passenger_journey_stats",
-        "passenger_rail",
-        "passenger_rail_refresh",
-        "passenger_tram",
-    ]
-    .into_iter()
-    .chain(crate::HOUSEHOLD_RESOURCES)
-    {
-        snapshot.res.remove(name);
-    }
-    for resource in crate::NEW_SERVICE_RESOURCES {
-        snapshot.res.remove(resource);
-    }
-    snapshot.res.insert(
-        "prototype_registry".into(),
-        Bincode::encode(&schema.registry().unwrap()).unwrap(),
-    );
-    snapshot.res.insert(
-        "replay".into(),
-        format!(r#"{{"version":"{version}","enabled":false,"commands":[]}}"#).into_bytes(),
-    );
-}
-
 fn small_options(persons_per_agent: u16) -> SimulationOptions {
     SimulationOptions {
         terrain_size: 1,
@@ -128,17 +98,11 @@ fn population_scale_rejects_invalid_values_and_defaults_legacy_omissions() {
     assert_eq!(replayed.population_scale(), PopulationScale::REALISTIC);
 
     let mut decoded: SimulationDeser = Bincode::decode(&snapshot).unwrap();
-    mark_legacy(
-        &mut decoded,
-        crate::SnapshotSchema::PreScale,
-        crate::PRE_SCALE_VERSION,
-    );
     let mut old_options = decoded.res.remove("simoptions").unwrap();
-    assert_eq!(old_options.pop(), Some(1)); // Bincode encodes this appended u16 in one byte.
+    assert_eq!(old_options.pop(), Some(1));
     decoded.res.insert("simoptions".into(), old_options);
-    let restored = decoded.into_sim().unwrap();
-    assert_eq!(restored.population_scale(), PopulationScale::REALISTIC);
-    assert!(restored.read::<Replay>().migrated_city());
+    assert!(matches!(decoded.into_sim(),
+        Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains("simoptions")));
 }
 
 #[test]
@@ -146,7 +110,7 @@ fn population_scale_replay_rejects_legacy_protocol_in_current_snapshots() {
     init_test_simulation();
     let sim = Simulation::new_with_options(small_options(4));
     let mut replay = sim.read::<Replay>().clone();
-    replay.version = format!("{}+commands.2", crate::PRE_SCALE_VERSION);
+    replay.version = "0.11.0+commands.2".into();
     let recording = ReplayJson::encode(&replay).unwrap();
     assert!(matches!(
         ReplayJson::decode_snapshot(&recording),
@@ -203,7 +167,10 @@ fn population_scale_snapshot_uses_a_distinct_compatibility_version() {
     let snapshot = Bincode::encode(&sim).unwrap();
     let (header, _) = crate::snapshot_header(&snapshot).unwrap();
     assert_eq!(header.version, crate::VERSION);
-    assert!(!header.version.contains('-'));
+    assert_eq!(
+        header.version.ends_with("-dev-trams"),
+        common::saveload::DEV_TRAMS
+    );
     assert_ne!(header.version, "0.11.0");
     assert_eq!(sim.read::<Replay>().version, replay_version());
     assert_eq!(
@@ -213,14 +180,10 @@ fn population_scale_snapshot_uses_a_distinct_compatibility_version() {
         sim.population_scale()
     );
     let mut mislabeled: SimulationDeser = Bincode::decode(&snapshot).unwrap();
-    mark_legacy(
-        &mut mislabeled,
-        crate::SnapshotSchema::PreScale,
-        crate::PRE_SCALE_VERSION,
-    );
+    mislabeled._header.version = "0.11.0".into();
     assert!(matches!(
         mislabeled.into_sim(),
-        Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains("must use Realistic")
+        Err(SaveLoadError::Incompatible { .. })
     ));
 }
 
@@ -274,19 +237,16 @@ fn population_scale_snapshot_rejects_scaled_authored_flat_at_native_size() {
 }
 
 #[test]
-fn population_scale_snapshot_migrates_unambiguous_legacy_origin() {
+fn population_scale_snapshot_requires_even_an_unambiguous_origin() {
     init_test_simulation();
     let mut sim = Simulation::new_authored_town(AuthoredTownOptions::default()).unwrap();
     sim.apply_commands([&WorldCommand::SetLotLayout(LotLayout::Varied)]);
     let bytes = Bincode::encode(&sim).unwrap();
     let mut older: SimulationDeser = Bincode::decode(&bytes).unwrap();
     older.res.remove("map_origin").unwrap();
-    mark_legacy(
-        &mut older,
-        crate::SnapshotSchema::PreOrigin,
-        crate::PRE_ORIGIN_VERSION,
-    );
-    let restored = older.into_sim().unwrap();
+    assert!(matches!(older.into_sim(),
+        Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains("map origin")));
+    let restored: Simulation = Bincode::decode(&bytes).unwrap();
     assert_eq!(restored.map().lot_layout(), LotLayout::Varied);
     let origin = MapOrigin::new(MapConstructor::AuthoredTown, LotLayout::Uniform);
     assert_eq!(*restored.read::<MapOrigin>(), origin);
@@ -306,14 +266,10 @@ fn population_scale_snapshot_rejects_ambiguous_legacy_origin() {
         sim.apply_commands([&WorldCommand::SetLotLayout(layout)]);
         let mut older: SimulationDeser = Bincode::decode(&Bincode::encode(&sim).unwrap()).unwrap();
         older.res.remove("map_origin").unwrap();
-        mark_legacy(
-            &mut older,
-            crate::SnapshotSchema::PreOrigin,
-            crate::PRE_ORIGIN_VERSION,
-        );
+        older._header.version = "0.11.1-scale-p1".into();
         assert!(matches!(
             older.into_sim(),
-            Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains("Ambiguous legacy snapshot map origin")
+            Err(SaveLoadError::Incompatible { .. })
         ));
     }
 }

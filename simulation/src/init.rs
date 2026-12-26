@@ -346,7 +346,7 @@ fn register_systems_and_resources() {
     unsafe {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "fire_scenario_rules",
-            optional: true,
+            optional: false,
             hash_default: None,
             save: Box::new(|sim, output| {
                 Bincode::encode_writer(&*sim.read::<FireScenarioRules>(), output)
@@ -411,7 +411,7 @@ fn register_systems_and_resources() {
     unsafe {
         (*std::ptr::addr_of_mut!(SAVELOAD_FUNCS)).push(SaveLoadFunc {
             name: "fire_maintenance",
-            optional: true,
+            optional: false,
             // Empty maintenance state has no hash entry (the pre-P10 tape rule).
             hash_default: Some(Vec::new()),
             save: Box::new(|sim, output| FireFleet::save_maintenance(sim, output)),
@@ -510,27 +510,8 @@ fn register_simulation_options() {
                 Bincode::encode_writer(&*sim.read::<SimulationOptions>(), output)
             }),
             load: Box::new(|sim, data| {
-                let mut input = data;
-                let (terrain_size, save_replay, preset, seed, starting_money_bucks, progression) =
-                    Bincode::decode_reader(&mut input)?;
-                let mut options = SimulationOptions {
-                    terrain_size,
-                    save_replay,
-                    preset,
-                    seed,
-                    starting_money_bucks,
-                    progression,
-                    ..SimulationOptions::LEGACY
-                };
-                // Pre-SCALE 0.11.0 saves can end after the original six fields
-                // or after the TILES suffix. A present ratio must decode in full.
-                if !input.is_empty() {
-                    (options.land_mode, options.land_recipe) = Bincode::decode_reader(&mut input)?;
-                }
-                if !input.is_empty() {
-                    options.persons_per_agent = Bincode::decode(input)?;
-                }
-                sim.resources.insert(options);
+                sim.resources
+                    .insert(Bincode::decode::<SimulationOptions>(data)?);
                 Ok(())
             }),
         });
@@ -624,7 +605,7 @@ fn register_property_parking() {
     unsafe {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "surface_lots",
-            optional: true,
+            optional: false,
             hash_default: None,
             save: Box::new(|sim, output| Bincode::encode_writer(&sim.map().surface_lots, output)),
             load: Box::new(|sim, data| {
@@ -634,7 +615,7 @@ fn register_property_parking() {
         });
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "property_parking",
-            optional: true,
+            optional: false,
             hash_default: None,
             save: Box::new(|sim, output| sim.read::<DrivewayTraffic>().properties.save(output)),
             load: Box::new(|sim, data| {
@@ -653,7 +634,7 @@ fn register_driveway_traffic() {
     unsafe {
         SAVELOAD_FUNCS.push(SaveLoadFunc {
             name: "driveway_traffic",
-            optional: true, // Required by the PathPark snapshot schema in SimulationDeser.
+            optional: false,
             hash_default: None,
             save: Box::new(|sim, output| {
                 // The revision counts lane-graph edits since the city was built and stamps

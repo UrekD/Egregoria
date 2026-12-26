@@ -54,7 +54,7 @@ use prototypes::GameTime;
 use simulation::utils::scheduler::{KernelStats, SeqSchedule};
 use simulation::world_command::{WorldCommand, WorldCommands};
 
-pub const VERSION: &str = include_str!("../../VERSION");
+pub const VERSION: &str = common::saveload::GAME_VERSION;
 
 /// State is the main struct that contains all the state of the game and game UI.
 pub struct State {
@@ -2306,13 +2306,7 @@ impl State {
             }
         };
         self.startup = None;
-        match result {
-            Ok(startup) => self.install = Some(Install::Startup(startup)),
-            Err(error) => {
-                log::error!("{error}");
-                std::process::exit(1);
-            }
-        }
+        self.install = startup_install(&self.uiw, result);
         true
     }
 
@@ -3101,13 +3095,10 @@ fn apply_save_result(
                 if matches!(save.request.kind, SaveKind::SaveAs | SaveKind::Departure) {
                     session.set_snapshot_slot(Some(save.request.slot.clone()));
                     session.city_name = save.request.name;
-                    // Migration status persists across Save As: the simulation
-                    // still protects the legacy originals (its replay keeps
-                    // migrated_city), so autosaves must keep avoiding them.
                 }
                 if matches!(save.request.kind, SaveKind::Autosave) {
                     let rotating = (0..3).any(|n| save.request.slot == SlotId::autosave(n));
-                    if session.migrated || !rotating {
+                    if !rotating {
                         session.autosave_recovery = Some(save.request.slot.clone());
                         session.autosave_revision = Some(save.revision);
                     }
@@ -4339,14 +4330,16 @@ mod p4_fix_esc_tests {
         assert_eq!(fs::read(paths(3).meta).unwrap(), external_meta);
         let prior = fs::read(paths(4).zip).unwrap();
 
-        let adopted = SlotId::new("adopted").unwrap();
-        Simulation::load_from_slot(&root, &SlotId::autosave(0))
-            .unwrap()
-            .save_to_slot(&root, &adopted, session::snapshot_revision())
+        assert!(matches!(
+            Simulation::load_from_slot(&root, &SlotId::autosave(0)),
+            Err(simulation::SaveLoadError::Incompatible { .. })
+        ));
+        let other = SlotId::new("other").unwrap();
+        fresh()
+            .save_to_slot(&root, &other, session::snapshot_revision())
             .unwrap();
-        let city = Simulation::load_from_slot(&root, &adopted).unwrap();
-        let imported = install(WorldReplacement::Snapshot(city, adopted), 2);
-        assert!(uiw.read::<SessionState>().migrated);
+        let city = Simulation::load_from_slot(&root, &other).unwrap();
+        let imported = install(WorldReplacement::Snapshot(city, other), 2);
         finish(start(&imported), 5, true);
         finish(start(&imported), 5, true);
         let recovery = Simulation::load_from_slot(&root, &SlotId::autosave(5)).unwrap();
@@ -4417,7 +4410,6 @@ mod p4_fix_esc_tests {
         save.request.slot = slot.clone();
         let mut state = uiw.write::<SessionState>();
         state.update_slot_catalog(session::discover_slots(&root));
-        state.migrated = true;
         state.autosave_recovery = Some(slot.clone());
         state.autosave_revision = Some(save.revision);
         drop(state);
@@ -4473,19 +4465,18 @@ mod p4_fix_esc_tests {
     }
 
     #[test]
-    fn save_as_f2_keeps_migration_status_so_autosave_still_protects_originals() {
+    fn save_as_sets_the_active_slot_after_commit() {
         let (uiw, mut save, progress) = save_ack_fixture();
         save.request.kind = SaveKind::SaveAs;
-        uiw.write::<SessionState>().migrated = true;
+        let slot = SlotId::new("second").unwrap();
+        save.request.slot = slot.clone();
         apply_save_result(
             &uiw,
             save,
             Ok((progress, simulation::SavePhase::Complete)),
             SaveDisposition::Current,
         );
-        // The simulation still protects the legacy originals (its replay
-        // keeps migrated_city), so the session must keep avoiding them.
-        assert!(uiw.read::<SessionState>().migrated);
+        assert_eq!(uiw.read::<SessionState>().snapshot_slot(), Some(&slot));
     }
 
     #[test]
@@ -4693,6 +4684,48 @@ struct StartupWorld {
     failed_snapshots: FailedSnapshots,
     loaded_entry: Option<common::saveload::SlotEntry>,
     message: Option<String>,
+}
+
+fn startup_install(uiw: &UiWorld, result: Result<StartupWorld, String>) -> Option<Install> {
+    match result {
+        Ok(startup) => Some(Install::Startup(startup)),
+        Err(error) => {
+            log::error!("{error}");
+            // Leave the dormant placeholder unassigned. New Game and Load
+            // can still install a city without claiming the refused slot.
+            let mut state = uiw.write::<SessionState>();
+            state.starting_up = false;
+            state.refresh_slots = true;
+            drop(state);
+            uiw.write::<SaveLoadState>().startup_message = Some(error);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn p01_refused_startup_keeps_the_menu_available_for_another_city() {
+    crate::init::ensure_test_env();
+    let uiw = UiWorld::with_defaults();
+    *uiw.write::<SessionScreen>() = SessionScreen::MainMenu;
+    uiw.write::<SessionState>().starting_up = true;
+    let message = simulation::SaveLoadError::Incompatible {
+        version: "0.15.1".into(),
+    }
+    .to_string();
+    assert!(startup_install(&uiw, Err(message.clone())).is_none());
+    let state = uiw.read::<SessionState>();
+    assert!(!state.starting_up && state.refresh_slots);
+    assert!(state.snapshot_slot().is_none());
+    assert!(matches!(
+        *uiw.read::<SessionScreen>(),
+        SessionScreen::MainMenu
+    ));
+    assert_eq!(
+        uiw.read::<SaveLoadState>().startup_message.as_deref(),
+        Some(message.as_str())
+    );
 }
 
 fn startup_world() -> Result<StartupWorld, String> {
