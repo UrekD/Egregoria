@@ -1003,6 +1003,11 @@ fn command_label(command: &str) -> &'static str {
         "SetFreightTerminalPolicy" => "Set freight terminal policy",
         "MapRetrofitServiceAccess" => "Restore service access",
         "SetLotLayout" => "Change plot layout",
+        "DistrictCreate" => "Create district",
+        "DistrictPaint" => "Paint district",
+        "DistrictSetPolicy" => "Set district policy",
+        "DistrictEdit" => "Edit district",
+        "DistrictRemove" => "Delete district",
         "MapMakeWalkingPath" => "Build footpath",
         "MapPlaceParkingLot" => "Build parking lot",
         "UndoConstruction" => "Undo",
@@ -1871,6 +1876,15 @@ mod tests {
     #[test]
     fn zone2_lot_layout_has_a_command_label() {
         assert_eq!(command_label("SetLotLayout"), "Change plot layout");
+    }
+
+    #[test]
+    fn districts_have_command_labels() {
+        assert_eq!(command_label("DistrictCreate"), "Create district");
+        assert_eq!(command_label("DistrictPaint"), "Paint district");
+        assert_eq!(command_label("DistrictSetPolicy"), "Set district policy");
+        assert_eq!(command_label("DistrictEdit"), "Edit district");
+        assert_eq!(command_label("DistrictRemove"), "Delete district");
     }
 
     #[test]
