@@ -473,9 +473,7 @@ fn fixture_house(test: &mut TestCtx, lot: crate::map::LotID) -> BuildingID {
 }
 
 /// Fill every bed of a fixture clinic through the real admission path. Each
-/// holder gets its own house (a single household's capacity would refuse the
-/// rest) and leaves it again on admission, so no holder ever counts as a
-/// catchment site itself.
+/// holder gets its own house and remains a resident there during treatment.
 fn occupy_all_beds(test: &mut TestCtx, clinic: crate::map::BuildingID, road: crate::map::RoadID) {
     use crate::services::health::{
         clinic_spec, occupy_fixture_bed, BedRef, CaseOrigin, Conditions, Severity,
@@ -528,9 +526,8 @@ fn occupy_all_beds(test: &mut TestCtx, clinic: crate::map::BuildingID, road: cra
     }
 }
 
-/// Round-3 item 1: walk-in attribution. Telemetry charges the clinic that
-/// would actually receive the patient — the nearest catchment clinic with a
-/// vacant bed — never merely the nearest clinic when it is full.
+/// The first clinic in the cursor order is also the nearest in this fixture.
+/// Once full, it must receive none of the estimated walk-ins.
 #[test]
 fn s0_clinic_estimates_charge_the_receiving_clinic() {
     use crate::services::health::{clinic_spec, Conditions};
@@ -605,6 +602,7 @@ fn s0_occupancy_only_refresh_keeps_cached_distances() {
     use crate::map_dynamic::coverage_update;
     use prototypes::{GameTime, Tick};
     let (mut test, station, _site, crew) = staffed_fire_at_alarm();
+    let home = test.g.world.humans[crew[0]].home.house;
     // First fire pass: REFRESH_SLOT offset lands on COVERAGE_KINDS index 1 (Fire).
     *test.g.write::<GameTime>() = GameTime::new(Tick(REFRESH_SLOT + REFRESH_SLOT / 2));
     coverage_update(&mut test.g);
@@ -616,21 +614,12 @@ fn s0_occupancy_only_refresh_keeps_cached_distances() {
         .clone();
     assert!(before.distance_passes >= 1);
     assert!(
-        !before.response.is_empty(),
-        "the fixture must measure at least one distance"
+        before.response.contains_key(&(station, home)),
+        "the exact home whose occupancy changes was measured"
     );
     assert!(before.capacity.contains_key(&station));
 
-    // Occupancy-only change: a second resident in an EXISTING fixture house
-    // (a crew worker's home — a registered residence with room) — no build
-    // after measurement, no topology or address edit. The response map
-    // cannot change; only the occupancy revision moves.
-    let home = test.g.world.humans[crew[0]].home.house;
-    let soul = crate::souls::human::spawn_human(&mut test.g, home)
-        .expect("the fixture home must have room");
-    test.g
-        .write::<crate::map_dynamic::BuildingInfos>()
-        .add_resident(home, SoulID::Human(soul));
+    crate::souls::human::spawn_human(&mut test.g, home).expect("the fixture home must have room");
 
     // Next fire pass in the following refresh interval.
     *test.g.write::<GameTime>() =
@@ -1033,103 +1022,88 @@ fn s0_split_demand_relief_is_layout_invariant() {
 /// uninterrupted run converged on.
 #[test]
 fn s0_forced_exhaustion_reloads_on_identical_publication_ticks() {
-    use crate::map_dynamic::{coverage_update, set_telemetry_scan_budget};
+    use crate::map_dynamic::set_telemetry_scan_budget;
     use common::saveload::{SlotId, SnapshotRevision};
-    use prototypes::{GameTime, Tick, TICKS_PER_MINUTE};
 
-    // Both runs share the one-visit exhaustion; a publication tick is a tick
-    // at which the measuring pass published, observed by stepping the
-    // natural refresh cadence.
-    set_telemetry_scan_budget(Some(1));
-    let start = 3 * TICKS_PER_MINUTE;
-
-    // Uninterrupted run: step until the cache converges, recording ticks.
-    let (mut control, _station, _house) = two_road_city();
-    let mut entry = first_fire_pass(&mut control);
-    assert!(entry.partial(), "the forced budget must stop partial");
-    let mut control_ticks = vec![start];
-    let mut tick = start + REFRESH_INTERVAL;
-    while entry.partial() {
-        assert!(
-            control_ticks.len() <= 4096,
-            "the resumed passes must converge"
-        );
-        *control.g.write::<GameTime>() = GameTime::new(Tick(tick));
-        coverage_update(&mut control.g);
-        control_ticks.push(tick);
-        tick += REFRESH_INTERVAL;
-        entry = control
-            .g
-            .read::<CoverageGrid>()
-            .kind_telemetry(ServiceKind::Fire)
-            .expect("fire telemetry")
-            .clone();
+    fn step(
+        sim: &mut Simulation,
+        schedule: &mut crate::utils::scheduler::SeqSchedule,
+        publications: &mut Vec<u64>,
+    ) -> Option<bool> {
+        let passes = |sim: &Simulation| {
+            sim.read::<CoverageGrid>()
+                .kind_telemetry(ServiceKind::Fire)
+                .map_or(0, |entry| entry.capacity_passes)
+        };
+        let before = passes(sim);
+        sim.tick(schedule, []);
+        if passes(sim) == before {
+            return None;
+        }
+        publications.push(sim.get_tick());
+        Some(
+            sim.read::<CoverageGrid>()
+                .kind_telemetry(ServiceKind::Fire)
+                .unwrap()
+                .partial(),
+        )
     }
-    let control_final = entry;
 
-    // Reloaded run: identical city and exhaustion, saved immediately after
-    // the first interrupted publication, then stepped on the same cadence.
-    let (mut exhausted, _s, _h) = two_road_city();
-    let first = first_fire_pass(&mut exhausted);
-    assert!(first.partial(), "the forced budget must stop partial");
+    // Keep the map fixed and let the stock scheduler choose every publication.
+    set_telemetry_scan_budget(Some(1));
+    let (mut control, station, house) = two_road_city();
+    let mut schedule = Simulation::schedule();
+    schedule.retain_systems(|name| name == "coverage_update");
+    let mut control_ticks = Vec::new();
+    let first = (0..=REFRESH_INTERVAL)
+        .find_map(|_| step(&mut control.g, &mut schedule, &mut control_ticks));
+    assert_eq!(first, Some(true));
+
     let root = TempDir(std::env::temp_dir().join(format!("egr-s0-exhaust-{}", std::process::id())));
     std::fs::create_dir_all(&root.0).unwrap();
     let slot = SlotId::new("s0-exhaust").unwrap();
-    exhausted
+    control
         .g
         .save_to_slot(&root.0, &slot, SnapshotRevision::new(1))
         .unwrap();
     let mut reloaded = Simulation::load_from_slot(&root.0, &slot).unwrap();
-
-    // Telemetry is serde-skipped: the reloaded run rescans from scratch, so
-    // it converges exactly one publication pass later than the uninterrupted
-    // run — the reload itself shifts no tick arithmetic.
-    let mut reloaded_ticks = vec![start];
-    let mut entry = reloaded
+    assert!(reloaded
         .read::<CoverageGrid>()
         .kind_telemetry(ServiceKind::Fire)
-        .cloned();
-    let mut tick = start + REFRESH_INTERVAL;
-    while !matches!(&entry, Some(telemetry) if !telemetry.partial()) {
-        assert!(
-            reloaded_ticks.len() <= 4096,
-            "the resumed passes must converge"
-        );
-        *reloaded.write::<GameTime>() = GameTime::new(Tick(tick));
-        coverage_update(&mut reloaded);
-        reloaded_ticks.push(tick);
-        tick += REFRESH_INTERVAL;
-        let published = reloaded
-            .read::<CoverageGrid>()
-            .kind_telemetry(ServiceKind::Fire)
-            .cloned();
-        assert!(
-            published.is_some(),
-            "the reloaded run must republish on the scheduled slot"
-        );
-        entry = published;
+        .is_none());
+    assert_eq!(control.g.hashes(), reloaded.hashes());
+
+    let mut resumed_schedule = Simulation::schedule();
+    resumed_schedule.retain_systems(|name| name == "coverage_update");
+    let mut reloaded_ticks = control_ticks.clone();
+    let mut completed = None;
+    let mut cold_completed = None;
+    // At most two seeds and one pop per directed edge, plus a settled pass.
+    let limit = (2 * control.g.map().roads().len() as u64 + 3) * REFRESH_INTERVAL;
+    for _ in 0..limit {
+        if step(&mut control.g, &mut schedule, &mut control_ticks) == Some(false) {
+            completed.get_or_insert(control_ticks.len());
+        }
+        if step(&mut reloaded, &mut resumed_schedule, &mut reloaded_ticks) == Some(false) {
+            cold_completed = Some(reloaded_ticks.len());
+            break;
+        }
     }
     set_telemetry_scan_budget(None);
+    assert_eq!(control_ticks, reloaded_ticks);
     assert_eq!(
-        reloaded_ticks.len(),
-        control_ticks.len() + 1,
-        "the cold rescan costs exactly one publication pass"
+        cold_completed,
+        Some(completed.expect("control converged") + 1),
+        "reloading discards exactly one partial pass"
     );
-    assert_eq!(
-        reloaded_ticks[..control_ticks.len()],
-        control_ticks[..],
-        "the reloaded run publishes on the uninterrupted run's observed ticks"
-    );
-    let after = entry.expect("the reloaded run converged");
-    assert_eq!(
-        after.response, control_final.response,
-        "the resumed cache equals the uninterrupted cache"
-    );
-    assert_eq!(
-        after.plan.providers.len(),
-        control_final.plan.providers.len(),
-        "the planner republishes identically after reload"
-    );
+    let control_grid = control.g.read::<CoverageGrid>();
+    let cold_grid = reloaded.read::<CoverageGrid>();
+    let full = control_grid.kind_telemetry(ServiceKind::Fire).unwrap();
+    let after = cold_grid.kind_telemetry(ServiceKind::Fire).unwrap();
+    assert!(full.response.contains_key(&(station, house)));
+    assert_eq!(after.response, full.response);
+    assert_eq!(after.plan.providers.len(), full.plan.providers.len());
+    assert_eq!(control.g.hashes(), reloaded.hashes());
 }
 
 /// §8/identity: the risk-sampling cursor (budget state) survives save/reload,
