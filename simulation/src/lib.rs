@@ -1758,7 +1758,14 @@ impl Simulation {
     /// with an explicit untouched-file error: it is never backed up and never
     /// replaced by a fresh world.
     pub fn load_or_new(save_name: &str) -> Result<(Self, Option<String>), String> {
-        let error = match Self::load_from_disk(save_name) {
+        Self::finish_startup(save_name, Self::load_from_disk(save_name))
+    }
+
+    fn finish_startup(
+        save_name: &str,
+        loaded: Result<Self, SaveLoadError>,
+    ) -> Result<(Self, Option<String>), String> {
+        let error = match loaded {
             Ok(sim) => return Ok((sim, None)),
             Err(SaveLoadError::NotFound) => {
                 require_vacant_world(save_name)?;
@@ -1782,12 +1789,14 @@ impl Simulation {
             SaveLoadError::IncompatibleReplay { .. } => {
                 return Err(format!("{error}. The save was left untouched."));
             }
+            SaveLoadError::SnapshotChanged => {
+                return Err("Save changed while loading. Please retry.".into());
+            }
             // Load-side errors that carry no version and are not refused
             // above: back them up like any other unreadable save. NotFound
             // and Io are returned by the load above before this match runs;
             // the arm keeps the pattern exhaustive.
-            SaveLoadError::SnapshotChanged
-            | SaveLoadError::Encode(_)
+            SaveLoadError::Encode(_)
             | SaveLoadError::SnapshotWrite(_)
             | SaveLoadError::NotFound
             | SaveLoadError::Io(_) => None,

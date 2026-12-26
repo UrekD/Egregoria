@@ -614,6 +614,22 @@ fn disk_and_slot_never_replace_or_remove_a_linked_recording() {
 }
 
 #[test]
+fn polish_changed_snapshot_refuses_startup_backup() {
+    let save = "p02changing";
+    let (test, paths) = recorded(save);
+    let before = pair(&paths);
+    fs::write(&paths.meta, b"preserve").unwrap();
+    let result = Simulation::finish_startup(save, Err(SaveLoadError::SnapshotChanged));
+    assert!(matches!(result, Err(ref message) if message.contains("retry")));
+    assert_eq!(pair(&paths), before);
+    assert_eq!(fs::read(&paths.meta).unwrap(), b"preserve");
+    let (reopened, message) = Simulation::load_or_new(save).unwrap();
+    assert!(message.is_none());
+    assert_eq!(reopened.hashes(), test.g.hashes());
+}
+
+#[test]
+#[test]
 fn fix_recovery_backs_up_family_and_can_resume_after_save() {
     let dir = claim_save_dir("recover");
     let _test = TestCtx::new_fast();
