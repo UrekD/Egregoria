@@ -33,6 +33,7 @@ pub(super) mod yard;
 
 use frontage::FrontageInvalidation;
 pub(crate) use map_mesh::intersection_mesh;
+pub(crate) use terrain::GroundCell;
 use water::WaterRender;
 pub(crate) use water::{water_color, WATER_OVERVIEW_POOL, WATER_TILE_PITCH};
 

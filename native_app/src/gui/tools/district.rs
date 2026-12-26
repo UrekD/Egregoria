@@ -2,6 +2,7 @@ use crate::gui::notifications::command_message;
 use crate::gui::{ErrorTooltip, GuiState, Tool};
 use crate::inputmap::{InputAction, InputMap, UnitInput};
 use crate::rendering::immediate::{ImmediateDraw, SurfaceBatch};
+use crate::rendering::GroundCell;
 use crate::uiworld::UiWorld;
 use geom::{vec2, LinearColor, Vec2, Vec3, OBB};
 use goryak::{
@@ -364,6 +365,7 @@ impl DistrictOverlay {
         let mut fills = Vec::new();
         let mut slopes = std::collections::BTreeMap::<u8, Vec<[Vec3; 4]>>::new();
         let mut surfaces = Vec::new();
+        let mut tiles = Vec::new();
         let m = DISTRICT_CELL_M;
         for x in key.low.0..=key.high.0 {
             let column = (x, key.low.1)..=(x, key.high.1);
@@ -376,17 +378,17 @@ impl DistrictOverlay {
                         return None;
                     }
                     let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * m;
-                    let tiles = cell_tiles(env, center, 0.4);
+                    cell_tiles(env, center, 0.4, &mut tiles);
                     if let Some(z) = level(&tiles) {
                         Some((y, id, z))
                     } else {
                         let quads = slopes.entry(district.color).or_default();
-                        quads.extend(tiles);
                         // Limit each vertex buffer to 65,536 vertices.
-                        if quads.len() == 16_384 {
+                        if quads.len() + tiles.len() > 16_384 {
                             let color = linear_color(swatch(district.color)).a(0.35);
                             surfaces.push(SurfaceBatch::new(std::mem::take(quads), color));
                         }
+                        quads.extend_from_slice(&tiles);
                         None
                     }
                 })
@@ -581,7 +583,8 @@ fn refused_color() -> LinearColor {
 
 // A district cell covers four 16 m terrain tiles. Sample the nine
 // shared terrain nodes, but take water from inside each half-open tile.
-fn cell_tiles(env: &Environment, center: Vec2, lift: f32) -> [[Vec3; 4]; 4] {
+fn cell_tiles(env: &Environment, center: Vec2, lift: f32, tiles: &mut Vec<[Vec3; 4]>) {
+    tiles.clear();
     let pitch = DISTRICT_CELL_M * 0.5;
     let origin = center - Vec2::splat(pitch);
     let upper = env.bounds().ur - Vec2::splat(0.01);
@@ -589,27 +592,43 @@ fn cell_tiles(env: &Environment, center: Vec2, lift: f32) -> [[Vec3; 4]; 4] {
         let p = origin + vec2((i % 3) as f32, (i / 3) as f32) * pitch;
         p.z(env.true_height(p.min(upper)).unwrap_or_default())
     });
-    std::array::from_fn(|i| {
-        let k = i + i / 2;
+    for k in [0, 1, 3, 4] {
         let inside = nodes[k].xy() + Vec2::splat(pitch * 0.5);
         let water = env
             .water_surface_elevation(inside)
             .unwrap_or(f32::NEG_INFINITY);
-        let mut quad = [k, k + 1, k + 4, k + 3].map(|n| {
-            let p = nodes[n];
-            p.xy().z(p.z.max(water) + lift)
-        });
-        // Match the alternating diagonal of the heightmap at native resolution.
-        let tile = nodes[k].xy() / pitch;
-        let (x, y) = (tile.x as u32, tile.y as u32);
-        if (x + y + x / 2 + y / 2) % 2 != 0 {
-            quad.rotate_left(1);
+        let corners = [k, k + 1, k + 4, k + 3].map(|n| nodes[n]);
+        let [ll, lr, ur, ul] = corners;
+        // A planar tile needs no subdivision unless it crosses the waterline.
+        if corners.iter().all(|p| p.z <= water)
+            || (ll.z - lr.z == ul.z - ur.z && corners.iter().all(|p| p.z >= water))
+        {
+            tiles.push(corners.map(|p| p.xy().z(p.z.max(water) + lift)));
+            continue;
         }
-        quad
-    })
+
+        // Match the yards' LOD0 squares and diagonals. SurfaceBatch splits
+        // corners 1 and 3, so rotate when the terrain splits 0 and 2.
+        let step = GroundCell::SIZE;
+        let count = (pitch / step) as usize;
+        for y in 0..count {
+            for x in 0..count {
+                let base = ll.xy() + vec2(x as f32, y as f32) * step;
+                let square = geom::AABB::new_ll_size(base, Vec2::splat(step));
+                let mut quad = square.points().map(|p| {
+                    let z = env.true_height(p.min(upper)).unwrap_or_default();
+                    p.z(z.max(water) + lift)
+                });
+                if GroundCell::indices_at(base)[2] == 2 {
+                    quad.rotate_left(1);
+                }
+                tiles.push(quad);
+            }
+        }
+    }
 }
 
-fn level(tiles: &[[Vec3; 4]; 4]) -> Option<f32> {
+fn level(tiles: &[[Vec3; 4]]) -> Option<f32> {
     let z = tiles[0][0].z;
     tiles.iter().flatten().all(|p| p.z == z).then_some(z)
 }
@@ -618,11 +637,12 @@ fn draw_cell(draw: &mut ImmediateDraw, env: &Environment, (x, y): DCell, color: 
     let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * DISTRICT_CELL_M;
     let side = DISTRICT_CELL_M - 1.0;
     let area = OBB::new(center, Vec2::X, side, side);
-    let tiles = cell_tiles(env, center, 0.55);
+    let mut tiles = Vec::new();
+    cell_tiles(env, center, 0.55, &mut tiles);
     if let Some(height) = level(&tiles) {
         draw.obb(area, height).color(color.a(0.38));
     } else {
-        draw.surface(SurfaceBatch::new(tiles.to_vec(), color.a(0.38)));
+        draw.surface(SurfaceBatch::new(tiles, color.a(0.38)));
     }
     draw_outline(draw, env, &area, water_floor(env, &area), color);
 }
@@ -914,7 +934,9 @@ mod tests {
         assert!(env.is_water(vec2(96., 80.)));
         assert!(!env.is_water(vec2(88., 80.)));
         for center in [vec2(80., 80.), vec2(112., 80.)] {
-            for tile in cell_tiles(&env, center, 0.4) {
+            let mut tiles = Vec::new();
+            cell_tiles(&env, center, 0.4, &mut tiles);
+            for tile in tiles {
                 let inside = (tile[0].xy() + tile[2].xy()) * 0.5;
                 let water = env
                     .water_surface_elevation(inside)
@@ -931,6 +953,31 @@ mod tests {
     fn district_fill_and_preview_follow_four_metre_slope() {
         let mut env = Environment::new(1, 1);
         env.terrain_apply(env.bounds(), |p| 10. + p.x / 8.);
+        check_district_surface(&env, 24);
+    }
+
+    #[test]
+    fn polish_district_raised_center_follows_ground_triangles() {
+        let mut env = Environment::new(1, 1);
+        env.terrain_apply(env.bounds(), |p| {
+            if p.xy() == vec2(80., 80.) {
+                14.
+            } else {
+                10.
+            }
+        });
+        // The heightmap stores quantized heights.
+        let low = env.true_height(vec2(64., 64.)).unwrap();
+        let high = env.true_height(vec2(80., 80.)).unwrap();
+        assert!(high - low > 3.9);
+        assert_eq!(
+            env.true_height(vec2(72., 72.)),
+            Some(low + (high - low) * 0.25)
+        );
+        check_district_surface(&env, 4 * 16 * 6);
+    }
+
+    fn check_district_surface(env: &Environment, expected_indices: usize) {
         let mut districts = Districts::default();
         let id = DistrictID(0);
         districts.defs.insert(id, district(DistrictState::Active));
@@ -942,10 +989,10 @@ mod tests {
             low: (2, 2),
             high: (2, 2),
         };
-        let overlay = DistrictOverlay::build(key, &districts, &env);
+        let overlay = DistrictOverlay::build(key, &districts, env);
         let mut draw = ImmediateDraw::default();
         overlay.draw(&mut draw);
-        draw_cell(&mut draw, &env, (2, 2), LinearColor::WHITE);
+        draw_cell(&mut draw, env, (2, 2), LinearColor::WHITE);
         let mut fills = 0;
         for order in draw.orders {
             let lift = if fills == 0 { 0.4 } else { 0.55 };
@@ -969,7 +1016,7 @@ mod tests {
                         None,
                         1.,
                     ));
-                    assert_eq!(indices.len(), 24);
+                    let mut cache = None;
                     let mut area = 0.;
                     for tri in indices.chunks_exact(3) {
                         let [a, b, c] =
@@ -977,11 +1024,19 @@ mod tests {
                         for p in [a, b, c] {
                             check(p);
                         }
+                        let mid = (a + b + c) / 3.;
+                        let ground =
+                            GroundCell::at(&mut cache, mid.xy(), &|p| env.true_height(p)).unwrap();
+                        assert!(
+                            (mid.z - ground.height(mid.xy()) - lift).abs() < 0.001,
+                            "triangle center {mid:?}, lift {lift}"
+                        );
                         let twice_area = (b - a).cross(c - a).z;
                         assert!(twice_area > 0.);
                         area += twice_area / 2.;
                     }
                     assert_eq!(area, 32. * 32.);
+                    assert_eq!(indices.len(), expected_indices);
                 }
                 _ => continue,
             }
