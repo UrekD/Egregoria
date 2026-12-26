@@ -1592,11 +1592,16 @@ mod tests {
     // growth passes cannot be reached in a unit budget, and the splice is the
     // same state the sim writes when it marks a site abandoned.
     fn abandon_a_house(city: &mut ScenarioCtx) -> BuildingID {
+        let house = fill_houses(city, 1)[0];
+        abandon_house(city, house, None);
+        house
+    }
+
+    fn abandon_house(city: &mut ScenarioCtx, house: BuildingID, size: Option<f32>) {
         use common::saveload::Bincode;
         use simulation::map::{
             Density, GrowableDevelopment, GrowableSiteState, ZoneCell, ZoneKind,
         };
-        let house = fill_houses(city, 1)[0];
         let profile = GrowableDevelopment {
             zone: ZoneCell {
                 kind: ZoneKind::Residential,
@@ -1620,6 +1625,14 @@ mod tests {
             .windows(record.len())
             .position(|bytes| bytes == record.as_slice())
             .expect("the house record must be inside the map encoding");
+        if let Some(size) = size {
+            let mut building = city.sim.map().get(house).unwrap().clone();
+            building.obb = geom::OBB::new(building.obb.center(), Vec2::X, size, size);
+            encoded.splice(
+                start..start + record.len(),
+                Bincode::encode(&building).unwrap(),
+            );
+        }
         let option = start + record.len() - 1;
         assert_eq!(encoded[option], 0, "a built house has no development yet");
         encoded.splice(option..=option, Bincode::encode(&Some(profile)).unwrap());
@@ -1628,7 +1641,33 @@ mod tests {
             city.sim.map().get(house).unwrap().is_abandoned_growable(),
             "the fixture abandoned the growable"
         );
-        house
+    }
+
+    #[test]
+    fn auto_bulldoze_skips_eight_unaffordable_sites_before_eligible_order() {
+        let mut city = city();
+        let houses = fill_houses(&mut city, 9);
+        assert_eq!(houses.len(), 9);
+        for (i, &id) in houses.iter().enumerate() {
+            abandon_house(&mut city, id, Some(if i < 8 { 30. } else { 10. }));
+        }
+        let funds = demolition_quote(&city.sim, houses[8]).unwrap().quote.price;
+        city.sim.write::<simulation::economy::Government>().money = funds;
+        for &id in &houses[..8] {
+            assert!(id < houses[8]);
+            assert!(demolition_quote(&city.sim, id).unwrap().quote.price > funds);
+        }
+        crate::init::init();
+        let ui = UiWorld::with_defaults();
+        ui.write::<Settings>().auto_bulldoze_abandoned = true;
+        auto_bulldoze_sweep(&city.sim, &ui);
+        let Some(crate::sim_thread::Request::Batch(commands)) =
+            crate::game_loop::stage_frame_commands(&ui).ok().flatten()
+        else {
+            panic!("expected an automatic order");
+        };
+        assert!(matches!(commands.as_ref(),
+            [WorldCommand::MapStartDemolition { site, .. }] if *site == houses[8]));
     }
 
     #[test]
