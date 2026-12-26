@@ -62,6 +62,74 @@ struct Drag {
     primary: UnitInput,
 }
 
+enum StrokeStart {
+    Ray(geom::Ray3),
+    Cell(Vec2),
+}
+
+pub(crate) struct DeferredStroke {
+    start: StrokeStart,
+    primary: UnitInput,
+    target: Option<DistrictID>,
+    end: Option<geom::Ray3>,
+}
+
+impl DeferredStroke {
+    pub(crate) fn complete(&self) -> bool {
+        self.end.is_some()
+    }
+
+    pub(crate) fn allowed(&self, input: &InputMap) -> bool {
+        input.select_input_allowed(&self.primary)
+    }
+
+    pub(crate) fn released(&self, input: &InputMap, pointer: &engine::PointerFrame) -> bool {
+        released(&self.primary, input, pointer)
+    }
+
+    pub(crate) fn finish(&mut self, ray: geom::Ray3) {
+        self.end = Some(ray);
+    }
+
+    pub(crate) fn submit(self, sim: &Simulation, uiw: &UiWorld) {
+        let districts = sim.read::<Districts>();
+        let mut gui = uiw.write::<GuiState>();
+        let panel = &mut gui.windows.districts;
+        panel.refresh(uiw, &districts);
+        draw_districts(sim, uiw, &districts, &mut panel.tool.overlay);
+        drop(gui);
+        let map = sim.map();
+        let cell = |ray| {
+            crate::inputmap::SurfaceHits::cast(map.environment(), ray)
+                .nearest()
+                .map(|hit| (hit.xy() / DISTRICT_CELL_M).floor())
+        };
+        let start = match self.start {
+            StrokeStart::Ray(ray) => cell(ray),
+            StrokeStart::Cell(start) => Some(start),
+        };
+        if let (Some(start), Some(end)) = (start, self.end.and_then(cell)) {
+            quote_stroke(
+                sim,
+                uiw,
+                &districts,
+                paint_area(start, end),
+                self.target,
+                true,
+            );
+        } else {
+            crate::session::notify(uiw, "The district stroke is outside the map.");
+        }
+    }
+}
+
+fn released(primary: &UnitInput, input: &InputMap, pointer: &engine::PointerFrame) -> bool {
+    match primary {
+        UnitInput::Mouse(button) => pointer.released_buttons.contains(button),
+        _ => !input.select_input_held(primary),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DistrictTool {
     pub(crate) selected: Option<DistrictID>,
@@ -86,6 +154,44 @@ struct DistrictOverlay {
 }
 
 impl DistrictTool {
+    fn target(&self) -> Option<Option<DistrictID>> {
+        match self.brush? {
+            Brush::Paint => self.selected.map(Some),
+            Brush::Unpaint => Some(None),
+        }
+    }
+
+    pub(crate) fn defer(
+        &mut self,
+        input: &InputMap,
+        pointer: &engine::PointerFrame,
+        ray: geom::Ray3,
+    ) -> Option<DeferredStroke> {
+        let target = self.target()?;
+        if let Some(drag) = &self.drag {
+            if !released(&drag.primary, input, pointer) {
+                return None;
+            }
+            let drag = self.drag.take()?;
+            return Some(DeferredStroke {
+                start: StrokeStart::Cell(drag.start),
+                primary: drag.primary,
+                target,
+                end: Some(ray),
+            });
+        }
+        Some(DeferredStroke {
+            start: StrokeStart::Ray(ray),
+            primary: input.select_press()?,
+            target,
+            end: None,
+        })
+    }
+
+    pub(crate) fn unpaint(&mut self) {
+        self.arm(Some(Brush::Unpaint));
+    }
+
     pub(crate) fn activate(&mut self) {
         self.arm(self.selected.map(|_| Brush::Paint));
     }
@@ -157,7 +263,7 @@ pub(crate) fn properties(uiw: &UiWorld, sim: &Simulation) {
                 state.arm(Some(Brush::Paint));
             }
             if selectable_label_primary(state.brush == Some(Brush::Unpaint), "Unpaint").clicked {
-                state.arm(Some(Brush::Unpaint));
+                state.unpaint();
             }
             let hint = match (state.brush, selected) {
                 (Some(Brush::Paint), Some((id, district))) => {
@@ -333,16 +439,7 @@ pub(crate) fn update_brush(
         return;
     }
 
-    let target = match state.brush {
-        Some(Brush::Paint) => {
-            let Some(id) = state.selected else {
-                return;
-            };
-            Some(id)
-        }
-        Some(Brush::Unpaint) => None,
-        None => return,
-    };
+    let Some(target) = state.target() else { return };
     let map = sim.map();
     let env = map.environment();
     let hit = input
@@ -358,16 +455,11 @@ pub(crate) fn update_brush(
     let can_author = uiw.can_author();
     let (start, commit) = match state.drag.take() {
         Some(drag) if can_author && input.select_input_allowed(&drag.primary) => {
-            let (held, released) = match &drag.primary {
-                UnitInput::Mouse(button) => (
-                    pointer.held_buttons.contains(button),
-                    pointer.released_buttons.contains(button),
-                ),
-                primary => {
-                    let held = input.select_input_held(primary);
-                    (held, !held)
-                }
+            let held = match &drag.primary {
+                UnitInput::Mouse(button) => pointer.held_buttons.contains(button),
+                primary => input.select_input_held(primary),
             };
+            let released = released(&drag.primary, &input, &pointer);
             let start = if held || released { drag.start } else { cell };
             if held && !released {
                 state.drag = Some(drag);
@@ -383,8 +475,19 @@ pub(crate) fn update_brush(
         }
         _ => (cell, false),
     };
-    let area = paint_area(start, cell);
+    quote_stroke(sim, uiw, districts, paint_area(start, cell), target, commit);
+}
 
+fn quote_stroke(
+    sim: &Simulation,
+    uiw: &UiWorld,
+    districts: &Districts,
+    area: OBB,
+    target: Option<DistrictID>,
+    commit: bool,
+) {
+    let map = sim.map();
+    let env = map.environment();
     let treasury = sim.read::<Government>().money;
     let mut draw = uiw.write::<ImmediateDraw>();
     let tooltip = match districts.prepare_paint(&map, &area, target, &mut DistrictMeter::default())
