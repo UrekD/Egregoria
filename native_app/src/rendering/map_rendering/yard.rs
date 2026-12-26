@@ -28,10 +28,10 @@ pub(crate) const YARD_LIFT: f32 = 0.015;
 /// Cell pitch for yard sampling, matching the zoning fill's 8 m pitch.
 pub(crate) const YARD_CELL_M: f32 = 8.0;
 
-/// Cells are subdivided at most twice (8 → 4 → 2 m) near exclusions; a 2 m
+/// Subdivide up to three times (8 → 4 → 2 → 1 m) to keep narrow flanks. A 1 m
 /// cell still overlapping an exclusion is dropped, so no plate pokes into
 /// walk, foundation or parking surfaces.
-const YARD_MAX_SUBDIV: u32 = 2;
+const YARD_MAX_SUBDIV: u32 = 3;
 
 /// Wall-clock rebuild budget per frame, like the zoning overlay's.
 const YARD_REBUILD_BUDGET: Duration = Duration::from_millis(2);
@@ -203,101 +203,158 @@ fn walk_cells(region: AABB, mut f: impl FnMut(AABB)) {
     }
 }
 
-/// Emits one plate's triangles over `region` (the plate footprint clipped to
-/// the chunk being built). Pure geometry: the caller supplies terrain
-/// sampling and the road-footprint query.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_plate_geometry(
+/// A paused plate owns only the subdivision stack and the current clipped fan.
+/// No terrain sampling or triangle emission happens beyond the frame allowance.
+#[derive(Default)]
+struct PlateWalk {
+    cells: Vec<(AABB, u32)>,
+    parts: Vec<[Vec2; 3]>,
+    fan: Poly,
+    at: usize,
+}
+
+impl PlateWalk {
+    fn new(region: AABB) -> Self {
+        let mut walk = Self::default();
+        walk_cells(region, |cell| walk.cells.push((cell, 0)));
+        walk.cells.reverse();
+        walk
+    }
+
+    fn emit(
+        &mut self,
+        plate: &YardPlate,
+        exclusions: &[Poly],
+        blocked: &dyn Fn(AABB) -> bool,
+        sample: &dyn Fn(Vec2) -> Option<f32>,
+        budget: &mut FrameBudget,
+        mut emit: impl FnMut(YardTri),
+    ) -> bool {
+        loop {
+            if self.at + 1 >= self.fan.len() && self.parts.is_empty() && self.cells.is_empty() {
+                return true;
+            }
+            if !budget.advance() {
+                return false;
+            }
+            if self.at + 1 < self.fan.len() {
+                let (p, q, r) = (self.fan[0], self.fan[self.at], self.fan[self.at + 1]);
+                self.at += 1;
+                if cross2(q - p, r - p).abs() <= 1e-6 {
+                    continue;
+                }
+                let (Some(a), Some(b), Some(c)) = (sample(p), sample(q), sample(r)) else {
+                    continue;
+                };
+                budget.remaining -= 1;
+                emit(YardTri {
+                    a: p.z(a + YARD_LIFT),
+                    b: q.z(b + YARD_LIFT),
+                    c: r.z(c + YARD_LIFT),
+                });
+                continue;
+            }
+            if let Some(part) = self.parts.pop() {
+                self.fan = clip_to_convex(&part, &plate.shape.corners);
+                self.at = 1;
+                continue;
+            }
+            let (cell, depth) = self.cells.pop().unwrap();
+            let corners = cell.points();
+            if blocked(cell) || exclusions.iter().any(|e| convex_overlap(&corners, e)) {
+                if depth < YARD_MAX_SUBDIV {
+                    self.cells.extend(
+                        quadrants(cell)
+                            .into_iter()
+                            .rev()
+                            .map(|sub| (sub, depth + 1)),
+                    );
+                }
+                continue;
+            }
+            // Match the terrain diagonal, then subdivide each half at its midpoints.
+            let [ll, lr, ur, ul] = corners;
+            for [a, b, c] in [[ll, ur, ul], [ll, lr, ur]] {
+                let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
+                self.parts
+                    .extend([[ab, bc, ca], [ca, bc, c], [ab, b, bc], [a, ab, ca]]);
+            }
+        }
+    }
+}
+
+struct FrameBudget {
+    remaining: usize,
+    deadline: Option<Instant>,
+    steps: usize,
+}
+
+impl FrameBudget {
+    fn new(remaining: usize, deadline: Option<Instant>) -> Self {
+        Self {
+            remaining,
+            deadline,
+            steps: 0,
+        }
+    }
+
+    fn advance(&mut self) -> bool {
+        // Always make progress even if candidate selection exhausted the deadline.
+        if self.remaining == 0
+            || (self.steps > 0 && self.deadline.is_some_and(|t| Instant::now() >= t))
+        {
+            return false;
+        }
+        self.steps += 1;
+        true
+    }
+}
+
+#[cfg(test)]
+fn emit_plate_geometry(
     plate: &YardPlate,
     exclusions: &[Poly],
-    road_hit: &dyn Fn(AABB) -> bool,
+    blocked: &dyn Fn(AABB) -> bool,
     sample: &dyn Fn(Vec2) -> Option<f32>,
     region: AABB,
     out: &mut Vec<YardTri>,
 ) {
-    fn emit_cell(
-        plate: &YardPlate,
-        exclusions: &[Poly],
-        road_hit: &dyn Fn(AABB) -> bool,
-        sample: &dyn Fn(Vec2) -> Option<f32>,
-        cell: AABB,
-        depth: u32,
-        out: &mut Vec<YardTri>,
-    ) {
-        if road_hit(cell) {
-            if cell.size().x.max(cell.size().y) <= 2.0 {
-                return;
-            }
-            for sub in quadrants(cell) {
-                emit_cell(plate, exclusions, road_hit, sample, sub, depth + 1, out);
-            }
-            return;
-        }
-        let (ll, ur) = (cell.ll, cell.ur);
-        let cell_quad = [
-            ll,
-            Vec2::new(ur.x, ll.y),
-            ur,
-            Vec2::new(ll.x, ur.y),
-        ];
-        if exclusions.iter().any(|e| convex_overlap(&cell_quad, e)) {
-            if depth >= YARD_MAX_SUBDIV {
-                return;
-            }
-            for sub in quadrants(cell) {
-                emit_cell(plate, exclusions, road_hit, sample, sub, depth + 1, out);
-            }
-            return;
-        }
-        // Clip the cell's two terrain triangles (split on the ll→ur diagonal)
-        // to the parcel and emit them directly: the plate follows the terrain's
-        // own diagonals instead of fanning from a centroid that cuts across
-        // uneven ground, and the four cell corners leave no triangular holes
-        // (the R1 midpoint "quad" covered half of every cell).
-        let (lr, ul) = (Vec2::new(ur.x, ll.y), Vec2::new(ll.x, ur.y));
-        for tri in [[ll, lr, ur], [ll, ur, ul]] {
-            // Split on the midpoints so a plate triangle spans at most 4 m:
-            // on uneven ground the surface follows the terrain instead of
-            // cutting across it between the cell corners.
-            let [a, b, c] = tri;
-            let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
-            for sub in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
-                let clipped = clip_to_convex(&sub, &plate.shape.corners);
-                for i in 1..clipped.len().saturating_sub(1) {
-                    let (p, q, r) = (clipped[0], clipped[i], clipped[i + 1]);
-                    let (Some(hp), Some(hq), Some(hr)) = (sample(p), sample(q), sample(r)) else {
-                        continue;
-                    };
-                    out.push(YardTri {
-                        a: p.z(hp + YARD_LIFT),
-                        b: q.z(hq + YARD_LIFT),
-                        c: r.z(hr + YARD_LIFT),
-                    });
-                }
-            }
-        }
-    }
-    walk_cells(region, |cell| {
-        emit_cell(plate, exclusions, road_hit, sample, cell, 0, out);
-    });
+    PlateWalk::new(region).emit(
+        plate,
+        exclusions,
+        blocked,
+        sample,
+        &mut FrameBudget::new(usize::MAX, None),
+        |tri| out.push(tri),
+    );
 }
 
-/// Terrain-sampled triangles for one plate on a live render map.
-pub(crate) fn emit_yard_plate(
+fn blocked(map: &RenderMap, cell: AABB) -> bool {
+    map.spatial_map()
+        .query(cell, ProjectFilter::ROAD | ProjectFilter::INTER)
+        .next()
+        .is_some()
+        || map
+            .environment()
+            .intersects_water(&geom::Polygon(cell.points().to_vec()))
+}
+
+#[cfg(test)]
+fn emit_yard_plate(
     map: &RenderMap,
     plate: &YardPlate,
     exclusions: &[Poly],
     region: AABB,
     out: &mut Vec<YardTri>,
 ) {
-    let bounds = map.environment().bounds();
-    let sample = |p: Vec2| {
-        map.environment()
-            .true_height(p.min(bounds.ur - Vec2::splat(0.01)))
-    };
-    let roads = ProjectFilter::ROAD | ProjectFilter::INTER;
-    let road_hit = |cell: AABB| map.spatial_map().query(cell, roads).next().is_some();
-    emit_plate_geometry(plate, exclusions, &road_hit, &sample, region, out);
+    emit_plate_geometry(
+        plate,
+        exclusions,
+        &|cell| blocked(map, cell),
+        &|p| map.environment().true_height(p),
+        region,
+        out,
+    );
 }
 
 /// Exclusion polygons around every developed building near the chunk: the
@@ -309,7 +366,8 @@ pub(crate) fn chunk_exclusions(map: &RenderMap, chunk_bbox: AABB) -> Vec<Poly> {
         chunk_bbox.ur + Vec2::splat(EXCLUSION_QUERY_MARGIN),
     );
     let buildings = map.buildings();
-    map.spatial_map()
+    let mut exclusions: Vec<_> = map
+        .spatial_map()
         .query(query, ProjectFilter::BUILDING)
         .filter_map(|p| match p {
             ProjectKind::Building(b) => Some(&buildings[b]),
@@ -333,7 +391,20 @@ pub(crate) fn chunk_exclusions(map: &RenderMap, chunk_bbox: AABB) -> Vec<Poly> {
                     .filter_map(|seg| parking_strip(seg)),
             )
         })
-        .collect()
+        .collect();
+    // A junction's spatial circle can be smaller than its fillets and sidewalks.
+    for kind in map
+        .spatial_map()
+        .query(chunk_bbox.expand(110.), ProjectFilter::INTER)
+    {
+        if let ProjectKind::Intersection(id) = kind {
+            let deck = map.junction_deck(id);
+            if deck.0.len() >= 3 && deck.bbox().intersects(&chunk_bbox) {
+                exclusions.push(convex_hull(&deck.0));
+            }
+        }
+    }
+    exclusions
 }
 
 fn parking_strip(seg: &[geom::Vec3; 2]) -> Option<Poly> {
@@ -343,13 +414,16 @@ fn parking_strip(seg: &[geom::Vec3; 2]) -> Option<Poly> {
     Some(vec![a + off, b + off, b - off, a - off])
 }
 
+#[derive(Default)]
 struct YardChunkState {
     /// Frame the mesh was last built on; staleness compares against the
     /// frame its dirty 1024-chunk was marked on.
     built_frame: u64,
     /// Triangle count of the built mesh; the budget estimate for the next rebuild.
     tris: usize,
-    mesh: Option<Arc<Mesh>>,
+    meshes: Vec<Arc<Mesh>>,
+    progress: Option<ChunkProgress>,
+    mark: u64,
 }
 
 /// The chunk → plate-index membership. Rebuilt only when the yard's footprints
@@ -414,6 +488,7 @@ pub(crate) struct YardMeshes {
     dirty_at: FastMap<SubscriberChunkID, u64>,
     chunks: FastMap<YardChunk, YardChunkState>,
     index: PlateIndex,
+    yard: Arc<[YardPlate]>,
     visible: Vec<YardChunk>,
     view: Option<(YardChunk, i32)>,
     builder: MeshBuilder<false>,
@@ -425,6 +500,7 @@ impl YardMeshes {
             updates: changes.subscribe(
                 UpdateType::Yard
                     | UpdateType::Building
+                    | UpdateType::Water
                     | UpdateType::Terrain
                     | UpdateType::Road
                     | UpdateType::RoadSupport,
@@ -434,6 +510,7 @@ impl YardMeshes {
             dirty_at: FastMap::default(),
             chunks: FastMap::default(),
             index: PlateIndex::new(),
+            yard: Arc::default(),
             visible: Vec::new(),
             view: None,
             builder: MeshBuilder::new(gfx.tess_material),
@@ -448,16 +525,35 @@ impl YardMeshes {
             self.chunks.clear();
             self.dirty_at.clear();
             self.index = PlateIndex::new();
+            self.yard = Arc::default();
             self.view = None;
         }
         self.frame = self.frame.wrapping_add(1);
         for parent in self.updates.take_updated_chunks() {
             self.dirty_at.insert(parent, self.frame);
+            // Dispatches use canonical object positions. Invalidate neighbouring edge
+            // chunks too when a road, deck or building reaches across the boundary.
+            for chunk in chunks_in_bbox(parent.bbox().expand(110.)) {
+                if chunk.convert_up::<6>() != parent {
+                    if let Some(state) = self.chunks.get_mut(&chunk) {
+                        state.mark = u64::MAX;
+                    }
+                }
+            }
         }
-        if self.index.sync(map.yard()) {
-            self.view = None;
+        // A plate list is immutable for a promoted snapshot. Keep the Arc so identity
+        // comparisons are constant time on idle frames and allocation reuse is harmless.
+        let yard = map.yard_snapshot();
+        if !Arc::ptr_eq(&self.yard, &yard) {
+            if self.index.sync(&yard) {
+                self.view = None;
+                self.chunks
+                    .retain(|chunk, _| self.index.chunks.contains_key(chunk));
+            }
+            self.yard = yard;
         }
-        if map.yard().is_empty() {
+        if self.yard.is_empty() {
+            self.visible.clear();
             return;
         }
         let center = YardChunk::new(cam.pos.xy());
@@ -466,146 +562,137 @@ impl YardMeshes {
             self.visible = visible_chunks(&self.index.chunks, center, radius);
             self.view = Some((center, radius));
         }
-        // Stale visible chunks, ordered least-recently-built first so distant
-        // chunks cannot starve under continuous nearby edits.
-        let stale: Vec<(u64, YardChunk)> = self
+        let stale: Vec<_> = self
             .visible
             .iter()
-            .copied()
-            .filter_map(|chunk| {
-                let mark = *self.dirty_at.get(&chunk.convert_up::<6>())?;
-                let built = self.chunks.get(&chunk).map_or(0, |s| s.built_frame);
-                (built < mark).then_some((built, chunk))
+            .filter_map(|&chunk| {
+                let mark = self.mark(chunk);
+                let state = self.chunks.get(&chunk);
+                state
+                    .is_none_or(|s| s.mark != mark || s.progress.is_some())
+                    .then_some((state.map_or(0, |s| s.built_frame), chunk))
             })
             .collect();
-        let rebuild_until = Instant::now() + YARD_REBUILD_BUDGET;
         let order = rebuild_order(
             &stale,
             |chunk| self.chunks.get(&chunk).map(|s| s.tris),
             YARD_TRIANGLE_BUDGET,
         );
-        let mut frame_tris = 0;
-        for (n, chunk) in order.iter().enumerate() {
-            // Build the first planned chunk unconditionally: a sort or an
-            // earlier build that crossed the wall-clock deadline must not
-            // starve every chunk (the old loop checked the deadline before any
-            // build and could defer all work indefinitely under sustained
-            // edits). Later chunks stop at the deadline.
-            if n > 0 && Instant::now() >= rebuild_until {
+        let mut budget = FrameBudget::new(
+            YARD_TRIANGLE_BUDGET,
+            Some(Instant::now() + YARD_REBUILD_BUDGET),
+        );
+        for chunk in order {
+            if budget.remaining == 0
+                || (budget.steps > 0 && budget.deadline.is_some_and(|t| Instant::now() >= t))
+            {
                 break;
             }
-            let before = frame_tris;
-            let (mesh, tris, complete) =
-                self.build_chunk(map, ctx.gfx, *chunk, YARD_TRIANGLE_BUDGET - before);
-            frame_tris = before.saturating_add(tris);
-            // A chunk truncated mid-frame stays stale (keeps its previous
-            // built_frame) so the next frame rebuilds it first. A chunk
-            // truncated as the frame's *first* build is at least as large as
-            // the whole budget: yielding (recording this frame) stops it from
-            // monopolising every frame and starving the rest. A complete chunk
-            // records this frame.
-            let built_frame = if complete || before == 0 {
-                self.frame
-            } else {
-                self.chunks.get(chunk).map_or(0, |s| s.built_frame)
-            };
-            self.chunks.insert(
-                *chunk,
-                YardChunkState {
-                    built_frame,
-                    tris,
-                    mesh,
-                },
+            let mark = self.mark(chunk);
+            let state = self.chunks.entry(chunk).or_default();
+            if state.mark != mark {
+                *state = YardChunkState {
+                    mark,
+                    ..Default::default()
+                };
+            }
+            let progress = state.progress.get_or_insert_with(|| ChunkProgress {
+                exclusions: chunk_exclusions(map, chunk.bbox()),
+                ..Default::default()
+            });
+            self.builder.clear();
+            let before = budget.remaining;
+            let complete = progress.emit(
+                map,
+                chunk,
+                &self.index.chunks[&chunk],
+                &mut budget,
+                &mut self.builder,
             );
-            if frame_tris >= YARD_TRIANGLE_BUDGET {
-                break;
+            // A partial tail gets first choice next time. An oversized first build
+            // yields to peers and keeps its cursor for the next turn.
+            if complete || before == YARD_TRIANGLE_BUDGET {
+                state.built_frame = self.frame;
+            }
+            state.tris += before - budget.remaining;
+            if let Some(mesh) = self.builder.build(ctx.gfx) {
+                state.meshes.push(Arc::new(mesh));
+            }
+            if complete {
+                state.progress = None;
             }
         }
-        // Draw every visible chunk with a mesh; a stale chunk keeps showing its
-        // previous mesh until its rebuild slot comes up.
         for &chunk in &self.visible {
-            let mesh = self.chunks.get(&chunk).and_then(|state| state.mesh.clone());
-            if let Some(mesh) = mesh {
-                ctx.draw(mesh);
+            if let Some(state) = self.chunks.get(&chunk) {
+                // A stale mesh can overlap a new building, lake or infill patch.
+                if state.mark == self.mark(chunk) && state.progress.is_none() {
+                    for mesh in &state.meshes {
+                        ctx.draw(mesh.clone());
+                    }
+                }
             }
         }
     }
 
-    /// Emits one chunk, capped at `budget` triangles. Returns the mesh, the
-    /// triangle count emitted, and whether the chunk completed (was not
-    /// truncated by the budget). Actual counts are only known as triangles are
-    /// emitted, so the cap is enforced here, per plate, by truncating a plate's
-    /// triangles to the running remainder — never from the previous frame's
-    /// counts, which a resize invalidates.
-    fn build_chunk(
+    fn mark(&self, chunk: YardChunk) -> u64 {
+        let parent = chunk.convert_up::<6>();
+        self.dirty_at.get(&parent).copied().unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+struct ChunkProgress {
+    plate: usize,
+    walk: Option<PlateWalk>,
+    exclusions: Vec<Poly>,
+}
+
+impl ChunkProgress {
+    fn emit(
         &mut self,
         map: &RenderMap,
-        gfx: &GfxContext,
         chunk: YardChunk,
-        budget: usize,
-    ) -> (Option<Arc<Mesh>>, usize, bool) {
-        self.builder.clear();
+        plates: &[u32],
+        budget: &mut FrameBudget,
+        builder: &mut MeshBuilder<false>,
+    ) -> bool {
         let bbox = chunk.bbox();
-        let exclusions = chunk_exclusions(map, bbox);
-        let mut count = 0;
-        let mut built = false;
-        let mut complete = true;
-        let mut remaining = budget;
-        if let Some(plates) = self.index.chunks.get(&chunk) {
-            for &i in plates {
-                let Some(plate) = map.yard().get(i as usize) else {
-                    continue;
-                };
-                let footprint = plate.shape.bbox();
-                if !footprint.intersects(&bbox) {
-                    continue;
-                }
-                let mut tris = Vec::new();
-                emit_yard_plate(
-                    map,
-                    plate,
-                    &exclusions,
-                    footprint.intersection(bbox),
-                    &mut tris,
-                );
-                if tris.len() > remaining {
-                    tris.truncate(remaining);
-                    complete = false;
-                }
-                if tris.is_empty() {
-                    continue;
-                }
-                built = true;
-                count += tris.len();
-                remaining -= tris.len();
-                let color = <[f32; 4]>::from(plate.color);
-                for tri in &tris {
+        let upper = map.environment().bounds().ur - Vec2::splat(0.01);
+        while let Some(&id) = plates.get(self.plate) {
+            let plate = &map.yard()[id as usize];
+            let walk = self
+                .walk
+                .get_or_insert_with(|| PlateWalk::new(plate.shape.bbox().intersection(bbox)));
+            let color = <[f32; 4]>::from(plate.color);
+            if !walk.emit(
+                plate,
+                &self.exclusions,
+                &|cell| blocked(map, cell),
+                &|p| map.environment().true_height(p.min(upper)),
+                budget,
+                |tri| {
                     let vertices = [tri.a, tri.b, tri.c].map(|p| MeshVertex {
                         position: p.into(),
                         color,
                         ..Default::default()
                     });
-                    self.builder.extend(None, &vertices, &[0, 1, 2]);
-                }
+                    builder.extend(None, &vertices, &[0, 1, 2]);
+                },
+            ) {
+                return false;
             }
+            self.walk = None;
+            self.plate += 1;
         }
-        if !built {
-            return (None, 0, true);
-        }
-        // Depth-tested like the terrain: buildings and pavement draw over the
-        // plate, which sits a hair above the ground.
-        let mesh = self.builder.build(gfx).map(Arc::new);
-        (mesh, count, complete)
+        true
     }
-
 }
 
 /// Orders stale visible chunks for rebuilding: least-recently-built first
 /// (stable, so ties keep input order), so continuously edited near chunks
 /// cannot starve distant ones. `est` gives a chunk's triangle count from its
-/// last build; `None` (never built) counts as the whole budget, so the frame's
-/// first build always goes through and later builds stop at the budget —
-/// overshoot never exceeds one chunk. The candidate set is bounded to
+/// last build. Unseen chunks use the unobstructed 32 m grid cost as a hint.
+/// Only FrameBudget decides how many triangles can be emitted. The candidate set is bounded to
 /// `YARD_SORT_BOUND` least-recently-built chunks before sorting, so a large
 /// stale set cannot spend the frame's wall-clock deadline on the sort.
 fn rebuild_order(
@@ -622,7 +709,7 @@ fn rebuild_order(
     let mut out = Vec::new();
     let mut tris = 0;
     for (_, chunk) in order {
-        let cost = est(chunk).unwrap_or(budget);
+        let cost = est(chunk).unwrap_or(128);
         if tris > 0 && tris + cost > budget {
             continue;
         }
@@ -776,7 +863,10 @@ mod tests {
             }
             y += 1.0;
         }
-        assert_eq!(holes, 0, "{holes} uncovered sample points (triangular holes)");
+        assert_eq!(
+            holes, 0,
+            "{holes} uncovered sample points (triangular holes)"
+        );
     }
 
     /// On curved terrain the plate stays within the lift band: a whole-cell
@@ -786,10 +876,9 @@ mod tests {
     fn yard_plate_follows_curved_terrain_within_lift_band() {
         let terrain = |q: Vec2| {
             Some(
-                0.5
-                    + 0.5
-                        * (q.x / 16.0 * std::f32::consts::PI).sin()
-                        * (q.y / 16.0 * std::f32::consts::PI).sin(),
+                0.5 + 0.5
+                    * (q.x / 16.0 * std::f32::consts::PI).sin()
+                    * (q.y / 16.0 * std::f32::consts::PI).sin(),
             )
         };
         let p = plate(vec2(64.0, 64.0), vec2(20.0, 16.0), 0.0);
@@ -850,6 +939,7 @@ mod tests {
         let mut tris = Vec::new();
         emit_plate_geometry(&p, &[], &road_hit, &flat, p.shape.bbox(), &mut tris);
         assert!(!tris.is_empty(), "the parcel keeps its road-free flanks");
+        assert!(tris.iter().map(tri_xy_area).sum::<f32>() > 0.);
         for tri in &tris {
             for point in [tri.a, tri.b, tri.c] {
                 assert!(
@@ -887,14 +977,13 @@ mod tests {
         let order = rebuild_order(&stale, |_| Some(100), YARD_TRIANGLE_BUDGET);
         assert_eq!(order, vec![far, near], "least-recently-built first");
 
-        // Budget packs by last-built size; a never-built chunk (None) counts
-        // as the whole budget, so a frame never overshoots by more than one chunk.
+        // The estimate bounds planned work. FrameBudget also caps real emission.
         let sizes = [(near, 12_000usize), (far, 12_000)];
         let est = |c: YardChunk| sizes.iter().find(|(k, _)| *k == c).map(|&(_, v)| v);
         let order = rebuild_order(&[(0, near), (0, far)], est, YARD_TRIANGLE_BUDGET);
         assert_eq!(order, vec![near], "12k + 12k exceeds the 16 384 budget");
 
-        // A chunk whose estimate exceeds the budget alone is not blocked forever:
+        // A new chunk is never blocked:
         // the frame's first build always goes through.
         let order = rebuild_order(&[(0, near)], |_| None, YARD_TRIANGLE_BUDGET);
         assert_eq!(order, vec![near]);
@@ -911,17 +1000,26 @@ mod tests {
             .collect();
         let order = rebuild_order(&stale, |_| Some(10), YARD_TRIANGLE_BUDGET);
         let idx = |c: &YardChunk| i32::from(c.0) as usize;
-        assert!(order.iter().map(idx).is_sorted(), "least-recently-built first");
+        assert!(
+            order.iter().map(idx).is_sorted(),
+            "least-recently-built first"
+        );
         assert_eq!(idx(&order[0]), 0, "the stalest chunk goes first");
         assert_eq!(order.len(), YARD_SORT_BOUND, "the candidate set is bounded");
     }
 
     #[test]
     fn yard_emission_stops_at_the_triangle_cap() {
-        // Actual triangle counts are only known as each chunk is emitted; the
-        // frame's running total must never exceed the cap. build_chunk truncates
-        // a plate's triangles to the running remainder, so the emitted sum lands
-        // exactly on the cap when the work overruns it.
+        // Run the production CPU emitter with more input than one frame can hold.
+        let p = plate(Vec2::splat(16.), Vec2::splat(32.), 0.);
+        let mut budget = FrameBudget::new(YARD_TRIANGLE_BUDGET, None);
+        let mut emitted = 0;
+        for _ in 0..200 {
+            PlateWalk::new(p.shape.bbox())
+                .emit(&p, &[], &no_road, &flat, &mut budget, |_| emitted += 1);
+        }
+        assert_eq!(emitted, YARD_TRIANGLE_BUDGET);
+        assert_eq!(budget.remaining, 0);
         let actual = [12_000usize, 9_000, 5_000, 1_000];
         let mut frame_tris = 0;
         for &a in &actual {
@@ -931,7 +1029,10 @@ mod tests {
             frame_tris += a.min(YARD_TRIANGLE_BUDGET - frame_tris);
         }
         assert!(frame_tris <= YARD_TRIANGLE_BUDGET, "the cap is respected");
-        assert_eq!(frame_tris, YARD_TRIANGLE_BUDGET, "truncation fills the budget exactly");
+        assert_eq!(
+            frame_tris, YARD_TRIANGLE_BUDGET,
+            "truncation fills the budget exactly"
+        );
     }
 
     #[test]
@@ -981,6 +1082,9 @@ mod tests {
 
     #[test]
     fn yard_first_chunk_builds_even_past_the_deadline() {
+        let mut expired = FrameBudget::new(100, Some(Instant::now()));
+        assert!(expired.advance());
+        assert!(!expired.advance());
         // The frame loop builds planned chunk 0 unconditionally and only honours
         // the wall-clock deadline from chunk 1 on, so a slow sort or build can
         // never defer every chunk. Mirrors the loop guard: n > 0 && deadline.
@@ -1185,15 +1289,20 @@ mod tests {
             kind: ZoneKind::Residential,
             density: Density::Low,
         };
-        let lots: Vec<_> = sim.map().lots().keys().collect();
-        let mut bid = None;
-        for &lot in &lots {
-            if let Ok(placed) = sim.place_zoned_growable(lot, zone) {
-                bid = Some(placed.building);
-                break;
-            }
-        }
-        let bid = bid.expect("a zoned building could be placed");
+        let mut lots: Vec<_> = sim.map().lots().keys().collect();
+        lots.sort_by_key(|&id| {
+            sim.map().lots()[id]
+                .shape
+                .center()
+                .distance2(vec2(390., 295.)) as i32
+        });
+        let bid = lots
+            .into_iter()
+            .find_map(|lot| {
+                let id = sim.place_zoned_growable(lot, zone).ok()?.building;
+                (!sim.parking_pavement(id).is_empty()).then_some(id)
+            })
+            .expect("a zoned building with a driveway could be placed");
         let obb = sim.map().buildings()[bid].obb;
         // Plate over the building's parcel: its footprint grown into the lot.
         let region = obb.bbox().expand(14.0);
@@ -1201,18 +1310,53 @@ mod tests {
             shape: OBB::new_corners(region.points()),
             color: geom::LinearColor::gray(0.5),
         };
-        // A parking pavement strip through the parcel: a third exclusion source.
+        // Keep the crossing strip as an adversarial case in addition to the actual driveway.
+        let mut parking = sim.parking_pavement_snapshot();
+        let driveway = parking[&bid].clone();
+        assert!(!driveway.is_empty());
         let y = obb.bbox().center().y;
-        let parking = vec![[vec3(region.ll.x, y, 0.0), vec3(region.ur.x, y, 0.0)]];
+        parking
+            .get_mut(&bid)
+            .unwrap()
+            .push([vec3(region.ll.x, y, 0.), vec3(region.ur.x, y, 0.)]);
         let snap = sim
             .map()
             .render_snapshot()
-            .with_yard(vec![plate.clone()])
-            .with_parking_pavement(std::collections::BTreeMap::from([(bid, parking)]));
+            .with_yard(vec![plate])
+            .with_parking_pavement(parking);
         let exclusions = chunk_exclusions(&snap, region);
         assert!(
             !exclusions.is_empty(),
             "a developed parcel carries production exclusions"
+        );
+        assert!(
+            exclusions
+                .iter()
+                .any(|e| e.len() >= 4 && convex_contains(e, obb.center())),
+            "foundation is reserved"
+        );
+        assert!(
+            exclusions
+                .iter()
+                .any(|e| convex_contains(e, vec2(region.ll.x + 1., y))),
+            "parking is reserved"
+        );
+        let strips: Vec<_> = driveway.iter().filter_map(parking_strip).collect();
+        assert!(!strips.is_empty());
+        assert!(strips.iter().all(|strip| exclusions.contains(strip)));
+        let ground: Vec<_> = snap.buildings()[bid]
+            .mesh
+            .faces
+            .iter()
+            .filter(|(_, color)| <[f32; 4]>::from(*color) == crate::gui::selectable::GROUND_COLOR)
+            .flat_map(|(face, _)| face.iter().map(|p| p.xy()))
+            .collect();
+        assert!(ground.len() >= 12);
+        assert!(
+            ground
+                .iter()
+                .all(|&p| exclusions.iter().any(|e| convex_contains(e, p))),
+            "production walk and skirt are covered"
         );
         let bounds = snap.environment().bounds();
         let sample = |p: Vec2| {
@@ -1241,6 +1385,19 @@ mod tests {
             !any_tri(&tris, |t| point_in_tri_xy(t, excl_pt)),
             "an exclusion interior stays open"
         );
+        let plated_area: f32 = tris.iter().map(tri_xy_area).sum();
+        let mut safe_area = 0.;
+        walk_cells(region, |cell| {
+            for sub in quadrants(cell).into_iter().flat_map(quadrants) {
+                if sub.points().iter().all(|p| region.contains(*p))
+                    && !road_hit(sub)
+                    && exclusions.iter().all(|e| !convex_overlap(&sub.points(), e))
+                {
+                    safe_area += 4.;
+                }
+            }
+        });
+        assert!(safe_area > 0. && plated_area >= safe_area - 0.1);
         let mut plated = false;
         let mut y = region.ll.y + 0.5;
         while y < region.ur.y && !plated {
@@ -1258,5 +1415,153 @@ mod tests {
             y += 0.5;
         }
         assert!(plated, "the remaining (non-excluded) area is plated");
+    }
+
+    #[test]
+    fn yard_never_plates_water() {
+        use simulation::map::{WaterBasin, WaterEdit};
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let mut sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let lake = AABB::new_ll_ur(vec2(512., 256.), vec2(576., 320.));
+        sim.edit_water(WaterEdit::FillLake {
+            basin: WaterBasin::new(&lake.points()).unwrap(),
+            level_dm: 0,
+            depth_m: 5.,
+        })
+        .unwrap();
+        let snap = sim.map().render_snapshot();
+        let p = plate(lake.center(), vec2(104., 104.), 0.1);
+        let mut tris = Vec::new();
+        emit_yard_plate(&snap, &p, &[], p.shape.bbox(), &mut tris);
+        assert!(!tris.is_empty());
+        assert!(tris.iter().all(
+            |t| !snap.environment().intersects_water(&geom::Polygon(vec![
+                t.a.xy(),
+                t.b.xy(),
+                t.c.xy()
+            ]))
+        ));
+    }
+
+    #[test]
+    fn yard_large_chunk_emission_resumes_without_loss() {
+        let p = plate(vec2(16., 16.), vec2(32., 32.), 0.);
+        let mut expected = Vec::new();
+        emit_plate_geometry(&p, &[], &no_road, &flat, p.shape.bbox(), &mut expected);
+        let mut actual = Vec::new();
+        let cap = 7;
+        let mut walk = PlateWalk::new(p.shape.bbox());
+        for _ in 0..expected.len() {
+            let start = actual.len();
+            let mut budget = FrameBudget::new(cap, None);
+            walk.emit(&p, &[], &no_road, &flat, &mut budget, |t| actual.push(t));
+            assert!(
+                actual.len() - start <= cap,
+                "CPU emission crossed the frame cap"
+            );
+            if actual.len() == expected.len() {
+                break;
+            }
+        }
+        assert_eq!(actual.len(), expected.len());
+        for (t, u) in actual.iter().zip(&expected) {
+            assert_eq!([t.a, t.b, t.c], [u.a, u.b, u.c]);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual large-map CPU benchmark"]
+    fn yard_large_grid_benchmark() {
+        let yard: Vec<_> = (0..4096)
+            .map(|i| {
+                plate(
+                    vec2(16. + 32. * (i % 64) as f32, 16. + 32. * (i / 64) as f32),
+                    Vec2::splat(22.),
+                    0.22,
+                )
+            })
+            .collect();
+        let yard: Arc<[YardPlate]> = yard.into();
+        let mut index = PlateIndex::new();
+        index.sync(&yard);
+        let cached = yard.clone();
+        let mut times = Vec::new();
+        for _ in 0..101 {
+            let start = Instant::now();
+            if !Arc::ptr_eq(&cached, std::hint::black_box(&yard)) {
+                std::hint::black_box(index.sync(&yard));
+            }
+            times.push(start.elapsed());
+        }
+        times.sort();
+        let mut frame = 0;
+        let mut peak = 0;
+        let mut total = 0;
+        let mut times_build = Vec::new();
+        let mut iter = yard.iter().peekable();
+        let mut walk = None;
+        while iter.peek().is_some() {
+            let start = Instant::now();
+            let mut tris = Vec::new();
+            let mut budget =
+                FrameBudget::new(YARD_TRIANGLE_BUDGET, Some(start + YARD_REBUILD_BUDGET));
+            while let Some(&p) = iter.peek() {
+                let w = walk.get_or_insert_with(|| PlateWalk::new(p.shape.bbox()));
+                if !w.emit(p, &[], &no_road, &flat, &mut budget, |t| tris.push(t)) {
+                    break;
+                }
+                walk = None;
+                iter.next();
+            }
+            times_build.push(start.elapsed());
+            peak = peak.max(tris.len());
+            total += tris.len();
+            frame += 1;
+        }
+        times_build.sort();
+        assert!(peak <= YARD_TRIANGLE_BUDGET);
+        eprintln!("yard grid plates={} frames={frame} tris={total} peak={peak} median={:?} idle_index={:?}",yard.len(),times_build[frame/2],times[50]);
+    }
+
+    #[test]
+    fn yard_real_chunk_progress_survives_tiny_budgets_and_continuous_edits() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let sim = Simulation::new_authored_flat(4, 0).unwrap();
+        let chunks: Vec<_> = (0..40).map(|i| YardChunk::new_i16(i, 2)).collect();
+        let yard: Vec<_> = chunks
+            .iter()
+            .map(|c| plate(c.center(), Vec2::splat(20.), 0.2))
+            .collect();
+        let map = sim.map().render_snapshot().with_yard(yard);
+        let mut work: Vec<_> = chunks.iter().map(|_| ChunkProgress::default()).collect();
+        let mut last = vec![0; chunks.len()];
+        let mut complete = std::collections::BTreeSet::new();
+        let mut builder = MeshBuilder::<false>::new_without_mat();
+        for frame in 1..=500 {
+            let stale: Vec<_> = last.iter().copied().zip(chunks.iter().copied()).collect();
+            let order = rebuild_order(&stale, |_| Some(1), 37);
+            let mut budget = FrameBudget::new(37, None);
+            builder.clear();
+            for chunk in order {
+                let i = chunk.0 as usize;
+                if work[i].emit(&map, chunk, &[i as u32], &mut budget, &mut builder) {
+                    complete.insert(chunk);
+                    work[i] = ChunkProgress::default();
+                }
+                last[i] = frame;
+                if budget.remaining == 0 {
+                    break;
+                }
+            }
+            let triangles = builder.mk_tess().indices.len() / 3;
+            assert_eq!(triangles, 37 - budget.remaining);
+            assert!(triangles <= 37);
+            if complete.len() == chunks.len() {
+                break;
+            }
+        }
+        assert_eq!(complete.len(), chunks.len());
     }
 }
