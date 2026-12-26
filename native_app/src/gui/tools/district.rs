@@ -13,9 +13,10 @@ use simulation::economy::Government;
 use simulation::map::districts::{
     DCell, DistrictID, DistrictMeter, DistrictState, Districts, DISTRICT_CELL_M, PALETTE_LEN,
 };
-use simulation::map::Environment;
+use simulation::map::{Environment, TerrainChunkID};
 use simulation::world_command::{Rejection, WorldCommand};
 use simulation::Simulation;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use yakui::Color;
 
@@ -142,17 +143,46 @@ pub(crate) struct DistrictTool {
 // Keep each surface batch within 65,536 vertices.
 const MAX_BATCH_QUADS: usize = 16_384;
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct OverlayKey {
     map: u64,
     terrain: (u64, u64),
     revision: u64,
-    low: DCell,
-    high: DCell,
 }
 
 struct DistrictOverlay {
     key: OverlayKey,
+    view: Option<(geom::AABB, Option<Vec3>)>,
+    chunks: BTreeMap<TerrainChunkID, DistrictChunk>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Detail {
+    Ground,
+    Tile,
+}
+
+impl Detail {
+    fn at(eye: Option<Vec3>, chunk: TerrainChunkID) -> Self {
+        // HeightmapRender switches away from the 4 m mesh at 2^(9+1) m
+        // from the chunk center. Without a camera we show the whole map.
+        if eye.is_some_and(|eye| eye.distance(chunk.center().z0()) < 1024.) {
+            Self::Ground
+        } else {
+            Self::Tile
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct ChunkKey {
+    low: DCell,
+    high: DCell,
+    detail: Detail,
+}
+
+struct DistrictChunk {
+    key: ChunkKey,
     fills: Vec<(OBB, f32, LinearColor)>,
     surfaces: Vec<Arc<SurfaceBatch>>,
 }
@@ -315,33 +345,35 @@ fn draw_districts(
     }
     let map = sim.map();
     let env = map.environment();
-    let bounds = match uiw.try_read::<crate::rendering::OrbitCamera>() {
+    let (bounds, eye) = match uiw.try_read::<crate::rendering::OrbitCamera>() {
         Some(orbit) => {
             let Some(bounds) = crate::gui::overlays::view::bounds(&orbit.camera, &map) else {
                 return;
             };
-            bounds
+            (bounds, Some(orbit.camera.eye()))
         }
-        None => env.bounds(),
-    };
-    let cell = |p: Vec2| {
-        let p = (p / DISTRICT_CELL_M).floor();
-        (p.x as i32, p.y as i32)
+        None => (env.bounds(), None),
     };
     let key = OverlayKey {
         map: map.identity(),
         terrain: map.terrain_view_revision(),
         revision: districts.revision,
-        low: cell(bounds.ll),
-        high: cell(bounds.ur),
     };
-    if cache.as_ref().is_none_or(|overlay| overlay.key != key) {
-        *cache = Some(DistrictOverlay::build(key, districts, env));
+    let overlay = cache.get_or_insert_with(|| DistrictOverlay {
+        key,
+        view: None,
+        chunks: BTreeMap::new(),
+    });
+    if overlay.key != key {
+        overlay.key = key;
+        overlay.chunks.clear();
+        overlay.view = None;
     }
-    cache
-        .as_ref()
-        .unwrap()
-        .draw(&mut uiw.write::<ImmediateDraw>());
+    if overlay.view != Some((bounds, eye)) {
+        overlay.refresh(bounds, eye, districts, env);
+        overlay.view = Some((bounds, eye));
+    }
+    overlay.draw(&mut uiw.write::<ImmediateDraw>());
 }
 
 pub(crate) fn reuse_overlay(uiw: &UiWorld) {
@@ -355,6 +387,45 @@ pub(crate) fn reuse_overlay(uiw: &UiWorld) {
 }
 
 impl DistrictOverlay {
+    fn refresh(
+        &mut self,
+        bounds: geom::AABB,
+        eye: Option<Vec3>,
+        districts: &Districts,
+        env: &Environment,
+    ) {
+        // Clip boundary chunks to the visible cells. Interior chunks retain
+        // their SurfaceBatch Arcs (and GPU buffers) through camera movement.
+        self.chunks
+            .retain(|id, _| id.bbox().intersection(bounds).area() > 0.);
+        let cell = |p: Vec2| {
+            let p = (p / DISTRICT_CELL_M).floor();
+            (p.x as i32, p.y as i32)
+        };
+        let high = cell(bounds.ur);
+        for id in env.covered_chunks(bounds) {
+            let b = id.bbox();
+            let last = cell(b.ur);
+            let key = ChunkKey {
+                low: cell(b.ll.max(bounds.ll)),
+                high: (high.0.min(last.0 - 1), high.1.min(last.1 - 1)),
+                detail: Detail::at(eye, id),
+            };
+            if self.chunks.get(&id).is_none_or(|chunk| chunk.key != key) {
+                self.chunks
+                    .insert(id, DistrictChunk::build(key, districts, env));
+            }
+        }
+    }
+
+    fn draw(&self, draw: &mut ImmediateDraw) {
+        for chunk in self.chunks.values() {
+            chunk.draw(draw);
+        }
+    }
+}
+
+impl DistrictChunk {
     fn draw(&self, draw: &mut ImmediateDraw) {
         for &(area, z, color) in &self.fills {
             draw.obb(area, z).color(color);
@@ -364,9 +435,9 @@ impl DistrictOverlay {
         }
     }
 
-    fn build(key: OverlayKey, districts: &Districts, env: &Environment) -> Self {
+    fn build(key: ChunkKey, districts: &Districts, env: &Environment) -> Self {
         let mut fills = Vec::new();
-        let mut slopes = std::collections::BTreeMap::<u8, Vec<[Vec3; 4]>>::new();
+        let mut slopes = BTreeMap::<u8, Vec<[Vec3; 4]>>::new();
         let mut surfaces = Vec::new();
         let mut tiles = Vec::new();
         let m = DISTRICT_CELL_M;
@@ -381,7 +452,7 @@ impl DistrictOverlay {
                         return None;
                     }
                     let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * m;
-                    cell_tiles(env, center, 0.4, &mut tiles);
+                    cell_tiles(env, center, 0.4, key.detail, &mut tiles);
                     if let Some(z) = level(&tiles) {
                         Some((y, id, z))
                     } else {
@@ -501,16 +572,19 @@ fn quote_stroke(
             let brush_color = target.map_or(Color::rgb(237, 230, 215), |id| {
                 swatch(districts.defs[&id].color)
             });
+            let eye = uiw
+                .try_read::<crate::rendering::OrbitCamera>()
+                .map(|orbit| orbit.camera.eye());
             if refusal.is_some() {
-                draw_preview(&mut draw, env, &prepared.cells, refused_color());
+                draw_preview(&mut draw, env, eye, &prepared.cells, refused_color());
             } else {
                 let (unchanged, changed): (Vec<_>, Vec<_>) = prepared
                     .cells
                     .iter()
                     .copied()
                     .partition(|cell| districts.cells.get(cell).copied() == target);
-                draw_preview(&mut draw, env, &unchanged, LinearColor::gray(0.65));
-                draw_preview(&mut draw, env, &changed, linear_color(brush_color));
+                draw_preview(&mut draw, env, eye, &unchanged, LinearColor::gray(0.65));
+                draw_preview(&mut draw, env, eye, &changed, linear_color(brush_color));
             }
             if commit && refusal.is_none() && !prepared.cells.is_empty() {
                 uiw.commands().push(WorldCommand::DistrictPaint {
@@ -585,7 +659,13 @@ fn refused_color() -> LinearColor {
 
 // A district cell covers four 16 m terrain tiles. Sample the nine
 // shared terrain nodes, but take water from inside each half-open tile.
-fn cell_tiles(env: &Environment, center: Vec2, lift: f32, tiles: &mut Vec<[Vec3; 4]>) {
+fn cell_tiles(
+    env: &Environment,
+    center: Vec2,
+    lift: f32,
+    detail: Detail,
+    tiles: &mut Vec<[Vec3; 4]>,
+) {
     tiles.clear();
     let pitch = DISTRICT_CELL_M * 0.5;
     let origin = center - Vec2::splat(pitch);
@@ -602,10 +682,17 @@ fn cell_tiles(env: &Environment, center: Vec2, lift: f32, tiles: &mut Vec<[Vec3;
         let corners = [k, k + 1, k + 4, k + 3].map(|n| nodes[n]);
         let [ll, lr, ur, ul] = corners;
         // A planar tile needs no subdivision unless it crosses the waterline.
-        if corners.iter().all(|p| p.z <= water)
+        if detail == Detail::Tile
+            || corners.iter().all(|p| p.z <= water)
             || (ll.z - lr.z == ul.z - ur.z && corners.iter().all(|p| p.z >= water))
         {
-            tiles.push(corners.map(|p| p.xy().z(p.z.max(water) + lift)));
+            // At distance emit exactly four quads (16 vertices) per cell.
+            // Use the higher diagonal so the coarse triangles clear saddles.
+            let mut quad = corners.map(|p| p.xy().z(p.z.max(water) + lift));
+            if detail == Detail::Tile && quad[0].z + quad[2].z > quad[1].z + quad[3].z {
+                quad.rotate_left(1);
+            }
+            tiles.push(quad);
             continue;
         }
 
@@ -635,7 +722,13 @@ fn level(tiles: &[[Vec3; 4]]) -> Option<f32> {
     tiles.iter().flatten().all(|p| p.z == z).then_some(z)
 }
 
-fn draw_preview(draw: &mut ImmediateDraw, env: &Environment, cells: &[DCell], color: LinearColor) {
+fn draw_preview(
+    draw: &mut ImmediateDraw,
+    env: &Environment,
+    eye: Option<Vec3>,
+    cells: &[DCell],
+    color: LinearColor,
+) {
     let side = DISTRICT_CELL_M - 1.0;
     let mut tiles = Vec::new();
     let mut quads = Vec::new();
@@ -643,7 +736,8 @@ fn draw_preview(draw: &mut ImmediateDraw, env: &Environment, cells: &[DCell], co
     for &(x, y) in cells {
         let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * DISTRICT_CELL_M;
         let area = OBB::new(center, Vec2::X, side, side);
-        cell_tiles(env, center, 0.55, &mut tiles);
+        let detail = Detail::at(eye, TerrainChunkID::new(center));
+        cell_tiles(env, center, 0.55, detail, &mut tiles);
         if let Some(height) = level(&tiles) {
             draw.obb(area, height).color(fill);
         } else {
@@ -833,8 +927,129 @@ mod tests {
     }
 
     #[test]
+    fn polish_district_zoom_changes_both_surfaces_without_moving_the_brush() {
+        use crate::rendering::OrbitCamera;
+        let (mut uiw, sim) = uneven_fixture(1);
+        let id = DistrictID(0);
+        sim.write::<Districts>().cells.insert((2, 2), id);
+        let mut camera = geom::Camera::new(vec2(80., 80.).z(12.), 1280., 720.);
+        camera.pitch = geom::Radians(1.5);
+        let mut cache = None;
+        let districts = sim.read::<Districts>();
+        for (dist, expected) in [(200., 256), (1500., 16), (200., 256)] {
+            camera.dist = dist;
+            camera.update();
+            uiw.insert(OrbitCamera::from_camera(camera));
+            uiw.write::<ImmediateDraw>().orders.clear();
+            draw_districts(&sim, &uiw, &districts, &mut cache);
+            let area = paint_area(Vec2::splat(2.), Vec2::splat(2.));
+            quote_stroke(&sim, &uiw, &districts, area, Some(id), false);
+            let mut counts = Vec::new();
+            for order in &uiw.read::<ImmediateDraw>().orders {
+                if let OrderKind::Surface(batch) = &order.kind {
+                    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+                    batch.tessellate(&mut engine::Tesselator::new(
+                        &mut vertices,
+                        &mut indices,
+                        None,
+                        1.,
+                    ));
+                    counts.push(vertices.len());
+                }
+            }
+            assert_eq!(counts, [expected; 2], "distance {dist}");
+        }
+    }
+
+    #[test]
+    fn polish_district_zoomed_out_pan_reuses_meshes_and_bounds_vertices() {
+        // Near the normal zoom limit, then a synthetic overview of 57,600 cells.
+        check_pan(64, 1480., 1.56, 65_536, 16_384);
+        check_pan(240, 5700., 1.5707, 921_600, 61_440);
+    }
+
+    fn check_pan(side: i32, distance: f32, pitch: f32, cap: usize, new_vertices: usize) {
+        use crate::rendering::OrbitCamera;
+        let (mut uiw, sim) = uneven_fixture((side / 16 + 1) as u16);
+        {
+            let mut districts = sim.write::<Districts>();
+            for x in 0..=side {
+                for y in 0..side {
+                    districts.cells.insert((x, y), DistrictID(0));
+                }
+            }
+        }
+        // Center the view inside a square of painted cells, with one extra
+        // painted column ready to come into view on the second frame.
+        let center = Vec2::splat(side as f32 * DISTRICT_CELL_M * 0.5);
+        let mut camera = geom::Camera::new(center.z0(), 1080., 1080.);
+        camera.yaw = geom::Radians(0.);
+        camera.pitch = geom::Radians(pitch);
+        camera.dist = distance;
+        camera.update();
+        uiw.insert(OrbitCamera::from_camera(camera));
+        uiw.write::<GuiState>().windows.districts.open = true;
+        let mut previous = Vec::new();
+        let mut counts = Vec::new();
+        let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+        for shift in [0., DISTRICT_CELL_M] {
+            {
+                let mut orbit = uiw.write::<OrbitCamera>();
+                orbit.camera.pos.x += shift;
+                orbit.camera.update();
+                let bounds = crate::gui::overlays::view::bounds(&orbit.camera, &sim.map()).unwrap();
+                assert_eq!(
+                    (bounds.ll / DISTRICT_CELL_M).floor(),
+                    vec2(shift / DISTRICT_CELL_M, 0.)
+                );
+                assert_eq!(
+                    (bounds.ur / DISTRICT_CELL_M).floor(),
+                    Vec2::splat((side - 1) as f32) + vec2(shift / DISTRICT_CELL_M, 0.)
+                );
+            }
+            uiw.write::<ImmediateDraw>().orders.clear();
+            update(&sim, &uiw);
+            let mut current = Vec::new();
+            let (mut total, mut fresh, mut uploads) = (0, 0, 0);
+            for order in &uiw.read::<ImmediateDraw>().orders {
+                let OrderKind::Surface(batch) = &order.kind else {
+                    panic!("expected fully uneven terrain");
+                };
+                vertices.clear();
+                indices.clear();
+                batch.tessellate(&mut engine::Tesselator::new(
+                    &mut vertices,
+                    &mut indices,
+                    None,
+                    1.,
+                ));
+                assert!((17..=65_536).contains(&vertices.len()));
+                total += vertices.len();
+                // SurfaceBatch owns the OnceLock mesh. A new Arc allocation
+                // means a new vertex/index upload on its first draw.
+                if !previous.iter().any(|old| Arc::ptr_eq(old, batch)) {
+                    fresh += vertices.len();
+                    uploads += 1;
+                }
+                current.push(batch.clone());
+            }
+            eprintln!(
+                "{side}x{side}, pan {shift} m: {total} vertices, {fresh} new, {uploads} uploads"
+            );
+            counts.push((total, fresh));
+            previous = current;
+        }
+        assert_eq!(counts[0], (cap, cap));
+        assert_eq!(counts[1], (cap, new_vertices));
+    }
+
+    #[test]
     fn polish_district_preview_batches_uneven_cells_by_color() {
-        let (uiw, sim) = uneven_fixture(1);
+        let (mut uiw, sim) = uneven_fixture(1);
+        let mut camera = geom::Camera::new(vec2(80., 80.).z0(), 1280., 720.);
+        camera.dist = 200.;
+        camera.update();
+        uiw.insert(crate::rendering::OrbitCamera::from_camera(camera));
         let id = DistrictID(0);
         for x in [1, 3] {
             sim.write::<Districts>().cells.insert((x, 1), id);
@@ -883,7 +1098,13 @@ mod tests {
         let surface = env.water_surface_elevation(center).unwrap();
         assert!(surface > env.height(center).unwrap());
         let mut draw = ImmediateDraw::default();
-        draw_preview(&mut draw, &env, &[(2, 2)], LinearColor::gray(0.65));
+        draw_preview(
+            &mut draw,
+            &env,
+            Some(center.z0()),
+            &[(2, 2)],
+            LinearColor::gray(0.65),
+        );
         let [fill, outline] = draw.orders.as_slice() else {
             panic!("expected a cell fill and outline");
         };
@@ -1007,7 +1228,7 @@ mod tests {
         assert!(!env.is_water(vec2(88., 80.)));
         for center in [vec2(80., 80.), vec2(112., 80.)] {
             let mut tiles = Vec::new();
-            cell_tiles(&env, center, 0.4, &mut tiles);
+            cell_tiles(&env, center, 0.4, Detail::Ground, &mut tiles);
             for tile in tiles {
                 let inside = (tile[0].xy() + tile[2].xy()) * 0.5;
                 let water = env
@@ -1054,17 +1275,21 @@ mod tests {
         let id = DistrictID(0);
         districts.defs.insert(id, district(DistrictState::Active));
         districts.cells.insert((2, 2), id);
-        let key = OverlayKey {
-            map: 0,
-            terrain: (0, 0),
-            revision: 0,
+        let key = ChunkKey {
+            detail: Detail::Ground,
             low: (2, 2),
             high: (2, 2),
         };
-        let overlay = DistrictOverlay::build(key, &districts, env);
+        let overlay = DistrictChunk::build(key, &districts, env);
         let mut draw = ImmediateDraw::default();
         overlay.draw(&mut draw);
-        draw_preview(&mut draw, env, &[(2, 2)], LinearColor::WHITE);
+        draw_preview(
+            &mut draw,
+            env,
+            Some(Vec3::ZERO),
+            &[(2, 2)],
+            LinearColor::WHITE,
+        );
         let mut fills = 0;
         for order in draw.orders {
             let lift = if fills == 0 { 0.4 } else { 0.55 };
