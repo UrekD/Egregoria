@@ -1893,3 +1893,243 @@ fn streets_partial_outcome_survives_provider_removal() {
         assert_eq!(waste.counters.unserved_unreachable, 0);
     });
 }
+
+// A one-way approach with a short direct link and a longer bypass. Install
+// the second stop line only after dispatch to exercise a stale service leg.
+struct Detour {
+    town: Town,
+    from: DirectedLaneAnchor,
+    short: LaneID,
+    bypass: LaneID,
+    to: DirectedLaneAnchor,
+}
+
+fn stop_line(map: &mut Map, approach: LaneID) {
+    use crate::map::{ApproachRole, JunctionRules};
+    let lane = map.get(approach).unwrap();
+    let (junction, road) = (lane.dst, lane.parent);
+    map.install_junction_rules(
+        junction,
+        JunctionRules::new(vec![(road, ApproachRole::Yield)], vec![]).unwrap(),
+    );
+}
+
+fn streets_detour() -> Detour {
+    use crate::map::RoadSegmentKind;
+    let town = town(&[220.0]);
+    let to = town
+        .city
+        .g
+        .read::<GarbageFleet>()
+        .depot(town.depots[0])
+        .unwrap()
+        .bays[0]
+        .apron
+        .arrival;
+    let mut map = town.city.g.map_mut();
+    let finish = map.get(to.lane).unwrap().src;
+    let east = map.get(finish).unwrap().pos.x > 240.0;
+    let z = map.environment().height(vec2(220.0, 315.0)).unwrap();
+    let point = |x, y| vec3(if east { x } else { 490.0 - x }, y, z);
+    let a = map.add_intersection(point(120.0, 315.0));
+    let b = map.add_intersection(point(220.0, 315.0));
+    let c = map.add_intersection(point(230.0, 315.0));
+    let d = map.add_intersection(point(330.0, 315.0));
+    let e = map.add_intersection(point(180.0, 215.0));
+    let f = map.add_intersection(point(270.0, 215.0));
+    let pattern = LanePatternBuilder::local_one_way(false)
+        .sidewalks(false)
+        .speed_limit(18.0)
+        .build();
+    let mut link = |src, dst| {
+        let road = map
+            .connect(src, dst, &pattern, RoadSegmentKind::Straight)
+            .unwrap();
+        map.get(road).unwrap().lanes_iter().next().unwrap().0
+    };
+    let approach = link(a, b);
+    let short = link(b, c);
+    link(c, d);
+    link(d, finish);
+    let bypass = link(b, e);
+    link(e, f);
+    link(f, c);
+    for id in [a, b, c, d, e, f, finish] {
+        map.try_update_intersection(id, |i| i.light_policy = crate::map::LightPolicy::NoLights)
+            .unwrap();
+    }
+    stop_line(&mut map, approach);
+    let length = map.get(short).unwrap().points.length();
+    assert!(length < 6.8, "short lane length {length}");
+    let from = DirectedLaneAnchor {
+        lane: approach,
+        offset_cm: ((map.get(approach).unwrap().points.length() - 12.0) * 100.0) as u32,
+    };
+    drop(map);
+    Detour {
+        town,
+        from,
+        short,
+        bypass,
+        to,
+    }
+}
+
+#[test]
+fn streets_bus_arrives_via_detour() {
+    let Detour {
+        mut town,
+        from,
+        short,
+        bypass,
+        to,
+    } = streets_detour();
+    let sim = &mut town.city.g;
+    stop_line(&mut sim.map_mut(), short);
+    let (pose, itinerary, end) = {
+        let map = sim.map();
+        let start = anchor_position(&map, from).unwrap();
+        let dir = map.get(from.lane).unwrap().points.first_dir().unwrap();
+        let it = Itinerary::route_between_lanes(
+            Tick(1),
+            &map,
+            (from.lane, from.offset_cm as f32 / 100.0),
+            (to.lane, to.offset_cm as f32 / 100.0),
+        )
+        .unwrap();
+        assert!(it
+            .get_route()
+            .unwrap()
+            .reversed_route
+            .iter()
+            .any(|t| t.kind == TraverseKind::Lane(short)));
+        (
+            geom::Transform::new_dir(start, dir),
+            it,
+            anchor_position(&map, to).unwrap(),
+        )
+    };
+    let bus = crate::transportation::spawn_driving_vehicle(sim, VehicleKind::Bus, pose).unwrap();
+    sim.world.vehicles[bus].it = itinerary;
+    let mut retry = false;
+    let mut detoured = false;
+    for _ in 0..6000 {
+        town.city.tick_fast();
+        let vehicle = &town.city.g.world.vehicles[bus];
+        retry |= vehicle.it.is_wait_for_reroute().is_some();
+        detoured |= vehicle
+            .it
+            .get_travers()
+            .is_some_and(|t| t.kind == TraverseKind::Lane(bypass));
+        if vehicle.trans.pos.is_close(end, 0.1) {
+            break;
+        }
+    }
+    assert!(retry);
+    let vehicle = &town.city.g.world.vehicles[bus];
+    assert!(detoured, "bus did not take the bypass: {:?}", vehicle.it);
+    assert!(vehicle.trans.pos.is_close(end, 0.1),
+        "bus at {:?}, target {end:?}, speed {}, itinerary {:?}",
+        vehicle.trans.pos, vehicle.speed.0, vehicle.it);
+}
+
+#[test]
+fn streets_service_search_avoids_impossible_exit() {
+    let Detour {
+        town,
+        from,
+        short,
+        bypass,
+        to,
+    } = streets_detour();
+    stop_line(&mut town.city.g.map_mut(), short);
+    let (_, route) = DriveSearch::new(from, to)
+        .advance(&town.city.g.map(), &mut AccessBudget(ROUTE_WORK))
+        .unwrap();
+    assert!(route.iter().any(|t| t.kind == TraverseKind::Lane(bypass)));
+    assert!(!route.iter().any(|t| t.kind == TraverseKind::Lane(short)));
+}
+
+#[test]
+fn streets_claimed_truck_reopens_mid_retry_and_unloads() {
+    let Detour {
+        mut town,
+        from,
+        short,
+        bypass,
+        ..
+    } = streets_detour();
+    let depot = town.depots[0];
+    let cargo = 19 * Q8;
+    seed_pickup(&town.city.g, town.pickup, cargo);
+    until(&mut town, ServiceTripPhase::Returning);
+    let truck = {
+        let sim = &mut town.city.g;
+        let mut fleet = sim.write::<GarbageFleet>();
+        let bay = &mut fleet.depots.get_mut(&depot).unwrap().bays[0];
+        let trip = bay.trip.as_mut().unwrap();
+        let truck = bay.truck.unwrap();
+        assert_eq!(trip.onboard_q8, cargo);
+        let map = sim.map();
+        // A recovery can start away from the last pickup. Give the
+        // fleet the current pose and let it plan and install the leg.
+        trip.recover = true;
+        trip.return_leg = None;
+        let pose = geom::Transform::new_dir(
+            anchor_position(&map, from).unwrap(),
+            map.get(from.lane).unwrap().points.first_dir().unwrap(),
+        );
+        drop(map);
+        drop(fleet);
+        sim.world.vehicles[truck].trans = pose;
+        sim.world.vehicles[truck].it = Itinerary::NONE;
+        truck
+    };
+    town.city.tick_fast();
+    assert!(town.city.g.world.vehicles[truck]
+        .it
+        .get_route()
+        .unwrap()
+        .reversed_route
+        .iter()
+        .any(|t| t.kind == TraverseKind::Lane(short)));
+    stop_line(&mut town.city.g.map_mut(), short);
+    for _ in 0..600 {
+        town.city.tick_fast();
+        if town.city.g.world.vehicles[truck]
+            .it
+            .is_wait_for_reroute()
+            .is_some()
+        {
+            break;
+        }
+    }
+    assert!(town.city.g.world.vehicles[truck]
+        .it
+        .is_wait_for_reroute()
+        .is_some());
+    let mut resumed = reopen(&town.city.g);
+    let mut schedule = Simulation::schedule();
+    let mut detoured = false;
+    for _ in 0..12000 {
+        town.city.tick_fast();
+        resumed.tick(&mut schedule, []);
+        let Some(vehicle) = resumed.get(truck) else {
+            break;
+        };
+        detoured |= vehicle
+            .it
+            .get_travers()
+            .is_some_and(|t| t.kind == TraverseKind::Lane(bypass));
+        if phase(&resumed, depot) == Some(ServiceTripPhase::LeavingTruck) {
+            break;
+        }
+    }
+    assert_eq!(town.city.g.hashes(), resumed.hashes());
+    assert!(detoured);
+    let fleet = resumed.read::<GarbageFleet>();
+    let waste = resumed.read::<WasteBook>();
+    assert_eq!(fleet.depot(depot).unwrap().stored_q8(), cargo);
+    assert_eq!(waste.ledger(&fleet).lost_q8, 0);
+    assert!(waste.ledger(&fleet).is_balanced());
+}

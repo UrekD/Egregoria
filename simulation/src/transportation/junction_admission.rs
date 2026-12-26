@@ -359,6 +359,10 @@ pub(crate) struct EntryBoundary {
 }
 
 impl EntryBoundary {
+    pub(crate) fn controlled_turn(&self) -> Option<TurnID> {
+        (self.valid && self.controlled).then_some(self.crossing.turn)
+    }
+
     pub(crate) fn admit_tram(
         &self,
         grants: &super::tram_grant::TramGrants,
@@ -1372,6 +1376,25 @@ fn charge_exit(work: &mut usize, amount: usize) -> Result<(), HoldReason> {
     Ok(())
 }
 
+// A short lane can contribute to storage only if the route can continue
+// past its end without another stop. The admission probe checks the actual
+// continuation, including its geometry and any physical obstructions.
+fn free_continuation(map: &Map, lane: &crate::map::Lane) -> bool {
+    lane.control.is_always() && configured(map, lane.dst).is_none()
+}
+
+pub(crate) fn feasible_exit(
+    map: &Map,
+    lane: &crate::map::Lane,
+    distance: f32,
+    terminal: bool,
+    length: f32,
+) -> bool {
+    distance >= receiving_storage(length)
+        || configured(map, lane.src).is_none()
+        || (!terminal && free_continuation(map, lane))
+}
+
 // Trace only the needed prefix. A short link may continue through a free
 // connector, but a second stop line requires its own independent admission.
 // Never infer a continuation by picking an arbitrary turn from the map.
@@ -1447,8 +1470,7 @@ fn exit_path(
         if step.dir != TraverseDirection::Forward
             || id.src != lane_id
             || id.parent != lane.dst
-            || !lane.control.is_always()
-            || configured(map, id.parent).is_some()
+            || !free_continuation(map, lane)
             || legs.peek().copied()
                 != Some(&Traversable::new(
                     TraverseKind::Lane(id.dst),

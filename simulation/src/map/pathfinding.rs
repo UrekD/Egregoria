@@ -656,6 +656,47 @@ pub(super) fn search_driving(
     end: LaneID,
     seed: u32,
 ) -> Option<Vec<LaneID>> {
+    search_driving_where(map, start, end, seed, |_, _| true)
+}
+
+// Keep rejected turns out of the shared reachability index and route caches.
+// Ordinary searches use the unfiltered specialization above.
+pub(crate) fn driving_detour(
+    map: &Map,
+    tick: Tick,
+    start: Traversable,
+    rejected: TurnID,
+    end: LaneID,
+    offset: f32,
+    length: f32,
+) -> Option<Vec<Traversable>> {
+    use crate::transportation::junction_admission::feasible_exit;
+    let src = start.destination_lane();
+    let seed = hash_u64((src.data().as_ffi(), tick.0)) as u32;
+    let lanes = search_driving_where(map, src, end, seed, |from, next| {
+        if from == rejected.src && next == rejected.dst {
+            return false;
+        }
+        let Some(lane) = map.get(next) else {
+            return false;
+        };
+        let distance = if next == end {
+            offset
+        } else {
+            lane.points.length()
+        };
+        feasible_exit(map, lane, distance, next == end, length)
+    })?;
+    build_driving_traversals(map, start, lanes.into_iter())
+}
+
+fn search_driving_where(
+    map: &Map,
+    start: LaneID,
+    end: LaneID,
+    seed: u32,
+    allowed: impl Fn(LaneID, LaneID) -> bool + Copy,
+) -> Option<Vec<LaneID>> {
     let end_pos = map.intersections.get(map.lanes.get(end)?.dst)?.pos;
     #[cfg(test)]
     LIVE_DRIVING_SEARCHES.with(|n| n.set(n.get() + 1));
@@ -664,13 +705,15 @@ pub(super) fn search_driving(
         &root,
         |&lane| {
             let lane = if lane == root { start } else { lane };
-            lane_turn_successors(map, lane).map(|next| {
-                let cost = map
-                    .lanes
-                    .get(next)
-                    .map_or(f32::INFINITY, |lane| driving_lane_cost(map, lane, seed));
-                (next, OrderedFloat(cost))
-            })
+            lane_turn_successors(map, lane)
+                .filter(move |&next| allowed(lane, next))
+                .map(|next| {
+                    let cost = map
+                        .lanes
+                        .get(next)
+                        .map_or(f32::INFINITY, |lane| driving_lane_cost(map, lane, seed));
+                    (next, OrderedFloat(cost))
+                })
         },
         |&lane| {
             let pos = map

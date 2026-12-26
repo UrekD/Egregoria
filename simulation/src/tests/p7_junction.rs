@@ -5813,6 +5813,14 @@ fn p7_junction_streets_ring_destination_before_clearance_replans() {
     vehicle.speed.0 = 60.0;
     update_at(&mut ctx.g, 1);
     assert!(ctx.g.world.vehicles[car].it.is_wait_for_reroute().is_some());
+    let encoded = Bincode::encode(&ctx.g.world.vehicles[car].it).unwrap();
+    ctx.g.world.vehicles[car].it = Bincode::decode(&encoded).unwrap();
+    assert_eq!(ctx.g.world.vehicles[car].it.rejected_exit().unwrap().dst, to);
+    update_at(&mut ctx.g, 2);
+    assert_eq!(
+        ctx.g.world.vehicles[car].it.is_wait_for_reroute(),
+        Some(REROUTE_WAIT_TICKS)
+    );
 }
 
 fn streets_walkers(

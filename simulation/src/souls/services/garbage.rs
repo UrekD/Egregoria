@@ -1939,6 +1939,11 @@ fn release_remaining(
 }
 
 fn current_anchor(map: &Map, vehicle: &crate::VehicleEnt) -> Option<DirectedLaneAnchor> {
+    if let Some(turn) = vehicle.it.rejected_exit() {
+        if let Some(anchor) = super::access::current_anchor(map, turn.src, vehicle.trans.pos) {
+            return Some(anchor);
+        }
+    }
     if let Some(traversable) = vehicle.it.get_travers() {
         if let TraverseKind::Lane(lane) = traversable.kind {
             if let Some(anchor) = super::access::current_anchor(map, lane, vehicle.trans.pos) {
@@ -2097,6 +2102,15 @@ fn step_trip(
             .count() as u64;
         begin_recovery(sim, waste, trip, owner, now);
     }
+    // Claimed trucks cannot use the ordinary itinerary retry. Release any
+    // pending pickups and replan from the stopped truck, keeping its cargo.
+    if (trip.phase == Outbound || (trip.phase == Returning && trip.returning_routed))
+        && sim.world.vehicles[truck].it.is_wait_for_reroute().is_some()
+    {
+        begin_recovery(sim, waste, trip, owner, now);
+        // Persist the handoff before the fleet spends its next route budget.
+        return noop;
+    }
     if trip.wake_at > now {
         return noop;
     }
@@ -2168,8 +2182,9 @@ fn step_trip(
                 current_anchor(&map, &sim.world.vehicles[truck]).and_then(|from| {
                     let mut work = AccessBudget(ROUTE_WORK);
                     work.charge(1).ok()?;
+                    let rejected = sim.world.vehicles[truck].it.rejected_exit();
                     let (_, reversed) = DriveSearch::new(from, apron.arrival)
-                        .advance(&map, &mut work)
+                        .advance_avoiding(&map, &mut work, rejected)
                         .ok()?;
                     DriveLeg::new(from, apron.arrival, reversed).ok()
                 })
