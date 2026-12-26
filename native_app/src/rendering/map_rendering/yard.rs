@@ -606,6 +606,10 @@ impl YardMeshes {
             return;
         }
         if self.view != Some((center, radius)) {
+            // The plate index is enough to reconstruct an offscreen batch.
+            // Release both partial uploads and finished buffers as they leave view.
+            self.chunks
+                .retain(|&chunk, _| in_view(chunk, center, radius));
             self.visible = visible_chunks(&self.index.chunks, center, radius);
             self.view = Some((center, radius));
         }
@@ -756,6 +760,12 @@ fn chunks_in_bbox(bb: AABB) -> impl Iterator<Item = YardChunk> {
     (lo.0..=hi.0).flat_map(move |x| (lo.1..=hi.1).map(move |y| YardChunk::new_i16(x, y)))
 }
 
+fn in_view(chunk: YardChunk, center: YardChunk, radius: i32) -> bool {
+    let dx = i32::from(chunk.0) - i32::from(center.0);
+    let dy = i32::from(chunk.1) - i32::from(center.1);
+    dx * dx + dy * dy <= radius * radius
+}
+
 /// Indexed chunks within `radius` chunks of `center`, nearest first: the
 /// distance cull for yard batches.
 fn visible_chunks(
@@ -766,11 +776,7 @@ fn visible_chunks(
     let mut visible: Vec<YardChunk> = index
         .keys()
         .copied()
-        .filter(|chunk| {
-            let dx = i32::from(chunk.0) - i32::from(center.0);
-            let dy = i32::from(chunk.1) - i32::from(center.1);
-            dx * dx + dy * dy <= radius * radius
-        })
+        .filter(|&chunk| in_view(chunk, center, radius))
         .collect();
     visible.sort_unstable_by_key(|chunk| {
         let dx = i32::from(chunk.0) - i32::from(center.0);
@@ -1591,6 +1597,58 @@ mod tests {
             renderer.drawable().map(|(c, _)| c).collect::<Vec<_>>(),
             [dry]
         );
+    }
+
+    #[test]
+    fn yard_draw_releases_distant_batches() {
+        let (_, peak, _) = sweep(8, 2);
+        assert!(
+            peak <= 13,
+            "retained {peak} chunks outside a 2-chunk radius"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual city-wide camera sweep without GPU submission"]
+    fn yard_camera_sweep_benchmark() {
+        let (frames, chunks, tris) = sweep(64, 6);
+        eprintln!("yard sweep plates=4096 frames={frames} peak_chunks={chunks} peak_tris={tris}");
+    }
+
+    fn sweep(side: i16, radius: i32) -> (usize, usize, usize) {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let sim = Simulation::new_authored_flat(4, 0).unwrap();
+        let mut renderer = YardMeshes::with_builder(MeshBuilder::new_without_mat());
+        let yard = (0..side)
+            .flat_map(|x| {
+                (0..side)
+                    .map(move |y| plate(YardChunk::new_i16(x, y).center(), Vec2::splat(22.), 0.22))
+            })
+            .collect();
+        let map = sim.map().render_snapshot().with_yard(yard);
+        let mut frames = 0;
+        let mut peak = 0;
+        let mut peak_tris = 0;
+        let mut visited = std::collections::BTreeSet::new();
+        for y in (0..side).step_by(radius as usize) {
+            for x in (0..side).step_by(radius as usize) {
+                let center = YardChunk::new_i16(x, y);
+                loop {
+                    renderer.prepare(&map, center, radius, YARD_TRIANGLE_BUDGET, None, |_| None);
+                    frames += 1;
+                    assert!(frames < 10000);
+                    if renderer.drawable().count() == renderer.visible.len() {
+                        break;
+                    }
+                }
+                visited.extend(renderer.visible.iter().copied());
+                peak = peak.max(renderer.chunks.len());
+                peak_tris = peak_tris.max(renderer.chunks.values().map(|state| state.tris).sum());
+            }
+        }
+        assert_eq!(visited.len(), side as usize * side as usize);
+        (frames, peak, peak_tris)
     }
 
     #[test]
