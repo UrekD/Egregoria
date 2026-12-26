@@ -3904,26 +3904,41 @@ impl DispatchSearch {
         }) {
             return Err(AccessError::MissingStation);
         }
-        if self.stations.is_empty() && self.best.is_none() {
+        let roadside = is_roadside_stop(&self.scene);
+        if roadside && self.stations.is_empty() && self.best.is_none() {
             return Err(AccessError::MissingStation);
         }
+        let mut skipped = false;
+        let mut tried = false;
         while let Some(&id) = self.stations.last() {
             if work.0 == 0 {
                 return Err(AccessError::WorkLimit);
             }
             work.0 -= 1;
-            let station = fleet
-                .stations
-                .get(&id)
-                .filter(|s| dispatch_crew(sim, fleet, id, s).is_ok())
-                .ok_or(AccessError::MissingStation)?;
-            let result = self.advance_candidate(map, id, station, work, retired);
+            let result = match fleet.stations.get(&id) {
+                Some(station) if dispatch_crew(sim, fleet, id, station).is_ok() => {
+                    tried = true;
+                    self.advance_candidate(map, id, station, work, retired)
+                }
+                // A missing candidate invalidates the proof that this
+                // roadside lane is exhausted. Rescan with a fresh roster.
+                _ if roadside => return Err(AccessError::MissingStation),
+                _ => {
+                    skipped = true;
+                    Err(AccessError::MissingStation)
+                }
+            };
             if result == Err(AccessError::WorkLimit) {
                 return result;
             }
             self.stations.pop();
             retired.extend(self.search.take());
             self.outgoing = None;
+        }
+        // A fixed pull-off has no lane alternatives. Preserve its
+        // one-tick deferral when the entire page became unavailable.
+        if skipped && !tried {
+            return Err(AccessError::WorkLimit);
         }
         Ok(())
     }
@@ -8337,9 +8352,10 @@ mod tests {
         // The first lane runs south into a junction whose only other arm
         // is incoming. Its opposite lane can be reached via the feeder.
         test.build_roads(&[vec3(250.0, 410.0, 0.0), vec3(250.0, 250.0, 0.0)]);
+        test.build_roads(&[vec3(70.0, 175.0, 0.0), vec3(250.0, 175.0, 0.0)]);
         {
             let mut map = test.g.map_mut();
-            let from = map.project(vec3(70.0, 250.0, 0.0), 0.0, ProjectFilter::ALL);
+            let from = map.project(vec3(250.0, 175.0, 0.0), 0.0, ProjectFilter::ALL);
             let to = map.project(vec3(250.0, 250.0, 0.0), 0.0, ProjectFilter::ALL);
             map.make_connection(
                 from,
@@ -8361,7 +8377,7 @@ mod tests {
             .g
             .map_mut()
             .build_special_building(
-                &OBB::new(vec2(268.0, 330.0), Vec2::Y, 20.0, 20.0),
+                &OBB::new(vec2(277.0, 330.0), Vec2::Y, 20.0, 20.0),
                 BuildingKind::House,
                 BuildingGen::NoWalkway {
                     door_pos: vec2(-9.0, 0.0),
@@ -8408,7 +8424,16 @@ mod tests {
                     &mut AccessBudget(APRON_WORK),
                     skip,
                 )
-                .expect("the spur must offer two roadside stops")
+                .unwrap_or_else(|error| {
+                    let lengths: Vec<_> = map
+                        .get(spur_road)
+                        .unwrap()
+                        .lanes_iter()
+                        .filter(|(_, kind)| *kind == crate::map::LaneKind::Driving)
+                        .map(|(lane, _)| map.get(lane).unwrap().points.length())
+                        .collect();
+                    panic!("spur stop {skip}, door {door_pos:?}, lanes {lengths:?}: {error:?}")
+                })
             };
             let a = stop(0);
             let b = stop(1);
@@ -8416,6 +8441,13 @@ mod tests {
             (a, b)
         };
 
+        assert!(check_scene_apron(
+            &test.g,
+            Some(spur_road),
+            lane_a.door,
+            &mut AccessBudget(APRON_WORK)
+        )
+        .is_err());
         let apron = test.g.read::<FireFleet>().stations[&station]
             .apron()
             .clone();
