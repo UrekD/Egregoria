@@ -836,6 +836,7 @@ pub struct PrepareBudget {
     remaining: usize,
     district: DistrictMeter,
     pub(crate) track_district_strokes: bool,
+    pub(crate) stroke: Option<Box<crate::construction_history::Entry>>,
 }
 
 impl PrepareBudget {
@@ -851,6 +852,7 @@ impl PrepareBudget {
             remaining: work_units.min(MAX_WATER_BATCH_WORK),
             district: DistrictMeter::default(),
             track_district_strokes: false,
+            stroke: None,
         }
     }
 
@@ -888,6 +890,7 @@ impl PrepareBudget {
             remaining: MAX_WATER_BATCH_WORK,
             district: DistrictMeter::default(),
             track_district_strokes: false,
+            stroke: None,
         };
         if !guard_terraform || commands.len() < 2 {
             return batch;
@@ -1206,8 +1209,10 @@ impl PreparedAction<'_> {
                 if budget.track_district_strokes {
                     if let PreparedDistrictEdit::Paint(target, paint) = &edit {
                         let districts = sim.resources.read::<Districts>();
-                        sim.construction_history
-                            .record_stroke(&districts, *target, paint);
+                        budget.stroke =
+                            crate::construction_history::ConstructionHistory::prepare_stroke(
+                                &districts, *target, paint,
+                            );
                     }
                 }
                 WorldCommand::charge_construction(sim, edit.cost(), construction);

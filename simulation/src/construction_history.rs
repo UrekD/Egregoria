@@ -74,14 +74,29 @@ impl ConstructionHistory {
         }
     }
 
+    pub(crate) fn flush(
+        &mut self,
+        pending: &mut Entry,
+        rejection: &mut Option<Rejection>,
+        changed_chunks: &BTreeSet<SubscriberChunkID>,
+    ) {
+        if let Some(reason) = rejection.take() {
+            *pending = Entry::default();
+            self.record(Err(reason));
+        } else if !pending.is_empty() {
+            pending.measure_retained_bytes();
+            self.record(Ok(std::mem::take(pending)));
+            self.invalidate_chunks(changed_chunks);
+        }
+    }
+
     // A stroke is already rasterized, authorized and affordable. Save only
     // changed cells. A pending removal reads as empty and must stay removed.
-    pub(crate) fn record_stroke(
-        &mut self,
+    pub(crate) fn prepare_stroke(
         districts: &Districts,
         target: Option<DistrictID>,
         paint: &PreparedPaint,
-    ) {
+    ) -> Option<Box<Entry>> {
         let mut entry = Entry::default();
         for &cell in &paint.cells {
             let before = districts
@@ -93,11 +108,12 @@ impl ConstructionHistory {
                 entry.stroke.0.insert(cell, [before, target]);
             }
         }
-        if !entry.stroke.0.is_empty() {
-            entry.spent = i128::from(paint.cost.inner());
-            entry.bytes = entry.stroke.bytes();
-            self.record(Ok(entry));
+        if entry.stroke.0.is_empty() {
+            return None;
         }
+        entry.spent = i128::from(paint.cost.inner());
+        entry.bytes = entry.stroke.bytes();
+        Some(Box::new(entry))
     }
 
     pub(crate) fn step(sim: &mut Simulation, redo: bool) -> Result<(), Rejection> {

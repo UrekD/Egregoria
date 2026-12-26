@@ -1415,6 +1415,16 @@ impl Simulation {
                 self.construction_history.invalidate_chunks(&chunks);
                 changed_chunks.extend(chunks);
             }
+            // Only a committed stroke with changed cells splits an ordinary
+            // construction batch. Preserve its place in both undo and redo.
+            if let Some(stroke) = water.stroke.take() {
+                self.construction_history.flush(
+                    &mut history_entry,
+                    &mut entry_rejection,
+                    &changed_chunks,
+                );
+                self.construction_history.record(Ok(*stroke));
+            }
             if let Some(frame) = history_frame {
                 entry_rejection = frame.finish(self, command, &mut history_entry).err();
             }
@@ -1424,12 +1434,12 @@ impl Simulation {
             if world_replaced {
                 self.reset_info_epoch();
                 self.construction_history.reset();
-            } else if let Some(reason) = entry_rejection {
-                self.construction_history.record(Err(reason));
-            } else if !history_entry.is_empty() {
-                history_entry.measure_retained_bytes();
-                self.construction_history.record(Ok(history_entry));
-                self.construction_history.invalidate_chunks(&changed_chunks);
+            } else {
+                self.construction_history.flush(
+                    &mut history_entry,
+                    &mut entry_rejection,
+                    &changed_chunks,
+                );
             }
         }
         if self.map().walking_topology_generation != topology_generation {

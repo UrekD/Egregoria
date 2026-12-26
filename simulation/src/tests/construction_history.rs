@@ -940,6 +940,77 @@ fn construction_history_move_uses_shared_work_before_authorizing_source() {
 }
 
 #[test]
+fn district_mixed_batch_undo_redo_follows_command_order() {
+    use crate::map::districts::{DistrictID, Districts};
+    use geom::{Vec2, OBB};
+    use WorldCommand::*;
+
+    for road_first in [true, false] {
+        let mut sim = flat_city();
+        DistrictCreate {
+            name: "Hill".into(),
+            color: 2,
+        }
+        .apply(&mut sim);
+        let id = DistrictID(0);
+        let center = Vec2::splat(400.);
+        let paint = DistrictPaint {
+            area: OBB::new(center, Vec2::X, 32., 32.),
+            district: Some(id),
+        };
+        let build = road(100., 340.);
+        let state =
+            |sim: &Simulation| (sim.map().roads().len(), sim.read::<Districts>().at(center));
+        let batch = if road_first {
+            [build, paint]
+        } else {
+            [paint, build]
+        };
+        apply(&mut sim, &batch);
+        assert_eq!(state(&sim), (1, Some(id)));
+        let retained = sim.construction_history.retained_bytes();
+        let paid = sim.read::<Government>().money;
+        let first = if road_first { (1, None) } else { (0, Some(id)) };
+        apply(&mut sim, &[UndoConstruction]);
+        assert_eq!(state(&sim), first);
+        if road_first {
+            assert_eq!(
+                sim.read::<Government>().money,
+                paid + prototypes::Money::new_bucks(1)
+            );
+        }
+        apply(&mut sim, &[UndoConstruction]);
+        assert_eq!(state(&sim), (0, None));
+        apply(&mut sim, &[RedoConstruction]);
+        assert_eq!(state(&sim), first);
+        apply(&mut sim, &[RedoConstruction]);
+        assert_eq!(state(&sim), (1, Some(id)));
+        assert_eq!(sim.construction_history.retained_bytes(), retained);
+    }
+}
+
+#[test]
+fn district_unchanged_or_refused_paint_keeps_the_ordinary_batch_together() {
+    use crate::map::districts::DistrictID;
+    use geom::{Vec2, OBB};
+    use WorldCommand::*;
+
+    for district in [None, Some(DistrictID(99))] {
+        let mut sim = flat_city();
+        let paint = DistrictPaint {
+            area: OBB::new(Vec2::splat(400.), Vec2::X, 32., 32.),
+            district,
+        };
+        apply(&mut sim, &[road(100., 200.), paint, road(300., 400.)]);
+        assert_eq!(sim.map().roads().len(), 2);
+        apply(&mut sim, &[UndoConstruction]);
+        assert!(sim.map().roads().is_empty());
+        apply(&mut sim, &[RedoConstruction]);
+        assert_eq!(sim.map().roads().len(), 2);
+    }
+}
+
+#[test]
 fn district_strokes_undo_individually_and_replay() {
     use crate::map::districts::{DistrictID, Districts};
     use geom::{vec2, Vec2, OBB};
