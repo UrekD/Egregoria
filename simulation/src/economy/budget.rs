@@ -512,6 +512,16 @@ mod tests {
             );
             paid
         };
+        // Only the first portion of the first district's tax fits. The
+        // second district must not report income after the treasury fills.
+        let mut capped: Simulation = Bincode::decode(&checkpoint).unwrap();
+        capped.apply_commands(&draw);
+        capped.write::<Government>().money = Money::new_inner(i64::MAX) - Money::new_cents(50);
+        assert_eq!(
+            settle(&mut capped, &[]),
+            [Money::new_cents(50), Money::ZERO]
+        );
+
         assert_eq!(
             settle(&mut city, &draw),
             [Money::new_cents(225), Money::new_cents(75)]
