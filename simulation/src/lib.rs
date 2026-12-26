@@ -1747,7 +1747,9 @@ impl Simulation {
                 return Ok((Self::new(true), None));
             }
             Err(SaveLoadError::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                return Err(format!("Cannot start a new world. Please move the obstruction and retry. {error}"));
+                return Err(format!(
+                    "Cannot start a new world. Please move the obstruction and retry. {error}"
+                ));
             }
             Err(error @ SaveLoadError::Io(_)) => return Err(error.to_string()),
             Err(error) => error,
@@ -2699,13 +2701,46 @@ fn verify_readable(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+// Keep the pre-commit error contract while distinguishing a refused prior
+// world from ordinary filesystem failures (including staging name collisions).
+#[derive(Debug)]
+struct ProtectedSnapshot(String);
+
+impl Display for ProtectedSnapshot {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProtectedSnapshot {}
+
+impl SaveLoadError {
+    pub fn prior_snapshot_refused(&self) -> bool {
+        matches!(self, Self::SnapshotWrite(AtomicWriteError::PreCommit(cause))
+            if cause.get_ref().is_some_and(|error| error.is::<ProtectedSnapshot>()))
+    }
+}
+
 fn preflight_pair(paths: &saveload::SlotPaths) -> io::Result<()> {
     let present = match open_snapshot(&paths.zip, &paths.bc) {
         Ok((file, kind, _)) => {
-            if !current_snapshot_file(file, kind).map_err(io::Error::other)? {
+            let current = current_snapshot_file(file, kind).map_err(|error| match error {
+                SaveLoadError::Io(_) | SaveLoadError::SnapshotChanged | SaveLoadError::NotFound => {
+                    io::Error::other(error)
+                }
+                // A failed decode is a property of the prior snapshot, unlike
+                // a read or rename error. Keep this distinction for autosave.
+                _ => io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    ProtectedSnapshot(error.to_string()),
+                ),
+            })?;
+            if !current {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    "Save to a new slot to preserve the existing snapshot",
+                    ProtectedSnapshot(
+                        "Save to a new slot to preserve the existing snapshot".into(),
+                    ),
                 ));
             }
             true
@@ -2768,7 +2803,13 @@ fn read_snapshot_header(
     // The envelope contains magic, a version string and a u128 revision.
     let mut prefix = [0u8; 256];
     let len = if kind == SnapshotKind::Zip {
-        CompressedBincode::read_prefix(file, &mut prefix).map_err(corrupt_header)?
+        CompressedBincode::read_prefix(file, &mut prefix).map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidData {
+                corrupt_header(error)
+            } else {
+                SaveLoadError::Io(error)
+            }
+        })?
     } else {
         let mut bytes = Vec::new();
         file.take(prefix.len() as u64)

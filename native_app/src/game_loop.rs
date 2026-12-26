@@ -42,8 +42,8 @@ use crate::rendering::{InstancedRender, MapRenderOptions, MapRenderer, MapStagin
 use crate::session::save_coordinator::{SaveCoordinator, SavePermit};
 use crate::session::{
     self, CityProgress, Departure, DeparturePhase, DiscoveredSlots, FailedSnapshots, PreparedWorld,
-    SaveInFlight, SaveKind, SaveRequest, SessionScreen, SessionState, SlotCompatibility,
-    WorldJobError, WorldJobKind, WorldJobOutcome, WorldReplacement,
+    SaveFailure, SaveInFlight, SaveKind, SaveRequest, SaveResult, SessionScreen, SessionState,
+    SlotCompatibility, WorldJobError, WorldJobKind, WorldJobOutcome, WorldReplacement,
 };
 use crate::sim_thread::{
     self, BatchId, Boundary, ReplyKind, Request, SimThread, SubmitError, SubmitErrorWithRequest,
@@ -177,8 +177,6 @@ enum SaveDisposition {
     Deleted,
     Retired { deleted: bool },
 }
-
-type SaveResult = Result<(CityProgress, simulation::SavePhase), String>;
 
 const DEFERRED_INPUT_LIMIT: usize = 8;
 
@@ -2397,7 +2395,9 @@ impl State {
                 .take_if(|(until, _)| Some(*until) == self.save_notice_until)
         };
         if let Some(capture) = self.capture.take() {
-            let _ = capture.sender.send(Err("The save was cancelled.".into()));
+            let _ = capture
+                .sender
+                .send(Err(SaveFailure::Retry("The save was cancelled.".into())));
         }
         if let Some(profile) = &mut ctx.gfx.frame_profile {
             profile.reset();
@@ -2891,9 +2891,9 @@ fn try_save_result(save: &SaveInFlight) -> Option<SaveResult> {
     match save.result.try_recv() {
         Ok(result) => Some(result),
         Err(TryRecvError::Empty) => None,
-        Err(TryRecvError::Disconnected) => {
-            Some(Err("The save worker stopped unexpectedly.".into()))
-        }
+        Err(TryRecvError::Disconnected) => Some(Err(SaveFailure::Retry(
+            "The save worker stopped unexpectedly.".into(),
+        ))),
     }
 }
 
@@ -3022,12 +3022,22 @@ fn apply_save_result(
                 }
             }
         }
-        Err(error) => {
-            if disposition == SaveDisposition::Current
-                && matches!(save.request.kind, SaveKind::Autosave)
-            {
-                session.refuse_autosave(&save.request.slot);
-            }
+        Err(failure) => {
+            let error = match failure {
+                SaveFailure::Blocked(message) => {
+                    if disposition == SaveDisposition::Current
+                        && matches!(save.request.kind, SaveKind::Autosave)
+                    {
+                        if let Some(session::SnapshotIdentity::Listed(entry)) =
+                            &save.request.expected
+                        {
+                            session.refuse_autosave(entry);
+                        }
+                    }
+                    message
+                }
+                SaveFailure::Retry(message) => message,
+            };
             log::error!("Could not save {}: {error}", save.request.slot);
             Some(format!("Could not save {}. {error}", save.request.slot))
         }
@@ -3078,20 +3088,20 @@ fn encode_and_publish_slot(
     camera: common::saveload::SlotCamera,
     captured: Result<(simulation::SlotCapture, CityProgress), String>,
 ) -> SaveResult {
-    let (capture, progress) = captured?;
+    let (capture, progress) = captured.map_err(SaveFailure::Retry)?;
     if permit.cancelled() {
-        return Err("The save was cancelled.".into());
+        return Err(SaveFailure::Retry("The save was cancelled.".into()));
     }
-    let snapshot = capture.encode().map_err(|error| error.to_string())?;
+    let snapshot = capture.encode()?;
     snapshot
         .with_display_name(name)
         .with_camera(camera)
         .publish_with_gate(root, slot, || {
             coordinator.begin_slot_publish(permit, root, slot)
         })
-        .ok_or_else(|| "The save was cancelled or the slot changed.".to_owned())?
+        .ok_or_else(|| SaveFailure::Retry("The save was cancelled or the slot changed.".into()))?
         .map(|phase| (progress, phase))
-        .map_err(|error| error.to_string())
+        .map_err(SaveFailure::from)
 }
 
 fn take_world_job_result(
@@ -3817,6 +3827,106 @@ mod p4_fix_esc_tests {
     }
 
     #[test]
+    fn fix_transient_autosave_failure_allows_retry_of_same_revision() {
+        let (uiw, mut save, _) = save_ack_fixture();
+        let root = std::env::temp_dir().join(format!("retry-{}", session::random_seed()));
+        let slot = SlotId::autosave(0);
+        let city = saveable_city();
+        city.save_to_slot(&root, &slot, save.revision).unwrap();
+        save.request.kind = SaveKind::Autosave;
+        save.request.slot = slot.clone();
+        uiw.write::<SessionState>()
+            .update_slot_catalog(session::discover_slots(&root));
+        apply_save_result(
+            &uiw,
+            save,
+            Err(SaveFailure::Retry("capture failed".into())),
+            SaveDisposition::Current,
+        );
+        let mut state = uiw.write::<SessionState>();
+        state.update_slot_catalog(session::discover_slots(&root));
+        assert!(!session::autosave_blocklist(&state).contains(&slot));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn autosave_retries_transient_io_and_excludes_only_the_refused_snapshot() {
+        use saveload::faults::{during, Operation};
+        let (uiw, city) = save_world(saveable_city(), SlotId::new("retry").unwrap());
+        let root = std::env::temp_dir().join(format!("retry-io-{}", session::random_seed()));
+        let slot = SlotId::autosave(0);
+        let write_city = || {
+            city.read()
+                .unwrap()
+                .save_to_slot(&root, &slot, session::snapshot_revision())
+                .unwrap()
+        };
+        write_city();
+        let p = saveload::slot_paths(&root, &slot).unwrap();
+        let refresh = || {
+            uiw.write::<SessionState>()
+                .update_slot_catalog(session::discover_slots(&root))
+        };
+        let attempt = || {
+            refresh();
+            let (_, mut save, _) = save_ack_fixture();
+            save.request.kind = SaveKind::Autosave;
+            save.request.slot = slot.clone();
+            let entry = uiw.read::<SessionState>().slots[0].0.clone();
+            save.request.expected = Some(session::SnapshotIdentity::Listed(Arc::new(entry)));
+            let coordinator = uiw.read::<SaveCoordinator>().clone();
+            let mut permit = coordinator.request(1, &slot).unwrap();
+            permit.expected = save.request.expected.clone();
+            let sim = city.read().unwrap();
+            let result = encode_and_publish_slot(
+                &root,
+                &coordinator,
+                &permit,
+                &slot,
+                "retry".into(),
+                uiw.camera().slot_camera(),
+                Ok((
+                    sim.capture_slot(save.revision).unwrap(),
+                    CityProgress::capture(&sim),
+                )),
+            );
+            (save, result)
+        };
+        let before = std::fs::read(&p.zip).unwrap();
+        for (op, path) in [(Operation::Read, &p.replay), (Operation::Rename, &p.zip)] {
+            let (save, result) = during(&[(op, path)], attempt);
+            assert!(matches!(result, Err(SaveFailure::Retry(_))));
+            apply_save_result(&uiw, save, result, SaveDisposition::Current);
+            refresh();
+            assert!(!session::autosave_blocklist(&uiw.read::<SessionState>()).contains(&slot));
+            assert!(before == std::fs::read(&p.zip).unwrap());
+        }
+        uiw.write::<SaveLoadState>().please_save = true;
+        assert!(dispatch_and_finish(&uiw, &root, &city, false));
+        assert!(before != std::fs::read(&p.zip).unwrap());
+
+        let broken = Simulation::new(false)
+            .encode_slot(session::snapshot_revision())
+            .unwrap()
+            .into_snapshot_bytes();
+        std::fs::write(&p.zip, broken).unwrap();
+        let (save, result) = attempt();
+        assert!(matches!(result, Err(SaveFailure::Blocked(_))));
+        let attempted = session::discover_slots(&root).unwrap();
+        std::fs::remove_file(&p.zip).unwrap();
+        std::fs::remove_file(&p.meta).unwrap();
+        std::fs::remove_file(&p.replay).unwrap();
+        write_city();
+        refresh();
+        apply_save_result(&uiw, save, result, SaveDisposition::Current);
+        assert!(!session::autosave_blocklist(&uiw.read::<SessionState>()).contains(&slot));
+        uiw.write::<SessionState>()
+            .update_slot_catalog(Ok(attempted));
+        assert!(session::autosave_blocklist(&uiw.read::<SessionState>()).contains(&slot));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn p01_timed_autosave_protects_originals_through_refresh_and_world_changes() {
         use crate::gui::windows::settings::AutoSaveEvery;
         use std::fs;
@@ -3992,7 +4102,7 @@ mod p4_fix_esc_tests {
         let result = city
             .save_to_slot(&root, &slot, session::snapshot_revision())
             .map(|phase| (CityProgress::capture(&city), phase))
-            .map_err(|error| error.to_string());
+            .map_err(SaveFailure::from);
         assert!(result.is_err());
         apply_save_result(&uiw, save, result, SaveDisposition::Current);
         let mut state = uiw.write::<SessionState>();
@@ -4133,7 +4243,9 @@ mod p4_fix_esc_tests {
         let mut retiring = uiw.write::<SaveLoadState>().save_result.take();
         uiw.write::<SessionState>().generation = 1;
         assert!(take_save_result(&mut retiring).is_none());
-        sender.send(Err("The save was cancelled.".into())).unwrap();
+        sender
+            .send(Err(SaveFailure::Retry("The save was cancelled.".into())))
+            .unwrap();
         let (save, result) = take_save_result(&mut retiring).unwrap();
         apply_save_result(
             &uiw,
@@ -4213,7 +4325,9 @@ mod p4_fix_esc_tests {
             result,
         });
         assert!(!ready_to_exit(&uiw));
-        sender.send(Err("test save result".into())).unwrap();
+        sender
+            .send(Err(SaveFailure::Retry("test save result".into())))
+            .unwrap();
         uiw.write::<SaveLoadState>()
             .save_result
             .take()

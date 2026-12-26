@@ -107,7 +107,7 @@ pub struct SessionState {
     /// Last successful recovery for this world, cleared on replacement.
     pub(crate) autosave_recovery: Option<SlotId>,
     pub(crate) autosave_revision: Option<SnapshotRevision>,
-    // A readable header may hide a broken payload or inaccessible replay.
+    // A readable header may hide a broken payload.
     // Avoid the failed target until that snapshot changes or the world swaps.
     refused_autosaves: BTreeMap<SlotId, SlotEntry>,
 }
@@ -198,10 +198,9 @@ impl SessionState {
         self.refresh_slots = true;
     }
 
-    pub(crate) fn refuse_autosave(&mut self, id: &SlotId) {
-        if let Some((entry, _)) = self.slots.iter().find(|(entry, _)| &entry.id == id) {
-            self.refused_autosaves.insert(id.clone(), entry.clone());
-        }
+    pub(crate) fn refuse_autosave(&mut self, entry: &SlotEntry) {
+        self.refused_autosaves
+            .insert(entry.id.clone(), entry.clone());
     }
 
     pub(crate) fn update_slot_catalog(&mut self, result: io::Result<DiscoveredSlots>) {
@@ -755,11 +754,29 @@ pub(crate) struct SaveRequest {
     pub kind: SaveKind,
 }
 
+#[derive(Debug)]
+pub(crate) enum SaveFailure {
+    Retry(String),
+    Blocked(String),
+}
+
+impl From<SaveLoadError> for SaveFailure {
+    fn from(error: SaveLoadError) -> Self {
+        if error.prior_snapshot_refused() {
+            Self::Blocked(error.to_string())
+        } else {
+            Self::Retry(error.to_string())
+        }
+    }
+}
+
+pub(crate) type SaveResult = Result<(CityProgress, simulation::SavePhase), SaveFailure>;
+
 pub(crate) struct SaveInFlight {
     pub id: u64,
     pub request: SaveRequest,
     pub revision: SnapshotRevision,
-    pub result: Receiver<Result<(CityProgress, simulation::SavePhase), String>>,
+    pub result: Receiver<SaveResult>,
 }
 
 pub(crate) fn request_save(uiw: &UiWorld, target: Option<(SlotId, String)>) {
@@ -864,7 +881,10 @@ pub(crate) fn departure_save_plan(
         } else {
             state.city_name.trim_end_matches(" (autosave)").to_owned()
         };
-        let expected = state.active_slot.as_ref().and(state.dormant_snapshot.clone());
+        let expected = state
+            .active_slot
+            .as_ref()
+            .and(state.dormant_snapshot.clone());
         (state.active_slot.clone(), name, expected)
     };
     let known = known_slot_ids(uiw);

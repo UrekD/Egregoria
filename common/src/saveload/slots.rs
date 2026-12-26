@@ -531,7 +531,12 @@ pub enum AutosaveOccupancy {
 pub fn autosave_occupancy(root: &Path) -> io::Result<BTreeMap<SlotId, AutosaveOccupancy>> {
     let mut occupied = BTreeMap::new();
     for (id, family) in read_families(root, Scan::Autosaves)? {
-        let state = if family.reserved {
+        // Re-evaluate replay obstructions on every scan, even if the
+        // snapshot identity is unchanged after the player moves one aside.
+        let replay_blocked = family
+            .member(MemberKind::Replay)
+            .is_some_and(|member| !member.metadata.is_file());
+        let state = if family.reserved || replay_blocked {
             AutosaveOccupancy::Blocked
         } else if let Some(zip) = family.member(MemberKind::Zip) {
             AutosaveOccupancy::Snapshot(zip.path.clone(), SnapshotKind::Zip)
