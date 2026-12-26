@@ -159,6 +159,7 @@ fn tool_properties(uiw: &UiWorld, sim: &Simulation, yakui_width: f32) -> bool {
             transport_properties(uiw, sim, tool);
         }
         Tool::Zoning => crate::gui::zoning::properties(uiw, yakui_width),
+        Tool::District => crate::gui::district::properties(uiw, sim),
         Tool::RoadbuildStraight
         | Tool::RoadbuildCurved
         | Tool::LocalOneWay
@@ -321,6 +322,11 @@ pub(crate) fn select_mode(uiw: &UiWorld, mode: ToolMode) {
     if matches!(mode, ToolMode::BusStop | ToolMode::BusLine) {
         uiw.write::<TransitTools>().reset();
     }
+    if mode == ToolMode::District && tool != Tool::District {
+        let mut gui = uiw.write::<GuiState>();
+        gui.windows.districts.open = true;
+        gui.windows.districts.tool.activate();
+    }
     *uiw.write::<Tool>() = mode.tool();
     uiw.write::<ToolbarMemory>().remember(mode);
 }
@@ -381,6 +387,7 @@ fn category_icon(category: ToolCategory) -> (Option<&'static str>, &'static str)
         ToolCategory::Transport => (Some("toolbar_train"), "bus"),
         ToolCategory::Bulldoze => (Some("toolbar_bulldozer"), "trash"),
         ToolCategory::Landscaping => (Some("toolbar_terraform"), "mountain"),
+        ToolCategory::Districts => (None, "map"),
     }
 }
 
@@ -791,6 +798,7 @@ mod toolbar1_tests {
             for selection in [
                 ToolSelection::Hand,
                 ToolSelection::Mode(ToolMode::Zoning),
+                ToolSelection::Mode(ToolMode::District),
                 ToolSelection::Mode(ToolMode::Utilities),
                 ToolSelection::Mode(ToolMode::Services),
                 ToolSelection::Mode(ToolMode::Industry),
