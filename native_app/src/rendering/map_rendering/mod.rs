@@ -74,6 +74,7 @@ pub(crate) struct MapStaging {
     frontages: Option<FrontageInvalidation>,
     previous: Option<Arc<RenderMap>>,
     pub(crate) road_regions: Vec<geom::AABB>,
+    yard_regions: Vec<geom::AABB>,
 }
 
 impl MapStaging {
@@ -81,7 +82,8 @@ impl MapStaging {
         remaining: BTreeMap<SubscriberChunkID, UpdateType>,
         previous: Option<Arc<RenderMap>>,
     ) -> Self {
-        let frontages = previous.clone()
+        let frontages = previous
+            .clone()
             .filter(|_| {
                 remaining
                     .values()
@@ -93,6 +95,7 @@ impl MapStaging {
             frontages,
             previous,
             road_regions: Vec::new(),
+            yard_regions: Vec::new(),
         }
     }
 
@@ -111,10 +114,11 @@ impl MapStaging {
         }
         while !self.remaining.is_empty() && can_continue() {
             let (chunk, kinds) = self.remaining.pop_first().unwrap();
-            if kinds.intersects(UpdateType::Road | UpdateType::RoadSupport) {
-                if let Some(before) = &self.previous {
+            if let Some(before) = &self.previous {
+                if kinds.intersects(UpdateType::Road | UpdateType::RoadSupport) {
                     ground_changes::road_regions(before, map, chunk, &mut self.road_regions);
                 }
+                ground_changes::yard_regions(before, map, chunk, kinds, &mut self.yard_regions);
             }
             stage_chunk(chunk, kinds);
             completed.insert(chunk, kinds);
@@ -153,7 +157,7 @@ impl MapRenderer {
             terrain: TerrainRender::new(gfx, map),
             water: WaterRender::new(&changes),
             lamps: LampsRender::new(),
-            yard: YardMeshes::new(&changes, gfx),
+            yard: YardMeshes::new(gfx),
             changes,
             debug_preview: None,
         };
@@ -202,9 +206,11 @@ impl MapRenderer {
         &mut self,
         map: &RenderMap,
         chunks: &BTreeMap<SubscriberChunkID, UpdateType>,
+        staging: &MapStaging,
         ctx: &mut Context,
         full_refresh: bool,
     ) {
+        self.yard.invalidate(staging);
         self.meshb.promote();
         self.trees.promote();
         if full_refresh {

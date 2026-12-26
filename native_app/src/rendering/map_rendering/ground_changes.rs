@@ -37,7 +37,19 @@ pub(super) fn road_regions(
         }
         // Keep the extents separate: moving a road must not blank the intervening city.
         for road in old.into_iter().chain(new) {
-            dirty.push(road.boldline().bbox());
+            // Bound diagonal pieces to a child's width on the shorter axis.
+            // A kilometre-long diagonal must not dirty its entire bounding box.
+            for pair in road.points.as_slice().windows(2) {
+                let a = pair[0].xy();
+                let delta = pair[1].xy() - a;
+                let width = delta.x.abs().min(delta.y.abs());
+                let n = (width / super::yard::YardChunk::SIZE_F32).ceil().max(1.) as usize;
+                let point = |i| a + delta * (i as f32 / n as f32);
+                for i in 0..n {
+                    let segment = geom::Segment::new(point(i), point(i + 1));
+                    dirty.push(segment.bbox().expand(road.width * 0.5));
+                }
+            }
         }
     }
     for id in junctions {
@@ -90,5 +102,65 @@ fn ground_regions_include_both_ends_on_road_addition_and_deletion() {
         assert!(!areas
             .iter()
             .any(|area| area.contains(Vec2::new(1360., 620.))));
+    }
+}
+
+/// Only the shell ground faces, walks and driveways participate in yard
+/// clipping. Compare their actual footprints, including removed obstacles.
+pub(super) fn yard_regions(
+    before: &RenderMap,
+    after: &RenderMap,
+    chunk: SubscriberChunkID,
+    kinds: simulation::map::UpdateType,
+    dirty: &mut Vec<AABB>,
+) {
+    use simulation::map::{TerrainChunkID, UpdateType, TERRAIN_CHUNK_RESOLUTION};
+    if kinds.contains(UpdateType::Building) {
+        let ids: BTreeSet<_> = [before, after]
+            .into_iter()
+            .flat_map(|map| map.spatial_map().building_candidates(chunk.bbox()))
+            .collect();
+        for id in ids {
+            let [old, new] = [before, after]
+                .map(|map| super::yard::building_exclusions(map, id).collect::<Vec<_>>());
+            if old != new {
+                for polygon in old.into_iter().chain(new) {
+                    if !polygon.is_empty() {
+                        dirty.push(geom::Polygon(polygon).bbox());
+                    }
+                }
+            }
+        }
+    }
+    if !kinds.intersects(UpdateType::Water | UpdateType::Terrain) {
+        return;
+    }
+    let pitch = TerrainChunkID::SIZE_F32 / TERRAIN_CHUNK_RESOLUTION as f32;
+    for tile in chunk.convert::<5>() {
+        let envs = [before.environment(), after.environment()];
+        if kinds.contains(UpdateType::Water) {
+            let [old, new] = envs.map(|env| {
+                env.water_tiles(tile)
+                    .map(|w| w.tile)
+                    .collect::<BTreeSet<_>>()
+            });
+            for wet in old.symmetric_difference(&new) {
+                dirty.push(AABB::new_ll_size(wet.corner(), geom::Vec2::splat(pitch)));
+            }
+        }
+        if kinds.contains(UpdateType::Terrain) {
+            let [Some(a), Some(b)] = envs.map(|env| env.get_chunk(tile)) else {
+                continue;
+            };
+            for y in 0..TERRAIN_CHUNK_RESOLUTION {
+                for x in 0..TERRAIN_CHUNK_RESOLUTION {
+                    if a.height_idx(x, y) != b.height_idx(x, y) {
+                        // Each changed node affects the four adjoining base cells.
+                        let p = tile.corner() + geom::Vec2::new(x as f32, y as f32) * pitch;
+                        dirty.push(AABB::new_ll_ur(p, p).expand(pitch));
+                    }
+                }
+            }
+        }
     }
 }

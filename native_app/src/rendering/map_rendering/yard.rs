@@ -4,17 +4,13 @@
 //! hair above the terrain, clipped exactly to the — possibly rotated — parcel
 //! boundary and cut around walk, foundation and parking surfaces. Plates are
 //! batched per 32 m chunk, distance-culled to the camera and rebuilt within a
-//! wall-clock and triangle budget. Invalidated by `UpdateType::Yard` dispatches
-//! (paint, lot layout) and by the occupancy/terrain/road bits the renderer
-//! already re-dispatches. Render-only: nothing here touches saves or replay.
+//! wall-clock and triangle budget. Compare committed plates and staged obstacle
+//! footprints at promotion. Render-only: nothing here touches saves or replay.
 
 use common::{ChunkID_32, FastMap};
 use engine::{FrameContext, GfxContext, Mesh, MeshBuilder, MeshVertex};
 use geom::{Camera, Intersect, Shape, Vec2, AABB, OBB};
-use simulation::map::{
-    lotfill::YardPlate, MapSubscriber, MapSubscribers, ProjectFilter, ProjectKind, RenderMap,
-    SubscriberChunkID, UpdateType,
-};
+use simulation::map::{lotfill::YardPlate, BuildingID, ProjectFilter, ProjectKind, RenderMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -365,32 +361,11 @@ pub(crate) fn chunk_exclusions(map: &RenderMap, chunk_bbox: AABB) -> Vec<Poly> {
         chunk_bbox.ll - Vec2::splat(EXCLUSION_QUERY_MARGIN),
         chunk_bbox.ur + Vec2::splat(EXCLUSION_QUERY_MARGIN),
     );
-    let buildings = map.buildings();
     let mut exclusions: Vec<_> = map
         .spatial_map()
         .query(query, ProjectFilter::BUILDING)
-        .filter_map(|p| match p {
-            ProjectKind::Building(b) => Some(&buildings[b]),
-            _ => None,
-        })
-        .filter(|b| b.development().is_some())
-        .flat_map(|b| {
-            let ground: Vec<Vec2> = b
-                .mesh
-                .faces
-                .iter()
-                .filter(|(_, color)| {
-                    <[f32; 4]>::from(*color) == crate::gui::selectable::GROUND_COLOR
-                })
-                .flat_map(|(face, _)| face.iter().map(|p| p.xy()))
-                .collect();
-            let hull = (ground.len() >= 3).then(|| convex_hull(&ground));
-            hull.into_iter().chain(
-                map.parking_pavement(b.id)
-                    .iter()
-                    .filter_map(|seg| parking_strip(seg)),
-            )
-        })
+        .filter_map(|p| p.as_building())
+        .flat_map(|id| building_exclusions(map, id))
         .collect();
     // A junction's spatial circle can be smaller than its fillets and sidewalks.
     for kind in map
@@ -407,6 +382,33 @@ pub(crate) fn chunk_exclusions(map: &RenderMap, chunk_bbox: AABB) -> Vec<Poly> {
     exclusions
 }
 
+pub(super) fn building_exclusions(
+    map: &RenderMap,
+    id: BuildingID,
+) -> impl Iterator<Item = Poly> + '_ {
+    map.buildings()
+        .get(id)
+        .into_iter()
+        .filter(|b| b.development().is_some())
+        .flat_map(move |b| {
+            let ground: Vec<Vec2> = b
+                .mesh
+                .faces
+                .iter()
+                .filter(|(_, color)| {
+                    <[f32; 4]>::from(*color) == crate::gui::selectable::GROUND_COLOR
+                })
+                .flat_map(|(face, _)| face.iter().map(|p| p.xy()))
+                .collect();
+            let hull = (ground.len() >= 3).then(|| convex_hull(&ground));
+            hull.into_iter().chain(
+                map.parking_pavement(b.id)
+                    .iter()
+                    .filter_map(|seg| parking_strip(seg)),
+            )
+        })
+}
+
 fn parking_strip(seg: &[geom::Vec3; 2]) -> Option<Poly> {
     let dir = (seg[1] - seg[0]).xy().try_normalize()?;
     let off = dir.perpendicular() * PARKING_HALF_WIDTH;
@@ -416,14 +418,22 @@ fn parking_strip(seg: &[geom::Vec3; 2]) -> Option<Poly> {
 
 #[derive(Default)]
 struct YardChunkState {
-    /// Frame the mesh was last built on; staleness compares against the
-    /// frame its dirty 1024-chunk was marked on.
+    /// Last scheduled frame. Invalidation preserves a waiting child’s place.
     built_frame: u64,
     /// Triangle count of the built mesh; the budget estimate for the next rebuild.
     tris: usize,
     meshes: Vec<Arc<Mesh>>,
     progress: Option<ChunkProgress>,
-    mark: u64,
+    complete: bool,
+}
+
+impl YardChunkState {
+    fn invalidate(&mut self) {
+        self.tris = 0;
+        self.meshes.clear();
+        self.progress = None;
+        self.complete = false;
+    }
 }
 
 /// The chunk → plate-index membership. Rebuilt only when the yard's footprints
@@ -480,12 +490,8 @@ fn yard_fingerprint(yard: &[YardPlate]) -> u64 {
 }
 
 pub(crate) struct YardMeshes {
-    updates: MapSubscriber,
     world: Option<u64>,
     frame: u64,
-    /// Latest frame each dispatched 1024-chunk was marked dirty on; a yard
-    /// chunk is stale when its parent's mark postdates its last build.
-    dirty_at: FastMap<SubscriberChunkID, u64>,
     chunks: FastMap<YardChunk, YardChunkState>,
     index: PlateIndex,
     yard: Arc<[YardPlate]>,
@@ -495,69 +501,110 @@ pub(crate) struct YardMeshes {
 }
 
 impl YardMeshes {
-    pub(crate) fn new(changes: &MapSubscribers, gfx: &GfxContext) -> Self {
+    pub(crate) fn new(gfx: &GfxContext) -> Self {
+        Self::with_builder(MeshBuilder::new(gfx.tess_material))
+    }
+
+    fn with_builder(builder: MeshBuilder<false>) -> Self {
         Self {
-            updates: changes.subscribe(
-                UpdateType::Yard
-                    | UpdateType::Building
-                    | UpdateType::Water
-                    | UpdateType::Terrain
-                    | UpdateType::Road
-                    | UpdateType::RoadSupport,
-            ),
             world: None,
             frame: 0,
-            dirty_at: FastMap::default(),
             chunks: FastMap::default(),
             index: PlateIndex::new(),
             yard: Arc::default(),
             visible: Vec::new(),
             view: None,
-            builder: MeshBuilder::new(gfx.tess_material),
+            builder,
         }
+    }
+
+    pub(super) fn invalidate(&mut self, staging: &super::MapStaging) {
+        if staging.previous.is_none() {
+            self.chunks.clear();
+        }
+        for area in staging.road_regions.iter().chain(&staging.yard_regions) {
+            for chunk in chunks_in_bbox(area.expand(0.01)) {
+                if let Some(state) = self.chunks.get_mut(&chunk) {
+                    state.invalidate();
+                }
+            }
+        }
+    }
+
+    fn sync_plates(&mut self, yard: Arc<[YardPlate]>) {
+        if Arc::ptr_eq(&self.yard, &yard) {
+            return;
+        }
+        // Keep both memberships until comparison finishes. Inserting a distant
+        // parcel can shift every global index without changing a local walk.
+        let mut next = PlateIndex {
+            fingerprint: self.index.fingerprint,
+            chunks: FastMap::default(),
+        };
+        let moved = next.sync(&yard);
+        let index = if moved { &next } else { &self.index };
+        let inputs = |p: &YardPlate| (p.shape.corners, <[f32; 4]>::from(p.color));
+        self.chunks.retain(|chunk, state| {
+            let Some(ids) = index.chunks.get(chunk) else {
+                return false;
+            };
+            let old = self.index.chunks[chunk]
+                .iter()
+                .map(|&i| inputs(&self.yard[i as usize]));
+            let new = ids.iter().map(|&i| inputs(&yard[i as usize]));
+            if !old.eq(new) {
+                state.invalidate();
+            }
+            true
+        });
+        if moved {
+            self.index = next;
+            self.view = None;
+        }
+        self.yard = yard;
     }
 
     pub(crate) fn draw(&mut self, map: &RenderMap, cam: &Camera, ctx: &mut FrameContext<'_>) {
         profiling::scope!("yard plates");
-        let cleared = self.updates.take_cleared();
-        if self.world != Some(map.identity()) || cleared {
+        let center = YardChunk::new(cam.pos.xy());
+        let radius = ((cam.dist * 1.5) / YardChunk::SIZE_F32).ceil() as i32;
+        self.prepare(
+            map,
+            center,
+            radius,
+            YARD_TRIANGLE_BUDGET,
+            Some(YARD_REBUILD_BUDGET),
+            |builder| builder.build(ctx.gfx),
+        );
+        for (_, state) in self.drawable() {
+            for mesh in &state.meshes {
+                ctx.draw(mesh.clone());
+            }
+        }
+    }
+
+    fn prepare(
+        &mut self,
+        map: &RenderMap,
+        center: YardChunk,
+        radius: i32,
+        limit: usize,
+        slice: Option<Duration>,
+        mut build: impl FnMut(&mut MeshBuilder<false>) -> Option<Mesh>,
+    ) {
+        if self.world != Some(map.identity()) {
             self.world = Some(map.identity());
             self.chunks.clear();
-            self.dirty_at.clear();
             self.index = PlateIndex::new();
             self.yard = Arc::default();
             self.view = None;
         }
         self.frame = self.frame.wrapping_add(1);
-        for parent in self.updates.take_updated_chunks() {
-            self.dirty_at.insert(parent, self.frame);
-            // Dispatches use canonical object positions. Invalidate neighbouring edge
-            // chunks too when a road, deck or building reaches across the boundary.
-            for chunk in chunks_in_bbox(parent.bbox().expand(110.)) {
-                if chunk.convert_up::<6>() != parent {
-                    if let Some(state) = self.chunks.get_mut(&chunk) {
-                        state.mark = u64::MAX;
-                    }
-                }
-            }
-        }
-        // A plate list is immutable for a promoted snapshot. Keep the Arc so identity
-        // comparisons are constant time on idle frames and allocation reuse is harmless.
-        let yard = map.yard_snapshot();
-        if !Arc::ptr_eq(&self.yard, &yard) {
-            if self.index.sync(&yard) {
-                self.view = None;
-                self.chunks
-                    .retain(|chunk, _| self.index.chunks.contains_key(chunk));
-            }
-            self.yard = yard;
-        }
+        self.sync_plates(map.yard_snapshot());
         if self.yard.is_empty() {
             self.visible.clear();
             return;
         }
-        let center = YardChunk::new(cam.pos.xy());
-        let radius = ((cam.dist * 1.5) / YardChunk::SIZE_F32).ceil() as i32;
         if self.view != Some((center, radius)) {
             self.visible = visible_chunks(&self.index.chunks, center, radius);
             self.view = Some((center, radius));
@@ -566,36 +613,26 @@ impl YardMeshes {
             .visible
             .iter()
             .filter_map(|&chunk| {
-                let mark = self.mark(chunk);
-                let state = self.chunks.get(&chunk);
-                state
-                    .is_none_or(|s| s.mark != mark || s.progress.is_some())
-                    .then_some((state.map_or(0, |s| s.built_frame), chunk))
+                let state = self.chunks.entry(chunk).or_insert_with(|| YardChunkState {
+                    built_frame: self.frame,
+                    ..Default::default()
+                });
+                (!state.complete).then_some((state.built_frame, chunk))
             })
             .collect();
         let order = rebuild_order(
             &stale,
-            |chunk| self.chunks.get(&chunk).map(|s| s.tris),
-            YARD_TRIANGLE_BUDGET,
+            |chunk| self.chunks.get(&chunk).map(|s| s.tris).filter(|&n| n != 0),
+            limit,
         );
-        let mut budget = FrameBudget::new(
-            YARD_TRIANGLE_BUDGET,
-            Some(Instant::now() + YARD_REBUILD_BUDGET),
-        );
+        let mut budget = FrameBudget::new(limit, slice.map(|time| Instant::now() + time));
         for chunk in order {
             if budget.remaining == 0
                 || (budget.steps > 0 && budget.deadline.is_some_and(|t| Instant::now() >= t))
             {
                 break;
             }
-            let mark = self.mark(chunk);
-            let state = self.chunks.entry(chunk).or_default();
-            if state.mark != mark {
-                *state = YardChunkState {
-                    mark,
-                    ..Default::default()
-                };
-            }
+            let state = self.chunks.get_mut(&chunk).unwrap();
             let progress = state.progress.get_or_insert_with(|| ChunkProgress {
                 exclusions: chunk_exclusions(map, chunk.bbox()),
                 ..Default::default()
@@ -611,32 +648,26 @@ impl YardMeshes {
             );
             // A partial tail gets first choice next time. An oversized first build
             // yields to peers and keeps its cursor for the next turn.
-            if complete || before == YARD_TRIANGLE_BUDGET {
+            if complete || before == limit {
                 state.built_frame = self.frame;
             }
             state.tris += before - budget.remaining;
-            if let Some(mesh) = self.builder.build(ctx.gfx) {
+            if let Some(mesh) = build(&mut self.builder) {
                 state.meshes.push(Arc::new(mesh));
             }
             if complete {
+                state.complete = true;
                 state.progress = None;
-            }
-        }
-        for &chunk in &self.visible {
-            if let Some(state) = self.chunks.get(&chunk) {
-                // A stale mesh can overlap a new building, lake or infill patch.
-                if state.mark == self.mark(chunk) && state.progress.is_none() {
-                    for mesh in &state.meshes {
-                        ctx.draw(mesh.clone());
-                    }
-                }
             }
         }
     }
 
-    fn mark(&self, chunk: YardChunk) -> u64 {
-        let parent = chunk.convert_up::<6>();
-        self.dirty_at.get(&parent).copied().unwrap_or_default()
+    fn drawable(&self) -> impl Iterator<Item = (YardChunk, &YardChunkState)> {
+        self.visible.iter().filter_map(|&chunk| {
+            let state = self.chunks.get(&chunk)?;
+            // A stale mesh can overlap a new building, lake or infill patch.
+            state.complete.then_some((chunk, state))
+        })
     }
 }
 
@@ -753,7 +784,7 @@ mod tests {
     use super::*;
     use geom::{vec2, vec3, Vec3};
     use simulation::map::{
-        BuildingKind, Density, LanePatternBuilder, LotLayout, Map, ZoneGrid, ZoneKind,
+        BuildingKind, Density, LanePatternBuilder, LotLayout, Map, UpdateType, ZoneGrid, ZoneKind,
     };
     use simulation::world_command::WorldCommand;
     use simulation::Simulation;
@@ -1522,6 +1553,100 @@ mod tests {
         times_build.sort();
         assert!(peak <= YARD_TRIANGLE_BUDGET);
         eprintln!("yard grid plates={} frames={frame} tris={total} peak={peak} median={:?} idle_index={:?}",yard.len(),times_build[frame/2],times[50]);
+    }
+
+    #[test]
+    fn yard_draw_hides_only_children_touched_by_a_lake() {
+        use simulation::map::{SubscriberChunkID, WaterBasin, WaterEdit};
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let mut sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let wet = YardChunk::new_i16(16, 8);
+        let dry = YardChunk::new_i16(5, 8);
+        let yard = vec![
+            plate(wet.center(), Vec2::splat(18.), 0.),
+            plate(dry.center(), Vec2::splat(18.), 0.),
+        ];
+        let before = Arc::new(sim.map().render_snapshot().with_yard(yard.clone()));
+        let mut renderer = YardMeshes::with_builder(MeshBuilder::new_without_mat());
+        renderer.prepare(&before, wet, 14, YARD_TRIANGLE_BUDGET, None, |_| None);
+        assert_eq!(renderer.drawable().count(), 2);
+        let lake = AABB::new_ll_ur(vec2(512., 256.), vec2(576., 320.));
+        sim.edit_water(WaterEdit::FillLake {
+            basin: WaterBasin::new(&lake.points()).unwrap(),
+            level_dm: 0,
+            depth_m: 5.,
+        })
+        .unwrap();
+        let after = sim.map().render_snapshot().with_yard(yard);
+        let dirty = std::collections::BTreeMap::from([(
+            SubscriberChunkID::new(lake.center()),
+            UpdateType::Water | UpdateType::Terrain,
+        )]);
+        let mut staging = super::super::MapStaging::new(dirty, Some(before));
+        assert!(staging.resume(&after, &mut Default::default(), || true, |_, _| {}));
+        renderer.invalidate(&staging);
+        renderer.prepare(&after, wet, 14, 0, None, |_| None);
+        assert_eq!(
+            renderer.drawable().map(|(c, _)| c).collect::<Vec<_>>(),
+            [dry]
+        );
+    }
+
+    #[test]
+    fn yard_draw_keeps_progress_and_completed_children_during_local_paint() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let sim = Simulation::new_authored_flat(4, 0).unwrap();
+        use simulation::map::MapSubscribers;
+        let mut changes = MapSubscribers::default();
+        let mut updates = changes.subscribe(UpdateType::all());
+        let mut previous = None;
+        let mut renderer = YardMeshes::with_builder(MeshBuilder::new_without_mat());
+        let steady = YardChunk::new_i16(3, 3);
+        let edited = YardChunk::new_i16(25, 3);
+        assert_eq!(steady.convert_up::<6>(), edited.convert_up::<6>());
+        let mut completed = None;
+        for frame in 1..=48 {
+            let mut yard = vec![plate(steady.center(), Vec2::splat(22.), 0.2)];
+            if frame % 2 == 0 {
+                yard.insert(0, plate(edited.center(), Vec2::splat(18.), 0.));
+            }
+            let map = sim.map().render_snapshot().with_yard(yard);
+            changes.dispatch_chunk(UpdateType::Yard, edited);
+            let (_, dirty) = updates.take_typed_changes(16);
+            let mut staging = super::super::MapStaging::new(dirty, previous.take());
+            assert!(staging.resume(&map, &mut Default::default(), || true, |_, _| {}));
+            renderer.invalidate(&staging);
+            renderer.prepare(&map, steady, 26, 7, None, |_| None);
+            previous = Some(Arc::new(map));
+            if let Some((_, state)) = renderer.drawable().find(|(c, _)| *c == steady) {
+                assert!(state.tris > 7);
+                assert_eq!(
+                    *completed.get_or_insert(state.built_frame),
+                    state.built_frame
+                );
+            } else {
+                assert!(
+                    completed.is_none(),
+                    "completed yard vanished during distant paint"
+                );
+            }
+        }
+        assert!(
+            completed.is_some(),
+            "unaffected multi-frame yard never finished"
+        );
+        let mut changed = plate(steady.center(), Vec2::splat(22.), 0.2);
+        changed.color = geom::LinearColor::gray(0.1);
+        let map = sim.map().render_snapshot().with_yard(vec![changed]);
+        changes.dispatch_chunk(UpdateType::Yard, steady);
+        let (_, dirty) = updates.take_typed_changes(16);
+        let mut staging = super::super::MapStaging::new(dirty, previous);
+        assert!(staging.resume(&map, &mut Default::default(), || true, |_, _| {}));
+        renderer.invalidate(&staging);
+        renderer.prepare(&map, steady, 26, 0, None, |_| None);
+        assert_eq!(renderer.drawable().count(), 0, "stale colour was drawn");
     }
 
     #[test]

@@ -982,6 +982,7 @@ impl State {
                 renderer.promote(
                     &staged.input.source,
                     &staged.input.affected_chunks,
+                    &staged.staging,
                     ctx,
                     staged.input.full_refresh,
                 );
