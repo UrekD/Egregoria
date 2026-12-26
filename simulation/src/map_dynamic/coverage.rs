@@ -367,8 +367,15 @@ pub fn coverage_update(sim: &mut Simulation) {
 // dispatch, land value, or scores.
 // ---------------------------------------------------------------------------
 
-/// Work cap for one telemetry measurement pass (mirrors the RISK_BUDGET style).
-const TELEMETRY_SCAN_WORK: usize = 4096;
+/// Share one full traversal per refresh across unfinished stations. A
+/// search queues at most two door endpoints and one exit per directed
+/// road. Rounding up gives every station progress even on a tiny network.
+fn telemetry_scan_work(roads: usize, unfinished: usize) -> usize {
+    roads
+        .saturating_add(1)
+        .saturating_mul(2)
+        .div_ceil(unfinished.max(1))
+}
 
 #[cfg(test)]
 thread_local! {
@@ -377,7 +384,7 @@ thread_local! {
 }
 
 /// Test-only: bound one provider's telemetry measurement pass to `budget` pops
-/// so a forced-exhaustion path can be exercised; `None` restores the constant.
+/// so a forced-exhaustion path can be exercised. `None` restores the map budget.
 #[cfg(test)]
 pub(crate) fn set_telemetry_scan_budget(budget: Option<usize>) {
     TELEMETRY_BUDGET_OVERRIDE.with(|value| value.set(budget));
@@ -411,21 +418,23 @@ fn rebuild_telemetry(
     // a provider is missing entirely (a new facility) or an epoch change
     // added sites under it.
     let geometry = geometry_providers(sim, kind);
-    let needs_scan = geometry.iter().any(|provider| {
-        !matches!(
-            entry.scan.get(&provider.building),
-            Some(super::coverage_telemetry::ScanState::Complete { epoch: done })
-                if *done == epoch
-        )
-    });
+    let unfinished = geometry
+        .iter()
+        .filter(|provider| {
+            !matches!(
+                entry.scan.get(&provider.building),
+                Some(super::coverage_telemetry::ScanState::Complete { epoch: done })
+                    if *done == epoch
+            )
+        })
+        .count();
     entry.capacity_passes += 1;
-    if needs_scan {
-        #[cfg(not(test))]
-        let budget = TELEMETRY_SCAN_WORK;
+    if unfinished > 0 {
+        let budget = telemetry_scan_work(map.roads().len(), unfinished);
         #[cfg(test)]
         let budget = TELEMETRY_BUDGET_OVERRIDE
-            .with(|override_| override_.get())
-            .unwrap_or(TELEMETRY_SCAN_WORK);
+            .with(|value| value.get())
+            .unwrap_or(budget);
         entry.distance_passes += 1;
         // Scan every facility of the kind, independent of current
         // availability; the active set only feeds the capacity read below.

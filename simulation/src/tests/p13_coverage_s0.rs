@@ -1609,3 +1609,20 @@ fn s0_providers_complete_on_pass_two_and_three_without_restarts() {
     }
     set_telemetry_scan_budget(None);
 }
+
+#[test]
+fn s0_default_work_is_shared_across_stations_and_grows_with_the_road_network() {
+    let (mut test, _, _) = stations_on_one_road(350.);
+    // Four possible heap pops per search (two seeds and two road directions).
+    // Two providers share a single traversal's work on this map.
+    let small = first_fire_pass(&mut test);
+    assert!(small.partial());
+    assert!(!fire_pass_at(&mut test, REFRESH_SLOT * 3 / 2 + REFRESH_INTERVAL).partial());
+    // More roads raise the allowance even when outside these two catchments.
+    for y in [700., 900.] {
+        test.build_roads(&[geom::vec3(50., y, 0.), geom::vec3(400., y, 0.)]);
+    }
+    let larger = fire_pass_at(&mut test, REFRESH_SLOT * 3 / 2 + 2 * REFRESH_INTERVAL);
+    assert!(larger.distance_passes > small.distance_passes);
+    assert!(!larger.partial());
+}
