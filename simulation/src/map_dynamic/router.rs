@@ -163,7 +163,13 @@ enum ParkingSearchStage {
     Drive(ParkingCandidate, DirectedSearch, Option<ParkingWalkPlan>),
     Selection,
     Retry(ParkingCandidate),
-    Fallback(Vec3, Vec3, Option<Box<crate::map::RouteSearch>>),
+    Fallback(Vec3, Vec3, Option<Box<ExitSearch>>),
+}
+
+#[derive(Serialize, Deserialize)]
+struct ExitSearch {
+    revision: (u64, u64),
+    frontier: crate::map::RouteSearch,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -294,9 +300,11 @@ impl PendingPropertySearch {
             ParkingSearchStage::Fallback(from, to, search) => {
                 if !from.is_finite()
                     || !to.is_finite()
-                    || search
-                        .as_ref()
-                        .is_some_and(|s| s.kind() != PathKind::Pedestrian)
+                    || search.as_ref().is_some_and(|s| {
+                        s.frontier.kind() != PathKind::Pedestrian
+                            || (s.revision == map.directed_route_revision()
+                                && !s.frontier.belongs_to(map))
+                    })
                 {
                     return false;
                 }
@@ -1073,19 +1081,8 @@ fn routing_changed(
         }
         let router = &mut h.router;
         let pending = has_searches.then(|| driveways.properties.take_search(id)).flatten();
-        let mut fallback = None;
-        let pending = match pending {
-            Some(PendingPropertySearch {
-                stage: ParkingSearchStage::Fallback(from, to, search), ..
-            }) if parked_owner.is_some() && from == origin && to == pos
-                && search.as_ref().is_none_or(|s| s.belongs_to(map)) =>
-            {
-                fallback = Some(search.map(|s| *s));
-                None
-            }
-            Some(PendingPropertySearch { stage: ParkingSearchStage::Fallback(..), .. }) => None,
-            other => other,
-        };
+        let resuming_exit = parked_owner.is_some()
+            && matches!(pending.as_ref().map(|p| &p.stage), Some(ParkingSearchStage::Fallback(..)));
         let mut parking_budget = checked_property.then(|| PropertyBudget::new(now, pending));
         // Set where an owner's drive is given up for a walk: the only walks that cost the
         // destination cell a penalty.
@@ -1099,7 +1096,7 @@ fn routing_changed(
                 journeys.forget_search(id);
                 journeys.discard_plan(id);
             }
-            let property_route = if let Some(car) = parked_owner.filter(|_| fallback.is_some()) {
+            let property_route = if let Some(car) = parked_owner.filter(|_| resuming_exit) {
                 Some(vec![RoutingStep::GetOutVehicle(car), RoutingStep::WalkTo(pos)])
             } else if let Some(budget) = parking_budget.as_mut() {
                 let eligible = building.filter(|&site| {
@@ -1277,11 +1274,30 @@ fn routing_changed(
                 }
                 property_requests += 1;
             }
-            let mut work = parking_budget.as_ref().map_or(PROPERTY_WORK_PER_SLICE, |b| b.work);
-            let mut fallback_search = fallback.flatten();
+            // Start the fallback once, sharing what remains of this tick.
+            // A map edit invalidates the frontier, never its debit or deadline.
+            let mut budget = if resuming_exit {
+                parking_budget.take().unwrap()
+            } else {
+                let mut exit = PropertyBudget::new(now, None);
+                if let Some(previous) = parking_budget.as_ref() {
+                    exit.slice = previous.work;
+                    exit.work = previous.work;
+                }
+                exit
+            };
+            let revision = map.directed_route_revision();
+            let mut search = match budget.previous.take() {
+                Some(ParkingSearchStage::Fallback(from, to, Some(saved)))
+                    if from == origin && to == pos && saved.revision == revision =>
+                {
+                    Some(saved.frontier)
+                }
+                _ => None,
+            };
             match Itinerary::route_with_work(
                 now, origin, None, ItineraryTarget::Position(pos), map, PathKind::Pedestrian,
-                &mut fallback_search, &mut work,
+                &mut search, &mut budget.work,
             ) {
                 std::task::Poll::Ready(Some(plan)) => {
                     route = Ok(vec![RoutingStep::GetOutVehicle(car),
@@ -1289,13 +1305,14 @@ fn routing_changed(
                 }
                 std::task::Poll::Ready(None) => route = Err(RouterError::NoWalkingRoute),
                 std::task::Poll::Pending => {
-                    let mut budget = PropertyBudget::new(now, None);
-                    budget.deferred = Some(ParkingSearchStage::Fallback(
-                        origin, pos, fallback_search.map(Box::new),
+                    budget.defer(ParkingSearchStage::Fallback(
+                        origin, pos, search.map(|frontier| Box::new(ExitSearch { revision, frontier })),
                     ));
-                    let pending = budget.suspend(dest, Some(car)).unwrap();
-                    suspend_property_route(id, h, &mut driveways.properties, pending);
-                    return;
+                    if let Some(pending) = budget.suspend(dest, Some(car)) {
+                        suspend_property_route(id, h, &mut driveways.properties, pending);
+                        return;
+                    }
+                    route = Err(RouterError::NoWalkingRoute);
                 }
             }
         } else if (fell_back || (h.household.on_errand() && !router.walk_only_pickup))
@@ -5694,6 +5711,38 @@ mod tests {
         let r = &ctx.g.world.humans[human].router;
         assert!(r.target_dest.is_none() && !r.has_route_step());
         assert!(matches!(r.last_error, Some(RouterError::NoWalkingRoute)));
+    }
+
+    #[test]
+    fn routing_fix_expired_exit_does_not_restart_the_search() {
+        let (mut ctx, human, car, destination) = mse_driveway_owner();
+        let from = ctx
+            .g
+            .read::<DrivewayTraffic>()
+            .properties
+            .pedestrian_gate(car)
+            .unwrap_or_else(|| curb_exit(ctx.g.world.vehicles[car].trans));
+        let dest = Destination::Outside(destination);
+        let h = &mut ctx.g.world.humans[human];
+        h.location = Location::Vehicle(car);
+        h.router.go_to(dest);
+        let mut budget = PropertyBudget::new(Tick(0), None);
+        budget.expires = Tick(0);
+        budget.deferred = Some(ParkingSearchStage::Fallback(from, destination, None));
+        ctx.g
+            .write::<DrivewayTraffic>()
+            .properties
+            .suspend_search(human, budget.suspend(dest, Some(car)).unwrap());
+        let mut copy: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        for sim in [&mut ctx.g, &mut copy] {
+            let (world, res) = sim.world_res();
+            routing_changed_system(world, res);
+            let r = &world.humans[human].router;
+            assert!(r.target_dest.is_none() && !r.has_route_step());
+            assert!(!res.read::<DrivewayTraffic>().properties.has_search(human));
+        }
+        assert_eq!(ctx.g.hashes(), copy.hashes());
     }
 
     #[test]
