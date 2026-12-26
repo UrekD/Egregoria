@@ -1717,6 +1717,58 @@ mod tests {
     use super::*;
     use crate::tests::TestCtx;
 
+    fn check_terrain_edges(seeds: impl IntoIterator<Item = u64>) {
+        use crate::map::TerrainChunkID;
+        use geom::vec2;
+
+        drop(TestCtx::new());
+        for seed in seeds {
+            for terrain_size in [16, 20] {
+                for preset in [MapPreset::Flat, MapPreset::Procedural, MapPreset::Waters] {
+                    let mut sim = Simulation::with_initial_resources();
+                    let options = SimulationOptions {
+                        terrain_size,
+                        preset,
+                        seed,
+                        ..SimulationOptions::LEGACY
+                    };
+                    generate_terrain(&mut sim, options)
+                        .unwrap_or_else(|err| panic!("{options:?}: {err:?}"));
+                    let map = sim.map();
+                    let env = map.environment();
+                    let edge = f32::from(terrain_size) * TerrainChunkID::SIZE_F32;
+                    let last = edge - 1.0;
+                    for x in [0.0, last] {
+                        for y in [0.0, last] {
+                            let point = vec2(x, y);
+                            assert!(env.true_height(point).is_some(), "{options:?} {point:?}");
+                            let sea = preset == MapPreset::Waters && x == last;
+                            assert_eq!(env.is_water(point), sea, "{options:?} {point:?}");
+                        }
+                    }
+                    for point in [vec2(edge, last), vec2(last, edge)] {
+                        assert!(env.true_height(point).is_none(), "{options:?} {point:?}");
+                        assert!(!env.is_water(point), "{options:?} {point:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_terrain_edges() {
+        check_terrain_edges([0, 5, u64::MAX]);
+    }
+
+    #[test]
+    #[ignore = "full terrain generation sweep"]
+    fn seeded_terrain_edges_sweep() {
+        for start in (0..2048).step_by(128) {
+            check_terrain_edges(start..start + 128);
+            eprintln!("Checked {} seeds", start + 128);
+        }
+    }
+
     #[test]
     fn district_quote_admission_apply_prepare_once() {
         let mut sim = TestCtx::new().g;
