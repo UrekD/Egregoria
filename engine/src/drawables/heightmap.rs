@@ -22,6 +22,16 @@ const MAX_HEIGHT: f32 = 2008.0;
 const MIN_HEIGHT: f32 = -40.0;
 const UPSCALE_LOD: usize = 2; // amount of LOD that are superior to base heightmap data
 
+/// Corner order is LL, LR, UR, UL. Alternate at two scales for LOD
+/// interpolation. Ground decorations use this same split at the finest LOD.
+pub fn cell_indices(x: u32, y: u32) -> [IndexType; 6] {
+    if (x + y + x / 2 + y / 2) % 2 == 0 {
+        [0, 1, 3, 1, 2, 3]
+    } else {
+        [0, 1, 2, 0, 2, 3]
+    }
+}
+
 /// Tightly packed, linear RGBA8 pixels with premultiplied color channels.
 /// The first texel is at the low-X, low-Y corner. Each row advances in world Y.
 pub struct GroundOverlayImage<'a> {
@@ -602,26 +612,8 @@ impl<const CSIZE: u32, const CRESOLUTION: usize> HeightmapRender<CSIZE, CRESOLUT
             for y in 0..resolution {
                 for x in 0..resolution {
                     let idx = y * w + x;
-                    // avoid aliasing by alternating the triangles
-                    // alternate at 2 different levels (x + y) and (x / 2 + y / 2)
-                    // because of the LOD interpolation (each rectangle might end up being 2 times smaller)
-                    if (x + y + x / 2 + y / 2) % 2 == 0 {
-                        indices.push(idx);
-                        indices.push(idx + 1);
-                        indices.push(idx + w);
-
-                        indices.push(idx + 1);
-                        indices.push(idx + w + 1);
-                        indices.push(idx + w);
-                        continue;
-                    }
-                    indices.push(idx);
-                    indices.push(idx + 1);
-                    indices.push(idx + w + 1);
-
-                    indices.push(idx);
-                    indices.push(idx + w + 1);
-                    indices.push(idx + w);
+                    let corners = [idx, idx + 1, idx + w + 1, idx + w];
+                    indices.extend(cell_indices(x, y).map(|i| corners[i as usize]));
                 }
             }
 

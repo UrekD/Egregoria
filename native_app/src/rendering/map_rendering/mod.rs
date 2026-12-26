@@ -26,7 +26,7 @@ mod ground_changes;
 mod lamps;
 mod map_mesh;
 mod placeholder_color;
-mod terrain;
+pub(super) mod terrain;
 mod trees;
 mod water;
 pub(super) mod yard;

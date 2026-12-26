@@ -7,6 +7,7 @@
 //! wall-clock and triangle budget. Compare committed plates and staged obstacle
 //! footprints at promotion. Render-only: nothing here touches saves or replay.
 
+use super::terrain::GroundCell;
 use common::{ChunkID_32, FastMap};
 use engine::{FrameContext, GfxContext, Mesh, MeshBuilder, MeshVertex};
 use geom::{Camera, Intersect, Shape, Vec2, AABB, OBB};
@@ -206,6 +207,7 @@ struct PlateWalk {
     cells: Vec<(AABB, u32)>,
     parts: Vec<[Vec2; 3]>,
     fan: Poly,
+    ground: Option<GroundCell>,
     at: usize,
 }
 
@@ -239,9 +241,8 @@ impl PlateWalk {
                 if cross2(q - p, r - p).abs() <= 1e-6 {
                     continue;
                 }
-                let (Some(a), Some(b), Some(c)) = (sample(p), sample(q), sample(r)) else {
-                    continue;
-                };
+                let Some(ground) = &self.ground else { continue };
+                let [a, b, c] = [p, q, r].map(|v| ground.height(v));
                 budget.remaining -= 1;
                 emit(YardTri {
                     a: p.z(a + YARD_LIFT),
@@ -252,6 +253,11 @@ impl PlateWalk {
             }
             if let Some(part) = self.parts.pop() {
                 self.fan = clip_to_convex(&part, &plate.shape.corners);
+                if self.fan.len() >= 3
+                    && GroundCell::at(&mut self.ground, centroid(&part), sample).is_none()
+                {
+                    self.fan.clear();
+                }
                 self.at = 1;
                 continue;
             }
@@ -268,12 +274,19 @@ impl PlateWalk {
                 }
                 continue;
             }
-            // Match the terrain diagonal, then subdivide each half at its midpoints.
-            let [ll, lr, ur, ul] = corners;
-            for [a, b, c] in [[ll, ur, ul], [ll, lr, ur]] {
-                let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
-                self.parts
-                    .extend([[ab, bc, ca], [ca, bc, c], [ab, b, bc], [a, ab, ca]]);
+            // Split the 8 m tile into four LOD0 squares. Smaller obstacle
+            // subdivisions inherit their parent's diagonal, so no triangle
+            // crosses the terrain crease, even after parcel clipping.
+            let mut split = |square: AABB| {
+                let corners = square.points();
+                let [a, b, c, d, e, f] =
+                    GroundCell::indices_at(square.ll).map(|i| corners[i as usize]);
+                self.parts.extend([[d, e, f], [a, b, c]]);
+            };
+            if depth == 0 {
+                quadrants(cell).into_iter().for_each(split);
+            } else {
+                split(cell);
             }
         }
     }
@@ -904,6 +917,82 @@ mod tests {
             holes, 0,
             "{holes} uncovered sample points (triangular holes)"
         );
+    }
+
+    // A 16 m saddle with LL/LR/UL/UR heights 10,18,18,10. The first
+    // LOD0 square splits LR-UL, the second LL-UR. Check both planes of
+    // each against the actual triangle interiors as well as clipped vertices.
+    fn saddle(p: Vec2) -> Option<f32> {
+        Some(10. + (p.x + p.y) * 0.5 - p.x * p.y / 16.)
+    }
+
+    fn assert_draped(tris: &[YardTri], lift: f32) {
+        let mut covered = [false; 4];
+        for t in tris {
+            let center = (t.a + t.b + t.c) / 3.;
+            if center.y > 4. || center.x > 8. {
+                continue;
+            }
+            let side = if center.x < 4. {
+                usize::from(center.x + center.y > 4.)
+            } else {
+                2 + usize::from(center.x - 4. > center.y)
+            };
+            covered[side] = true;
+            for p in [t.a, t.b, t.c, center] {
+                let correction = if p.x <= 4. {
+                    (p.x + p.y - 4.).max(0.)
+                } else {
+                    p.y + (p.x - 4.).min(p.y)
+                };
+                let expected = 10. + (p.x + p.y) * 0.5 - correction * 0.25 + lift;
+                assert!((p.z - expected).abs() < 1e-4, "{p:?} expected {expected}");
+            }
+        }
+        assert_eq!(covered, [true; 4]);
+    }
+
+    #[test]
+    fn yard_matches_lod0_planes_after_clipping() {
+        let mut tris = Vec::new();
+        let p = plate(vec2(4., 2.), vec2(7., 3.), 0.12);
+        emit_plate_geometry(&p, &[], &no_road, &saddle, p.shape.bbox(), &mut tris);
+        assert_draped(&tris, LIFT);
+        tris.clear();
+        emit_plate_geometry(
+            &p,
+            &[],
+            &|cell| cell.contains(vec2(0.1, 0.1)),
+            &saddle,
+            p.shape.bbox(),
+            &mut tris,
+        );
+        assert_draped(&tris, LIFT);
+    }
+
+    #[test]
+    fn infill_matches_lod0_planes_at_one_metre_resolution() {
+        let mut mesh = MeshBuilder::new_without_mat();
+        crate::rendering::infill_visuals::emit_patch_geometry(
+            Vec2::ZERO,
+            vec2(8., 4.),
+            &mut mesh,
+            &saddle,
+            |_| false,
+        )
+        .unwrap();
+        let tess = mesh.mk_tess();
+        let vertex = |i: engine::IndexType| Vec3::from(tess.vertices[i as usize].position);
+        let tris: Vec<_> = tess
+            .indices
+            .chunks_exact(3)
+            .map(|indices| YardTri {
+                a: vertex(indices[0]),
+                b: vertex(indices[1]),
+                c: vertex(indices[2]),
+            })
+            .collect();
+        assert_draped(&tris, 0.03);
     }
 
     /// On curved terrain the plate stays within the lift band: a whole-cell

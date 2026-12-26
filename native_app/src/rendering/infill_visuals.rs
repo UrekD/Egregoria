@@ -13,6 +13,7 @@ use simulation::map::infill::voids::{Cell, Raster};
 use simulation::map::{RenderMap, SubscriberChunkID, UpdateType};
 
 use super::building_props::ChunkProps;
+use super::map_rendering::terrain::GroundCell;
 use super::map_rendering::yard::chunk_exclusions;
 use super::world_snapshot::ViewStamp;
 
@@ -414,22 +415,41 @@ fn build_patch(map: &RenderMap, ll: Vec2, ur: Vec2, ctx: &mut FrameContext<'_>) 
 }
 
 fn emit_patch(map: &RenderMap, ll: Vec2, ur: Vec2, mesh: &mut MeshBuilder<false>) -> Option<()> {
+    let upper = map.environment().bounds().ur - Vec2::splat(0.01);
+    emit_patch_geometry(
+        ll,
+        ur,
+        mesh,
+        &|p| map.environment().true_height(p.min(upper)),
+        |square| {
+            map.environment()
+                .intersects_water(&geom::Polygon(square.points().to_vec()))
+        },
+    )
+}
+
+pub(super) fn emit_patch_geometry(
+    ll: Vec2,
+    ur: Vec2,
+    mesh: &mut MeshBuilder<false>,
+    sample: &dyn Fn(Vec2) -> Option<f32>,
+    wet: impl Fn(AABB) -> bool,
+) -> Option<()> {
     let color: LinearColor = Color::from_hex(INFILL_PLACEHOLDER_HEX).into();
+    let mut cell = None;
     for y in ll.y as i32..ur.y as i32 {
         for x in ll.x as i32..ur.x as i32 {
             let square = AABB::new_ll_size(Vec2::new(x as f32, y as f32), Vec2::splat(1.));
-            if map
-                .environment()
-                .intersects_water(&geom::Polygon(square.points().to_vec()))
-            {
+            if wet(square) {
                 continue;
             }
+            let ground = GroundCell::at(&mut cell, square.ll, sample)?;
             let mut vertices = [MeshVertex::default(); 4];
             for (v, p) in vertices.iter_mut().zip(square.points()) {
-                v.position = p.z(map.environment().true_height(p)? + 0.03).into();
+                v.position = p.z(ground.height(p) + 0.03).into();
                 v.color = color.into();
             }
-            mesh.extend(None, &vertices, &[0, 1, 2, 0, 2, 3]);
+            mesh.extend(None, &vertices, &ground.indices);
         }
     }
     Some(())

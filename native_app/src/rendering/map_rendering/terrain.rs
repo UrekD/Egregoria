@@ -2,12 +2,68 @@ use std::time::{Duration, Instant};
 
 use engine::heightmap::{GroundOverlayDisc, GroundOverlayImage, HeightmapRender};
 use engine::{FrameContext, GfxContext};
-use geom::Camera;
+use geom::{Camera, Vec2, AABB};
 use simulation::map::{RenderMap, SubscriberChunkID};
 
 const CSIZE: u32 = simulation::map::Heightmap::SIZE;
 const CRESO: usize = simulation::map::Heightmap::RESOLUTION;
 const GROUND_OVERLAY_UPLOAD_INTERVAL: Duration = Duration::from_millis(250);
+
+/// A square of the visible LOD0 mesh. The source heightmap is bilinear,
+/// but only the four grid nodes are sampled by the terrain vertex shader.
+pub(crate) struct GroundCell {
+    ll: Vec2,
+    heights: [f32; 4],
+    pub indices: [engine::IndexType; 6],
+}
+
+impl GroundCell {
+    pub const SIZE: f32 = CSIZE as f32 / HeightmapRender::<CSIZE, CRESO>::LOD0_RESOLUTION as f32;
+
+    pub fn indices_at(p: Vec2) -> [engine::IndexType; 6] {
+        let grid = (p / Self::SIZE).floor();
+        // LOD0 resolution is a multiple of the four-cell parity cycle.
+        engine::heightmap::cell_indices(grid.x as u32, grid.y as u32)
+    }
+
+    /// Adjacent triangles and 1 m subcells can share the same four samples.
+    pub fn at<'a>(
+        cache: &'a mut Option<Self>,
+        p: Vec2,
+        sample: &dyn Fn(Vec2) -> Option<f32>,
+    ) -> Option<&'a Self> {
+        let ll = (p / Self::SIZE).floor() * Self::SIZE;
+        if cache.as_ref().is_some_and(|cell| cell.ll == ll) {
+            return cache.as_ref();
+        }
+        let [a, b, c, d] = AABB::new_ll_size(ll, Vec2::splat(Self::SIZE))
+            .points()
+            .map(sample);
+        *cache = Some(Self {
+            ll,
+            heights: [a?, b?, c?, d?],
+            indices: Self::indices_at(ll),
+        });
+        cache.as_ref()
+    }
+
+    pub fn height(&self, p: Vec2) -> f32 {
+        let [ll, lr, ur, ul] = self.heights;
+        let uv = (p - self.ll) / Self::SIZE;
+        let (x, y) = (uv.x, uv.y);
+        if self.indices[2] == 3 {
+            if x + y <= 1. {
+                ll + (lr - ll) * x + (ul - ll) * y
+            } else {
+                ur + (ul - ur) * (1. - x) + (lr - ur) * (1. - y)
+            }
+        } else if x >= y {
+            lr + (ll - lr) * (1. - x) + (ur - lr) * y
+        } else {
+            ul + (ur - ul) * x + (ll - ul) * (1. - y)
+        }
+    }
+}
 
 struct GroundOverlayUpload {
     revision: u64,
