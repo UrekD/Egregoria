@@ -8676,6 +8676,55 @@ mod tests {
     }
 
     #[test]
+    fn fire2_first_turnover_and_clock_edits_use_elapsed_ticks() {
+        let hour = TICKS_PER_HOUR;
+        let turnover = 8 * hour;
+        let morning = 8 * 3600;
+        assert_eq!(
+            standby_window_open(morning, Tick(turnover), Tick(turnover - 1)),
+            Tick(turnover - 1)
+        );
+        assert_eq!(
+            standby_window_open(morning, Tick(turnover + 1), Tick(turnover)),
+            Tick(turnover - 1)
+        );
+        // A city younger than the new calendar window can only credit its lifetime.
+        assert_eq!(
+            standby_window_open(16 * 3600, Tick(18 * hour), Tick(10)),
+            Tick(0)
+        );
+        assert_eq!(
+            standby_window_open(morning, Tick(turnover + 4), Tick(11)),
+            Tick(7)
+        );
+
+        let (mut test, site, target, crew) = staffed_fire_at_alarm();
+        crate::souls::events::remove_incident(&test.g, target);
+        let first = fire_spec(&test.g.map(), site).unwrap().shift_seats() / 3;
+        test.g
+            .write::<FireFleet>()
+            .stations
+            .get_mut(&site)
+            .unwrap()
+            .roster[first..first + 2]
+            .copy_from_slice(&[Some(crew[0]), Some(crew[1])]);
+        let mut resumed = Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).unwrap();
+        let mut schedule = Simulation::schedule();
+        for tick in [turnover - 1, turnover, 18 * hour, turnover + 3] {
+            for sim in [&mut test.g, &mut resumed] {
+                sim.apply_commands([&crate::world_command::WorldCommand::SetGameTime(
+                    GameTime::new(Tick(tick)),
+                )]);
+                staffing_changed(sim, site);
+            }
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+            assert_eq!(test.g.hashes(), resumed.hashes());
+            resumed = Simulation::decode_snapshot(&Bincode::encode(&resumed).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
     fn p11_midnight_standby_resumes_once_per_elapsed_tick() {
         use crate::world_command::WorldCommand;
 
