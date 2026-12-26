@@ -257,6 +257,33 @@ fn try_staged_vehicle(
     Some(id)
 }
 
+fn junction_with_bypass(ctx: &mut TestCtx) -> (TurnID, TurnID, LaneID) {
+    let a = vec3(80.0, 200.0, 0.0);
+    let b = vec3(250.0, 200.0, 0.0);
+    let c = vec3(510.0, 200.0, 0.0);
+    let d = vec3(720.0, 200.0, 0.0);
+    let e = vec3(300.0, 485.0, 0.0);
+    let f = vec3(480.0, 485.0, 0.0);
+    ctx.build_roads(&[a, b, c, d]);
+    ctx.build_roads(&[b, e, f, c]);
+    let (from, direct, alternate, terminal, junction) = {
+        let map = ctx.g.map();
+        (
+            lane_at(&map, a, b),
+            lane_at(&map, b, c),
+            lane_at(&map, b, e),
+            lane_at(&map, c, d),
+            junction_at(&map, b),
+        )
+    };
+    ctx.g
+        .map_mut()
+        .update_intersection(junction, |inter| inter.light_policy = LightPolicy::NoLights);
+    let turn = TurnID::new(junction, from, direct, false);
+    let alternate = TurnID::new(junction, from, alternate, false);
+    (turn, alternate, terminal)
+}
+
 #[test]
 fn p7_junction_mask_replans_original_vehicle_to_physical_arrival() {
     use crate::map::road_edit::{
@@ -266,31 +293,9 @@ fn p7_junction_mask_replans_original_vehicle_to_physical_arrival() {
     use crate::WorldCommand;
 
     let mut ctx = TestCtx::new();
-    let a = vec3(80.0, 200.0, 0.0);
-    let b = vec3(250.0, 200.0, 0.0);
-    let c = vec3(510.0, 200.0, 0.0);
-    let d = vec3(720.0, 200.0, 0.0);
-    let e = vec3(300.0, 485.0, 0.0);
-    let f = vec3(480.0, 485.0, 0.0);
-    ctx.build_roads(&[a, b, c, d]);
-    ctx.build_roads(&[b, e, f, c]);
-    let (from, direct, alternate, terminal, junction, terminal_pos) = {
-        let map = ctx.g.map();
-        let lane = lane_at(&map, c, d);
-        (
-            lane_at(&map, a, b),
-            lane_at(&map, b, c),
-            lane_at(&map, b, e),
-            lane,
-            junction_at(&map, b),
-            map.get(lane).unwrap().points.point_along(50.0),
-        )
-    };
-    ctx.g
-        .map_mut()
-        .update_intersection(junction, |inter| inter.light_policy = LightPolicy::NoLights);
-    let turn = TurnID::new(junction, from, direct, false);
-    let alternate = TurnID::new(junction, from, alternate, false);
+    let (turn, alternate, terminal) = junction_with_bypass(&mut ctx);
+    let (junction, from, direct) = (turn.parent, turn.src, turn.dst);
+    let terminal_pos = ctx.g.map().get(terminal).unwrap().points.point_along(50.0);
     let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, direct, 16.0);
     let direct_exit = ctx.g.map().get(direct).unwrap().dst;
     if let ItineraryKind::Route(route, _) = &mut ctx.g.world.vehicles[car].it.kind {
@@ -5788,6 +5793,51 @@ fn p7_junction_streets_dense_exit_blocker_is_never_sampled_out() {
     ctx.g.world.vehicles[car].speed.0 = 60.0;
     update_at(&mut ctx.g, tick + 17);
     assert!(ctx.g.world.vehicles[car].speed.0 > 0.0);
+}
+
+#[test]
+fn p7_junction_streets_detouring_car_holds_until_bypass_is_clear() {
+    let mut ctx = TestCtx::new();
+    let (rejected, alternate, target) = junction_with_bypass(&mut ctx);
+    let (approach, blocked) = {
+        let map = ctx.g.map();
+        let lane = map.get(alternate.dst).unwrap();
+        (
+            map.get(rejected.src).unwrap().parent,
+            Transform::new_dir(lane.points.point_along(3.0), lane.points.first_dir().unwrap()),
+        )
+    };
+    ctx.g.map_mut().install_junction_rules(
+        rejected.parent,
+        JunctionRules::new(vec![(approach, ApproachRole::Yield)], vec![]).unwrap(),
+    );
+    let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, rejected.src, rejected.dst, 2.25);
+    let held = ctx.g.world.vehicles[car].trans.pos;
+    let blocker = spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, blocked).unwrap();
+    // Resume from the rejected exit at the exact nose-on-line position.
+    let mut retry = Itinerary::wait_for_reroute_to_lane(target, 50.0);
+    let ItineraryKind::WaitForReroute { rejected: turn, .. } = &mut retry.kind else {
+        unreachable!()
+    };
+    *turn = Some(rejected);
+    ctx.g.world.vehicles[car].it = retry;
+    update_at(&mut ctx.g, 1);
+    let route = ctx.g.world.vehicles[car].it.get_route().unwrap();
+    assert_eq!(
+        route.reversed_route.last().unwrap().kind,
+        TraverseKind::Turn(alternate)
+    );
+    ctx.g.world.vehicles[car].speed.0 = 10.0;
+    update_at(&mut ctx.g, 2);
+    assert!(!ctx.g.read::<JunctionAdmission>().crossing_turn(alternate));
+    assert_eq!(ctx.g.world.vehicles[car].trans.pos, held);
+    assert_eq!(ctx.g.world.vehicles[car].speed.0, 0.0);
+
+    ctx.g.world.vehicles[blocker].trans.pos.z += 10.0;
+    ctx.g.world.vehicles[car].speed.0 = 10.0;
+    update_at(&mut ctx.g, 3);
+    assert!(ctx.g.read::<JunctionAdmission>().crossing_turn(alternate));
+    assert_ne!(ctx.g.world.vehicles[car].trans.pos, held);
 }
 
 #[test]

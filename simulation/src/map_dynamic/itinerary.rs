@@ -994,13 +994,22 @@ impl Itinerary {
         turn: TurnID,
         length: f32,
     ) -> Option<Self> {
-        Self::route_from_using(start, turn.src, target, map, PathKind::Vehicle, |cur, end| {
+        let path = |cur, end: LaneID| {
             let offset = match target {
                 ItineraryTarget::DirectedLane(_, offset) => offset,
                 ItineraryTarget::Position(pos) => distance_on_path(&map.get(end)?.points, pos),
             };
             crate::map::driving_detour(map, tick, cur, turn, end, offset, length)
-        })
+        };
+        let mut detour =
+            Self::route_from_using(start, turn.src, target, map, PathKind::Vehicle, path)?;
+        // A rejected vehicle is already on the approach. Drop the synthetic
+        // 3.5 m lead-in so it cannot overshoot the mouth and inflate the
+        // distance to the hold point. Same-lane routes have no lead-in.
+        if !detour.get_route()?.reversed_route.is_empty() {
+            detour.reversed_local_path.pop();
+        }
+        Some(detour)
     }
 
     fn route_from(
