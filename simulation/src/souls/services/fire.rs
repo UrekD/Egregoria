@@ -6017,6 +6017,80 @@ mod tests {
     }
 
     #[test]
+    fn fire_fix_blackout_and_blocked_departure_resume_after_reload() {
+        let (mut test, station) = fire_station_on_parking_loop();
+        let road = test.g.map().get(station).unwrap().connected_road.unwrap();
+        let homes = [185.0, 255.0].map(|x| test.build_house_near(vec2(x, 435.0)));
+        staff_dispatch_station(&mut test, station, homes);
+        let target = add_dispatch_home(&test, road, vec2(121.0, 129.0));
+        test.g
+            .apply_commands([&crate::world_command::WorldCommand::SetGameTime(
+                GameTime::new(Tick(16 * TICKS_PER_HOUR + 1)),
+            )]);
+        assert!(crate::souls::events::offer_fixture_fire(&test.g, target));
+        test.tick_fast();
+        assert_eq!(
+            fire_response_blocker(&test.g, target),
+            Some(FireResponseBlocker::Power)
+        );
+        let reload =
+            |sim: &Simulation| Simulation::decode_snapshot(&Bincode::encode(sim).unwrap()).unwrap();
+        let mut resumed = reload(&test.g);
+        let mut schedule = Simulation::schedule();
+        let apron = commissioned_apron(&test.g, station).unwrap();
+        let mut blockers = Vec::new();
+        for sim in [&mut test.g, &mut resumed] {
+            add_dispatch_generator(sim, road, vec2(365.0, 132.0));
+            let (world, resources) = sim.world_res();
+            crate::map_dynamic::refresh_electricity_flow_system(world, resources);
+            staffing_changed(sim, station);
+            blockers.push(
+                crate::transportation::spawn_driving_vehicle(
+                    sim,
+                    VehicleKind::Car,
+                    Transform::new_dir(apron.departure_sweep[16], apron.bay.dir),
+                )
+                .unwrap(),
+            );
+        }
+        assert_eq!(blockers[0], blockers[1]);
+        let waiting = |sim: &Simulation| {
+            let fleet = sim.read::<FireFleet>();
+            fleet.stations[&station].units[0]
+                .trip
+                .as_ref()
+                .is_some_and(|trip| {
+                    trip.phase == ServiceTripPhase::Boarding
+                        && trip.retry_at.0 > elapsed_tick(sim).0 + 1
+                })
+        };
+        for _ in 0..2_000 {
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+            if waiting(&test.g) {
+                break;
+            }
+        }
+        assert!(waiting(&test.g) && waiting(&resumed));
+        assert_eq!(test.g.hashes(), resumed.hashes());
+        resumed = reload(&resumed);
+        for sim in [&mut test.g, &mut resumed] {
+            sim.read::<crate::ParCommandBuffer<crate::VehicleEnt>>()
+                .kill(blockers[0]);
+            crate::utils::scheduler::drain_commands(sim);
+        }
+        for _ in 0..10 {
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+        }
+        assert_eq!(
+            service_station(&test.g, station).unwrap().phase,
+            Some(ServiceTripPhase::Merging)
+        );
+        assert_eq!(test.g.hashes(), resumed.hashes());
+    }
+
+    #[test]
     fn fire_fix_turnback_during_merge_reopens_with_pending_route() {
         use ServiceTripPhase::*;
 
@@ -6596,7 +6670,7 @@ mod tests {
             (isolated_roads[1], vec2(635.0, 660.0)),
             (isolated_roads[1], vec2(125.0, 660.0)),
         ] {
-            add_dispatch_generator(&mut test, power_road, center);
+            add_dispatch_generator(&mut test.g, power_road, center);
         }
         let kind = prototypes::GoodsCompanyID::new("fire-station");
         for index in 0..STATION_CANDIDATES {
@@ -7440,10 +7514,9 @@ mod tests {
         crew
     }
 
-    fn add_dispatch_generator(test: &mut crate::tests::TestCtx, road: RoadID, center: Vec2) {
+    fn add_dispatch_generator(sim: &mut Simulation, road: RoadID, center: Vec2) {
         let power = prototypes::GoodsCompanyID::new("solar-panel");
-        let generator = test
-            .g
+        let generator = sim
             .map_mut()
             .build_special_building(
                 &OBB::new(center, Vec2::Y, 20.0, 20.0),
@@ -7455,7 +7528,7 @@ mod tests {
                 Some(road),
             )
             .unwrap();
-        crate::souls::goods_company::company_soul(&mut test.g, generator, power).unwrap();
+        crate::souls::goods_company::company_soul(sim, generator, power).unwrap();
     }
 
     fn add_dispatch_home(test: &crate::tests::TestCtx, road: RoadID, center: Vec2) -> BuildingID {
@@ -7528,7 +7601,7 @@ mod tests {
         let mut schedule = Simulation::schedule();
         for wave in 1..=WAVES {
             let [south, east, north, west] = circuit(&test, wave);
-            add_dispatch_generator(&mut test, west, origin(wave) + vec2(115.0, 175.0));
+            add_dispatch_generator(&mut test.g, west, origin(wave) + vec2(115.0, 175.0));
             let stations = [south, east, north].map(|road| {
                 *test.g.read::<FireFleet>().road_stations[&road]
                     .first()
