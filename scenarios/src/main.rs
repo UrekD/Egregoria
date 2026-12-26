@@ -40,7 +40,7 @@ fn usage() -> String {
         ])
         .collect::<Vec<_>>()
         .join("|");
-    format!("Usage: scenarios <{names}> [--json out.json] [--hashes out.jsonl] [--check-projection baseline.json] [--twice | --gate (perf_10k only)] [--background-fire (perf_10k only)] [--sim-threads K]\n       scenarios demo-cities --save-root <dir>\n       scenarios scaled-showcase --save-root <dir>\n       scenarios pathpark-fixture --save-root <dir>\n       scenarios water-fixtures --save-root <new-dir>\n       scenarios water-perf-fixtures --save-root <new-dir> [--allow-missing-bridge]\n       scenarios osm-city --input <overpass.json> --save-root <dir> [--replace] [--check]\n       scenarios goal-baselines --json PATH [--days N] [--seeds A,B,C]\n       scenarios citymap-schematic --out DIR [--input PATH] [--sava-input PATH]\n       scenarios citymap-spacing --json PATH [--jobs N] [--timing PATH]\n       scenarios citymap-build --out DIR [--input PATH] [--sava-input PATH] [--dry]\n       scenarios perf_scale --houses H --warmup W --ticks T [--sim-threads K]\n       scenarios perf-scale --agents N --layout compact|growing --warmup W --ticks T [--sim-threads K] [--persons-per-agent N] [--tram-arm JSON]\n       scenarios traffic-repair compare --fixtures repair-cohort,repair-no-loss [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair compare --root DIR --fixtures ID --edit QUOTE.json [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair soak --root DIR --fixtures ID --days N [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair perf --agents N --layout compact|growing --warmup W --ticks T --pairs N --modes LIST [--manifest PATH] [--json PATH]\n       scenarios traffic-repair stage --manifest PATH --class release|diagnostic --out DIR [--bundle-root DIR] [--run-source SHA]\n       scenarios bench-slot --root DIR --slot ID --warmup W --ticks T [--sim-threads K] [--background-fire] [--tram-arm JSON]\n       scenarios p12-fixture --root DIR --slot ID --manifest PATH [--revision N]\n       scenarios p12-tape --root DIR --slot ID --manifest PATH [--observe]")
+    format!("Usage: scenarios <{names}> [--json out.json] [--hashes out.jsonl] [--check-projection baseline.json] [--twice | --gate (perf_10k only)] [--background-fire (perf_10k only)] [--sim-threads K]\n       scenarios demo-cities --save-root <dir>\n       scenarios scaled-showcase --save-root <dir>\n       scenarios pathpark-fixture --save-root <dir>\n       scenarios water-fixtures --save-root <new-dir>\n       scenarios water-perf-fixtures --save-root <new-dir> [--allow-missing-bridge]\n       scenarios osm-city --input <overpass.json> --save-root <dir> [--replace] [--check]\n       scenarios goal-baselines --json PATH [--days N] [--seeds A,B,C]\n       scenarios citymap-schematic --out DIR [--input PATH] [--sava-input PATH]\n       scenarios citymap-spacing --json PATH [--jobs N] [--timing PATH]\n       scenarios citymap-build --out DIR [--input PATH] [--sava-input PATH] [--dry]\n       scenarios perf_scale --houses H --warmup W --ticks T [--sim-threads K]\n       scenarios perf-scale --agents N --layout compact|growing --warmup W --ticks T [--sim-threads K] [--persons-per-agent N] [--tram-arm JSON] [--rss-limit-gib G]\n       (perf-scale above 40000 agents requires --rss-limit-gib)\n       scenarios traffic-repair compare --fixtures repair-cohort,repair-no-loss [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair compare --root DIR --fixtures ID --edit QUOTE.json [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair soak --root DIR --fixtures ID --days N [--twice] [--resume] [--replay] [--json PATH]\n       scenarios traffic-repair perf --agents N --layout compact|growing --warmup W --ticks T --pairs N --modes LIST [--manifest PATH] [--json PATH]\n       scenarios traffic-repair stage --manifest PATH --class release|diagnostic --out DIR [--bundle-root DIR] [--run-source SHA]\n       scenarios bench-slot --root DIR --slot ID --warmup W --ticks T [--sim-threads K] [--background-fire] [--tram-arm JSON]\n       scenarios p12-fixture --root DIR --slot ID --manifest PATH [--revision N]\n       scenarios p12-tape --root DIR --slot ID --manifest PATH [--observe]")
 }
 
 fn main() -> ExitCode {
@@ -117,8 +117,21 @@ fn run_benchmark(name: &str, mut args: impl Iterator<Item = OsString>) -> Result
     let mut scale = None;
     let mut background_fire = false;
     let mut tram_arm = None;
+    let mut rss_limit_gib = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
+            Some("--rss-limit-gib") if rss_limit_gib.is_none() => {
+                let value: f64 = args
+                    .next()
+                    .as_deref()
+                    .and_then(|arg| arg.to_str())
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("--rss-limit-gib requires a positive number")?;
+                if !value.is_finite() || value <= 0.0 {
+                    return Err("--rss-limit-gib requires a positive number".into());
+                }
+                rss_limit_gib = Some(value);
+            }
             Some("--background-fire") if name == "bench-slot" && !background_fire => background_fire = true,
             Some("--tram-arm") if name != "perf_scale" && tram_arm.is_none() => {
                 let path = path_arg(&mut args, "--tram-arm", "a JSON file")?;
@@ -167,6 +180,9 @@ fn run_benchmark(name: &str, mut args: impl Iterator<Item = OsString>) -> Result
     let measured_ticks = ticks.ok_or_else(|| format!("{name} requires --ticks"))?;
     let workers = workers.unwrap_or(1);
     let tram_arm = tram_arm.unwrap_or_default();
+    if let Some(limit) = rss_limit_gib {
+        perf_scale::memory::arm_guard(limit)?;
+    }
     let report = if name == "bench-slot" {
         perf_scale::bench_slot_with_tram_arm(
             &root.ok_or("bench-slot requires --root")?,

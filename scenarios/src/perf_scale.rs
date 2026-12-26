@@ -1,6 +1,8 @@
 use crate::builders::{fill_houses, grant_money, place_company, seed_households};
 use crate::builtin::perf;
-use crate::runner::{PerfTimings, P50_MS_PER_TICK, P95_MS_PER_TICK};
+use crate::runner::{
+    PerfTimings, MEAN_MS_PER_TICK, P50_MS_PER_TICK, P95_MS_PER_TICK, P99_MS_PER_TICK,
+};
 use crate::{MetricSample, ScenarioCtx};
 use geom::{vec2, OBB};
 use prototypes::{
@@ -25,6 +27,8 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
+
+pub mod memory;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct PerfCase {
@@ -512,6 +516,9 @@ struct MeasuredWindow {
     completed_steps: u64,
     measured_wall_seconds: f64,
     peak_agents: usize,
+    /// Peak residents with an active trip at the sampled rush-hour ticks.
+    active_trips: usize,
+    active_trip_samples: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     peak_active_vehicles: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -536,6 +543,27 @@ fn active_vehicle_counts(sim: &Simulation, kind: Option<VehicleKind>) -> (usize,
         }
     }
     (total, matching)
+}
+
+fn active_trip_count(sim: &Simulation) -> usize {
+    sim.world()
+        .humans
+        .values()
+        .filter(|human| human.router.trip_start.is_some())
+        .count()
+}
+
+fn validate_active_trip_floor(real_residents: usize, active_trips: usize) -> Result<(), String> {
+    if real_residents == 0 {
+        return Err("workload calibration: rush hour had no real residents".into());
+    }
+    let minimum = real_residents.div_ceil(20);
+    if active_trips < minimum {
+        return Err(format!(
+            "workload calibration: rush hour had {active_trips} active trips for {real_residents} real residents; expected at least {minimum} (5%)"
+        ));
+    }
+    Ok(())
 }
 
 fn measure_windows(
@@ -585,11 +613,18 @@ fn measure_windows(
     let mut fleet_error = None;
     let mut parking_work =
         track_parking_work.then(|| crate::runner::ParkingWorkload::new(&ctx.sim));
+    let mut peak_active_trips = active_trip_count(&ctx.sim);
+    let mut active_trip_samples = 1usize;
     ctx.enable_perf_timings();
     junction_work::begin(&arm.junctions);
     let start = Instant::now();
     let completed_steps = ctx.run_ticks_observed(measured_ticks, |sim| {
         peak_agents = peak_agents.max(sim.world().humans.len());
+        if sim.get_tick() % ACTIVE_TRIP_SAMPLE_INTERVAL == 0 {
+            let active = active_trip_count(sim);
+            peak_active_trips = peak_active_trips.max(active);
+            active_trip_samples += 1;
+        }
         if track_traffic || kind.is_some() {
             let (active, matching) = active_vehicle_counts(sim, kind);
             if let Some(peak) = &mut peak_active_vehicles {
@@ -619,16 +654,25 @@ fn measure_windows(
             .extra
             .extend(workload.finish(&ctx.sim));
     }
-    Ok(MeasuredWindow {
+    let final_active = active_trip_count(&ctx.sim);
+    peak_active_trips = peak_active_trips.max(final_active);
+    active_trip_samples += 1;
+    let window = MeasuredWindow {
         completed_steps,
         measured_wall_seconds,
         peak_agents,
+        active_trips: peak_active_trips,
+        active_trip_samples,
         peak_active_vehicles,
         peak_active_passenger_vehicles,
         rss_after_warmup_kib,
         junction_work,
         arm,
-    })
+    };
+    if is_rush_hour_window(warmup_ticks, measured_ticks) {
+        validate_active_trip_floor(window.peak_agents, window.active_trips)?;
+    }
+    Ok(window)
 }
 
 fn sample_workload(
@@ -668,6 +712,7 @@ fn sample_workload(
     }
     let mut locations = [0; 4];
     let mut human_colliders = 0;
+    let mut active_trips = 0;
     for human in world.humans.values() {
         let index = match human.location {
             Location::Outside => 0,
@@ -677,6 +722,7 @@ fn sample_workload(
         };
         locations[index] += 1;
         human_colliders += usize::from(human.collider.is_some());
+        active_trips += usize::from(human.router.trip_start.is_some());
     }
     let vehicle_colliders = world
         .vehicles
@@ -695,6 +741,8 @@ fn sample_workload(
         ("humans_in_transit".into(), locations[3] as f64),
         ("human_colliders".into(), human_colliders as f64),
         ("vehicle_colliders".into(), vehicle_colliders as f64),
+        ("active_trips".into(), active_trips as f64),
+        ("real_residents".into(), world.humans.len() as f64),
         ("job_capacity".into(), jobs as f64),
     ]);
     ctx.sample_perf_with_extra(label, houses, extra, true);
@@ -702,7 +750,15 @@ fn sample_workload(
 }
 
 const MAX_LAYOUT_AGENTS: usize = 40_000;
+const MAX_UNGUARDED_AGENTS: usize = MAX_LAYOUT_AGENTS;
+const MAX_GUARDED_AGENTS: usize = 100_000;
 const GRID_SPACING_M: f32 = 280.0;
+const GRID_ORIGIN: geom::Vec2 = vec2(5_200.0, 900.0);
+const CHUNK_M: f32 = 512.0;
+const MAX_TERRAIN_CHUNKS: u16 = 80;
+const RUSH_HOUR_WARMUP_TICKS: u64 = 2_000;
+const RUSH_HOUR_MEASURED_TICKS: u64 = 10_000;
+const ACTIVE_TRIP_SAMPLE_INTERVAL: u64 = 100;
 const LAYOUT_START_TICK: u64 = 5 * TICKS_PER_MINUTE;
 const EMPLOYER: &str = "clothes-store";
 
@@ -731,10 +787,8 @@ impl GridFixture {
         // case uses the same road network independent of population.
         let grid_side = match layout {
             PerfLayout::Compact if case.agents <= 64 => 4,
-            PerfLayout::Compact => 44,
-            PerfLayout::Growing => (2..=44)
-                .find(|&side| 24 * side * (side - 1) >= case.agents)
-                .unwrap(),
+            PerfLayout::Compact => side_for_lots(44, case.agents),
+            PerfLayout::Growing => side_for_lots(2, case.agents),
         };
         Self {
             layout,
@@ -744,9 +798,36 @@ impl GridFixture {
             workload_revision: 1,
             minimum_employed: case.agents.div_ceil(2),
             minimum_peak_active_vehicles: case.agents.div_ceil(20),
-            activity_floors_checked: case.warmup_ticks >= 2_000 && case.measured_ticks >= 10_000,
+            activity_floors_checked: is_rush_hour_window(
+                case.warmup_ticks,
+                case.measured_ticks,
+            ),
         }
     }
+}
+
+/// Smallest grid side from `min_side` whose roads have `lots` lots.
+fn side_for_lots(min_side: usize, lots: usize) -> usize {
+    (min_side..)
+        .find(|&side| 24 * side * (side - 1) >= lots)
+        .unwrap()
+}
+
+/// Terrain chunks needed by a grid, including its origin and a 1 km margin.
+fn terrain_chunks(side: usize) -> Result<u16, String> {
+    let extent = GRID_ORIGIN.x + (side - 1) as f32 * GRID_SPACING_M + 1_000.0;
+    let needed = (extent / CHUNK_M).ceil() as usize;
+    match needed {
+        ..=36 => Ok(36),
+        n if n <= usize::from(MAX_TERRAIN_CHUNKS) => Ok(n as u16),
+        _ => Err(format!(
+            "a {side}-junction grid does not fit the {MAX_TERRAIN_CHUNKS}-chunk terrain"
+        )),
+    }
+}
+
+fn is_rush_hour_window(warmup_ticks: u64, measured_ticks: u64) -> bool {
+    warmup_ticks >= RUSH_HOUR_WARMUP_TICKS && measured_ticks >= RUSH_HOUR_MEASURED_TICKS
 }
 
 /// Build a flat, connected commute fixture with the same setup clock across populations.
@@ -801,12 +882,23 @@ fn grid_fixture(
     scale: PopulationScale,
 ) -> Result<(ScenarioCtx, GridFixture), String> {
     let workers = validate_case(case)?;
-    if case.agents > MAX_LAYOUT_AGENTS {
-        return Err(format!("--agents must be at most {MAX_LAYOUT_AGENTS}"));
+    if case.agents > MAX_GUARDED_AGENTS {
+        return Err(format!("--agents must be at most {MAX_GUARDED_AGENTS}"));
     }
+    if case.agents > MAX_UNGUARDED_AGENTS && memory::guard_limit_gib().is_none() {
+        return Err(format!(
+            "--agents above {MAX_UNGUARDED_AGENTS} requires --rss-limit-gib so the run stops before the host runs out of memory"
+        ));
+    }
+    memory::check_guard()?;
     let fixture = GridFixture::new(layout, case);
+    let terrain_size = if case.agents <= 64 {
+        16
+    } else {
+        terrain_chunks(fixture.grid_side)?
+    };
     let mut ctx = ScenarioCtx::new(SimulationOptions {
-        terrain_size: if case.agents <= 64 { 16 } else { 36 },
+        terrain_size,
         preset: MapPreset::Flat,
         persons_per_agent: scale.persons_per_agent(),
         ..perf::OPTIONS
@@ -844,7 +936,7 @@ pub fn p12_stock_fixture() -> Result<Simulation, String> {
 }
 
 fn setup_grid(ctx: &mut ScenarioCtx, side: usize, agents: usize) -> Result<(), String> {
-    let origin = vec2(5_200.0, 900.0);
+    let origin = GRID_ORIGIN;
     let pattern = LanePatternBuilder::new().build();
     let mut points = Vec::with_capacity(side * side);
     let mut links = Vec::with_capacity(2 * side * (side - 1));
@@ -1052,11 +1144,14 @@ pub struct BenchmarkReport {
     generator_version: Option<u32>,
     seed: u64,
     slot_digest: Option<String>,
+    save_ms: f64,
     peak_rss_kib: Option<u64>,
+    peak_memory_bytes: Option<u64>,
     work_units: Option<f64>,
     capped_query_rate: Option<f64>,
     initial_agents: usize,
     actual_agents: usize,
+    real_residents: usize,
     persons_per_agent: u16,
     initial_population: u64,
     peak_population: u64,
@@ -1069,8 +1164,10 @@ pub struct BenchmarkReport {
     warmup: MetricSample,
     #[serde(flatten)]
     measured: MetricSample,
+    mean_ms_per_tick: f64,
     p50_ms_per_tick: f64,
     p95_ms_per_tick: f64,
+    p99_ms_per_tick: f64,
     #[serde(flatten)]
     timings: PerfTimings,
 }
@@ -1080,6 +1177,10 @@ fn report(
     workload: Workload,
     window: MeasuredWindow,
 ) -> Result<BenchmarkReport, String> {
+    let save_ms = match &workload {
+        Workload::Slot { save_encode_ms, .. } => *save_encode_ms,
+        _ => measure_save(&ctx.sim)?,
+    };
     let timings = ctx
         .take_measured_timings()
         .ok_or("missing measured timings")?;
@@ -1113,18 +1214,23 @@ fn report(
     } else {
         0.0
     };
+    let peak_rss_kib = memory_kib("VmHWM");
+    let peak_memory_bytes = peak_rss_kib.map(|kib| kib.saturating_mul(1024));
     Ok(BenchmarkReport {
         workload,
         simulation_options,
         generator_version,
         seed: simulation_options.seed,
         slot_digest,
-        peak_rss_kib: memory_kib("VmHWM"),
+        save_ms,
+        peak_rss_kib,
+        peak_memory_bytes,
         work_units,
         capped_query_rate,
         lot_layout: ctx.sim.map().lot_layout(),
         initial_agents: setup.humans,
         actual_agents: measured.humans,
+        real_residents: measured.humans,
         persons_per_agent: scale.persons_per_agent(),
         initial_population: scale.persons(setup.humans),
         peak_population: scale.persons(window.peak_agents),
@@ -1135,6 +1241,10 @@ fn report(
         human_entity_bytes: std::mem::size_of::<HumanEnt>(),
         setup,
         warmup,
+        mean_ms_per_tick: measured
+            .extra
+            .remove(MEAN_MS_PER_TICK)
+            .ok_or("missing measured mean")?,
         p50_ms_per_tick: measured
             .extra
             .remove(P50_MS_PER_TICK)
@@ -1143,6 +1253,10 @@ fn report(
             .extra
             .remove(P95_MS_PER_TICK)
             .ok_or("missing measured p95")?,
+        p99_ms_per_tick: measured
+            .extra
+            .remove(P99_MS_PER_TICK)
+            .ok_or("missing measured p99")?,
         measured,
         timings,
     })
@@ -1150,6 +1264,17 @@ fn report(
 
 fn milliseconds(duration: std::time::Duration) -> f64 {
     duration.as_secs_f64() * 1_000.0
+}
+
+/// Measure the headless slot save encoding without publishing a user save.
+fn measure_save(sim: &Simulation) -> Result<f64, String> {
+    let start = Instant::now();
+    let encoded = sim
+        .encode_slot(SnapshotRevision::new(0))
+        .map_err(|error| format!("benchmark save: {error}"))?;
+    let elapsed = milliseconds(start.elapsed());
+    drop(encoded);
+    Ok(elapsed)
 }
 
 fn memory_kib(_field: &str) -> Option<u64> {
@@ -2052,6 +2177,61 @@ mod tests {
             String::from_utf8(actual).unwrap(),
             String::from_utf8(expected).unwrap()
         );
+    }
+
+    #[test]
+    fn scale_baseline_100k_requires_a_memory_guard_and_grows_the_grid() {
+        let case = PerfCase {
+            agents: 100_000,
+            warmup_ticks: 0,
+            measured_ticks: 1,
+            workers: 1,
+        };
+        let error = benchmark_layout(case, PerfLayout::Compact)
+            .err()
+            .expect("unguarded 100k city was accepted");
+        assert!(error.contains("--rss-limit-gib"), "{error}");
+        let fixture = GridFixture::new(PerfLayout::Compact, case);
+        assert!(fixture.grid_side > 44);
+        assert!(terrain_chunks(fixture.grid_side).is_ok());
+        assert!(terrain_chunks(1_000).is_err());
+    }
+
+    #[test]
+    fn scale_baseline_reports_real_activity_and_complete_timings() {
+        let case = PerfCase {
+            agents: 4,
+            warmup_ticks: 0,
+            measured_ticks: 1,
+            workers: 1,
+        };
+        let report = serde_json::to_value(
+            benchmark_layout(case, PerfLayout::Compact).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["real_residents"], 4);
+        assert!(report["active_trips"].is_number());
+        for key in [
+            "ticks_per_sec",
+            "mean_ms_per_tick",
+            "p95_ms_per_tick",
+            "p99_ms_per_tick",
+            "save_ms",
+            "peak_memory_bytes",
+        ] {
+            assert!(report.get(key).is_some(), "missing {key}: {report}");
+        }
+    }
+
+    #[test]
+    fn scale_baseline_rush_hour_floor_uses_real_residents() {
+        assert!(validate_active_trip_floor(100, 5).is_ok());
+        let error = validate_active_trip_floor(100, 4)
+            .err()
+            .expect("accepted fewer than five percent travelling");
+        assert!(error.contains("5%"), "{error}");
+        assert!(validate_active_trip_floor(101, 5).is_err());
+        assert!(validate_active_trip_floor(0, 0).is_err());
     }
 
     #[test]

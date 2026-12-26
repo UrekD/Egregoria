@@ -21,6 +21,7 @@ use std::sync::Once;
 use std::time::Duration;
 
 pub const MEDIAN_TICKS_PER_SEC: &str = "median_ticks_per_sec";
+pub const MEAN_MS_PER_TICK: &str = "mean_ms_per_tick";
 pub const P99_MS_PER_TICK: &str = "p99_ms_per_tick";
 pub(crate) const P50_MS_PER_TICK: &str = "p50_ms_per_tick";
 pub(crate) const P95_MS_PER_TICK: &str = "p95_ms_per_tick";
@@ -631,8 +632,11 @@ impl ScenarioCtx {
                 let rank = (n * percent).div_ceil(100);
                 times[rank - 1].as_secs_f64() * 1_000.0
             };
+            let mean_seconds =
+                times.iter().map(Duration::as_secs_f64).sum::<f64>() / n as f64;
             extra.extend([
                 (MEDIAN_TICKS_PER_SEC.to_string(), median_ticks_per_sec),
+                (MEAN_MS_PER_TICK.to_string(), mean_seconds * 1_000.0),
                 (P95_MS_PER_TICK.to_string(), percentile_ms(95)),
                 (P99_MS_PER_TICK.to_string(), percentile_ms(99)),
                 ("max_ms_per_tick".to_string(), times[n - 1].as_secs_f64() * 1_000.0),
