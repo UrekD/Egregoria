@@ -303,13 +303,16 @@ fn update_electricity_flow(world: &World, resources: &Resources) {
         flowmap,
     );
 
+    let mut window_changes = Vec::new();
     for loads in &mut power_cache.networks {
+        let start = window_changes.len();
         // Compare live inputs without resolving prototypes or recomputing loads.
         // Between the two power passes the market can change staffing directly.
         for site in &mut loads.live_sites {
             let (power_changed, inputs_changed) = site.refresh(&map, &infos, &residences, world);
             loads.dirty |= power_changed;
             if inputs_changed {
+                window_changes.push(site.id);
                 crate::info_views::fields::regional_address_changed(resources, site.id);
             }
         }
@@ -327,11 +330,22 @@ fn update_electricity_flow(world: &World, resources: &Resources) {
             produced_power += site.produced_power;
         }
         let consumed_power = Power::new(consumed_watts);
-        *flowmap.get_mut(&loads.id).unwrap() = NetworkFlow {
+        let previous = flowmap.get_mut(&loads.id).unwrap();
+        if previous.blackout != (consumed_power > produced_power) {
+            // A blackout transition affects even sites whose inputs stayed fixed.
+            window_changes.truncate(start);
+            window_changes.extend(loads.live_sites.iter().map(|site| site.id));
+        }
+        *previous = NetworkFlow {
             consumed_power,
             produced_power,
             blackout: consumed_power > produced_power,
         };
+    }
+    if !window_changes.is_empty() {
+        map.subscribers.dispatch_windows(&map, &window_changes, |building| {
+            crate::souls::residence::window_light(building, &map, &flow, &infos, world)
+        });
     }
 }
 

@@ -81,7 +81,7 @@ impl MapCapture {
     pub fn capture(
         &mut self,
         map: &Map,
-        render_map: impl FnOnce(&Map) -> RenderMap,
+        sim: Option<&Simulation>,
     ) -> Option<MapPrepInput> {
         let (cleared, mut affected_chunks) = self.changes.take_typed_changes(MAX_DIRTY_CHUNKS);
         let water_revision = map.environment().water_revision();
@@ -99,6 +99,13 @@ impl MapCapture {
         }
         let base_epoch = self.epoch;
         self.epoch += 1;
+        let source = if let Some(sim) = sim {
+            self.changes
+                .render_snapshot(sim, full_refresh, &affected_chunks)
+                .with_parking_pavement(sim.parking_pavement_snapshot())
+        } else {
+            map.render_snapshot()
+        };
         Some(MapPrepInput {
             generation: self.generation,
             base_epoch,
@@ -106,7 +113,7 @@ impl MapCapture {
             full_refresh,
             captured_at: Instant::now(),
             affected_chunks,
-            source: Arc::new(render_map(map)),
+            source: Arc::new(source),
         })
     }
 
@@ -246,11 +253,7 @@ impl SnapshotSource {
             capture.replace_source(&map);
             self.fire_trucks.reset();
         }
-        if let Some(input) = capture.capture(&map, |map| {
-            map.render_snapshot()
-                .with_parking_pavement(sim.parking_pavement_snapshot())
-                .with_occupancy(simulation::souls::residence::window_occupancy(sim))
-        }) {
+        if let Some(input) = capture.capture(&map, Some(sim)) {
             if let Some(pending) = &mut self.pending_map {
                 pending.merge(input);
             } else {
@@ -764,16 +767,16 @@ mod tests {
         let mut map = Map::empty();
         assert!(map.install_environment(Environment::new(1, 1)));
         let mut capture = MapCapture::new(4, &map);
-        let initial = capture.capture(&map, Map::render_snapshot).unwrap();
+        let initial = capture.capture(&map, None).unwrap();
         assert!(initial.full_refresh);
         assert_eq!(initial.source.environment().size(), (1, 1));
-        assert!(capture.capture(&map, Map::render_snapshot).is_none());
+        assert!(capture.capture(&map, None).is_none());
 
         let bucket = SubscriberChunkID::new_i16(0, 0);
         map.subscribers.dispatch_chunk(UpdateType::Road, bucket);
-        let mut pending = capture.capture(&map, Map::render_snapshot).unwrap();
+        let mut pending = capture.capture(&map, None).unwrap();
         map.subscribers.dispatch_chunk(UpdateType::Building, bucket);
-        pending.merge(capture.capture(&map, Map::render_snapshot).unwrap());
+        pending.merge(capture.capture(&map, None).unwrap());
         assert!(!pending.full_refresh);
         assert_eq!((pending.base_epoch, pending.target_epoch), (1, 3));
         assert!(pending.affected_chunks[&bucket].contains(UpdateType::Road | UpdateType::Building));
@@ -782,13 +785,13 @@ mod tests {
             map.subscribers
                 .dispatch_chunk(UpdateType::Terrain, SubscriberChunkID::new_i16(x as i16, 0));
         }
-        pending.merge(capture.capture(&map, Map::render_snapshot).unwrap());
+        pending.merge(capture.capture(&map, None).unwrap());
         assert!(pending.full_refresh);
         assert!(pending.affected_chunks.is_empty());
 
         let replacement = Map::empty();
         capture.replace_source(&replacement);
-        let latest = capture.capture(&replacement, Map::render_snapshot).unwrap();
+        let latest = capture.capture(&replacement, None).unwrap();
         assert!(latest.full_refresh);
         assert_eq!(
             (latest.generation, latest.base_epoch, latest.target_epoch),
@@ -1390,3 +1393,7 @@ mod tests {
         panic!("the tram did not reach a curve under service");
     }
 }
+
+#[cfg(test)]
+#[path = "window_tests.rs"]
+mod window_tests;

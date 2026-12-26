@@ -507,27 +507,35 @@ pub fn window_occupancy(sim: &Simulation) -> BTreeMap<BuildingID, f32> {
     let map = sim.map();
     let power = sim.read::<ElectricityFlow>();
     let infos = sim.read::<BuildingInfos>();
-    let mut out = BTreeMap::new();
-    for building in map.buildings().values() {
-        if building.is_abandoned_growable() {
-            continue;
-        }
-        if !has_power(&map, &power, building.id) {
-            continue;
-        }
-        if building.has_residential_use() {
-            if building.development().is_some() {
-                out.insert(building.id, 1.0);
-            }
-            continue;
-        }
-        if let Some(business) = crate::map_dynamic::active_business(building, &infos, sim.world()) {
-            if business.filled > 0 {
-                out.insert(building.id, 0.5);
-            }
-        }
+    map.buildings()
+        .values()
+        .filter_map(|building| {
+            let level = window_light(building, &map, &power, &infos, sim.world());
+            (level > 0.0).then_some((building.id, level))
+        })
+        .collect()
+}
+
+pub(crate) fn window_light(
+    building: &crate::map::Building,
+    map: &Map,
+    power: &ElectricityFlow,
+    infos: &BuildingInfos,
+    world: &crate::World,
+) -> f32 {
+    if building.is_abandoned_growable() || !has_power(map, power, building.id) {
+        return 0.0;
     }
-    out
+    if building.has_residential_use() {
+        return if building.development().is_some() { 1.0 } else { 0.0 };
+    }
+    if crate::map_dynamic::active_business(building, infos, world)
+        .is_some_and(|business| business.filled > 0)
+    {
+        0.5
+    } else {
+        0.0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
