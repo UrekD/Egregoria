@@ -120,6 +120,8 @@ fn two_road_city() -> (TestCtx, crate::map::BuildingID, BuildingID) {
     test.g
         .write::<crate::map_dynamic::BuildingInfos>()
         .add_resident(house, SoulID::Human(soul));
+    // Let dispatch fill the night roster before isolating the coverage system.
+    test.tick_fast();
     (test, station, house)
 }
 
@@ -755,17 +757,34 @@ fn s0_clinic_estimates_conserve_overlapping_catchments() {
     assert_eq!(estimate_a.clinic, clinic_a);
 }
 
+fn assert_matching_demand(
+    expected: &crate::map_dynamic::coverage_telemetry::DemandPlan,
+    actual: &crate::map_dynamic::coverage_telemetry::DemandPlan,
+    station: BuildingID,
+    house: BuildingID,
+) {
+    let site = expected
+        .sites
+        .iter()
+        .find(|site| site.site == house)
+        .expect("the queued household must have a demand estimate");
+    assert_eq!(site.shares.get(&station), Some(&1000));
+    let provider = &expected.providers[&station];
+    assert!(provider.lambda_micro > 0 && provider.e_permille > 0);
+    assert_eq!(actual, expected);
+}
+
 /// §8 fix round: a measurement pass that exhausts its visit budget is marked
 /// partial and the next pass resumes to the same cache an unbounded pass
 /// produced, instead of freezing the incomplete distances.
 #[test]
 fn s0_partial_budget_resume_matches_the_full_pass() {
     use crate::map_dynamic::{coverage_update, set_telemetry_scan_budget};
-    use prototypes::{GameTime, Tick, TICKS_PER_MINUTE};
+    use prototypes::{GameTime, Tick};
 
     let (mut test, station, house) = two_road_city();
     set_telemetry_scan_budget(None);
-    let full = first_fire_pass(&mut test);
+    let full = fire_pass_at(&mut test, NIGHT_FIRE_PASS);
     assert!(!full.partial(), "an unbounded pass completes");
     assert!(
         full.response.contains_key(&(station, house)),
@@ -776,10 +795,10 @@ fn s0_partial_budget_resume_matches_the_full_pass() {
     // resume from the heap cursor and converge on the unbounded cache.
     let (mut test2, _station2, _house2) = two_road_city();
     set_telemetry_scan_budget(Some(1));
-    let mut resumed = first_fire_pass(&mut test2);
+    let mut resumed = fire_pass_at(&mut test2, NIGHT_FIRE_PASS);
     assert!(resumed.partial(), "a one-visit budget must stop partial");
     let mut passes = 1;
-    let mut tick = 3 * TICKS_PER_MINUTE + REFRESH_INTERVAL;
+    let mut tick = NIGHT_FIRE_PASS + REFRESH_INTERVAL;
     while resumed.partial() {
         *test2.g.write::<GameTime>() = GameTime::new(Tick(tick));
         coverage_update(&mut test2.g);
@@ -804,6 +823,7 @@ fn s0_partial_budget_resume_matches_the_full_pass() {
     );
     assert_eq!(resumed.response, full.response);
     assert_eq!(resumed.plan.providers.len(), full.plan.providers.len());
+    assert_matching_demand(&full.plan, &resumed.plan, station, house);
 }
 
 /// Round-3 item 3: per-provider resume. A long chain road puts two fire
@@ -1107,6 +1127,7 @@ fn s0_forced_exhaustion_reloads_on_identical_publication_ticks() {
     assert!(full.response.contains_key(&(station, house)));
     assert_eq!(after.response, full.response);
     assert_eq!(after.plan.providers.len(), full.plan.providers.len());
+    assert_matching_demand(&full.plan, &after.plan, station, house);
     assert_eq!(control.g.hashes(), reloaded.hashes());
 }
 
@@ -1762,7 +1783,6 @@ const NIGHT_FIRE_PASS: u64 = 16 * prototypes::TICKS_PER_HOUR + REFRESH_SLOT * 3 
 fn s0_summary_waits_for_the_fire_scan() {
     use crate::map_dynamic::set_telemetry_scan_budget;
     let (mut test, station, _) = two_road_city();
-    test.tick_fast();
     set_telemetry_scan_budget(Some(1));
     let entry = fire_pass_at(&mut test, NIGHT_FIRE_PASS);
     set_telemetry_scan_budget(None);
@@ -1780,7 +1800,6 @@ fn s0_summary_waits_for_the_fire_scan() {
 #[test]
 fn s0_summary_reports_completed_zero_and_positive_demand() {
     let (mut test, station, _) = two_road_city();
-    test.tick_fast();
     for (pass, expected) in [(0, 0), (1, 1)] {
         if pass == 1 {
             build_houses_toward(&mut test, vec2(170., 100.), 14);

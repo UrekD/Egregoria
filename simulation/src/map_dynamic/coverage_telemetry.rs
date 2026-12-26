@@ -225,6 +225,7 @@ impl KindTelemetry {
 
 /// A site's pre-prevention demand split over eligible providers.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct SitePlan {
     pub site: BuildingID,
     /// Micro-calls/hour (pollution only, prevention pinned to zero).
@@ -237,6 +238,7 @@ pub struct SitePlan {
 
 /// A provider's aggregated plan: demand taken, utilisation and availability.
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct ProviderPlan {
     pub provider: BuildingID,
     pub lambda_micro: u64,
@@ -248,6 +250,7 @@ pub struct ProviderPlan {
 
 /// Per-provider split-demand plan for a kind (Fire for now).
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct DemandPlan {
     pub sites: Vec<SitePlan>,
     pub providers: BTreeMap<BuildingID, ProviderPlan>,
