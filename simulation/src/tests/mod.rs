@@ -11,6 +11,28 @@ use common::saveload::Encoder;
 use geom::{Vec2, Vec3};
 use std::sync::{Mutex, Once};
 
+/// Exercise the restart reader independently on a deliberately invalid city.
+/// The publisher must refuse the same bytes and leave the directory empty.
+pub(crate) fn load_invalid_slot_fixture(
+    sim: &Simulation,
+    name: &str,
+) -> Result<Simulation, crate::SaveLoadError> {
+    let root = std::env::temp_dir().join(format!("invalid-{name}-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let slot = crate::SlotId::new(name).unwrap();
+    let revision = crate::SnapshotRevision::new(1);
+    assert!(matches!(
+        sim.save_to_slot(&root, &slot, revision),
+        Err(crate::SaveLoadError::Corrupt { .. })
+    ));
+    assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+    let bytes = sim.encode_slot(revision).unwrap().into_snapshot_bytes();
+    std::fs::write(root.join(format!("{slot}.zip")), bytes).unwrap();
+    let loaded = Simulation::load_from_slot(&root, &slot);
+    std::fs::remove_dir_all(root).unwrap();
+    loaded
+}
+
 mod citymap_bootstrap;
 mod compat_p02_disk;
 mod construction_history;

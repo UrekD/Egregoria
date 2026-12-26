@@ -159,7 +159,7 @@ fn a_complete_0_8_7_slot_is_listed_as_incompatible() {
     let revision = SnapshotRevision::new(3);
     let sim = TestCtx::new().g;
     sim.write::<Replay>().enabled = true;
-    let mut slot = sim
+    let slot = sim
         .encode_slot(revision)
         .unwrap()
         .with_display_name("Old Town".into());
@@ -168,8 +168,10 @@ fn a_complete_0_8_7_slot_is_listed_as_incompatible() {
         version: "0.8.7".into(),
         revision,
     };
-    slot.snapshot = CompressedBincode::encode(&(header, &sim)).unwrap();
+    // Publish the current sidecars, then construct the old reader fixture directly.
     slot.publish(&root, &id).unwrap();
+    let paths = common::saveload::slot_paths(&root, &id).unwrap();
+    std::fs::write(paths.zip, CompressedBincode::encode(&(header, &sim)).unwrap()).unwrap();
 
     // The same classification the Load list applies to each discovered slot.
     let mut versions = Vec::new();

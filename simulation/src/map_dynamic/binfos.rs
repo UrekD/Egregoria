@@ -1397,7 +1397,7 @@ mod placement_tests {
             .as_mut()
             .unwrap()
             .insert(missing, None);
-        let result = roundtrip_vacancy_slot(&ctx.g, "p10-missing-frontage-home");
+        let result = crate::tests::load_invalid_slot_fixture(&ctx.g, "p10-missing-frontage-home");
         assert!(
             matches!(result, Err(SaveLoadError::Corrupt { reason, .. })
                 if reason.contains("invalid disconnected home")),
@@ -1423,7 +1423,7 @@ mod placement_tests {
             .as_mut()
             .unwrap()
             .insert(home, Some(cell));
-        let result = roundtrip_vacancy_slot(&ctx.g, "p10-misplaced-pending-cell");
+        let result = crate::tests::load_invalid_slot_fixture(&ctx.g, "p10-misplaced-pending-cell");
         assert!(
             matches!(result, Err(SaveLoadError::Corrupt { reason, .. })
                 if reason.contains("invalid pending vacancy cell")),
