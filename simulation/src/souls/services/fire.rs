@@ -453,7 +453,7 @@ pub struct FireFleet {
     /// frontage order; the alarm retries the next eligible lane when the
     /// first fit cannot complete its round trip.
     #[serde(skip)]
-    roadside_lane: BTreeMap<AlarmKey, usize>,
+    roadside_lane: LaneProgressWire,
     #[serde(skip)]
     epoch_changed: bool,
     #[serde(skip)]
@@ -503,7 +503,16 @@ pub struct FireFleet {
 type AlarmKey = (Tick, BuildingID, u64);
 /// Wire form of the persisted roadside lane cursors (P1.1): their own
 /// optional resource, so snapshots without the entry still decode.
-pub(crate) type LaneProgressWire = BTreeMap<AlarmKey, usize>;
+pub(crate) type LaneProgressWire = BTreeMap<AlarmKey, LaneProgress>;
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub(crate) struct LaneProgress {
+    skipped: usize,
+    /// A completed page tried a real crew on this lane and found no loop.
+    /// Later pages can contain no candidates at all.
+    failed_lane: Option<crate::map::LaneID>,
+}
+
 /// A station and the index of one of its trucks.
 type UnitKey = (BuildingID, u8);
 type StationScanCursor = ((i32, i32), Option<BuildingID>);
@@ -1194,8 +1203,15 @@ impl FireFleet {
         struct Cursors(#[serde(deserialize_with = "decode_payload_map")] LaneProgressWire);
         let wire = Bincode::decode_bounded::<Cursors>(data)?.0;
         let mut fleet = sim.write::<Self>();
-        if wire.iter().any(|(key, &skip)| {
-            !fleet.alarms.contains_key(key) || skip == 0 || skip > sim.map().lanes().len()
+        let map = sim.map();
+        if wire.iter().any(|(key, progress)| {
+            !fleet.alarms.contains_key(key)
+                || (progress.skipped == 0 && progress.failed_lane.is_none())
+                || progress.skipped > map.lanes().len()
+                || progress.failed_lane.is_some_and(|lane| {
+                    progress.skipped == map.lanes().len()
+                        || map.get(lane).is_none_or(|l| l.kind != crate::map::LaneKind::Driving)
+                })
         }) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1404,9 +1420,33 @@ impl FireFleet {
         }
     }
 
+    fn finish_lane_scan(&mut self, key: AlarmKey) {
+        if self.station_scan_rank.contains_key(&key) || self.station_scan_after.contains_key(&key) {
+            return;
+        }
+        if let Some(progress) = self.roadside_lane.get_mut(&key) {
+            if progress.failed_lane.take().is_some() {
+                progress.skipped += 1;
+            }
+        }
+    }
+
+    fn restart_station_scan(&mut self, key: AlarmKey) {
+        self.station_scan_rank.remove(&key);
+        self.station_scan_after.remove(&key);
+        if let Some(progress) = self.roadside_lane.get_mut(&key) {
+            progress.failed_lane = None;
+            if progress.skipped == 0 {
+                self.roadside_lane.remove(&key);
+            }
+        }
+    }
+
     fn invalidate_routes(&mut self) {
         let previous = std::mem::take(&mut self.routes);
         self.roadside_lane.clear();
+        self.station_scan_after.clear();
+        self.station_scan_rank.clear();
         let mut invalidated = std::mem::take(&mut self.due_alarms[0]);
         // Merge the smaller index into the larger one. A new search can be
         // retired only once, even if several edits arrive before its retry.
@@ -3721,25 +3761,24 @@ fn prepare_trip(
                 )
             };
             let mut fleet = sim.write::<FireFleet>();
-            if let Some(rank) = next_rank {
-                // Retry the same spatial page after this batch's last ranked candidate.
-                fleet.station_scan_rank.insert(key, rank);
-            } else {
-                fleet.station_scan_rank.remove(&key);
-                if let Some(after) = after {
-                    fleet.station_scan_after.insert(key, after);
+            let commit_page = |fleet: &mut FireFleet| {
+                if let Some(rank) = next_rank {
+                    // Retry the same spatial page after this batch's last ranked candidate.
+                    fleet.station_scan_rank.insert(key, rank);
                 } else {
-                    fleet.station_scan_after.remove(&key);
+                    fleet.station_scan_rank.remove(&key);
+                    if let Some(after) = after {
+                        fleet.station_scan_after.insert(key, after);
+                    } else {
+                        fleet.station_scan_after.remove(&key);
+                    }
                 }
-            }
-            drop(fleet);
-            let stations = stations?;
-            let skip = sim
-                .read::<FireFleet>()
-                .roadside_lane
-                .get(&key)
-                .copied()
-                .unwrap_or(0);
+            };
+            let stations = stations.inspect_err(|_| {
+                commit_page(&mut fleet);
+                fleet.finish_lane_scan(key);
+            })?;
+            let progress = fleet.roadside_lane.get(&key).copied().unwrap_or_default();
             let scene = check_scene_apron(
                 sim,
                 target.connected_road,
@@ -3747,34 +3786,37 @@ fn prepare_trip(
                 &mut budget.geometry,
             )
             .or_else(|reason| match reason {
-                // A dense street has no station-sized pull-off beside the
-                // door: fall back to a temporary roadside stop before giving
-                // up on scene access.
-                AccessError::WorkLimit => {
-                    budget.geometry.0 = 0;
-                    Err(FireResponseBlocker::SceneAccess(reason))
-                }
+                AccessError::WorkLimit => Err(reason),
+                // Dense streets can use a temporary stop on a frontage lane.
                 _ => check_scene_roadside_stop(
                     sim,
                     target.connected_road,
                     target.door_pos,
                     &mut budget.geometry,
-                    skip,
-                )
-                .map_err(|reason| {
-                    if reason == AccessError::WorkLimit {
-                        budget.geometry.0 = 0;
+                    progress.skipped,
+                ),
+            })
+            .map_err(|reason| {
+                if reason == AccessError::WorkLimit {
+                    // No candidate on this page was tested. Retry the same page.
+                    budget.geometry.0 = 0;
+                } else {
+                    fleet.restart_station_scan(key);
+                    if reason == AccessError::NoReturnLoop {
+                        fleet.roadside_lane.remove(&key);
                     }
-                    // The cursor walked lanes that no longer form a sequence
-                    // (the stop ahead became eligible again, or the walked
-                    // lanes changed kind): restart from the first eligible
-                    // lane instead of skipping past the whole frontage (P1.1).
-                    if reason == AccessError::NoReturnLoop && skip > 0 {
-                        sim.write::<FireFleet>().roadside_lane.remove(&key);
-                    }
-                    FireResponseBlocker::SceneAccess(reason)
-                }),
+                }
+                FireResponseBlocker::SceneAccess(reason)
             })?;
+            if progress.failed_lane.is_some_and(|lane| {
+                !is_roadside_stop(&scene) || lane != scene.arrival.lane
+            }) {
+                // Traffic changed which stop fits at this index. The earlier
+                // pages have not tried this stop.
+                fleet.restart_station_scan(key);
+                return Err(FireResponseBlocker::Route(AccessError::WorkLimit));
+            }
+            commit_page(&mut fleet);
             DispatchSearch {
                 scene,
                 stations,
@@ -3802,16 +3844,15 @@ fn prepare_trip(
         if result.is_err() {
             // A crew changed while we yielded. Discard its search and
             // reconsider this lane from the beginning with a fresh roster.
-            fleet.station_scan_rank.remove(&key);
-            fleet.station_scan_after.remove(&key);
+            fleet.restart_station_scan(key);
             return Err(FireResponseBlocker::Staffing);
         }
-        if search.best.is_none()
-            && is_roadside_stop(&search.scene)
-            && !fleet.station_scan_rank.contains_key(&key)
-            && !fleet.station_scan_after.contains_key(&key)
-        {
-            *fleet.roadside_lane.entry(key).or_default() += 1;
+        if search.best.is_none() && is_roadside_stop(&search.scene) {
+            fleet.roadside_lane.entry(key).or_default().failed_lane =
+                Some(search.scene.arrival.lane);
+            fleet.finish_lane_scan(key);
+        } else if search.best.is_some() {
+            fleet.restart_station_scan(key);
         }
         // Keep the lane through geometry rechecks and claim acquisition.
         // Successful assignment retires it in dequeue.
@@ -8831,7 +8872,7 @@ mod tests {
         );
     }
 
-    fn fire_on_spur(dense: bool) -> (
+    fn fire_on_spur(dense: bool, chunks: u16) -> (
         crate::tests::TestCtx,
         BuildingID,
         BuildingID,
@@ -8841,7 +8882,8 @@ mod tests {
         use crate::map::{LanePatternBuilder, ProjectFilter};
         use crate::souls::events::remove_incident;
 
-        let (mut test, station, old_target, crew) = staffed_fire_at_alarm();
+        let (mut test, station, old_target, crew) =
+            crate::tests::p9_fire::staffed_fire_at_alarm_in(chunks);
         remove_incident(&test.g, old_target);
         // The first lane runs south into a junction whose only other arm
         // is incoming. Its opposite lane can be reached via the feeder.
@@ -8909,10 +8951,94 @@ mod tests {
         (test, station, spur_target, crew, spur_road)
     }
 
+    fn add_isolated_crew(test: &mut crate::tests::TestCtx) -> RoadID {
+        add_station_circuits(test, 1, 2);
+        let remote = *test
+            .g
+            .read::<FireFleet>()
+            .stations
+            .keys()
+            .find(|&&id| {
+                test.g.map().get(id).unwrap().door_pos.x > 512.0
+                    && test.g.map().get(id).unwrap().door_pos.y < 150.0
+            })
+            .unwrap();
+        let remote_road = test.g.map().get(remote).unwrap().connected_road.unwrap();
+        let home = add_dispatch_home(test, remote_road, vec2(665.0, 57.0));
+        staff_dispatch_station(test, remote, [home; 2]);
+        remote_road
+    }
+
+    #[test]
+    fn fire_fix_empty_last_station_page_advances_after_reload() {
+        let (mut test, station, target, crew, road) = fire_on_spur(true, 2);
+        // A staffed but unpowered station in the next cell makes the tail empty.
+        add_isolated_crew(&mut test);
+        test.tick_fast();
+        let door = test.g.map().get(target).unwrap().door_pos;
+        let second =
+            check_scene_roadside_stop(&test.g, Some(road), door, &mut AccessBudget(APRON_WORK), 1)
+                .unwrap();
+        crate::souls::events::force_ignite(&mut test.g, target);
+        let fire = fire_incident(&test.g, target).unwrap();
+        let key = (fire.alarm_tick, target, fire.id);
+        let now = elapsed_tick(&test.g);
+        // Leave one cell in the first slice to exercise the page boundary
+        // without building sixty-three more station circuits.
+        let mut budget = DispatchBudget::new();
+        budget.cells_probed = STATION_CELL_WORK - 1;
+        assert!(matches!(
+            prepare_trip(&test.g, key, &mut budget),
+            Err(FireResponseBlocker::Route(AccessError::NoReturnLoop))
+        ));
+        retry_alarm(
+            &test.g,
+            key,
+            now,
+            FireResponseBlocker::Route(AccessError::NoReturnLoop),
+        );
+        assert!(test
+            .g
+            .read::<FireFleet>()
+            .station_scan_after
+            .contains_key(&key));
+        let mut resumed = Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).unwrap();
+        let mut schedule = Simulation::schedule();
+        let mut saw_tail = false;
+        for _ in 0..=2 * RETRY_TICKS {
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+            let fleet = test.g.read::<FireFleet>();
+            if fleet.assignments.contains_key(&fire.id) {
+                break;
+            }
+            if !saw_tail && !fleet.station_scan_after.contains_key(&key) {
+                saw_tail = true;
+                assert_eq!(fleet.roadside_lane[&key].skipped, 1);
+                assert!(fleet.roadside_lane[&key].failed_lane.is_none());
+                drop(fleet);
+                assert_eq!(test.g.hashes(), resumed.hashes());
+                resumed = Simulation::decode_snapshot(&Bincode::encode(&resumed).unwrap()).unwrap();
+            }
+        }
+        assert!(saw_tail);
+        for sim in [&test.g, &resumed] {
+            let fleet = sim.read::<FireFleet>();
+            let trip = fleet.stations[&station].units[0]
+                .trip
+                .as_ref()
+                .expect("second lane must dispatch");
+            assert_eq!(trip.scene.arrival, second.arrival);
+            assert_eq!(trip.crew, [Some(crew[0]), Some(crew[1])]);
+            assert!(!fleet.roadside_lane.contains_key(&key));
+        }
+        assert_eq!(test.g.hashes(), resumed.hashes());
+    }
+
     #[test]
     fn p11_fire_exhausted_lane_advances_the_cursor_and_survives_reload() {
         use crate::souls::events::offer_fixture_fire;
-        let (mut test, station, spur_target, crew, spur_road) = fire_on_spur(true);
+        let (mut test, station, spur_target, crew, spur_road) = fire_on_spur(true, 1);
         // Two eligible frontage lanes, so the exhausted first lane has a
         // working second one to walk. Computed before the first tick: the
         // eligibility check reads live traffic.
@@ -8974,12 +9100,9 @@ mod tests {
         let reload = |sim: &Simulation| -> Simulation {
             Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap()
         };
-        assert_eq!(test.g.read::<FireFleet>().roadside_lane.get(&key), Some(&1));
+        assert_eq!(test.g.read::<FireFleet>().roadside_lane[&key].skipped, 1);
         let mut between = reload(&test.g);
-        assert_eq!(
-            between.read::<FireFleet>().roadside_lane.get(&key),
-            Some(&1)
-        );
+        assert_eq!(between.read::<FireFleet>().roadside_lane[&key].skipped, 1);
         let edited = reload(&test.g);
         edited.write::<FireFleet>().invalidate_routes();
         assert!(edited.read::<FireFleet>().roadside_lane.is_empty());
@@ -8998,7 +9121,7 @@ mod tests {
             ));
             let mut fleet = sim.write::<FireFleet>();
             assert!(fleet.routes.dispatch[&key].search.is_some());
-            assert_eq!(fleet.roadside_lane[&key], 1);
+            assert_eq!(fleet.roadside_lane[&key].skipped, 1);
             let alarm = fleet.alarms[&key];
             fleet.enqueue(key, alarm);
             drop(fleet);
@@ -9048,12 +9171,12 @@ mod tests {
 
     #[test]
     fn fire2_retired_alarm_clears_real_lane_progress_before_save() {
-        let (mut test, _, target, _, _) = fire_on_spur(true);
+        let (mut test, _, target, _, _) = fire_on_spur(true, 1);
         assert!(crate::souls::events::offer_fixture_fire(&test.g, target));
         test.tick_fast();
         let fire = fire_incident(&test.g, target).unwrap();
         let key = (fire.alarm_tick, target, fire.id);
-        assert_eq!(test.g.read::<FireFleet>().roadside_lane.get(&key), Some(&1));
+        assert_eq!(test.g.read::<FireFleet>().roadside_lane[&key].skipped, 1);
         let reload =
             |sim: &Simulation| Simulation::decode_snapshot(&Bincode::encode(sim).unwrap()).unwrap();
         let resumed = reload(&test.g);
@@ -9094,7 +9217,13 @@ mod tests {
             assert!(prepare_trip(&test.g, key, &mut DispatchBudget::new()).is_err());
             assert!(!test.g.read::<FireFleet>().roadside_lane.contains_key(&key));
         }
-        test.g.write::<FireFleet>().roadside_lane.insert(key, 1);
+        test.g.write::<FireFleet>().roadside_lane.insert(
+            key,
+            LaneProgress {
+                skipped: 1,
+                failed_lane: None,
+            },
+        );
         crate::souls::events::remove_incident(&test.g, target);
         assert!(!test.g.read::<FireFleet>().roadside_lane.contains_key(&key));
         assert!(test.g.read::<FireFleet>().stations[&station].units[0]
@@ -9660,7 +9789,7 @@ mod tests {
 
     #[test]
     fn fire2_removing_released_scene_road_preserves_success() {
-        let (mut test, station, target, _, road) = fire_on_spur(false);
+        let (mut test, station, target, _, road) = fire_on_spur(false, 1);
         assert!(crate::souls::events::offer_fixture_fire(&test.g, target));
         reach_phase(&mut test, station, ServiceTripPhase::Returning);
         let (truck, lane) = {
