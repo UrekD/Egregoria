@@ -349,10 +349,20 @@ pub(crate) fn demand_plan_with(
         return DemandPlan::default();
     }
 
-    let mut buildings: Vec<&Building> = map.buildings().values().collect();
-    buildings.sort_unstable_by_key(|building| building.id);
-    let mut sites: Vec<(BuildingID, u64, Vec<(BuildingID, u32)>)> = Vec::new();
-    for building in buildings {
+    // Visit only measured pairs. Checking every station for every address
+    // would make even disjoint catchments cost sites times providers.
+    let mut by_site = slotmapd::SecondaryMap::<BuildingID, Vec<(BuildingID, u32)>>::new();
+    for (&(provider, site), &distance) in &telemetry.response {
+        if providers.contains(&provider) {
+            by_site
+                .entry(site)
+                .unwrap()
+                .or_default()
+                .push((provider, distance));
+        }
+    }
+    let mut sites = Vec::new();
+    for building in map.buildings().values() {
         if !crate::souls::events::can_burn(building.kind) || building.is_abandoned_growable() {
             continue;
         }
@@ -360,17 +370,10 @@ pub(crate) fn demand_plan_with(
             .pollution_at(building.obb.center())
             .clamp(0.0, 100.0) as u64;
         let lambda_micro = site_micro_calls(pollution, denominator);
-        let distances: Vec<(BuildingID, u32)> = providers
-            .iter()
-            .filter_map(|provider| {
-                telemetry
-                    .response
-                    .get(&(*provider, building.id))
-                    .map(|&distance_dm| (*provider, distance_dm))
-            })
-            .collect();
+        let distances = by_site.remove(building.id).unwrap_or_default();
         sites.push((building.id, lambda_micro, distances));
     }
+    sites.sort_unstable_by_key(|(id, _, _)| *id);
     split_demand(&sites, &telemetry.capacity, B_FIRE_MIN)
 }
 
@@ -395,27 +398,30 @@ pub fn split_demand(
     }
     let eligible: BTreeSet<BuildingID> = providers.iter().copied().collect();
 
-    let mut lambda_by_provider: BTreeMap<BuildingID, u128> = BTreeMap::new();
+    #[derive(Default)]
+    struct Totals {
+        demand: u128,
+        weighted_quality: u128,
+    }
+    let mut totals: BTreeMap<BuildingID, Totals> = BTreeMap::new();
     for (site, lambda_micro, distances) in sites {
-        let weights: Vec<(BuildingID, u32)> = distances
-            .iter()
-            .filter(|(provider, _)| eligible.contains(provider))
-            .filter_map(|&(provider, distance_dm)| {
-                let t_s = response_seconds(distance_dm);
-                (t_s < T_ZERO_S).then_some((provider, T_ZERO_S - t_s))
-            })
-            .collect();
-        let shares = split_shares(&weights);
         let mut detail = BTreeMap::new();
+        let mut weights = Vec::new();
+        for &(provider, distance_dm) in distances {
+            if eligible.contains(&provider) {
+                let t_s = response_seconds(distance_dm);
+                if t_s < T_ZERO_S {
+                    weights.push((provider, T_ZERO_S - t_s));
+                    detail.insert(provider, (t_s, quality(t_s)));
+                }
+            }
+        }
+        let shares = split_shares(&weights);
         for (provider, share) in &shares {
-            let distance_dm = distances
-                .iter()
-                .find(|&&(p, _)| p == *provider)
-                .map_or(0, |&(_, distance)| distance);
-            let t_s = response_seconds(distance_dm);
-            detail.insert(*provider, (t_s, quality(t_s)));
-            let entry = lambda_by_provider.entry(*provider).or_default();
-            *entry += u128::from(*share) * u128::from(*lambda_micro);
+            let demand = u128::from(*share) * u128::from(*lambda_micro);
+            let sum = totals.entry(*provider).or_default();
+            sum.demand += demand;
+            sum.weighted_quality += demand * u128::from(detail[provider].1);
         }
         plan.sites.push(SitePlan {
             site: *site,
@@ -428,8 +434,8 @@ pub fn split_demand(
     // Aggregate per provider: micro-calls/hour, then ρ, availability and the
     // demand-weighted site E.
     for provider in providers {
-        let lambda_micro = (lambda_by_provider.get(&provider).copied().unwrap_or(0) / 1000)
-            .min(u128::from(u64::MAX)) as u64;
+        let sum = totals.remove(&provider).unwrap_or_default();
+        let lambda_micro = (sum.demand / 1000).min(u128::from(u64::MAX)) as u64;
         let capacity = capacities[&provider];
         let rho = utilisation_permille(
             milli_calls(lambda_micro),
@@ -439,26 +445,10 @@ pub fn split_demand(
         let availability = availability(rho);
         // Demand-weighted site E: Σ(share·λ·q·a) / (1000·Σ(share·λ)), which
         // reduces to q·a/1000 for a single provider on a single site (§2.6).
-        let mut numerator = 0u128;
-        let mut denominator = 0u128;
-        for site in &plan.sites {
-            let Some(&share) = site.shares.get(&provider) else {
-                continue;
-            };
-            if share == 0 {
-                continue;
-            }
-            let quality = site.detail[&provider].1;
-            numerator += u128::from(share)
-                * u128::from(site.lambda_micro)
-                * u128::from(quality)
-                * u128::from(availability);
-            denominator += u128::from(share) * u128::from(site.lambda_micro);
-        }
-        let e_permille = if denominator == 0 {
+        let e_permille = if sum.demand == 0 {
             0
         } else {
-            (numerator / (1000 * denominator)).min(u128::from(u32::MAX)) as u32
+            (sum.weighted_quality * u128::from(availability) / (1000 * sum.demand)) as u32
         };
         plan.providers.insert(
             provider,
