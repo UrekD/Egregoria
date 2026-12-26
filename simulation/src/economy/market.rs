@@ -1417,6 +1417,15 @@ impl TieredMatcher<'_> {
             reverse_blocked = self.run_reverse();
         }
         let priority_complete = self.run_priority(hourly);
+        // Remember which lists ended before a transfer can reopen a
+        // vacancy. A window of stale entries may have an unvisited tail.
+        let finished = self.tiers.continuation.as_ref().unwrap().priority;
+        let finished: [_; 5] = std::array::from_fn(|i| {
+            self.tiers.priority_openings[i]
+                .range((finished[i].map_or(Unbounded, Excluded), Unbounded))
+                .next()
+                .is_none()
+        });
         if !carried && self.tiers.reverse_due && self.trades.is_empty() {
             reverse_blocked = self.run_reverse();
         }
@@ -1428,7 +1437,11 @@ impl TieredMatcher<'_> {
         // consuming slices. There is only one saved applicant frontier.
         let progress = self.tiers.continuation.as_mut().unwrap();
         if progress.applicant.is_none() {
-            progress.priority.fill(None);
+            for (cursor, done) in progress.priority.iter_mut().zip(finished) {
+                if done {
+                    *cursor = None;
+                }
+            }
         }
     }
 
