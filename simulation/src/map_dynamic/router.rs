@@ -5746,6 +5746,63 @@ mod tests {
     }
 
     #[test]
+    fn routing_fix_saved_exit_with_live_frontier() {
+        let (mut ctx, human, car, destination) = traffic1_owner_with_car_on(100., 400.);
+        let from = curb_exit(ctx.g.world.vehicles[car].trans);
+        let target = Destination::Outside(destination);
+        let h = &mut ctx.g.world.humans[human];
+        h.location = Location::Vehicle(car);
+        h.router.go_to(target);
+        if let Some(collider) = h.collider.take() {
+            ctx.g.write::<TransportGrid>().remove_maintain(collider.0);
+        }
+        let mut budget = PropertyBudget::new(Tick(0), None);
+        budget.work = 1;
+        let mut search = None;
+        assert!(Itinerary::route_with_work(
+            Tick(0),
+            from,
+            None,
+            ItineraryTarget::Position(destination),
+            &ctx.g.map(),
+            PathKind::Pedestrian,
+            &mut search,
+            &mut budget.work
+        )
+        .is_pending());
+        let search = ExitSearch {
+            revision: ctx.g.map().directed_route_revision(),
+            frontier: search.unwrap(),
+        };
+        budget.defer(ParkingSearchStage::Fallback(
+            from,
+            destination,
+            Some(Box::new(search)),
+        ));
+        let pending = budget.suspend(target, Some(car)).unwrap();
+        assert_eq!(
+            pending.work_left,
+            PROPERTY_WORK_PER_INTENT - PROPERTY_WORK_PER_SLICE
+        );
+        ctx.g
+            .write::<DrivewayTraffic>()
+            .properties
+            .suspend_search(human, pending);
+        let mut copy: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        assert_eq!(ctx.g.hashes(), copy.hashes());
+        for sim in [&mut ctx.g, &mut copy] {
+            let (world, res) = sim.world_res();
+            routing_changed_system(world, res);
+            let r = &world.humans[human].router;
+            assert!(matches!(r.last_error, Some(RouterError::NoWalkingRoute)));
+            assert!(!r.has_reserved_spot(|_| true));
+            assert!(!res.read::<DrivewayTraffic>().properties.has_search(human));
+        }
+        assert_eq!(ctx.g.hashes(), copy.hashes());
+    }
+
+    #[test]
     fn fire2_parked_owner_can_leave_for_running_transit() {
         for running in [false, true] {
             let ctx = TestCtx::new();
