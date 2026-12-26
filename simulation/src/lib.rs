@@ -2895,9 +2895,10 @@ fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, Save
     if kind == SnapshotKind::Bc && len > MAX_SNAPSHOT_BYTES as u64 {
         // Plain worlds predate the slot budget. Inspect only the bounded
         // prefix before allowing the extra space for an unrevisioned file.
-        let header = read_snapshot_header(&mut file, kind);
-        if !header.is_ok_and(|header| header.revision.is_none()) {
-            limit = MAX_SNAPSHOT_BYTES;
+        match read_snapshot_header(&mut file, kind) {
+            Ok(header) if header.revision.is_none() => {}
+            Err(error @ SaveLoadError::Io(_)) => return Err(error),
+            _ => limit = MAX_SNAPSHOT_BYTES,
         }
         file.rewind().map_err(SaveLoadError::Io)?;
     }

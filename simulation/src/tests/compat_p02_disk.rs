@@ -629,6 +629,20 @@ fn polish_changed_snapshot_refuses_startup_backup() {
 }
 
 #[test]
+fn polish_large_plain_header_read_failure_is_retryable() {
+    let path = claim_save_dir("prefix").join("p02prefix.bc");
+    // A write-only file allows metadata and seek but fails the prefix read.
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(crate::MAX_SNAPSHOT_BYTES as u64 + 1).unwrap();
+    let result = crate::read_snapshot(file, SnapshotKind::Bc);
+    fs::remove_file(path).unwrap();
+    assert!(
+        matches!(result, Err(SaveLoadError::Io(_))),
+        "{:?}",
+        result.err()
+    );
+}
+
 #[test]
 fn fix_recovery_backs_up_family_and_can_resume_after_save() {
     let dir = claim_save_dir("recover");
