@@ -43,7 +43,14 @@ fn tram_a0_appended_formats() {
         Bincode::encoded_size(&TransportState::default()).unwrap(),
         23
     );
-    assert_eq!(replay_version(), "0.16.0+commands.10");
+    assert_eq!(
+        replay_version(),
+        if common::saveload::DEV_TRAMS {
+            "0.17.0-dev-trams+commands.11"
+        } else {
+            "0.17.0+commands.11"
+        }
+    );
 }
 
 #[test]

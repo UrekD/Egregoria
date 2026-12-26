@@ -550,7 +550,7 @@ fn p7_ingress_carries_real_road_commands_and_rejects_oversized_frames() {
     overwide.lanes_forward = vec![(LaneKind::Driving, 13.0); 33];
     assert!(check_wire(vec![road_upgrade(RoadUpgrade::Replace(overwide))]).is_err());
 
-    let release = include_str!("../../VERSION");
+    let release = common::saveload::GAME_VERSION;
     let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .unwrap()
         .local_addr()

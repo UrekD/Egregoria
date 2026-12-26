@@ -52,7 +52,7 @@ pub fn tram_enabled() -> bool {
     if TRAM_BENCHMARK.get() {
         return true;
     }
-    tram::TRAM_ENABLED
+    common::saveload::DEV_TRAMS
 }
 
 pub(crate) use journey::{validate_journey_snapshot, PENDING_DEADLINE_TICKS};

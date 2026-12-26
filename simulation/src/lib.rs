@@ -162,7 +162,7 @@ const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
 const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
 /// The effective prototype registry of the released v0.14.0 build (tag v0.14.0, 65b92468).
 const STOCK_PRE_PASSENGER_REGISTRY: u64 = 0x4eae_9d92_7f82_4d13;
-const VERSION: &str = include_str!("../../VERSION");
+const VERSION: &str = common::saveload::GAME_VERSION;
 /// Saved P10 resources: required by the current layout, absent from every older one.
 const HOUSEHOLD_RESOURCES: [&str; 7] = [
     "demography",

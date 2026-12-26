@@ -5,7 +5,7 @@ use simulation::Simulation;
 use std::time::{Duration, Instant};
 use structopt::StructOpt;
 
-const VERSION: &str = include_str!("../../VERSION");
+const VERSION: &str = common::saveload::GAME_VERSION;
 
 #[derive(StructOpt, Debug)]
 #[structopt(name = "Egregoria headless", no_version, author = "by Uriopass")]

@@ -964,7 +964,7 @@ fn p10_rejects_stale_protocol_even_for_ordinary_commands() {
     let registry = prototypes::prototypes().fingerprint();
     let command = String::from_utf8(JSON::encode(&WorldCommand::MapLoadParis).unwrap()).unwrap();
     let bytes = format!(
-        r#"{{"version":"{}+commands.9","registry":{registry},"revision":1,"enabled":true,"commands":[[1,{command}]],"last_tick_recorded":1}}"#,
+        r#"{{"version":"{}+commands.10","registry":{registry},"revision":1,"enabled":true,"commands":[[1,{command}]],"last_tick_recorded":1}}"#,
         crate::utils::replay::replay_version()
             .split_once('+')
             .unwrap()

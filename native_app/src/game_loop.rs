@@ -54,7 +54,7 @@ use prototypes::GameTime;
 use simulation::utils::scheduler::{KernelStats, SeqSchedule};
 use simulation::world_command::{WorldCommand, WorldCommands};
 
-pub const VERSION: &str = include_str!("../../VERSION");
+pub const VERSION: &str = common::saveload::GAME_VERSION;
 
 /// State is the main struct that contains all the state of the game and game UI.
 pub struct State {
