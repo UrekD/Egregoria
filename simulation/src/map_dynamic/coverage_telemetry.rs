@@ -16,11 +16,12 @@
 // wired helpers below are intentionally dead in the lib build until then.
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use prototypes::{try_prototype, ServiceID};
 
-use crate::map::{Building, BuildingID};
+use crate::map::{Building, BuildingID, IntersectionID};
 use crate::Simulation;
 
 /// Full quality at or below this many response seconds.
@@ -156,27 +157,21 @@ impl ProviderCapacity {
     }
 }
 
-/// Persistent per-provider search state for an interrupted telemetry pass
-/// (S0 fix round, review item 2): the pending (distance, node) frontier and
-/// the visited distances. The next pass resumes these instead of restarting
-/// from the provider door — a budget-exhausted pass can no longer re-expand
-/// the same frontier forever. Empty once a pass completes.
+/// Keep the heap and settled nodes in place across passes. Resuming needs
+/// no replay of the visited log or map-sized allocation per provider.
 #[derive(Clone, Debug, Default)]
 pub struct ScanFrontier {
-    /// Pending nodes in arbitrary order (rebuilt as a min-heap on resume).
-    pub pending: Vec<(u32, crate::map::IntersectionID)>,
-    /// Best distance seen per intersection, insertion order.
-    pub visited: Vec<(crate::map::IntersectionID, u32)>,
+    pub pending: BinaryHeap<Reverse<(u32, IntersectionID)>>,
+    pub visited: BTreeSet<IntersectionID>,
 }
 
-/// Identity of the map state a scan result belongs to (round-3 item 3): the
-/// directed route revision. Any geometry change invalidates both [`ScanState`]
-/// variants; an occupancy-only refresh leaves it intact.
+/// Roads and doors determine reach. Occupancy, staffing and power updates
+/// can restamp regional addresses without changing either geometry store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanEpoch {
-    /// Map-geometry epoch (round-3 item 2): the route-topology generation.
-    /// Address/power re-stamps are not geometry and never invalidate.
+    pub map: u64,
     pub topology: (u64, u64),
+    pub buildings: u64,
 }
 
 /// Per-provider scan state (round-3 item 3): a provider whose search finished
@@ -205,9 +200,8 @@ pub struct KindTelemetry {
     pub response: BTreeMap<(BuildingID, BuildingID), u32>,
     /// Per-provider eligibility and crew-complete capacity.
     pub capacity: BTreeMap<BuildingID, ProviderCapacity>,
-    /// Input stamps the cached distances were measured at (§8 invalidation).
-    pub topology: (u64, u64),
-    pub addresses: u64,
+    /// The epoch shared by every response pair and provider state.
+    pub epoch: Option<ScanEpoch>,
     pub occupancy: u64,
     /// Passes that (re)measured distances; occupancy-only refreshes reuse them.
     pub distance_passes: u32,

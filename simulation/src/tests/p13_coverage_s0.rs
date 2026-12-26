@@ -1626,3 +1626,75 @@ fn s0_default_work_is_shared_across_stations_and_grows_with_the_road_network() {
     assert!(larger.distance_passes > small.distance_passes);
     assert!(!larger.partial());
 }
+
+#[test]
+fn s0_house_built_on_an_existing_road_invalidates_complete_and_partial_scans() {
+    use crate::map_dynamic::set_telemetry_scan_budget;
+    for budget in [None, Some(1)] {
+        let (mut test, station, _, _) = staffed_fire_at_alarm();
+        set_telemetry_scan_budget(budget);
+        let before = first_fire_pass(&mut test);
+        assert_eq!(before.partial(), budget.is_some());
+        let road = test.g.map().get(station).unwrap().connected_road.unwrap();
+        let lots: Vec<_> = test
+            .g
+            .map()
+            .lots()
+            .values()
+            .filter(|lot| lot.parent == road)
+            .map(|lot| lot.id)
+            .collect();
+        let house = lots
+            .into_iter()
+            .find_map(|lot| test.g.map_mut().build_house(lot))
+            .expect("free frontage on the station road");
+        test.g
+            .write::<crate::map_dynamic::BuildingInfos>()
+            .insert(house);
+        crate::souls::residence::on_house_built(&test.g, house);
+        assert_eq!(
+            test.g.map().directed_route_revision(),
+            before.epoch.unwrap().topology
+        );
+        let after = fire_pass_at(&mut test, REFRESH_INTERVAL + REFRESH_SLOT * 3 / 2);
+        assert!(
+            after.response.contains_key(&(station, house)),
+            "new same-road house"
+        );
+        assert!(after.distance_passes > before.distance_passes);
+        if let super::ScanState::Partial { epoch, .. } = &before.scan[&station] {
+            let super::ScanState::Partial { epoch: next, .. } = &after.scan[&station] else {
+                panic!("edited geometry restarts the partial pass");
+            };
+            assert_ne!(epoch, next);
+        }
+        set_telemetry_scan_budget(None);
+    }
+}
+
+#[test]
+fn s0_station_geometry_exists_before_staffing_or_company_creation() {
+    let (mut test, station) = crate::tests::p9_fire::fire_station_on_parking_loop();
+    let road = test.g.map().get(station).unwrap().connected_road.unwrap();
+    let lot = fixture_lot(&test, road, vec2(160., 95.));
+    let house = fixture_house(&mut test, lot);
+    let entry = first_fire_pass(&mut test);
+    assert!(entry.response.contains_key(&(station, house)));
+    assert!(entry.plan.providers.is_empty());
+}
+
+#[test]
+fn s0_clinics_refresh_capacity_without_fire_distance_scans() {
+    use prototypes::{GameTime, Tick};
+    let (mut test, ..) = two_clinic_city();
+    for pass in 0..2 {
+        *test.g.write::<GameTime>() =
+            GameTime::new(Tick(pass * REFRESH_INTERVAL + REFRESH_SLOT / 2));
+        crate::map_dynamic::coverage_update(&mut test.g);
+    }
+    let grid = test.g.read::<CoverageGrid>();
+    let entry = grid.kind_telemetry(ServiceKind::Health).unwrap();
+    assert_eq!(entry.capacity_passes, 2);
+    assert_eq!(entry.distance_passes, 0);
+    assert!(entry.scan.is_empty());
+}
