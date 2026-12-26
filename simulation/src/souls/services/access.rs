@@ -153,6 +153,24 @@ pub(crate) fn check_scene_apron(
     check_apron_with_return(sim, road, door, None, work, false, None, false)
 }
 
+/// Clamp the approach to the junction margins, then compare the exact
+/// centimetres stored on the wire. The sweep still uses unrounded offsets.
+fn roadside_anchors(length: f32, offset: f32, margin: f32) -> Option<[(f32, u32); 2]> {
+    let pair = [offset - margin, offset + margin].map(|position| {
+        let metres = position.clamp(margin, length - margin);
+        (metres, (metres * 100.0).round() as u32)
+    });
+    (pair[0].1 < pair[1].1).then_some(pair)
+}
+
+#[test]
+fn p9_rc_roadside_collapsed_anchor_pair_is_never_dispatched() {
+    let margin = VehicleKind::Truck.width() + 8.0;
+    assert_eq!(roadside_anchors(28.004, 14.002, margin), None);
+    let [entry, exit] = roadside_anchors(28.006, 14.003, margin).unwrap();
+    assert_eq!((entry.1, exit.1), (1400, 1401));
+}
+
 /// HOTFIX-J: a temporary roadside stop for a fire scene. A dense street has
 /// no station-sized pull-off beside the door, so the truck claims exclusive
 /// stopping space on the frontage lane instead: buildings may stand beside
@@ -203,11 +221,7 @@ pub(crate) fn check_scene_roadside_stop(
     // and the approach is that short too — 28 m of stopping space end to
     // end — so short blocks remain dispatchable.
     let margin = VehicleKind::Truck.width() + 8.0;
-    let transition = margin;
     let mut failure = AccessError::NoTruckFit;
-    // Anchors are stored as whole centimetres; keep one rounding for both the
-    // acceptance check and the returned preview so they can never disagree.
-    let anchor_cm = |position: f32| (position * 100.0).round() as u32;
     let mut eligible = 0;
     for (id, kind) in road.lanes_iter() {
         work.charge(1)?;
@@ -224,20 +238,12 @@ pub(crate) fn check_scene_roadside_stop(
         if door.distance2(stop) > 40.0 * 40.0 {
             continue;
         }
-        // Approach anchors never enter the junction zone; on a very short
-        // lane the approach shrinks instead of crossing the lane ends.
-        let entry_offset = (offset - transition).clamp(margin, lane.points.length() - margin);
-        let exit_offset = (offset + transition).clamp(margin, lane.points.length() - margin);
-        // Compare the anchors as they will be stored: on a block barely longer
-        // than the 28 m minimum the two offsets can round to the same
-        // centimetre, and restore rejects a scene whose arrival anchor is not
-        // strictly before its departure anchor. Skip such a collapsing pair
-        // instead of dispatching it.
-        let (entry_cm, exit_cm) = (anchor_cm(entry_offset), anchor_cm(exit_offset));
-        if entry_cm >= exit_cm {
+        let Some([(entry_offset, entry_cm), (exit_offset, exit_cm)]) =
+            roadside_anchors(lane.points.length(), offset, margin)
+        else {
             failure = AccessError::NoTruckFit;
             continue;
-        }
+        };
         let (enter_pos, enter_dir) = lane.points.point_dir_along(entry_offset);
         let (leave_pos, leave_dir) = lane.points.point_dir_along(exit_offset);
         if enter_dir.dot(bay_dir) < 0.995
