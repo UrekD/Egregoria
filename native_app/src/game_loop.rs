@@ -2465,13 +2465,34 @@ impl State {
         if !session::can_save(&self.uiw) || self.retiring_save.is_some() || self.delete.is_some() {
             return;
         }
-        let departure_save = self
-            .uiw
+        Self::dispatch_save(
+            &self.uiw,
+            saveload::save_dir(),
+            &self.sim,
+            self.driver.as_mut(),
+            &self.fence,
+            &mut self.capture,
+            &mut self.departure_target,
+        );
+    }
+
+    /// Dispatch a request after the frame has ruled out deletion and retirement.
+    /// Both simulation drivers share selection, permits and completion handling.
+    fn dispatch_save(
+        uiw: &UiWorld,
+        root: &std::path::Path,
+        sim: &Arc<RwLock<Simulation>>,
+        driver: Option<&mut SimThread>,
+        fence: &Fence,
+        capture: &mut Option<PendingCapture>,
+        departure_target: &mut Option<DepartureTarget>,
+    ) {
+        let departure_save = uiw
             .read::<SessionState>()
             .departure
             .is_some_and(|departure| departure.phase == DeparturePhase::SaveRequested);
-        let autosave_allowed = session::world_interaction(&self.uiw);
-        let mut io = self.uiw.write::<SaveLoadState>();
+        let autosave_allowed = session::world_interaction(uiw);
+        let mut io = uiw.write::<SaveLoadState>();
         if io.save_result.is_some()
             || io.named_save.is_some()
             || !(departure_save
@@ -2481,11 +2502,11 @@ impl State {
             return;
         }
         let request = if departure_save {
-            let request = match &self.departure_target {
+            let request = match departure_target.as_ref() {
                 None => {
-                    let plan = session::departure_save_plan(&self.uiw);
+                    let plan = session::departure_save_plan(uiw);
                     let (sender, receiver) = mpsc::channel();
-                    self.departure_target = Some(DepartureTarget::Pending(receiver));
+                    *departure_target = Some(DepartureTarget::Pending(receiver));
                     std::thread::spawn(move || {
                         let _ = sender.send(plan(saveload::save_dir()));
                     });
@@ -2502,45 +2523,37 @@ impl State {
             };
             match request {
                 Ok(request) => {
-                    self.departure_target = Some(DepartureTarget::Ready(request.clone()));
+                    *departure_target = Some(DepartureTarget::Ready(request.clone()));
                     request
                 }
                 Err(error) => {
-                    self.departure_target = None;
+                    *departure_target = None;
                     drop(io);
-                    self.uiw
-                        .write::<SessionState>()
+                    uiw.write::<SessionState>()
                         .departure
                         .as_mut()
                         .unwrap()
                         .phase = DeparturePhase::SaveFailed;
-                    session::notify(&self.uiw, format!("Could not choose a save slot. {error}"));
+                    session::notify(uiw, format!("Could not choose a save slot. {error}"));
                     return;
                 }
             }
         } else if let Some(request) = &io.pending_save {
             request.clone()
         } else {
-            let state = self.uiw.read::<SessionState>();
-            // Slots an autosave must not touch: catalog-blocked entries plus,
-            // for a migrated city, load-compatible but legacy-format originals
-            // the simulation gate would reject publishing over (audit:
-            // session autosave_blocklist / autosave_target).
+            let state = uiw.read::<SessionState>();
             let blocked = session::autosave_blocklist(&state);
-            let slot =
-                match session::autosave_target(&state, io.autosave_index, &blocked, &saveload::save_dir())
-                {
-                    Ok(slot) => slot,
-                    Err(error) => {
-                        io.please_save = false;
-                        drop(io);
-                        session::notify(
-                            &self.uiw,
-                            format!("Could not choose an autosave slot. {error}"),
-                        );
-                        return;
-                    }
-                };
+            let slot = match session::autosave_target(&state, io.autosave_index, &blocked, root) {
+                Ok(slot) => slot,
+                Err(error) => {
+                    io.please_save = false;
+                    drop(io);
+                    drop(state);
+                    uiw.write::<SessionState>().refresh_slots = true;
+                    session::notify(uiw, format!("Could not choose an autosave slot. {error}"));
+                    return;
+                }
+            };
             SaveRequest {
                 slot,
                 name: format!(
@@ -2551,20 +2564,29 @@ impl State {
             }
         };
 
-        let mut session = self.uiw.write::<SessionState>();
-        let coordinator = self.uiw.read::<SaveCoordinator>().clone();
-        let Some(permit) = coordinator.request(session.generation, &request.slot) else {
+        let mut session = uiw.write::<SessionState>();
+        let coordinator = uiw.read::<SaveCoordinator>().clone();
+        let Some(mut permit) = coordinator.request(session.generation, &request.slot) else {
             return;
         };
+        if matches!(request.kind, SaveKind::Autosave) {
+            permit.expect_autosave(
+                session
+                    .slots
+                    .iter()
+                    .find(|(entry, _)| entry.id == request.slot)
+                    .map(|(entry, _)| entry),
+            );
+        }
         let (sender, result) = mpsc::channel();
         let id = permit.id;
         let revision = session::snapshot_revision();
-        let camera = self.uiw.camera().slot_camera();
+        let camera = uiw.camera().slot_camera();
         let slot = request.slot.clone();
         let name = request.name.clone();
-        if let Some(driver) = &mut self.driver {
+        if let Some(driver) = driver {
             let boundary = if departure_save {
-                let Fence::Paused(boundary) = self.fence else {
+                let Fence::Paused(boundary) = *fence else {
                     return;
                 };
                 Some(boundary)
@@ -2578,7 +2600,7 @@ impl State {
             }) else {
                 return;
             };
-            self.capture = Some(PendingCapture {
+            *capture = Some(PendingCapture {
                 request,
                 permit,
                 coordinator,
@@ -2588,7 +2610,8 @@ impl State {
                 sender,
             });
         } else {
-            let sim = self.sim.clone();
+            let sim = sim.clone();
+            let root = root.to_path_buf();
             std::thread::spawn(move || {
                 let captured = (|| {
                     let sim = sim
@@ -2601,19 +2624,27 @@ impl State {
                         .map(|snapshot| (snapshot, CityProgress::capture(&sim)))
                         .map_err(|error| error.to_string())
                 })();
-                let saved =
-                    encode_and_publish_slot(&coordinator, &permit, &slot, name, camera, captured);
+                let saved = encode_and_publish_slot(
+                    &root,
+                    &coordinator,
+                    &permit,
+                    &slot,
+                    name,
+                    camera,
+                    captured,
+                );
                 let _ = sender.send(saved);
             });
         }
         match request.kind {
             SaveKind::Departure => {
-                self.departure_target = None;
+                *departure_target = None;
                 session.departure.as_mut().unwrap().phase = DeparturePhase::Saving(id);
             }
             SaveKind::Autosave => {
                 io.please_save = false;
-                io.autosave_index = (io.autosave_index + 1) % 3;
+                let selected = (0..3).find(|&n| request.slot == SlotId::autosave(n));
+                io.autosave_index = (selected.unwrap_or(io.autosave_index) + 1) % 3;
             }
             _ => {
                 io.pending_save = None;
@@ -2955,13 +2986,13 @@ fn apply_save_result(
                     // still protects the legacy originals (its replay keeps
                     // migrated_city), so autosaves must keep avoiding them.
                 }
-                if matches!(save.request.kind, SaveKind::Autosave) && session.migrated {
-                    // Remember where the migrated series landed so the next
-                    // autosave reuses it instead of probing blocked legacy
-                    // rotation slots (and never overwrites them).
-                    session.autosave_recovery = Some(save.request.slot.clone());
-                }
-                if !matches!(save.request.kind, SaveKind::Autosave) {
+                if matches!(save.request.kind, SaveKind::Autosave) {
+                    let rotating = (0..3).any(|n| save.request.slot == SlotId::autosave(n));
+                    if session.migrated || !rotating {
+                        session.autosave_recovery = Some(save.request.slot.clone());
+                        session.autosave_revision = Some(save.revision);
+                    }
+                } else {
                     io.saved_progress = Some(progress);
                     session.remember_published_snapshot(save.revision);
                 }
@@ -2980,6 +3011,11 @@ fn apply_save_result(
             }
         }
         Err(error) => {
+            if disposition == SaveDisposition::Current
+                && matches!(save.request.kind, SaveKind::Autosave)
+            {
+                session.refuse_autosave(&save.request.slot);
+            }
             log::error!("Could not save {}: {error}", save.request.slot);
             Some(format!("Could not save {}. {error}", save.request.slot))
         }
@@ -3009,6 +3045,7 @@ fn publish_capture(
 ) {
     std::thread::spawn(move || {
         let saved = encode_and_publish_slot(
+            saveload::save_dir(),
             &capture.coordinator,
             &capture.permit,
             &capture.slot,
@@ -3021,6 +3058,7 @@ fn publish_capture(
 }
 
 fn encode_and_publish_slot(
+    root: &std::path::Path,
     coordinator: &SaveCoordinator,
     permit: &SavePermit,
     slot: &SlotId,
@@ -3036,10 +3074,10 @@ fn encode_and_publish_slot(
     snapshot
         .with_display_name(name)
         .with_camera(camera)
-        .publish_with_gate(saveload::save_dir(), slot, || {
-            coordinator.begin_publish(permit)
+        .publish_with_gate(root, slot, || {
+            coordinator.begin_slot_publish(permit, root, slot)
         })
-        .ok_or_else(|| "The save was cancelled.".to_owned())?
+        .ok_or_else(|| "The save was cancelled or the slot changed.".to_owned())?
         .map(|phase| (progress, phase))
         .map_err(|error| error.to_string())
 }
@@ -3527,6 +3565,212 @@ mod p4_fix_esc_tests {
             result,
         };
         (uiw, save, progress)
+    }
+
+    #[test]
+    fn p01_timed_autosave_protects_originals_through_refresh_and_world_changes() {
+        use crate::gui::windows::settings::AutoSaveEvery;
+        use std::fs;
+        let mut uiw = playing_ui();
+        let camera = Camera::new(vec3(4000.0, 4000.0, 25.0), 1280.0, 720.0);
+        uiw.insert(camera);
+        uiw.insert(OrbitCamera::from_camera(camera));
+        uiw.write::<Settings>().auto_save_every = AutoSaveEvery::OneMinute;
+        let root = std::env::temp_dir().join(format!("timed-{}", session::random_seed()));
+        fs::create_dir(&root).unwrap();
+        let paths = |n| saveload::slot_paths(&root, &SlotId::autosave(n)).unwrap();
+        let members = |n| {
+            let p = paths(n);
+            [p.zip, p.bc, p.replay, p.meta].map(|path| fs::read(path).unwrap())
+        };
+        let legacy = include_bytes!("../../simulation/src/tests/fixtures/v0151-recorded-slot.zip");
+        for n in 0..3 {
+            let p = paths(n);
+            match n {
+                0 => fs::write(p.zip, legacy).unwrap(),
+                1 => fs::write(p.zip, b"broken ZIP").unwrap(),
+                _ => fs::write(
+                    p.zip,
+                    saveload::CompressedBincode::compress(&[5, b'0', b'.', b'0', b'.', b'0']),
+                )
+                .unwrap(),
+            }
+            fs::write(p.bc, [b'b', n]).unwrap();
+            fs::write(p.replay, [b'r', n]).unwrap();
+            fs::write(p.meta, [b'm', n]).unwrap();
+        }
+        let originals = [0, 1, 2].map(members);
+        let refresh = || {
+            uiw.write::<SessionState>()
+                .update_slot_catalog(session::discover_slots(&root));
+            uiw.write::<SessionState>().refresh_slots = false;
+        };
+        let install = |replacement, generation| {
+            assert!(uiw.read::<SaveCoordinator>().try_swap(generation));
+            let sim = session::install_world(&uiw, replacement, generation);
+            uiw.write::<SessionState>().interaction_blocked = false;
+            assert!(uiw.read::<SessionState>().autosave_recovery.is_none());
+            refresh();
+            Arc::new(RwLock::new(sim))
+        };
+        let start = |sim: &Arc<RwLock<Simulation>>| {
+            assert!(session::can_save(&uiw) && session::world_interaction(&uiw));
+            uiw.write::<GuiState>().last_save = Instant::now() - Duration::from_secs(61);
+            gui::auto_save(&uiw);
+            assert!(uiw.read::<SaveLoadState>().please_save);
+            State::dispatch_save(&uiw, &root, sim, None, &Fence::Open, &mut None, &mut None);
+            let mut io = uiw.write::<SaveLoadState>();
+            assert!(!io.please_save);
+            io.save_result.take().expect("timer did not start a save")
+        };
+        let finish = |save: SaveInFlight, expected: u8, success: bool| {
+            assert_eq!(save.request.slot, SlotId::autosave(expected));
+            let result = save.result.recv_timeout(Duration::from_secs(60)).unwrap();
+            assert_eq!(result.is_ok(), success, "{:?}", result.as_ref().err());
+            apply_save_result(&uiw, save, result, SaveDisposition::Current);
+            assert!(uiw.read::<SessionState>().refresh_slots);
+            refresh();
+            assert_eq!([0, 1, 2].map(members), originals);
+        };
+        let fresh = || {
+            Simulation::new_with_options(simulation::SimulationOptions {
+                terrain_size: 1,
+                save_replay: false,
+                ..simulation::SimulationOptions::LEGACY
+            })
+        };
+        let world = install(
+            WorldReplacement::NewGame(fresh(), SlotId::new("fresh").unwrap()),
+            1,
+        );
+        assert_eq!(
+            session::autosave_blocklist(&uiw.read::<SessionState>()).len(),
+            3
+        );
+        finish(start(&world), 3, true);
+        let first = fs::read(paths(3).zip).unwrap();
+        world
+            .write()
+            .unwrap()
+            .tick(&mut Simulation::schedule(), &[]);
+        finish(start(&world), 3, true);
+        assert_ne!(fs::read(paths(3).zip).unwrap(), first);
+        let recovered = Simulation::load_from_slot(&root, &SlotId::autosave(3)).unwrap();
+        assert_eq!(recovered.hashes(), world.read().unwrap().hashes());
+
+        // Stop the real worker at capture. Replace the selected destination
+        // with another current city and refresh the catalog before releasing it.
+        let lock = world.write().unwrap();
+        let pending = start(&world);
+        fresh()
+            .save_to_slot(&root, &SlotId::autosave(3), session::snapshot_revision())
+            .unwrap();
+        let external = fs::read(paths(3).zip).unwrap();
+        let external_meta = fs::read(paths(3).meta).unwrap();
+        refresh();
+        drop(lock);
+        finish(pending, 3, false);
+        finish(start(&world), 4, true);
+        assert_eq!(fs::read(paths(3).zip).unwrap(), external);
+        assert_eq!(fs::read(paths(3).meta).unwrap(), external_meta);
+        let prior = fs::read(paths(4).zip).unwrap();
+
+        let adopted = SlotId::new("adopted").unwrap();
+        Simulation::load_from_slot(&root, &SlotId::autosave(0))
+            .unwrap()
+            .save_to_slot(&root, &adopted, session::snapshot_revision())
+            .unwrap();
+        let city = Simulation::load_from_slot(&root, &adopted).unwrap();
+        let imported = install(WorldReplacement::Snapshot(city, adopted), 2);
+        assert!(uiw.read::<SessionState>().migrated);
+        finish(start(&imported), 5, true);
+        finish(start(&imported), 5, true);
+        let recovery = Simulation::load_from_slot(&root, &SlotId::autosave(5)).unwrap();
+        assert_eq!(recovery.hashes(), imported.read().unwrap().hashes());
+        assert_eq!(fs::read(paths(4).zip).unwrap(), prior);
+
+        // Start another ordinary world with the rotation free. Keep all
+        // originals aside and verify a full turn plus one replacement.
+        let archive = root.with_extension("archive");
+        fs::rename(&root, &archive).unwrap();
+        fs::create_dir(&root).unwrap();
+        let ordinary = install(
+            WorldReplacement::NewGame(fresh(), SlotId::new("ordinary").unwrap()),
+            3,
+        );
+        uiw.write::<SaveLoadState>().autosave_index = 0;
+        for n in [0, 1, 2, 0] {
+            ordinary
+                .write()
+                .unwrap()
+                .tick(&mut Simulation::schedule(), &[]);
+            let save = start(&ordinary);
+            assert_eq!(save.request.slot, SlotId::autosave(n));
+            let result = save.result.recv_timeout(Duration::from_secs(60)).unwrap();
+            assert!(matches!(result, Ok((_, simulation::SavePhase::Complete))));
+            apply_save_result(&uiw, save, result, SaveDisposition::Current);
+            refresh();
+            let city = Simulation::load_from_slot(&root, &SlotId::autosave(n)).unwrap();
+            assert_eq!(city.hashes(), ordinary.read().unwrap().hashes());
+        }
+        assert_eq!(uiw.read::<SessionState>().slots.len(), 3);
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&archive).unwrap();
+    }
+
+    #[test]
+    fn p01_refused_recovery_does_not_starve_the_next_interval() {
+        let (uiw, mut save, _) = save_ack_fixture();
+        let root = std::env::temp_dir().join(format!("p01-retry-{}", session::random_seed()));
+        let slot = SlotId::autosave(3);
+        let city = Simulation::new_with_options(simulation::SimulationOptions {
+            terrain_size: 1,
+            save_replay: false,
+            ..simulation::SimulationOptions::LEGACY
+        });
+        city.save_to_slot(&root, &slot, save.revision).unwrap();
+        let paths = saveload::slot_paths(&root, &slot).unwrap();
+        std::fs::create_dir(&paths.replay).unwrap();
+        let before = std::fs::read(&paths.zip).unwrap();
+        save.request.kind = SaveKind::Autosave;
+        save.request.slot = slot.clone();
+        let mut state = uiw.write::<SessionState>();
+        state.update_slot_catalog(session::discover_slots(&root));
+        state.migrated = true;
+        state.autosave_recovery = Some(slot.clone());
+        state.autosave_revision = Some(save.revision);
+        drop(state);
+        let result = city
+            .save_to_slot(&root, &slot, session::snapshot_revision())
+            .map(|phase| (CityProgress::capture(&city), phase))
+            .map_err(|error| error.to_string());
+        assert!(result.is_err());
+        apply_save_result(&uiw, save, result, SaveDisposition::Current);
+        let mut state = uiw.write::<SessionState>();
+        state.update_slot_catalog(session::discover_slots(&root));
+        let mut blocked = session::autosave_blocklist(&state);
+        blocked.extend((0..3).map(SlotId::autosave));
+        let target = session::autosave_target(&state, 0, &blocked, &root).unwrap();
+        assert_eq!(target, SlotId::autosave(4));
+        assert_eq!(std::fs::read(&paths.zip).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn p01_ordinary_completion_remembers_extended_recovery() {
+        let (uiw, mut save, progress) = save_ack_fixture();
+        save.request.kind = SaveKind::Autosave;
+        save.request.slot = SlotId::autosave(3);
+        apply_save_result(
+            &uiw,
+            save,
+            Ok((progress, simulation::SavePhase::Complete)),
+            SaveDisposition::Current,
+        );
+        assert_eq!(
+            uiw.read::<SessionState>().autosave_recovery,
+            Some(SlotId::autosave(3))
+        );
     }
 
     #[test]

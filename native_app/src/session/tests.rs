@@ -745,3 +745,52 @@ fn scale_t1_screen_transition_retains_staged_input() {
     assert!(set_screen(&uiw, SessionScreen::MainMenu));
     assert_eq!(uiw.commands().as_ref().len(), 1);
 }
+
+#[test]
+fn p01_missing_catalog_cannot_forget_a_blocked_autosave() {
+    let root = std::env::temp_dir().join(format!("p01-missing-{}", std::process::id()));
+    let mut session = SessionState::default();
+    session.update_slot_catalog(Err(io::Error::other("scan failed")));
+    assert!(autosave_target(&session, 0, &autosave_blocklist(&session), &root).is_err());
+}
+
+#[test]
+fn p01_reserved_rotation_stem_uses_free_fallback() {
+    let root = std::env::temp_dir().join(format!("p01-reserved-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("autosave_0.json");
+    std::fs::write(&file, b"reserved").unwrap();
+    assert_eq!(
+        autosave_target(&SessionState::default(), 0, &[], &root).unwrap(),
+        SlotId::autosave(1)
+    );
+    assert_eq!(std::fs::read(file).unwrap(), b"reserved");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn p01_blocked_turn_prefers_a_free_slot_to_an_occupied_neighbor() {
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let root = std::env::temp_dir().join(format!("p01-turn-{}", random_seed()));
+    let occupied = SlotId::autosave(1);
+    let city = Simulation::new_with_options(SimulationOptions {
+        terrain_size: 1,
+        save_replay: false,
+        ..SimulationOptions::LEGACY
+    });
+    city.save_to_slot(&root, &occupied, snapshot_revision())
+        .unwrap();
+    let mut session = SessionState::default();
+    session.update_slot_catalog(discover_slots(&root));
+    let blocked = [SlotId::autosave(0)];
+    assert_eq!(
+        autosave_target(&session, 0, &blocked, &root).unwrap(),
+        SlotId::autosave(2)
+    );
+    assert_eq!(
+        autosave_target(&session, 1, &blocked, &root).unwrap(),
+        occupied
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

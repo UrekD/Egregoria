@@ -103,10 +103,12 @@ pub struct SessionState {
     /// no save slot of its own yet. It may still create a new save (Save As,
     /// autosave, save-and-exit); it must not overwrite the source slot.
     pub(crate) migrated: bool,
-    /// Autosave slot a migrated city published into. Legacy rotation slots
-    /// (autosave_0..3) may hold originals the simulation gate protects, so
-    /// the migrated series extends past them and keeps reusing this slot.
+    /// Last successful recovery for this world, cleared on replacement.
     pub(crate) autosave_recovery: Option<SlotId>,
+    pub(crate) autosave_revision: Option<SnapshotRevision>,
+    // A readable header may hide a broken payload or inaccessible replay.
+    // Avoid the failed target until that snapshot changes or the world swaps.
+    refused_autosaves: BTreeMap<SlotId, SlotEntry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +194,12 @@ impl SessionState {
             }
         }
         self.refresh_slots = true;
+    }
+
+    pub(crate) fn refuse_autosave(&mut self, id: &SlotId) {
+        if let Some((entry, _)) = self.slots.iter().find(|(entry, _)| &entry.id == id) {
+            self.refused_autosaves.insert(id.clone(), entry.clone());
+        }
     }
 
     pub(crate) fn update_slot_catalog(&mut self, result: io::Result<DiscoveredSlots>) {
@@ -351,119 +359,120 @@ fn choose_city_slot(root: &Path, name: &str, mut existing: Vec<SlotId>) -> io::R
     }
 }
 
-/// Whether replacing the snapshot already present at `slot` is safe for this
-/// session. A missing snapshot is free; sidecars alone do not make a slot an
-/// eligible autosave. An unreadable existing snapshot fails closed.
-fn snapshot_replacement_is_safe(root: &Path, slot: &SlotId) -> io::Result<bool> {
-    let paths = saveload::slot_paths(root, slot)?;
-    let existing = |path: &Path| match path.symlink_metadata() {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+/// A JSON reservation belongs to another file. All other inspection errors
+/// propagate so the caller can refresh the catalog and retry.
+fn autosave_available(root: &Path, id: &SlotId, replace: bool) -> io::Result<bool> {
+    let paths = match saveload::slot_paths(root, id) {
+        Ok(paths) => paths,
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Ok(false),
+        Err(error) => return Err(error),
     };
-    if existing(&paths.zip)? {
-        return Ok(simulation::slot_snapshot_is_current_format(
-            &paths.zip,
-            SnapshotKind::Zip,
-        )?);
-    }
-    if existing(&paths.bc)? {
-        return Ok(simulation::slot_snapshot_is_current_format(
-            &paths.bc,
-            SnapshotKind::Bc,
-        )?);
-    }
-    Ok(!existing(&paths.meta)? && !existing(&paths.replay)?)
-}
-
-/// First unoccupied autosave stem at or after `from`, skipping blocked IDs.
-/// Normal rotation may replace an eligible current autosave; the fallback is
-/// deliberately free so a new city does not consume another city's slot.
-fn free_autosave_slot(root: &Path, from: u8, blocked: &[SlotId]) -> io::Result<SlotId> {
-    for n in from..=u8::MAX {
-        let slot = SlotId::autosave(n);
-        if blocked.iter().any(|b| *b == slot) {
-            continue;
-        }
-        match saveload::slot_paths(root, &slot) {
-            Ok(paths) => {
-                let mut occupied = false;
-                for path in [paths.zip, paths.bc, paths.meta, paths.replay] {
-                    match path.symlink_metadata() {
-                        Ok(_) => occupied = true,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                if !occupied {
-                    return Ok(slot);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+    for (path, kind) in [
+        (&paths.zip, SnapshotKind::Zip),
+        (&paths.bc, SnapshotKind::Bc),
+    ] {
+        match path.symlink_metadata() {
+            Ok(_) if replace => return simulation::slot_snapshot_is_current_format(path, kind),
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
-    Err(io::Error::other("No free autosave slot"))
+    // A replay or metadata file can exist without a catalog entry.
+    for path in [&paths.meta, &paths.replay] {
+        match path.symlink_metadata() {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
-/// Autosave target for the current session. Fresh sessions rotate
-/// autosave_0..3. Every session honors `blocked`: the rotating slot is used
-/// only when the catalog allows it and its existing snapshot (if any) is in
-/// the current format. A migrated city first reuses its published recovery
-/// slot. Otherwise selection fails closed or falls back to the first free
-/// autosave stem.
+/// Rotate eligible slots in order. Only reuse an extended slot published by
+/// this world, and only while its revision still belongs to this session.
 pub(crate) fn autosave_target(
     session: &SessionState,
     index: u8,
     blocked: &[SlotId],
     root: &Path,
 ) -> io::Result<SlotId> {
-    let rotating = SlotId::autosave(index);
-    let is_blocked = |slot: &SlotId| blocked.iter().any(|b| b == slot);
-    let replacement_is_safe = |slot: &SlotId| {
-        if is_blocked(slot) {
-            Ok(false)
-        } else {
-            snapshot_replacement_is_safe(root, slot)
+    if let Some(error) = &session.slot_error {
+        return Err(io::Error::other(error.clone()));
+    }
+    let eligible = |id: &SlotId| -> io::Result<bool> {
+        if blocked.contains(id) {
+            return Ok(false);
         }
+        autosave_available(root, id, true)
+    };
+    let recovery = || -> io::Result<Option<SlotId>> {
+        let Some(id) = &session.autosave_recovery else {
+            return Ok(None);
+        };
+        if let Some(revision) = session.autosave_revision {
+            if !session
+                .slots
+                .iter()
+                .any(|(entry, _)| entry.id == *id && entry.revision == Some(revision))
+            {
+                return Ok(None);
+            }
+        }
+        Ok(eligible(id)?.then(|| id.clone()))
     };
     if session.migrated {
-        if let Some(slot) = &session.autosave_recovery {
-            if replacement_is_safe(slot)? {
-                return Ok(slot.clone());
-            }
+        if let Some(id) = recovery()? {
+            return Ok(id);
         }
     }
-    if replacement_is_safe(&rotating)? {
+    let rotating = SlotId::autosave(index);
+    if eligible(&rotating)? {
         return Ok(rotating);
     }
-    free_autosave_slot(root, 0, blocked)
+    // A blocked turn does not grant permission to replace a different
+    // occupied neighbor. Use a vacant rotation slot when possible.
+    for n in 0..3 {
+        let id = SlotId::autosave(n);
+        if !blocked.contains(&id) && autosave_available(root, &id, false)? {
+            return Ok(id);
+        }
+    }
+    if !session.migrated {
+        if let Some(id) = recovery()? {
+            return Ok(id);
+        }
+    }
+    for n in 3..=u8::MAX {
+        let id = SlotId::autosave(n);
+        if !blocked.contains(&id) && autosave_available(root, &id, false)? {
+            return Ok(id);
+        }
+    }
+    Err(io::Error::other("No free autosave slot"))
 }
 
-/// Slots an autosave must not target: entries the catalog reports as
-/// legacy/unreadable or load-incompatible, plus — for a migrated city —
-/// entries whose snapshot predates the current format. Overwrite eligibility
-/// is tracked separately from load compatibility: a v0.15.1 snapshot loads,
-/// but the simulation's migration gate refuses to publish over the original.
+/// Load-compatible imports also need protection. Inspect only autosaves,
+/// never every manual city on the main thread.
 pub(crate) fn autosave_blocklist(state: &SessionState) -> Vec<SlotId> {
-    let mut blocked: Vec<SlotId> = state
+    state
         .slots
         .iter()
-        .filter(|(_, compatibility)| !matches!(compatibility, SlotCompatibility::Compatible))
+        .filter(|(entry, status)| {
+            *status != SlotCompatibility::Compatible
+                || state
+                    .refused_autosaves
+                    .get(&entry.id)
+                    .is_some_and(|failed| failed.same_snapshot_as(entry))
+                || (entry.id.is_autosave()
+                    && !simulation::slot_snapshot_is_current_format(
+                        entry.snapshot_path(),
+                        entry.snapshot,
+                    )
+                    .unwrap_or(false))
+        })
         .map(|(entry, _)| entry.id.clone())
-        .collect();
-    if state.migrated {
-        blocked.extend(state.slots.iter().filter_map(|(entry, compatibility)| {
-            if !matches!(compatibility, SlotCompatibility::Compatible) {
-                return None;
-            }
-            let current =
-                simulation::slot_snapshot_is_current_format(entry.snapshot_path(), entry.snapshot)
-                    .unwrap_or(false);
-            (!current).then(|| entry.id.clone())
-        }));
-    }
-    blocked
+        .collect()
 }
 
 pub(crate) fn random_seed() -> u64 {
@@ -1141,6 +1150,8 @@ pub(crate) fn install_world(
         // A replacement world must not inherit the previous city's recovery
         // target, or a second imported city would overwrite its autosave.
         session.autosave_recovery = None;
+        session.autosave_revision = None;
+        session.refused_autosaves.clear();
         session.set_snapshot_slot(slot);
         session.replay_requested = false;
         session.interaction_blocked = true;

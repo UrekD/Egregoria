@@ -255,6 +255,8 @@ fn p4a_production_snapshot_accepts_exact_inflate_limit() {
     );
     let paths = slot_paths(&root.0, &id).unwrap();
     let previous = fs::read(&paths.zip).unwrap();
+    let meta = fs::read(&paths.meta).unwrap();
+    assert!(!paths.replay.exists());
     let mut capture = city.capture_slot(revision).unwrap();
     capture
         .resources
@@ -264,6 +266,8 @@ fn p4a_production_snapshot_accepts_exact_inflate_limit() {
         Err(SaveLoadError::SnapshotTooLarge { limit: actual }) if actual == limit
     ));
     assert_eq!(fs::read(&paths.zip).unwrap(), previous);
+    assert_eq!(fs::read(&paths.meta).unwrap(), meta);
+    assert!(!paths.replay.exists());
 }
 
 #[test]
@@ -949,4 +953,37 @@ fn s5b_deliver_load_survives_slot_round_trip() {
         restored.get(driver).unwrap().decision.kind,
         HumanDecisionKind::Yield
     ));
+}
+
+#[test]
+fn p01_gate_rechecks_resolved_paths_and_orphan_members() {
+    let city = Simulation::new_game_with_replay(&options()).unwrap();
+    let id = SlotId::autosave(0);
+    for filename in [
+        "AUTOSAVE_0.ZIP",
+        "autosave_0_replay.json",
+        "autosave_0.meta.json",
+        "autosave_0.json",
+    ] {
+        let root = TestRoot::new();
+        let member = root.0.join(filename);
+        let result = city
+            .encode_slot(SnapshotRevision::new(1))
+            .unwrap()
+            .publish_with_gate(&root.0, &id, || {
+                fs::write(&member, b"appeared during capture").unwrap();
+                Some(())
+            });
+        assert!(
+            matches!(
+                result,
+                Some(Err(SaveLoadError::SnapshotWrite(
+                    AtomicWriteError::PreCommit(_)
+                )))
+            ),
+            "{filename}: {result:?}"
+        );
+        assert_eq!(fs::read(&member).unwrap(), b"appeared during capture");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
 }

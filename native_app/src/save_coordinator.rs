@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use common::saveload::{self, SlotId};
+use common::saveload::{self, SlotEntry, SlotId};
 
 #[derive(Clone, Default)]
 pub(crate) struct SaveCoordinator(Arc<Mutex<Publication>>);
@@ -15,7 +15,7 @@ struct Publication {
 }
 
 pub(crate) struct PublicationGuard<'a> {
-    _state: MutexGuard<'a, Publication>,
+    state: MutexGuard<'a, Publication>,
 }
 
 #[derive(Clone)]
@@ -23,9 +23,14 @@ pub(crate) struct SavePermit {
     pub id: u64,
     generation: u64,
     cancelled: Arc<AtomicBool>,
+    listed: Option<Arc<SlotEntry>>,
 }
 
 impl SavePermit {
+    pub(crate) fn expect_autosave(&mut self, listed: Option<&SlotEntry>) {
+        self.listed = listed.cloned().map(Arc::new);
+    }
+
     pub(crate) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
@@ -49,6 +54,7 @@ impl SaveCoordinator {
             id: state.next_id,
             generation,
             cancelled,
+            listed: None,
         })
     }
 
@@ -56,9 +62,33 @@ impl SaveCoordinator {
     /// through snapshot replacement and the sidecar updates.
     pub(crate) fn begin_publish(&self, permit: &SavePermit) -> Option<PublicationGuard<'_>> {
         let state = self.0.lock().unwrap();
-        state
-            .allows(permit)
-            .then_some(PublicationGuard { _state: state })
+        state.allows(permit).then_some(PublicationGuard { state })
+    }
+
+    /// Bind an autosave to the exact catalog entry seen at dispatch. If the
+    /// catalog had no entry, every member must still be absent. Keep the
+    /// generation lock through the writer's full payload and sidecar checks.
+    pub(crate) fn begin_slot_publish(
+        &self,
+        permit: &SavePermit,
+        root: &Path,
+        slot: &SlotId,
+    ) -> Option<PublicationGuard<'_>> {
+        let guard = self.begin_publish(permit)?;
+        if guard.state.request.as_ref()?.0 != *slot {
+            return None;
+        }
+        if slot.is_autosave() {
+            if let Some(entry) = &permit.listed {
+                if entry.id != *slot {
+                    return None;
+                }
+                simulation::Simulation::validate_listed_snapshot(root, entry).ok()?;
+            } else if !super::autosave_available(root, slot, false).ok()? {
+                return None;
+            }
+        }
+        Some(guard)
     }
 
     #[cfg(test)]

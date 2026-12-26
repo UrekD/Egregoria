@@ -155,7 +155,7 @@ fn startup_save_message(uiworld: &UiWorld) {
     }
 }
 
-fn auto_save(uiworld: &UiWorld) {
+pub(crate) fn auto_save(uiworld: &UiWorld) {
     let every: Option<Duration> = uiworld.read::<Settings>().auto_save_every.into();
     let mut gui = uiworld.write::<GuiState>();
     if let Some(every) = every {
