@@ -17,8 +17,8 @@ env:
   # Start relative paths with a dot if you don't want
   # paths to be preserved. Use "/" as a delimiter.
   # base_mod holds the Lua prototypes both binaries load at startup.
-  RELEASE_ADDS: README.md LICENSE assets base_mod world
-  HEADLESS_ADDS: README.md LICENSE assets/paris_54000.txt base_mod
+  RELEASE_ADDS: README.md ROADMAP.md CHANGELOG.md docs LICENSE assets base_mod world
+  HEADLESS_ADDS: README.md ROADMAP.md CHANGELOG.md docs LICENSE assets/screen*.jpg assets/paris_54000.txt base_mod
 
 jobs:
   cities:
