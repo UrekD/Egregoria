@@ -2197,6 +2197,20 @@ fn refresh_ambulance_roster(
     }
 }
 
+/// The first workers fill the first shift. Each bay has its own fixed seats.
+fn on_shift_crew(
+    roster: &[HumanID],
+    spec: CareServiceSpec,
+    bay: u8,
+    daytime: prototypes::DayTime,
+) -> Option<&[HumanID]> {
+    let seconds = daytime.daysec() as u64;
+    let shift = ((seconds + 1) * u64::from(spec.shift_count) - 1) / (24 * 3600);
+    let offset =
+        (shift * u64::from(spec.ambulance_bays) + u64::from(bay)) * u64::from(spec.crew_per_trip);
+    roster.get(offset as usize..(offset + u64::from(spec.crew_per_trip)) as usize)
+}
+
 fn available_crew(
     sim: &Simulation,
     roster: &[HumanID],
@@ -2205,14 +2219,8 @@ fn available_crew(
     bay: u8,
     work: &mut AccessBudget,
 ) -> Result<Option<Vec<Option<HumanID>>>, AccessError> {
-    let seconds = sim.read::<prototypes::GameTime>().daytime.daysec() as u64;
-    let shift = ((seconds + 1) * u64::from(spec.shift_count) - 1) / (24 * 3600);
-    let offset =
-        (shift * u64::from(spec.ambulance_bays) + u64::from(bay)) * u64::from(spec.crew_per_trip);
-    // The first workers fill the first shift. Only physically present staff
-    // assigned to this bay's shift participate, including during shift turnover.
-    let Some(crew) = roster.get(offset as usize..(offset + u64::from(spec.crew_per_trip)) as usize)
-    else {
+    let daytime = sim.read::<prototypes::GameTime>().daytime;
+    let Some(crew) = on_shift_crew(roster, spec, bay, daytime) else {
         return Ok(None);
     };
     work.charge(crew.len())?;
@@ -2236,11 +2244,8 @@ fn available_crew(
         .collect())
 }
 
-/// S0 telemetry (SERVICE-COVERAGE r3 §6): complete on-shift crews with a
-/// live ambulance bay, counted once each. Seat-aligned crews pair first; the
-/// roster gaps left by sick or reassigned workers re-pair across the gap,
-/// mirroring dispatch, so one empty seat does not cliff U to zero. Committed
-/// crews count (they return). Read-only; never feeds dispatch or scores.
+/// Count each live ambulance with its own complete on-shift crew. Unlike
+/// dispatch, include committed workers even when they are away on a call.
 pub(crate) fn telemetry_crews_complete(sim: &Simulation, clinic: BuildingID) -> u16 {
     let Ok(fleet) = sim.resources.try_read::<HealthFleet>() else {
         return 0;
@@ -2251,63 +2256,26 @@ pub(crate) fn telemetry_crews_complete(sim: &Simulation, clinic: BuildingID) -> 
     let Some((_, _, spec)) = clinic_at(sim, clinic) else {
         return 0;
     };
-    let size = spec.crew_per_trip as usize;
-    let shifts = spec.shift_count.max(1) as usize;
-    let seats_per_shift = (spec.ambulance_bays * spec.crew_per_trip) as usize;
-    if size == 0 || seats_per_shift == 0 {
-        return 0;
-    }
-    let daytime = sim.resources.read::<prototypes::GameTime>().daytime;
-    let cases = sim.resources.read::<Conditions>();
-    // Seat shift windows mirror the roster refresh; a sick or reassigned
-    // worker is not on shift.
-    let on_shift: Vec<bool> = depot
-        .roster
-        .iter()
-        .enumerate()
-        .map(|(seat, &person)| {
-            let shift = seat / seats_per_shift;
-            let interval = prototypes::RecTimeInterval::new_daysec(
-                (86400 * shift / shifts) as i32,
-                (86400 * (shift + 1) / shifts) as i32,
-            );
-            interval.is_active(&daytime)
-                && !cases.is_sick(person)
-                && sim.world.humans[person]
-                    .work
-                    .as_ref()
-                    .is_some_and(|work| work.workplace == clinic)
-        })
-        .collect();
-    let mut crews = 0usize;
-    let mut pooled: Vec<HumanID> = Vec::new();
-    for (index, chunk) in depot.roster.chunks(size).enumerate() {
-        if chunk.len() == size
-            && chunk
-                .iter()
-                .enumerate()
-                .all(|(offset, _)| on_shift[index * size + offset])
-        {
-            crews += 1;
-        } else {
-            pooled.extend(
-                chunk
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(offset, person)| {
-                        on_shift[index * size + offset].then_some(*person)
-                    }),
-            );
-        }
-    }
-    crews += pooled.chunks_exact(size).count();
-    // One crew per live ambulance bay.
-    let live_bays = depot
+    let daytime = sim.read::<prototypes::GameTime>().daytime;
+    let cases = sim.read::<Conditions>();
+    let on_duty = |&person: &HumanID| {
+        !cases.is_sick(person)
+            && sim
+                .get(person)
+                .and_then(|human| human.work.as_ref())
+                .is_some_and(|work| work.workplace == clinic)
+    };
+    depot
         .bays
         .iter()
-        .filter(|bay| bay.vehicle.is_some_and(|vehicle| sim.get(vehicle).is_some()))
-        .count();
-    crews.min(live_bays).min(u16::MAX as usize) as u16
+        .enumerate()
+        .filter(|(index, bay)| {
+            bay.vehicle
+                .is_some_and(|vehicle| sim.get(vehicle).is_some())
+                && on_shift_crew(&depot.roster, spec, *index as u8, daytime)
+                    .is_some_and(|crew| crew.iter().all(on_duty))
+        })
+        .count() as u16
 }
 
 type RoutePath = Vec<crate::map::Traversable>;
@@ -4158,6 +4126,17 @@ mod tests {
         ) {
             return;
         }
+        let (test, clinic, _) = two_bay_clinic();
+        let depot = test.g.read::<HealthFleet>();
+        assert_eq!(depot.depots[&clinic].bays.len(), 2);
+        drop(depot);
+        let resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert!(resumed.read::<HealthFleet>().is_commissioned(clinic));
+        assert_eq!(resumed.read::<HealthFleet>().depots[&clinic].bays.len(), 2);
+        assert_eq!(resumed.hashes(), test.g.hashes());
+    }
+
+    fn two_bay_clinic() -> (TestCtx, BuildingID, CompanyID) {
         let test = TestCtx::new_fast();
         // Every bay of a clinic shares the door's pedestrian corridor, so a
         // multi-bay clinic needs the shared-frontage rule to commission.
@@ -4173,17 +4152,48 @@ mod tests {
             end
             "#,
         );
-        let (test, clinic, _) = ambulance_depot(test, 200.0);
-        let depot = test.g.read::<HealthFleet>();
-        assert_eq!(depot.depots[&clinic].bays.len(), 2);
-        drop(depot);
-        let resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
-        assert!(resumed.read::<HealthFleet>().is_commissioned(clinic));
-        assert_eq!(
-            resumed.read::<HealthFleet>().depots[&clinic].bays.len(),
-            2
-        );
-        assert_eq!(resumed.hashes(), test.g.hashes());
+        ambulance_depot(test, 200.0)
+    }
+
+    #[test]
+    fn s0_ambulance_crews_cannot_pool_across_bays() {
+        if !crate::tests::in_prototype_fixture_process(
+            module_path!(),
+            "s0_ambulance_crews_cannot_pool_across_bays",
+        ) {
+            return;
+        }
+        let (mut test, clinic, company) = two_bay_clinic();
+        let crew = [140., 190., 240., 290.].map(|x| {
+            let home = test.build_house_near(vec2(x, 435.));
+            let person = spawn_human(&mut test.g, home).unwrap();
+            test.g.world.edit_human(person, |human| {
+                human.location = Location::Building(clinic);
+                human.work = Some(Work::new(clinic, WorkKind::Worker, 0.));
+            });
+            set_ambulance_worker(&test.g.resources, clinic, person, true);
+            person
+        });
+        test.g.world.companies[company].workers.0 = crew.to_vec();
+        crate::tests::reseat(&test.g);
+        *test.g.write::<GameTime>() = GameTime::new(Tick(16 * TICKS_PER_HOUR + 1));
+        assert_eq!(telemetry_crews_complete(&test.g, clinic), 2);
+        for (person, remaining) in [(crew[0], 1), (crew[2], 0)] {
+            assert!(Conditions::register_case(
+                &test.g,
+                person,
+                Severity::Mild,
+                CaseOrigin::Illness { site: clinic },
+            ));
+            assert_eq!(telemetry_crews_complete(&test.g, clinic), remaining);
+            if remaining == 1 {
+                // The healthy crew needs its own vehicle, even with another bay live.
+                let key = (clinic, 1);
+                let vehicle = test.g.write::<HealthFleet>().bay_mut(key).vehicle.take();
+                assert_eq!(telemetry_crews_complete(&test.g, clinic), 0);
+                test.g.write::<HealthFleet>().bay_mut(key).vehicle = vehicle;
+            }
+        }
     }
 
     fn ambulance_city() -> (TestCtx, BuildingID, BuildingID, HumanID, [HumanID; 2]) {
