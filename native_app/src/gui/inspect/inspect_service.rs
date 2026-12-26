@@ -20,6 +20,7 @@ use simulation::map::{water_provider_site, Building, BuildingID, Map};
 use simulation::map_dynamic::{
     active_business, connected_site_network, effective_load, ActiveBusiness, BuildingInfos,
     CoverageGrid, Destination, ElectricityFlow, Itinerary, RoutingStep, ServiceAllocation,
+    TelemetrySummary,
 };
 use simulation::souls::human::HumanDecisionKind;
 use simulation::transportation::{Location, VehicleKind};
@@ -489,14 +490,7 @@ pub(super) fn render(
                     textc(on_secondary_container(), "Coverage awaiting the next pass");
                 }
                 if let Some(summary) = sim.read::<CoverageGrid>().telemetry_summary(kind) {
-                    let proxy = if summary.proxy { " · proxy" } else { "" };
-                    label(format!(
-                        "Coverage telemetry · {} crew-complete{} · {} providers · {:.1} calls/h",
-                        summary.crews_complete,
-                        proxy,
-                        summary.providers,
-                        summary.calls_per_hour as f32 / 1000.0
-                    ));
+                    label(telemetry_label(summary));
                 }
             }
         }
@@ -947,6 +941,19 @@ fn power_output(map: &Map, building: &Building, business: Option<ActiveBusiness>
     network.map(|_| effective_load(building, None, business).power_production)
 }
 
+fn telemetry_label(summary: TelemetrySummary) -> String {
+    let proxy = if summary.proxy { " · proxy" } else { "" };
+    let rate = match summary.calls_per_hour {
+        Some(milli) => format!(" · {:.3} calls/h", f64::from(milli) / 1000.0),
+        None if summary.calculating => " · Calculating".to_owned(),
+        None => String::new(),
+    };
+    format!(
+        "Coverage telemetry · {} crew-complete{proxy} · {} providers{rate}",
+        summary.crews_complete, summary.providers
+    )
+}
+
 fn coverage_summary(allocation: ServiceAllocation, scale: PopulationScale) -> String {
     let demand = allocation.people * f32::from(scale.persons_per_agent());
     format!(
@@ -974,6 +981,28 @@ mod tests {
     use simulation::world_command::WorldCommand;
     use simulation::{SimulationOptions, SoulID};
     use slotmapd::Key;
+
+    #[test]
+    fn coverage_telemetry_label_only_formats_measured_rates() {
+        let mut summary = TelemetrySummary {
+            crews_complete: 1,
+            providers: 2,
+            proxy: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            telemetry_label(summary),
+            "Coverage telemetry · 1 crew-complete · proxy · 2 providers"
+        );
+        summary.proxy = false;
+        summary.calculating = true;
+        assert!(telemetry_label(summary).ends_with(" · Calculating"));
+        summary.calculating = false;
+        summary.calls_per_hour = Some(0);
+        assert!(telemetry_label(summary).ends_with(" · 0.000 calls/h"));
+        summary.calls_per_hour = Some(1);
+        assert!(telemetry_label(summary).ends_with(" · 0.001 calls/h"));
+    }
 
     #[test]
     fn p9b_1d_staff_link_inspects_and_follows_a_working_garbage_crew_member() {

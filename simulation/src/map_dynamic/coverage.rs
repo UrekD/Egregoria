@@ -60,8 +60,11 @@ pub struct TelemetrySummary {
     pub providers: u32,
     /// True when the capacity count is a stand-in (police cars until S3).
     pub proxy: bool,
-    /// Summed planner demand in milli-calls/hour, rounded once per provider.
-    pub calls_per_hour: u32,
+    /// Milli-calls/hour, rounded once per provider. Only a completed fire
+    /// scan with eligible providers can report a rate, including zero.
+    pub calls_per_hour: Option<u32>,
+    /// A fire scan is still measuring routes across coverage passes.
+    pub calculating: bool,
 }
 
 impl CoverageGrid {
@@ -80,6 +83,12 @@ impl CoverageGrid {
 
     /// Inspector-facing summary of one kind's S0 telemetry (plain data only).
     pub fn telemetry_summary(&self, kind: ServiceKind) -> Option<TelemetrySummary> {
+        if !matches!(
+            kind,
+            ServiceKind::Fire | ServiceKind::Health | ServiceKind::Police
+        ) {
+            return None;
+        }
         let entry = self.telemetry.get(&kind)?;
         let mut summary = TelemetrySummary::default();
         for capacity in entry.capacity.values() {
@@ -89,10 +98,16 @@ impl CoverageGrid {
                 summary.crews_complete += u32::from(capacity.crews_complete);
             }
         }
-        for plan in entry.plan.providers.values() {
-            summary.calls_per_hour = summary
-                .calls_per_hour
-                .saturating_add(super::coverage_telemetry::milli_calls(plan.lambda_micro));
+        if kind == ServiceKind::Fire {
+            summary.calculating = entry.partial();
+            if !summary.calculating {
+                summary.calls_per_hour = entry
+                    .plan
+                    .providers
+                    .values()
+                    .map(|plan| super::coverage_telemetry::milli_calls(plan.lambda_micro))
+                    .reduce(u32::saturating_add);
+            }
         }
         Some(summary)
     }

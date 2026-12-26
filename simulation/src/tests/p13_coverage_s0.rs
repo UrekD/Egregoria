@@ -1698,3 +1698,102 @@ fn s0_clinics_refresh_capacity_without_fire_distance_scans() {
     assert_eq!(entry.distance_passes, 0);
     assert!(entry.scan.is_empty());
 }
+
+#[test]
+fn s0_summary_omits_rates_for_clinics_and_police() {
+    let mut test = flat_test(1);
+    test.build_roads(&[geom::vec3(85., 115., 0.), geom::vec3(390., 115., 0.)]);
+    let road = test.g.map().roads().keys().next().unwrap();
+    for (slot, kind, name, x) in [
+        (0, ServiceKind::Health, "clinic", 150.),
+        (2, ServiceKind::Police, "police-station", 300.),
+    ] {
+        let site = place_service_at(&mut test, name, vec2(x, 145.), geom::Vec2::Y, road);
+        staff_building(&mut test, site, 4);
+        *test.g.write::<prototypes::GameTime>() =
+            prototypes::GameTime::new(prototypes::Tick(slot * REFRESH_SLOT + REFRESH_SLOT / 2));
+        crate::map_dynamic::coverage_update(&mut test.g);
+        let summary = test
+            .g
+            .read::<CoverageGrid>()
+            .telemetry_summary(kind)
+            .unwrap();
+        assert_eq!(summary.providers, 1);
+        assert_eq!(summary.proxy, kind == ServiceKind::Police);
+        assert_eq!(summary.calls_per_hour, None);
+        assert!(!summary.calculating);
+    }
+}
+
+#[test]
+fn s0_summary_omits_unsupported_crew_metrics() {
+    let mut test = TestCtx::new_fast();
+    for (slot, kind) in [
+        (3, ServiceKind::School),
+        (4, ServiceKind::Garbage),
+        (5, ServiceKind::Park),
+    ] {
+        *test.g.write::<prototypes::GameTime>() =
+            prototypes::GameTime::new(prototypes::Tick(slot * REFRESH_SLOT + REFRESH_SLOT / 2));
+        crate::map_dynamic::coverage_update(&mut test.g);
+        let grid = test.g.read::<CoverageGrid>();
+        assert!(grid.kind_telemetry(kind).is_some());
+        assert!(grid.telemetry_summary(kind).is_none());
+    }
+}
+
+#[test]
+fn s0_summary_omits_rates_for_an_empty_fire_plan() {
+    let (mut test, _) = crate::tests::p9_fire::fire_station_on_parking_loop();
+    let entry = first_fire_pass(&mut test);
+    assert!(!entry.partial() && entry.plan.providers.is_empty());
+    let summary = test
+        .g
+        .read::<CoverageGrid>()
+        .telemetry_summary(ServiceKind::Fire)
+        .unwrap();
+    assert_eq!(summary.calls_per_hour, None);
+    assert!(!summary.calculating);
+}
+
+const NIGHT_FIRE_PASS: u64 = 16 * prototypes::TICKS_PER_HOUR + REFRESH_SLOT * 3 / 2;
+
+#[test]
+fn s0_summary_waits_for_the_fire_scan() {
+    use crate::map_dynamic::set_telemetry_scan_budget;
+    let (mut test, station, _) = two_road_city();
+    test.tick_fast();
+    set_telemetry_scan_budget(Some(1));
+    let entry = fire_pass_at(&mut test, NIGHT_FIRE_PASS);
+    set_telemetry_scan_budget(None);
+    assert!(entry.partial());
+    assert!(entry.plan.providers.contains_key(&station));
+    let summary = test
+        .g
+        .read::<CoverageGrid>()
+        .telemetry_summary(ServiceKind::Fire)
+        .unwrap();
+    assert_eq!(summary.calls_per_hour, None);
+    assert!(summary.calculating);
+}
+
+#[test]
+fn s0_summary_reports_completed_zero_and_positive_demand() {
+    let (mut test, station, _) = two_road_city();
+    test.tick_fast();
+    for (pass, expected) in [(0, 0), (1, 1)] {
+        if pass == 1 {
+            build_houses_toward(&mut test, vec2(170., 100.), 14);
+        }
+        let entry = fire_pass_at(&mut test, NIGHT_FIRE_PASS + pass * REFRESH_INTERVAL);
+        assert!(!entry.partial());
+        assert!(entry.plan.providers.contains_key(&station));
+        let summary = test
+            .g
+            .read::<CoverageGrid>()
+            .telemetry_summary(ServiceKind::Fire)
+            .unwrap();
+        assert_eq!(summary.calls_per_hour, Some(expected));
+        assert!(!summary.calculating);
+    }
+}
