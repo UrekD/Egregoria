@@ -359,6 +359,11 @@ fn bounded_frame_wire<'de, D: serde::Deserializer<'de>>(
                         "construction history is local to the player session",
                     ));
                 }
+                if let Err(reason) = command.validate_district_wire() {
+                    return Err(A::Error::custom(format_args!(
+                        "invalid district edit: {reason:?}"
+                    )));
+                }
                 remaining = remaining
                     .checked_sub(command.wire_descriptors())
                     .ok_or_else(|| {
@@ -660,7 +665,13 @@ impl ReplayWorldCommand {
     pub(crate) fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> Result<WorldCommand, D::Error> {
-        ReplayCommandDto::deserialize(deserializer)
+        let command = ReplayCommandDto::deserialize(deserializer)?;
+        if let Err(reason) = command.validate_district_wire() {
+            return Err(serde::de::Error::custom(format_args!(
+                "invalid district edit: {reason:?}"
+            )));
+        }
+        Ok(command)
     }
 }
 
@@ -2802,6 +2813,20 @@ impl WorldCommand {
         )
     }
 
+    // Only state-independent checks belong on the wire. Ownership, district
+    // existence and affordability depend on earlier commands in the batch.
+    pub(crate) fn validate_district_wire(&self) -> Result<(), Rejection> {
+        match self {
+            DistrictCreate { name, color } | DistrictEdit { name, color, .. } => {
+                validate_district_name(name)?;
+                validate_district_color(*color)
+            }
+            DistrictPaint { area, .. } => validate_district_paint_area(area),
+            DistrictSetPolicy { policy, .. } => validate_district_policy(*policy),
+            _ => Ok(()),
+        }
+    }
+
     pub(crate) fn wire_descriptors(&self) -> usize {
         let lanes =
             |pattern: &LanePattern| pattern.lanes_forward.len() + pattern.lanes_backward.len();
@@ -2857,8 +2882,6 @@ impl WorldCommand {
                 && zone.poly.as_slice().iter().all(|point| point.is_finite())
                 && zone.area.is_finite()
         };
-        // District shapes are checked here; valid commands reach the quoting path.
-        let district_shape = |shape: Result<(), Rejection>| shape.err().map(Ok);
         let fits = match self {
             Terraform {
                 center,
@@ -2959,18 +2982,11 @@ impl WorldCommand {
             TransitAddRailPlatform { platform } => {
                 platform.offset.is_finite() && platform.length.is_finite()
             }
-            DistrictCreate { name, color } | DistrictEdit { name, color, .. } => {
-                return district_shape(
-                    validate_district_name(name).and_then(|_| validate_district_color(*color)),
-                );
-            }
-            DistrictPaint { area, .. } => {
-                return district_shape(validate_district_paint_area(area))
-            }
-            DistrictSetPolicy { policy, .. } => {
-                return district_shape(validate_district_policy(*policy))
-            }
-            DistrictRemove { .. } => return None,
+            DistrictCreate { .. }
+            | DistrictEdit { .. }
+            | DistrictPaint { .. }
+            | DistrictSetPolicy { .. }
+            | DistrictRemove { .. } => return self.validate_district_wire().err().map(Ok),
             TransitSetRailSchedule { .. } => true,
             TransitCreateRailLine { calls, consist, .. } => {
                 calls.len() <= MAX_LINE_STOPS && consist.len() <= MAX_PASSENGER_STOCK

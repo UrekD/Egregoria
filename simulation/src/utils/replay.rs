@@ -105,6 +105,21 @@ impl ReplayCommands {
         }
     }
 
+    fn validate_export(&self) -> io::Result<()> {
+        let validate = |(_, command): &ReplayEntry| {
+            command.validate_district_wire().map_err(|reason| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid district edit: {reason:?}"),
+                )
+            })
+        };
+        match self {
+            Self::Recording(log) => log.iter().try_for_each(validate),
+            Self::Playback(commands) => commands.iter().try_for_each(validate),
+        }
+    }
+
     fn push(&mut self, entry: ReplayEntry) {
         match self {
             Self::Recording(log) => log.push(entry),
@@ -133,6 +148,7 @@ impl ReplayCommands {
 
 impl Serialize for ReplayCommands {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate_export().map_err(serde::ser::Error::custom)?;
         match self {
             Self::Recording(log) => log.serialize(serializer),
             Self::Playback(commands) => commands.serialize(serializer),
@@ -528,6 +544,8 @@ impl ReplayJson {
     pub(crate) const RESOURCE_NAME: &'static str = "replay";
 
     pub(crate) fn encode_writer(replay: &Replay, output: impl Write) -> io::Result<()> {
+        // Fail before streaming any part of the envelope.
+        replay.commands.validate_export()?;
         JSON::encode_writer(replay, output)
     }
 
@@ -596,6 +614,7 @@ impl ReplayJson {
         revision: SnapshotRevision,
         output: impl Write,
     ) -> io::Result<()> {
+        replay.commands.validate_export()?;
         #[derive(Serialize)]
         struct Sidecar<'a> {
             revision: u128,

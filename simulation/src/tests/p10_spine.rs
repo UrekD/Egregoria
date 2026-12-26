@@ -1025,6 +1025,99 @@ fn p10_allows_export_of_district_variants() {
     }
 }
 
+fn refused_policy() -> WorldCommand {
+    WorldCommand::DistrictSetPolicy {
+        id: DistrictID(0),
+        policy: Policy {
+            street_parking: ParkingRule::Forbid,
+            ..Policy::default()
+        },
+    }
+}
+
+#[test]
+fn district_refusals_match_on_live_frames_and_replay_import() {
+    init_test_simulation();
+    let mut city = Simulation::new(false);
+    let version = crate::utils::replay::replay_version();
+    let registry = prototypes::prototypes().fingerprint();
+    for (command, reason) in [
+        (
+            refused_policy(),
+            crate::world_command::Rejection::PolicyNotActive,
+        ),
+        (
+            WorldCommand::DistrictCreate {
+                name: "Bad\nname".into(),
+                color: 2,
+            },
+            crate::world_command::Rejection::BadDistrictName,
+        ),
+        (
+            WorldCommand::DistrictPaint {
+                area: OBB::new(Vec2::splat(48.0), Vec2::X, 800.0, 32.0),
+                district: None,
+            },
+            crate::world_command::Rejection::InvalidZone,
+        ),
+    ] {
+        let before = city.hashes();
+        command.apply(&mut city);
+        assert_eq!(
+            city.read::<crate::world_command::CommandOutcomes>()
+                .rejections_for(0),
+            &[(command.kind(), reason)]
+        );
+        assert_eq!(city.hashes(), before);
+        let frame = Bincode::encode(&WorldCommands::from(vec![command.clone()])).unwrap();
+        assert!(
+            Bincode::decode::<WorldCommands>(&frame).is_err(),
+            "{reason:?}"
+        );
+        let command = String::from_utf8(JSON::encode(&command).unwrap()).unwrap();
+        let envelope = format!(
+            r#"{{"version":"{version}","registry":{registry},"revision":1,"enabled":true,"commands":[[1,{command}]],"last_tick_recorded":1}}"#
+        );
+        assert!(
+            ReplayJson::decode_sidecar(envelope.as_bytes(), Some(SnapshotRevision::new(1)))
+                .is_err()
+        );
+        assert!(ReplayJson::decode_snapshot(envelope.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn district_refusals_leave_streaming_exports_empty() {
+    use crate::utils::replay::SimulationReplayLoader;
+    init_test_simulation();
+    let mut replay = crate::Replay::default();
+    replay.push(Tick(1), refused_policy());
+    let playback = SimulationReplayLoader::new(replay.clone(), Tick(1), 0);
+    let revision = SnapshotRevision::new(1);
+    for replay in [&replay, &playback.replay] {
+        let mut embedded = Vec::new();
+        let mut sidecar = Vec::new();
+        for result in [
+            ReplayJson::encode(replay).map(|_| ()),
+            ReplayJson::encode_writer(replay, &mut embedded),
+            ReplayJson::write_sidecar(replay, revision, &mut sidecar),
+        ] {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(error.to_string().contains("PolicyNotActive"), "{error}");
+        }
+        assert!(embedded.is_empty());
+        assert!(sidecar.is_empty());
+    }
+    assert!(SimulationReplayLoader::checkpoint_playback(
+        Tick(1),
+        revision,
+        0,
+        [(0, false, [refused_policy()].as_slice())],
+    )
+    .is_err());
+}
+
 #[test]
 fn p10_saves_slot_with_district_commands_in_its_replay() {
     use common::saveload::SlotId;
@@ -1084,6 +1177,25 @@ fn p10_saves_slot_with_district_commands_in_its_replay() {
     let (mut playback, mut loader) = Simulation::from_replay(replay);
     assert!(loader.advance_tick(&mut playback, &mut Simulation::schedule()));
     assert_eq!(playback.hashes(), city.hashes());
+
+    // Even a manually corrupted recording must not replace a good slot.
+    let paths = common::saveload::slot_paths(&root.0, &slot).unwrap();
+    let members = [&paths.zip, &paths.replay, &paths.meta];
+    let saved = members.map(|path| fs::read(path).unwrap());
+    city.write::<crate::Replay>()
+        .push(Tick(city.get_tick()), refused_policy());
+    assert!(matches!(
+        city.save_to_slot(&root.0, &slot, SnapshotRevision::new(3)),
+        Err(crate::SaveLoadError::Encode(source))
+            if source.kind() == std::io::ErrorKind::InvalidData
+                && source.to_string().contains("PolicyNotActive")
+    ));
+    assert_eq!(members.map(|path| fs::read(path).unwrap()), saved);
+    assert_eq!(
+        Simulation::load_from_slot(&root.0, &slot).unwrap().hashes(),
+        reopened.hashes()
+    );
+    assert!(Simulation::load_replay_from_slot(&root.0, &slot).is_ok());
 }
 
 fn district_commands() -> [WorldCommand; 5] {
