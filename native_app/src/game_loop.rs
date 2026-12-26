@@ -4363,6 +4363,23 @@ mod p4_fix_esc_tests {
             3,
         );
         uiw.write::<SaveLoadState>().autosave_index = 0;
+        for obstruction in [paths(0).bc, paths(0).zip] {
+            fs::create_dir(&obstruction).unwrap();
+            refresh();
+            uiw.write::<SaveLoadState>().autosave_index = 0;
+            let save = start(&ordinary);
+            assert_eq!(save.request.slot, SlotId::autosave(1));
+            let result = save.result.recv_timeout(Duration::from_secs(60)).unwrap();
+            assert!(matches!(result, Ok((_, simulation::SavePhase::Complete))));
+            apply_save_result(&uiw, save, result, SaveDisposition::Current);
+            assert!(obstruction.is_dir());
+            let saved = Simulation::load_from_slot(&root, &SlotId::autosave(1)).unwrap();
+            assert_eq!(saved.hashes(), ordinary.read().unwrap().hashes());
+            fs::remove_dir_all(&root).unwrap();
+            fs::create_dir(&root).unwrap();
+        }
+        refresh();
+        uiw.write::<SaveLoadState>().autosave_index = 0;
         for n in [0, 1, 2, 0] {
             ordinary
                 .write()

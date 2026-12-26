@@ -536,12 +536,19 @@ pub fn autosave_occupancy(root: &Path) -> io::Result<BTreeMap<SlotId, AutosaveOc
         let replay_blocked = family
             .member(MemberKind::Replay)
             .is_some_and(|member| !member.metadata.is_file());
+        // Select before checking the type. An obstructed ZIP still shadows BC.
+        let snapshot = family
+            .member(MemberKind::Zip)
+            .map(|zip| (zip, SnapshotKind::Zip))
+            .or_else(|| {
+                family
+                    .member(MemberKind::Bc)
+                    .map(|bc| (bc, SnapshotKind::Bc))
+            });
         let state = if family.reserved || replay_blocked {
             AutosaveOccupancy::Blocked
-        } else if let Some(zip) = family.member(MemberKind::Zip) {
-            AutosaveOccupancy::Snapshot(zip.path.clone(), SnapshotKind::Zip)
-        } else if let Some(bc) = family.member(MemberKind::Bc) {
-            AutosaveOccupancy::Snapshot(bc.path.clone(), SnapshotKind::Bc)
+        } else if let Some((member, kind)) = snapshot.filter(|(m, _)| m.metadata.is_file()) {
+            AutosaveOccupancy::Snapshot(member.path.clone(), kind)
         } else if !family.members.is_empty() {
             AutosaveOccupancy::Blocked
         } else {
