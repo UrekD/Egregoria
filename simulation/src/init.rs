@@ -371,6 +371,19 @@ fn register_systems_and_resources() {
                 Ok(())
             }),
         });
+        // P1.1: persisted roadside lane cursors (alarm progress). Optional so
+        // snapshots without the entry keep decoding; the default-state hash
+        // entry drops out, so cursor-free simulations keep their old hash map.
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "fire_lane_progress",
+            optional: true,
+            hash_default: Some(
+                Bincode::encode(&crate::services::fire::LaneProgressWire::new())
+                    .unwrap(),
+            ),
+            save: Box::new(|sim, output| FireFleet::save_lane_progress(sim, output)),
+            load: Box::new(|sim, data| FireFleet::load_lane_progress(sim, data)),
+        });
     }
     // Both resources are required in saves. Their defaults read prototypes for new games.
     register_resource_noinit::<Market, Bincode>("market");
