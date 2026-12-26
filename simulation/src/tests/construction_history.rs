@@ -1063,7 +1063,7 @@ fn replacement_roundabout_quotes_clearance_undo_replay() {
     apply(&mut sim, &[WorldCommand::UndoConstruction]);
     assert_eq!(sim.map().get(house).unwrap().kind, BuildingKind::House);
     assert!(!sim.map().get(junction).unwrap().is_roundabout());
-    reopen_and_continue(&sim);
+    reopen_and_continue(&mut sim);
 }
 
 /// Item 4: a service building inside the ring keeps blocking the conversion
@@ -1234,9 +1234,11 @@ fn reopen(sim: &Simulation) -> Simulation {
     restored
 }
 
-fn reopen_and_continue(sim: &Simulation) {
+fn reopen_and_continue(sim: &mut Simulation) {
     let mut restored = reopen(sim);
     restored.tick(&mut Simulation::schedule(), []);
+    sim.tick(&mut Simulation::schedule(), []);
+    compare_cities(sim, &restored);
 }
 
 fn road_over(sim: &Simulation, house: crate::map::BuildingID) -> WorldCommand {
@@ -1293,7 +1295,7 @@ fn replacement_road_combined_price_undo_replay_and_reopen() {
     );
     assert!(sim.map().get(house).is_none());
     assert_eq!(sim.map().roads().len(), 2);
-    reopen_and_continue(&sim);
+    reopen_and_continue(&mut sim);
     apply(&mut sim, &[WorldCommand::UndoConstruction]);
     assert_eq!(sim.map().roads().len(), 1);
     assert!(sim.map().get(house).unwrap().development().is_some());
@@ -1301,7 +1303,7 @@ fn replacement_road_combined_price_undo_replay_and_reopen() {
         .read::<crate::souls::residence::Residences>()
         .by_building
         .contains_key(&house));
-    reopen_and_continue(&sim);
+    reopen_and_continue(&mut sim);
 }
 
 #[test]
@@ -1400,16 +1402,16 @@ fn replacement_unoccupied_private_driveway_clears_with_its_house() {
         city.building_parking(house).unwrap().entrance,
         parking.entrance
     );
-    reopen_and_continue(&city);
+    reopen_and_continue(&mut city);
     apply(&mut city, &[WorldCommand::RedoConstruction]);
     assert!(city.map().get(house).is_none());
-    reopen_and_continue(&city);
+    reopen_and_continue(&mut city);
     apply(&mut city, &[WorldCommand::UndoConstruction]);
     assert_eq!(
         city.building_parking(house).unwrap().entrance,
         parking.entrance
     );
-    reopen_and_continue(&city);
+    reopen_and_continue(&mut city);
 }
 
 #[test]
@@ -1498,7 +1500,7 @@ fn replacement_many_houses_and_empty_zoned_lots_restore_as_one_edit() {
         .all(|&id| city.map().get(id).unwrap().development().is_some()));
     assert!(city.map().get(lots[2]).is_some());
     assert_eq!(city.read::<ZoneGrid>().cells(), &painted);
-    reopen_and_continue(&city);
+    reopen_and_continue(&mut city);
 }
 
 #[test]
