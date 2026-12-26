@@ -5791,6 +5791,31 @@ fn p7_junction_streets_dense_exit_blocker_is_never_sampled_out() {
 }
 
 #[test]
+fn p7_junction_streets_ring_destination_before_clearance_replans() {
+    let (mut ctx, junction, ends) =
+        roundabout_fixture(&[0.0, 38.0, 119.0, 194.0, 279.0], 28.0, false);
+    let (from, to) = {
+        let map = ctx.g.map();
+        let center = map.get(junction).unwrap().pos;
+        (
+            lane_at(&map, ends[0], center),
+            lane_at(&map, center, ends[1]),
+        )
+    };
+    let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 3.0);
+    let end = ctx.g.map().get(to).unwrap().points.point_along(1.0);
+    let vehicle = &mut ctx.g.world.vehicles[car];
+    let ItineraryKind::Route(route, _) = &mut vehicle.it.kind else {
+        panic!()
+    };
+    route.end_pos = end;
+    route.target = ItineraryTarget::DirectedLane(to, 1.0);
+    vehicle.speed.0 = 60.0;
+    update_at(&mut ctx.g, 1);
+    assert!(ctx.g.world.vehicles[car].it.is_wait_for_reroute().is_some());
+}
+
+#[test]
 fn p7_junction_streets_all_257_contenders_get_a_turn() {
     let mut ctx = TestCtx::new();
     let (_, _, turn) = controlled_straight(&mut ctx, ApproachRole::Yield);

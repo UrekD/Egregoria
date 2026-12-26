@@ -1383,12 +1383,9 @@ fn exit_path(
 
     let mut path = Vec::new();
     let mut lane_id = request.crossing.to_lane();
-    // Ring geometry already reserves a full receiving pocket on each arm.
-    // Trams use their separate grant and check just the receiving track.
-    let route = request
-        .itinerary
-        .filter(|_| !map.is_yield_roundabout(request.crossing.turn.parent))
-        .and_then(Itinerary::get_route);
+    // Even a long roundabout arm can have a target inside the pocket.
+    // Tram grants pass no itinerary and check just the receiving track.
+    let route = request.itinerary.and_then(Itinerary::get_route);
     let mut legs = route
         .map_or(&[][..], |r| r.reversed_route.as_slice())
         .iter()
