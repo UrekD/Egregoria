@@ -139,6 +139,9 @@ pub(crate) struct DistrictTool {
     overlay: Option<DistrictOverlay>,
 }
 
+// Keep each surface batch within 65,536 vertices.
+const MAX_BATCH_QUADS: usize = 16_384;
+
 #[derive(PartialEq)]
 struct OverlayKey {
     map: u64,
@@ -383,8 +386,7 @@ impl DistrictOverlay {
                         Some((y, id, z))
                     } else {
                         let quads = slopes.entry(district.color).or_default();
-                        // Limit each vertex buffer to 65,536 vertices.
-                        if quads.len() + tiles.len() > 16_384 {
+                        if quads.len() + tiles.len() > MAX_BATCH_QUADS {
                             let color = linear_color(swatch(district.color)).a(0.35);
                             surfaces.push(SurfaceBatch::new(std::mem::take(quads), color));
                         }
@@ -499,16 +501,16 @@ fn quote_stroke(
             let brush_color = target.map_or(Color::rgb(237, 230, 215), |id| {
                 swatch(districts.defs[&id].color)
             });
-            for &cell in &prepared.cells {
-                let current = districts.cells.get(&cell).copied();
-                let color = if refusal.is_some() {
-                    refused_color()
-                } else if current == target {
-                    LinearColor::gray(0.65)
-                } else {
-                    linear_color(brush_color)
-                };
-                draw_cell(&mut draw, env, cell, color);
+            if refusal.is_some() {
+                draw_preview(&mut draw, env, &prepared.cells, refused_color());
+            } else {
+                let (unchanged, changed): (Vec<_>, Vec<_>) = prepared
+                    .cells
+                    .iter()
+                    .copied()
+                    .partition(|cell| districts.cells.get(cell).copied() == target);
+                draw_preview(&mut draw, env, &unchanged, LinearColor::gray(0.65));
+                draw_preview(&mut draw, env, &changed, linear_color(brush_color));
             }
             if commit && refusal.is_none() && !prepared.cells.is_empty() {
                 uiw.commands().push(WorldCommand::DistrictPaint {
@@ -633,18 +635,28 @@ fn level(tiles: &[[Vec3; 4]]) -> Option<f32> {
     tiles.iter().flatten().all(|p| p.z == z).then_some(z)
 }
 
-fn draw_cell(draw: &mut ImmediateDraw, env: &Environment, (x, y): DCell, color: LinearColor) {
-    let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * DISTRICT_CELL_M;
+fn draw_preview(draw: &mut ImmediateDraw, env: &Environment, cells: &[DCell], color: LinearColor) {
     let side = DISTRICT_CELL_M - 1.0;
-    let area = OBB::new(center, Vec2::X, side, side);
     let mut tiles = Vec::new();
-    cell_tiles(env, center, 0.55, &mut tiles);
-    if let Some(height) = level(&tiles) {
-        draw.obb(area, height).color(color.a(0.38));
-    } else {
-        draw.surface(SurfaceBatch::new(tiles, color.a(0.38)));
+    let mut quads = Vec::new();
+    let fill = color.a(0.38);
+    for &(x, y) in cells {
+        let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * DISTRICT_CELL_M;
+        let area = OBB::new(center, Vec2::X, side, side);
+        cell_tiles(env, center, 0.55, &mut tiles);
+        if let Some(height) = level(&tiles) {
+            draw.obb(area, height).color(fill);
+        } else {
+            if quads.len() + tiles.len() > MAX_BATCH_QUADS {
+                draw.surface(SurfaceBatch::transient(std::mem::take(&mut quads), fill));
+            }
+            quads.extend_from_slice(&tiles);
+        }
+        draw_outline(draw, env, &area, water_floor(env, &area), color);
     }
-    draw_outline(draw, env, &area, water_floor(env, &area), color);
+    if !quads.is_empty() {
+        draw.surface(SurfaceBatch::transient(quads, fill));
+    }
 }
 
 fn water_floor(env: &Environment, area: &OBB) -> f32 {
@@ -801,6 +813,66 @@ mod tests {
         assert!(uiw.commands().is_empty(), "committed a captured release");
     }
 
+    fn uneven_fixture(chunks: u16) -> (UiWorld, Simulation) {
+        let (uiw, sim) = fixture();
+        let mut env = Environment::new(chunks, chunks);
+        env.terrain_apply(env.bounds(), |p| {
+            if ((p.x / 16.) as i32 + (p.y / 16.) as i32) % 2 == 0 {
+                10.
+            } else {
+                14.
+            }
+        });
+        let mut map = simulation::map::Map::empty();
+        assert!(map.install_environment(env));
+        *sim.write::<simulation::map::Map>() = map;
+        sim.write::<Districts>()
+            .defs
+            .insert(DistrictID(0), district(DistrictState::Active));
+        (uiw, sim)
+    }
+
+    #[test]
+    fn polish_district_preview_batches_uneven_cells_by_color() {
+        let (uiw, sim) = uneven_fixture(1);
+        let id = DistrictID(0);
+        for x in [1, 3] {
+            sim.write::<Districts>().cells.insert((x, 1), id);
+        }
+        let area = paint_area(Vec2::XY, vec2(6., 1.));
+        quote_stroke(&sim, &uiw, &sim.read::<Districts>(), area, Some(id), false);
+        assert!(uiw.read::<ErrorTooltip>().msg.is_none());
+        let mut batches = Vec::new();
+        let mut outlines = 0;
+        for order in &uiw.read::<ImmediateDraw>().orders {
+            match &order.kind {
+                OrderKind::Surface(batch) => {
+                    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+                    batch.tessellate(&mut engine::Tesselator::new(
+                        &mut vertices,
+                        &mut indices,
+                        None,
+                        1.,
+                    ));
+                    batches.push((vertices.len(), vertices[0].color));
+                }
+                OrderKind::PolyLine { .. } => outlines += 1,
+                _ => panic!("expected preview surfaces and outlines"),
+            }
+        }
+        assert_eq!(outlines, 6);
+        assert_eq!(batches.len(), 2);
+        batches.sort_by_key(|b| b.0);
+        assert_eq!(
+            batches[0],
+            (2 * 64 * 4, LinearColor::gray(0.65).a(0.38).into())
+        );
+        assert_eq!(
+            batches[1],
+            (4 * 64 * 4, linear_color(swatch(2)).a(0.38).into())
+        );
+    }
+
     #[test]
     fn p10_7a_preview_fill_and_outline_clear_lake_surface() {
         let mut env = Environment::new(1, 1);
@@ -811,7 +883,7 @@ mod tests {
         let surface = env.water_surface_elevation(center).unwrap();
         assert!(surface > env.height(center).unwrap());
         let mut draw = ImmediateDraw::default();
-        draw_cell(&mut draw, &env, (2, 2), LinearColor::gray(0.65));
+        draw_preview(&mut draw, &env, &[(2, 2)], LinearColor::gray(0.65));
         let [fill, outline] = draw.orders.as_slice() else {
             panic!("expected a cell fill and outline");
         };
@@ -992,7 +1064,7 @@ mod tests {
         let overlay = DistrictOverlay::build(key, &districts, env);
         let mut draw = ImmediateDraw::default();
         overlay.draw(&mut draw);
-        draw_cell(&mut draw, env, (2, 2), LinearColor::WHITE);
+        draw_preview(&mut draw, env, &[(2, 2)], LinearColor::WHITE);
         let mut fills = 0;
         for order in draw.orders {
             let lift = if fills == 0 { 0.4 } else { 0.55 };
