@@ -1532,3 +1532,27 @@ fn construction_history_undo_road_split_restores_curb_bays() {
     assert_eq!(city.map().roads().len(), 1);
     assert_eq!(before, curb_bays(&city));
 }
+
+#[test]
+fn replacement_paused_undo_restores_upgrade_progress() {
+    let (mut city, house) = road_house_fixture();
+    city.write::<crate::souls::residence::Residences>()
+        .set_upgrade_streak_for_test(house, 4);
+    let hours = |sim: &Simulation| {
+        crate::souls::development::requirements(sim, house)
+            .unwrap()
+            .eligible_hours
+    };
+    assert_eq!(hours(&city), 4);
+    let mut edit = road_over(&city, house);
+    let terms = edit.preview(&city).unwrap().replacement_quote.unwrap();
+    let WorldCommand::MapReplaceConnection { quote, .. } = &mut edit else {
+        unreachable!()
+    };
+    *quote = Some(terms);
+    apply(&mut city, &[edit]);
+    assert!(city.map().get(house).is_none());
+    apply(&mut city, &[WorldCommand::UndoConstruction]);
+    assert_eq!(hours(&city), 4);
+    assert_eq!(hours(&reopen(&city)), 4);
+}
