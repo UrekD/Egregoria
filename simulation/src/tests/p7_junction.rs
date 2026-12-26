@@ -5815,17 +5815,27 @@ fn p7_junction_streets_ring_destination_before_clearance_replans() {
     assert!(ctx.g.world.vehicles[car].it.is_wait_for_reroute().is_some());
 }
 
-#[test]
-fn p7_junction_streets_all_257_contenders_get_a_turn() {
-    let mut ctx = TestCtx::new();
-    let (_, _, turn) = controlled_straight(&mut ctx, ApproachRole::Yield);
+fn streets_walkers(
+    ctx: &mut TestCtx,
+    turn: TurnID,
+    count: u32,
+) -> (Vec3, Itinerary, Vec<EntryOwner>) {
     let house = ctx.build_house_near(geom::vec2(160.0, 200.0));
     ctx.g
         .write::<crate::souls::residence::Residences>()
         .by_building
         .get_mut(&house)
         .unwrap()
-        .capacity = 257;
+        .capacity = count;
+    streets_walkers_from(ctx, turn, count, house)
+}
+
+fn streets_walkers_from(
+    ctx: &mut TestCtx,
+    turn: TurnID,
+    count: u32,
+    house: crate::map::BuildingID,
+) -> (Vec3, Itinerary, Vec<EntryOwner>) {
     let (position, itinerary) = {
         let map = ctx.g.map();
         let crossing = map
@@ -5868,11 +5878,39 @@ fn p7_junction_streets_all_257_contenders_get_a_turn() {
         (position, itinerary)
     };
     let mut walkers = Vec::new();
-    for _ in 0..257 {
+    for _ in 0..count {
         let id = roundabout_hotfix_walker(&mut ctx.g, house, position, itinerary.clone());
         ctx.g.world.edit_human(id, |human| human.speed.0 = 1.5);
         walkers.push(EntryOwner::Human(id));
     }
+    (position, itinerary, walkers)
+}
+
+#[test]
+fn p7_junction_streets_priority_precedes_rotating_yields() {
+    let mut ctx = TestCtx::new();
+    let (from, to, turn) = controlled_straight(&mut ctx, ApproachRole::Priority);
+    streets_walkers(&mut ctx, turn, 256);
+    let id = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 3.0);
+    ctx.g.world.vehicles[id].speed.0 = 60.0;
+    let (world, resources) = ctx.g.world_res();
+    crate::transportation::transport_grid_synchronize(world, resources);
+    let grid = resources.read::<TransportGrid>();
+    let map = resources.read::<Map>();
+    let mut state = JunctionAdmission::default();
+    let mut frame = JunctionFrame::prepare(world, &map, &grid, &mut state, 1, &|_| false);
+    let car = &world.vehicles[id];
+    let boundary = entry_boundary(&map, &car.it, car.trans.pos, 60.0 * DELTA, 2.25).unwrap();
+    frame
+        .try_enter(&map, &mut state, EntryOwner::Vehicle(id), &boundary, true)
+        .unwrap();
+}
+
+#[test]
+fn p7_junction_streets_all_257_contenders_get_a_turn() {
+    let mut ctx = TestCtx::new();
+    let (_, _, turn) = controlled_straight(&mut ctx, ApproachRole::Yield);
+    let (position, itinerary, walkers) = streets_walkers(&mut ctx, turn, 257);
     let (world, resources) = ctx.g.world_res();
     crate::transportation::transport_grid_synchronize(world, resources);
     let grid = resources.read::<TransportGrid>();

@@ -1090,16 +1090,14 @@ impl JunctionFrame {
         // the window: a permanently blocked prefix cannot consume every tick.
         // The tick and owner order are reproducible across save and load.
         if dense {
-            // Give old requests first access to the full budget even if the
-            // queue itself is short but each exit has many bodies to probe.
-            let aged = eligible.partition_point(|entry| !entry.0);
-            let rotate = if eligible.len() > MAX_LOCAL_OWNERS && aged == 0 {
-                eligible.len()
-            } else {
-                aged
-            };
-            if rotate > 1 {
-                eligible[..rotate].rotate_left((tick % rotate as u64) as usize);
+            // Aged contenders share the highest rank. Fresh contenders
+            // rotate only among peers with the same role and emergency status.
+            let overloaded = eligible.len() > MAX_LOCAL_OWNERS;
+            for peers in eligible.chunk_by_mut(|a, b| (a.0, a.1, a.2) == (b.0, b.1, b.2)) {
+                let count = peers.len();
+                if count > 1 && (overloaded || !peers[0].0) {
+                    peers.rotate_left((tick % count as u64) as usize);
+                }
             }
             eligible.truncate(MAX_LOCAL_OWNERS);
         }
