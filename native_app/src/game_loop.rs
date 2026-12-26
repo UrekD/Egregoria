@@ -2638,6 +2638,8 @@ impl State {
                     camera,
                     captured,
                 );
+                // Completion can trigger the next request immediately.
+                drop(permit);
                 let _ = sender.send(saved);
             });
         }
@@ -3075,6 +3077,7 @@ fn publish_capture(
             capture.camera,
             captured,
         );
+        drop(capture.permit);
         let _ = capture.sender.send(saved);
     });
 }
@@ -3868,7 +3871,6 @@ mod p4_fix_esc_tests {
                 .update_slot_catalog(session::discover_slots(&root))
         };
         let attempt = || {
-            refresh();
             let (_, mut save, _) = save_ack_fixture();
             save.request.kind = SaveKind::Autosave;
             save.request.slot = slot.clone();
@@ -3894,6 +3896,8 @@ mod p4_fix_esc_tests {
         };
         let before = std::fs::read(&p.zip).unwrap();
         for (op, path) in [(Operation::Read, &p.replay), (Operation::Rename, &p.zip)] {
+            // The catalog reads the replay too. Arm the fault only for publication.
+            refresh();
             let (save, result) = during(&[(op, path)], attempt);
             assert!(matches!(result, Err(SaveFailure::Retry(_))));
             apply_save_result(&uiw, save, result, SaveDisposition::Current);
@@ -3910,6 +3914,7 @@ mod p4_fix_esc_tests {
             .unwrap()
             .into_snapshot_bytes();
         std::fs::write(&p.zip, broken).unwrap();
+        refresh();
         let (save, result) = attempt();
         assert!(matches!(result, Err(SaveFailure::Blocked(_))));
         let attempted = session::discover_slots(&root).unwrap();
