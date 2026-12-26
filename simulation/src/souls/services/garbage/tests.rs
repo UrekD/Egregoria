@@ -1865,3 +1865,31 @@ fn streets_payload_deadline(truncated: bool) {
         }
     );
 }
+
+#[test]
+fn streets_partial_outcome_survives_provider_removal() {
+    let mut town = town(&[220.0]);
+    let site = town.pickup;
+    let depot = town.depots[0];
+    seed_pickup(&town.city.g, site, 51 * Q8);
+    until(&mut town, ServiceTripPhase::Returning);
+    let request = town
+        .city
+        .g
+        .read::<WasteBook>()
+        .site(site)
+        .unwrap()
+        .request
+        .unwrap();
+    assert_eq!(request.provider, Some(depot));
+    assert!(!request.outcome_booked);
+    town.city.remove_fixture_building(depot);
+    let mut resumed = reopen(&town.city.g);
+    with_state(&mut resumed, |_, fleet, waste| {
+        expire_requests(fleet, waste, request.due_by);
+        expire_requests(fleet, waste, request.due_by + 1);
+        assert!(waste.site(site).unwrap().request.unwrap().outcome_booked);
+        assert_eq!(waste.counters.removed_provider_outcomes, [0, 1, 0]);
+        assert_eq!(waste.counters.unserved_unreachable, 0);
+    });
+}

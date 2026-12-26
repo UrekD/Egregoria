@@ -113,6 +113,8 @@ pub struct WasteCounters {
     pub empty_stops: u64,
     pub pickups: u64,
     pub unserved_unreachable: u64,
+    /// On time, late and dropped for requests whose assigned depot was removed.
+    pub removed_provider_outcomes: [u64; 3],
     pub stop_loss_q8: u128,
     pub truck_loss_q8: u128,
     pub depot_loss_q8: u128,
@@ -1446,6 +1448,9 @@ fn book_outcome(
             .and_then(|site| fleet.depots.get_mut(&site))
         {
             depot.book(now, outcome);
+        } else {
+            // Keep the result city-wide without charging an unrelated depot.
+            waste.counters.removed_provider_outcomes[outcome as usize] += 1;
         }
     } else {
         waste.counters.unserved_unreachable += 1;
