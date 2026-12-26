@@ -1384,7 +1384,12 @@ impl Simulation {
                             if observe_chunks {
                                 self.map_mut().begin_construction_observation();
                             }
-                            let rejection = command.apply_in_batch(self, construction, &mut water);
+                            let rejection = command.apply_recorded(
+                                self,
+                                construction,
+                                &mut water,
+                                history_frame.as_mut(),
+                            );
                             world_replaced |=
                                 rejection.is_none() && command.replaces_construction_world();
                         }

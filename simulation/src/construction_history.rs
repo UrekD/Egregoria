@@ -125,7 +125,8 @@ impl SiteFrame {
 pub(crate) struct Frame {
     geometry: Option<SiteFrame>,
     /// The removed props before a prop edit or a building removal.
-    props: Option<(BuildingID, Option<RemovedSet>)>,
+    props: BTreeMap<BuildingID, Option<RemovedSet>>,
+    cleared_homes: BTreeMap<BuildingID, Residence>,
     zones: Vec<(ZoneCellCoord, Option<ZoneCell>)>,
     money: Money,
 }
@@ -156,7 +157,8 @@ impl Frame {
         };
         let props = prop_site.map(|id| (id, sim.read::<RemovedProps>().set_of(id).cloned()));
         Self {
-            props,
+            props: props.into_iter().collect(),
+            cleared_homes: BTreeMap::new(),
             geometry: (!matches!(
                 command,
                 WorldCommand::ZonePaint { .. }
@@ -173,6 +175,22 @@ impl Frame {
             }),
             zones,
             money: sim.read::<Government>().money,
+        }
+    }
+
+    /// Capture only the sites selected by the authoritative prepared edit.
+    /// The map journal already tracks their structures and lot origins.
+    pub(crate) fn capture_clearance(&mut self, sim: &Simulation, sites: &BTreeSet<BuildingID>) {
+        if sites.is_empty() {
+            return;
+        }
+        let homes = sim.read::<Residences>();
+        let props = sim.read::<RemovedProps>();
+        for &site in sites {
+            if let Some(home) = homes.by_building.get(&site) {
+                self.cleared_homes.insert(site, *home);
+            }
+            self.props.insert(site, props.set_of(site).cloned());
         }
     }
 
@@ -229,14 +247,15 @@ impl Frame {
                 let old = sites
                     .removed
                     .filter(|&removed| removed == id)
-                    .and(sites.residence);
+                    .and(sites.residence)
+                    .or_else(|| self.cleared_homes.get(&id).copied());
                 let new = homes.by_building.get(&id).copied();
                 if old != new {
                     next.residences.0.insert(id, [old, new]);
                 }
             }
         }
-        if let Some((building, before)) = self.props {
+        for (building, before) in self.props {
             let props = sim.read::<RemovedProps>();
             let after = props.set_of(building);
             if !same_record(before.as_ref(), after) {
@@ -643,12 +662,19 @@ impl Entry {
             .restore_construction(self.zones.0.iter().map(|(&cell, sides)| (cell, sides[to])));
         for &id in &lifecycle_sites {
             sim.write::<BuildingInfos>().remove(id);
-            if sim
-                .map()
+            let map = sim.map();
+            if let Some(site) = map
                 .get(id)
-                .is_some_and(|site| site.kind != BuildingKind::SiteRemnant)
+                .filter(|site| site.kind != BuildingKind::SiteRemnant)
             {
-                sim.write::<BuildingInfos>().insert(id);
+                let mut infos = sim.write::<BuildingInfos>();
+                infos.insert(id);
+                if site.has_residential_use() {
+                    infos.register_home(id, site.door_pos.xy());
+                }
+                if site.is_mixed_use() {
+                    infos.mark_business_address(id);
+                }
             }
         }
         for (&id, sides) in &self.residences.0 {

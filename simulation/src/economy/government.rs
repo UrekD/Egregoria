@@ -43,10 +43,10 @@ impl Government {
             | WorldCommand::DistrictPaint { .. }
             | WorldCommand::DistrictSetPolicy { .. }
             | WorldCommand::DistrictEdit { .. }
-            | WorldCommand::DistrictRemove { .. } => {
-                Self::quote_district_edit(action, sim).ok()
-            }
-            WorldCommand::MapMakeWalkingPath { .. } => {
+            | WorldCommand::DistrictRemove { .. } => Self::quote_district_edit(action, sim).ok(),
+            WorldCommand::MapReplaceConnection { .. }
+            | WorldCommand::MapConvertRoundabout { .. }
+            | WorldCommand::MapMakeWalkingPath { .. } => {
                 action.preview(sim).ok().map(|quote| quote.cost)
             }
             WorldCommand::MapPlaceParkingLot { draft, .. } => Some(draft.cost()),
