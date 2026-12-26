@@ -181,7 +181,10 @@ pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
                     )
                     .into_owned(),
                 };
-                let color = if state.force_placement {
+                let clears_buildings = placement
+                    .as_ref()
+                    .is_ok_and(|p| !p.clearance.buildings.is_empty());
+                let color = if clears_buildings || placement.is_err() {
                     goryak::error()
                 } else {
                     on_secondary_container()
@@ -192,7 +195,13 @@ pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
                         placement,
                         Err(simulation::world_command::Rejection::WaterWorkLimit)
                     ))
-                    && button_primary("Apply").show().clicked
+                    && button_primary(if clears_buildings {
+                        "Confirm demolition and apply"
+                    } else {
+                        "Apply"
+                    })
+                    .show()
+                    .clicked
                 {
                     state.confirm_placement = true;
                 }
