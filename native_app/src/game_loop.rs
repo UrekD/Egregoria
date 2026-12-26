@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use common::timestep::MAX_WARP;
 
 use crate::rendering::immediate::{ImmediateDraw, ImmediateSound};
-use crate::rendering::infill_visuals::InfillVisuals;
+use crate::rendering::infill_visuals::InfillRenderer;
 use crate::rendering::world_snapshot::{
     HudSnapshot, LatestViews, MapPrepInput, SelectionView, SnapshotSource, ViewRequest,
     WorldUpdate, WorldView,
@@ -20,7 +20,6 @@ use engine::{
 };
 use geom::{vec2, vec3, Camera, LinearColor, AABB};
 use simulation::economy::Government;
-use simulation::map::infill::source::InfillSource;
 use simulation::map::{RenderMap, SubscriberChunkID, UpdateType};
 use simulation::Simulation;
 
@@ -101,10 +100,7 @@ pub struct State {
     staged_map: Option<StagedMap>,
     views: LatestViews,
     prepared: Option<PreparedFrame>,
-    /// The renderer-side infill source (INFILL-2, stage 2): block index + raster cache, drained
-    /// against every promoted frame.
-    infill: Option<InfillSource>,
-    infill_visuals: InfillVisuals,
+    infill: Option<InfillRenderer>,
     report_frame_times: bool,
     immediate_renderer: MeshBuilder<true>,
     automation: Option<Automation>,
@@ -399,7 +395,6 @@ impl engine::framework::State for State {
             views: LatestViews::default(),
             prepared: None,
             infill: None,
-            infill_visuals: InfillVisuals::default(),
             report_frame_times: std::env::var_os("EGREGORIA_FRAME_TIMINGS").is_some(),
             all_audio: GameAudio::new(&mut ctx.audio),
             sim: world,
@@ -893,7 +888,6 @@ impl State {
         self.views.clear();
         self.prepared = None;
         self.infill = None;
-        self.infill_visuals = InfillVisuals::default();
         self.map_renderer = None;
         self.last_live_ui = None;
         self.sampled_step = None;
@@ -999,21 +993,13 @@ impl State {
                         staged.input.captured_at.elapsed().as_secs_f64() * 1000.0
                     );
                 }
-                // INFILL-2 (stage 2, first consumer): drain the renderer-side infill journal
-                // against the PROMOTED frame's map (binding review H4) — during staging the
-                // latest capture can run ahead, so only the promoted map is drained.
-                let promoted = staged.input.source.clone();
-                let mut source = self
-                    .infill
-                    .take()
-                    .unwrap_or_else(|| InfillSource::new(&promoted));
-                let delta = source.update(
-                    &promoted,
-                    &staged.input.affected_chunks,
-                    staged.input.full_refresh,
-                );
-                self.infill = Some(source);
-                self.infill_visuals.apply_delta(&delta);
+                if let Some(infill) = &mut self.infill {
+                    infill.promote(
+                        staged.input.full_refresh,
+                        &staged.input.affected_chunks,
+                        renderer.meshb.chunk_props().cloned(),
+                    );
+                }
                 self.prepared = Some(PreparedFrame {
                     map: staged.input.source,
                     view: staged.view,
@@ -1494,6 +1480,17 @@ impl State {
             ctx,
         );
 
+        InfillRenderer::set_enabled(
+            &mut self.infill,
+            self.uiw.read::<Settings>().infill_enabled,
+            || map_renderer.meshb.chunk_props().cloned(),
+        );
+        if world_draw {
+            if let Some(infill) = &mut self.infill {
+                infill.draw(&prepared.map, view.stamp, camera.pos.xy(), ctx);
+            }
+        }
+
         map_renderer
             .meshb
             .draw_transit_stops(&view.transit_stops, view.transit_revision, ctx);
@@ -1526,9 +1523,6 @@ impl State {
             self.uiw.camera().cull_tess(&mut tess);
             {
                 let mut immediate = self.uiw.write::<ImmediateDraw>();
-                if world_draw {
-                    self.infill_visuals.draw(&mut immediate);
-                }
                 immediate.apply(&mut tess, ctx, world_draw);
                 immediate.orders.clear();
             }

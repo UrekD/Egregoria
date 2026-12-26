@@ -28,7 +28,7 @@ mod placeholder_color;
 mod terrain;
 mod trees;
 mod water;
-mod yard;
+pub(super) mod yard;
 
 use frontage::FrontageInvalidation;
 pub(crate) use map_mesh::intersection_mesh;

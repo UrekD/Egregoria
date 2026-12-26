@@ -30,6 +30,7 @@ pub struct Settings {
     pub camera_fov: f32,
 
     pub gfx: GfxSettings,
+    pub infill_enabled: bool,
 
     pub gui_scale: f32,
     pub bulldozer_drag: bool,
@@ -62,6 +63,7 @@ impl Default for Settings {
             bulldozer_drag: false,
             confirm_before_bulldozing: true,
             gfx: GfxSettings::default(),
+            infill_enabled: true,
         }
     }
 }
@@ -234,6 +236,11 @@ pub fn settings(uiw: &UiWorld, opened: &mut bool) {
                     &mut settings.gfx.terrain_grid,
                     on_secondary_container(),
                     "Terrain Grid",
+                );
+                checkbox_value(
+                    &mut settings.infill_enabled,
+                    on_secondary_container(),
+                    "Block decorations",
                 );
                 checkbox_value(&mut settings.gfx.fog, on_secondary_container(), "Fog");
                 checkbox_value(

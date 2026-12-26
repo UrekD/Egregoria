@@ -1,36 +1,33 @@
-//! INFILL-2 (stage 2, first consumer): placeholder visuals for the renderer-side infill
-//! rasters. The decoration meshes are not in this stage, so every rebuilt block face gets a
-//! flat-colour quad over its raster extent (the design's placeholder rule, §10 task 2). The
-//! quad set is a map keyed by face: no duplicates, and evicted faces (deletions included) lose
-//! their quad — no stragglers.
+//! Terrain-draped, depth-tested placeholders. The worker only sees promoted snapshots.
+//! A single in-flight job bounds retained maps. Newer edits accumulate while it runs.
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
-use std::collections::BTreeMap;
-
-use geom::{Color, LinearColor, Polygon, Vec2};
+use common::ChunkID_128;
+use engine::{FrameContext, Mesh, MeshBuilder, MeshVertex};
+use geom::{Color, Intersect, LinearColor, Vec2, AABB, OBB};
 use simulation::map::blocks::BlockKey;
-use simulation::map::infill::source::InfillDelta;
-use simulation::map::infill::voids::Raster;
+use simulation::map::infill::source::{InfillDelta, InfillSource};
+use simulation::map::infill::voids::{Cell, Raster};
+use simulation::map::{RenderMap, SubscriberChunkID, UpdateType};
 
-use crate::rendering::immediate::ImmediateDraw;
+use super::building_props::ChunkProps;
+use super::map_rendering::yard::chunk_exclusions;
+use super::world_snapshot::ViewStamp;
 
-/// Flat colour of the placeholder quads: a muted teal, distinct from every zone hue and from
-/// the building placeholder shells (placeholder_color.rs keeps those out of zone hues too).
 const INFILL_PLACEHOLDER_HEX: u64 = 0x2E6B5E;
-
-/// Just above the ground pass, below props and the ground overlay: placeholders must never
-/// fight the map meshes for the eye.
-const QUAD_Z: f32 = 0.15;
+const SLICE: Duration = Duration::from_millis(2);
+const UPLOAD_CAP: usize = 4;
+const PATCH_SIDE: usize = 8;
 
 #[derive(Default)]
-pub struct InfillVisuals {
-    /// World bounding boxes of the placeholder quads, one per live face raster.
+struct InfillVisuals {
     quads: BTreeMap<BlockKey, (Vec2, Vec2)>,
 }
 
 impl InfillVisuals {
-    /// Folds one refresh's delta into the visual set: rebuilt faces get their quad, evicted
-    /// faces lose theirs. A full refresh (or an overflowed journal) restarts the set.
-    pub fn apply_delta(&mut self, delta: &InfillDelta) {
+    fn apply_delta(&mut self, delta: &InfillDelta) {
         if delta.full {
             self.quads.clear();
         }
@@ -38,46 +35,310 @@ impl InfillVisuals {
             self.quads.remove(key);
         }
         for (key, raster) in &delta.rebuilt {
+            self.quads.remove(key);
             if let Some(extent) = raster_extent(&raster.raster) {
                 self.quads.insert(*key, extent);
             }
         }
     }
 
-    /// Emits the placeholder quads as immediate orders for the current frame.
-    pub fn draw(&self, draw: &mut ImmediateDraw) {
-        let color: LinearColor = Color::from_hex(INFILL_PLACEHOLDER_HEX).into();
-        for &(ll, ur) in self.quads.values() {
-            let center = (ll + ur) * 0.5;
-            let mut builder = draw.polygon(
-                Polygon::centered_rect(center, (ur.x - ll.x).max(0.0), (ur.y - ll.y).max(0.0)),
-                QUAD_Z,
-            );
-            builder.color(color);
-        }
-    }
-
-    /// The live quad count (diagnostics and tests).
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.quads.len()
     }
 }
 
-/// The world bounding box of a raster's cells: each cell spans ±0.5 m around its centre, and
-/// [`Raster::covering_bounded`] renders block faces in the world-axis frame, so the corner
-/// cells' centres grown by half a cell are exact.
+/// Pick one contiguous patch inside free world cells. For each bottom-right corner
+/// try widths 1..=8, keeping the minimum free height across the columns.
 fn raster_extent(raster: &Raster) -> Option<(Vec2, Vec2)> {
-    let w = i32::try_from(raster.w).ok()?;
-    let h = i32::try_from(raster.h).ok()?;
-    if w == 0 || h == 0 {
-        return None;
+    let mut heights = vec![0usize; raster.w as usize];
+    let mut best = None;
+    let mut area = 0;
+    for y in 0..raster.h as i32 {
+        for x in 0..raster.w as usize {
+            if raster.get(x as i32, y) != Cell::Free {
+                heights[x] = 0;
+                continue;
+            }
+            heights[x] += 1;
+            let mut height = PATCH_SIDE;
+            for width in 1..=PATCH_SIDE.min(x + 1) {
+                height = height.min(heights[x + 1 - width]);
+                if height == 0 {
+                    break;
+                }
+                if width * height > area {
+                    area = width * height;
+                    let ur = raster.center(x as i32, y) + Vec2::splat(0.5);
+                    best = Some((ur - Vec2::new(width as f32, height as f32), ur));
+                    if area == PATCH_SIDE * PATCH_SIDE {
+                        return best;
+                    }
+                }
+            }
+        }
     }
-    let c0 = raster.center(0, 0);
-    let c1 = raster.center(w - 1, h - 1);
-    Some((
-        Vec2::new(c0.x.min(c1.x) - 0.5, c0.y.min(c1.y) - 0.5),
-        Vec2::new(c0.x.max(c1.x) + 0.5, c0.y.max(c1.y) + 0.5),
-    ))
+    best
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Revision {
+    generation: u64,
+    epoch: u64,
+    zones: u64,
+}
+
+impl Revision {
+    fn new(map: &RenderMap, stamp: ViewStamp) -> Self {
+        Self {
+            generation: stamp.generation,
+            epoch: stamp.map_epoch,
+            zones: map.zone_generation(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Edits {
+    full: bool,
+    chunks: BTreeMap<SubscriberChunkID, UpdateType>,
+    props: Vec<Arc<ChunkProps>>,
+}
+
+#[derive(Default)]
+struct Worker {
+    source: InfillSource,
+    revision: Option<Revision>,
+    focus: Option<ChunkID_128>,
+    props: Vec<Arc<ChunkProps>>,
+    visuals: InfillVisuals,
+    ready: VecDeque<BlockKey>,
+    evicted: BTreeSet<BlockKey>,
+}
+
+impl Worker {
+    fn advance(
+        &mut self,
+        map: &RenderMap,
+        rev: Revision,
+        focus: ChunkID_128,
+        edits: Option<Edits>,
+    ) {
+        let start = Instant::now();
+        let mut delta = InfillDelta::default();
+        if let Some(edits) = edits {
+            self.props = edits.props;
+            delta = self
+                .source
+                .refresh(map, &edits.chunks, edits.full, focus.center());
+            self.revision = Some(rev);
+        } else if self.focus != Some(focus) {
+            delta.invalidated = self.source.focus(focus.center());
+        }
+        self.focus = Some(focus);
+        if delta.full {
+            self.evicted.extend(self.visuals.quads.keys().copied());
+            self.ready.clear();
+        }
+        self.evicted.extend(delta.invalidated.iter().copied());
+        self.ready.retain(|key| !delta.invalidated.contains(key));
+        // Expensive individual rasters and road diffs are off the frame thread. At least
+        // one face advances per job, including jobs following a large road diff.
+        for n in 0..UPLOAD_CAP {
+            if !self.source.has_work() || (n > 0 && start.elapsed() >= SLICE) {
+                break;
+            }
+            let Some(key) = self.source.build_next(map) else {
+                continue;
+            };
+            let block = self.source.index().get(key).unwrap();
+            let mut face = self.source.raster(key).unwrap().clone();
+            let raster = &mut face.raster;
+            raster.mark_trees(&face.trees);
+            // Along a diagonal curb or hole, a cell's centre alone cannot certify clearance.
+            for ring in std::iter::once(&block.curb).chain(&block.holes) {
+                for edge in ring.segments() {
+                    raster.mark_stroke(&[edge.src, edge.dst], 0.);
+                }
+            }
+            let bounds = block.aabb.expand(1.);
+            for polygon in chunk_exclusions(map, bounds) {
+                if polygon.len() < 3 {
+                    continue;
+                }
+                let poly = geom::Polygon(polygon);
+                raster.mark_inside(&poly);
+                for edge in poly.segments() {
+                    raster.mark_stroke(&[edge.src, edge.dst], 0.);
+                }
+            }
+            // These are the renderer's world-space model bounds, after scaling and rotation.
+            for cell in self.props.iter().flat_map(|chunk| chunk.cells.values()) {
+                let ground = |bb: geom::AABB3| AABB::new_ll_ur(bb.ll.xy(), bb.ur.xy());
+                if !ground(cell.bounds).intersects(&bounds) {
+                    continue;
+                }
+                for prop in &cell.picks {
+                    raster.mark_obb(&OBB::from(&ground(prop.aabb)));
+                }
+            }
+            delta.rebuilt.push((key, face));
+        }
+        self.visuals.apply_delta(&delta);
+        self.ready.extend(
+            delta
+                .rebuilt
+                .iter()
+                .map(|(key, _)| *key)
+                .filter(|k| self.visuals.quads.contains_key(k)),
+        );
+    }
+
+    fn upload(&mut self, rev: Revision, mut send: impl FnMut(BlockKey, (Vec2, Vec2))) {
+        if self.revision != Some(rev) {
+            return;
+        }
+        let deadline = Instant::now() + SLICE;
+        for i in 0..UPLOAD_CAP {
+            if i > 0 && Instant::now() >= deadline {
+                break;
+            }
+            let Some(key) = self.ready.pop_front() else {
+                break;
+            };
+            send(key, self.visuals.quads[&key]);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct InfillRenderer {
+    worker: Worker,
+    running: Option<mpsc::Receiver<Worker>>,
+    pending: Option<Edits>,
+    validated: Option<Revision>,
+    meshes: BTreeMap<BlockKey, (Vec2, Arc<Mesh>)>,
+}
+
+impl InfillRenderer {
+    pub fn set_enabled<I: Iterator<Item = Arc<ChunkProps>>>(
+        slot: &mut Option<Self>,
+        enabled: bool,
+        props: impl FnOnce() -> I,
+    ) {
+        if !enabled {
+            *slot = None;
+        } else if slot.is_none() {
+            let mut renderer = Self::default();
+            renderer.promote(true, &BTreeMap::new(), props());
+            *slot = Some(renderer);
+        }
+    }
+
+    pub fn promote(
+        &mut self,
+        full: bool,
+        chunks: &BTreeMap<SubscriberChunkID, UpdateType>,
+        props: impl Iterator<Item = Arc<ChunkProps>>,
+    ) {
+        let edits = self.pending.get_or_insert_with(Edits::default);
+        edits.full |= full;
+        if full {
+            self.meshes.clear();
+        }
+        if !edits.full {
+            for (&chunk, &kind) in chunks {
+                *edits.chunks.entry(chunk).or_insert(UpdateType::empty()) |= kind;
+            }
+        }
+        edits.props = props.collect();
+    }
+
+    pub fn draw(
+        &mut self,
+        map: &Arc<RenderMap>,
+        stamp: ViewStamp,
+        camera: Vec2,
+        ctx: &mut FrameContext<'_>,
+    ) {
+        let rev = Revision::new(map, stamp);
+        let focus = ChunkID_128::new(camera);
+        if let Some(rx) = &self.running {
+            match rx.try_recv() {
+                Ok(worker) => {
+                    self.worker = worker;
+                    self.running = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => (),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.running = None;
+                    self.pending.get_or_insert_with(Edits::default).full = true;
+                }
+            }
+        }
+        if self.running.is_none() {
+            if self.pending.is_none() && self.worker.revision == Some(rev) {
+                for key in std::mem::take(&mut self.worker.evicted) {
+                    self.meshes.remove(&key);
+                }
+                self.validated = Some(rev);
+                self.worker.upload(rev, |key, (ll, ur)| {
+                    if let Some(mesh) = build_patch(map, ll, ur, ctx) {
+                        self.meshes.insert(key, ((ll + ur) * 0.5, Arc::new(mesh)));
+                    }
+                });
+            }
+            if self.pending.is_some()
+                || self.worker.focus != Some(focus)
+                || self.worker.source.has_work()
+            {
+                let mut worker = std::mem::take(&mut self.worker);
+                let edits = self.pending.take();
+                let map = map.clone();
+                let (tx, rx) = mpsc::channel();
+                self.running = Some(rx);
+                rayon::spawn(move || {
+                    worker.advance(&map, rev, focus, edits);
+                    let _ = tx.send(worker);
+                });
+            }
+        }
+        if self.validated == Some(rev) {
+            for (p, mesh) in self.meshes.values() {
+                if camera.distance2(*p) <= 600. * 600. {
+                    ctx.draw(mesh.clone());
+                }
+            }
+        }
+    }
+}
+
+fn build_patch(map: &RenderMap, ll: Vec2, ur: Vec2, ctx: &mut FrameContext<'_>) -> Option<Mesh> {
+    let mut mesh = MeshBuilder::<false>::new(ctx.gfx.tess_material);
+    emit_patch(map, ll, ur, &mut mesh)?;
+    mesh.build(ctx.gfx)
+}
+
+fn emit_patch(map: &RenderMap, ll: Vec2, ur: Vec2, mesh: &mut MeshBuilder<false>) -> Option<()> {
+    let color: LinearColor = Color::from_hex(INFILL_PLACEHOLDER_HEX).into();
+    for y in ll.y as i32..ur.y as i32 {
+        for x in ll.x as i32..ur.x as i32 {
+            let square = AABB::new_ll_size(Vec2::new(x as f32, y as f32), Vec2::splat(1.));
+            if map
+                .environment()
+                .intersects_water(&geom::Polygon(square.points().to_vec()))
+            {
+                continue;
+            }
+            let mut vertices = [MeshVertex::default(); 4];
+            for (v, p) in vertices.iter_mut().zip(square.points()) {
+                v.position = p.z(map.environment().true_height(p)? + 0.03).into();
+                v.color = color.into();
+            }
+            mesh.extend(None, &vertices, &[0, 1, 2, 0, 2, 3]);
+        }
+    }
+    Some(())
 }
 
 #[cfg(test)]
@@ -110,7 +371,11 @@ mod tests {
             rebuilt: vec![(key(2), raster_at(10.0, 20.0))],
         };
         visuals.apply_delta(&delta);
-        assert_eq!(visuals.len(), 1, "rebuilt faces get a quad, evicted ones none");
+        assert_eq!(
+            visuals.len(),
+            1,
+            "rebuilt faces get a quad, evicted ones none"
+        );
 
         // Rebuilding the same face replaces its quad: no duplicates.
         let delta = InfillDelta {
@@ -121,7 +386,11 @@ mod tests {
         visuals.apply_delta(&delta);
         assert_eq!(visuals.len(), 1);
         let (ll, ur) = visuals.quads[&key(2)];
-        assert_eq!(ll, Vec2::new(30.0, 40.0), "the extent follows the new raster");
+        assert_eq!(
+            ll,
+            Vec2::new(30.0, 40.0),
+            "the extent follows the new raster"
+        );
         assert_eq!(ur, Vec2::new(34.0, 46.0));
 
         // A deletion evicts without rebuilding.
@@ -139,5 +408,135 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(visuals.len(), 0);
+    }
+
+    #[test]
+    fn infill_never_decorates_occupied_ground() {
+        let mut face = raster_at(12., 22.);
+        face.raster = Raster::new(Frame::WORLD, (12, 22), 6, 6, Cell::Occupied);
+        let mut visuals = InfillVisuals::default();
+        visuals.apply_delta(&InfillDelta {
+            rebuilt: vec![(key(3), face)],
+            ..Default::default()
+        });
+        assert_eq!(visuals.len(), 0);
+    }
+
+    #[test]
+    fn infill_upload_checks_zone_generation_and_carries_over_fairly() {
+        let rev = Revision {
+            generation: 1,
+            epoch: 4,
+            zones: 10,
+        };
+        let stale = Revision { zones: 9, ..rev };
+        let mut worker = Worker {
+            revision: Some(stale),
+            ..Default::default()
+        };
+        let mut expected = Vec::new();
+        for n in 1..=13 {
+            expected.push(key(n));
+            worker.ready.push_back(key(n));
+            worker
+                .visuals
+                .quads
+                .insert(key(n), (Vec2::ZERO, Vec2::splat(1.)));
+        }
+        worker.upload(rev, |_, _| panic!("stale zone revision reached the GPU"));
+        assert_eq!(worker.ready.len(), expected.len());
+        worker.revision = Some(rev);
+        let mut uploaded = Vec::new();
+        while !worker.ready.is_empty() {
+            let start = uploaded.len();
+            worker.upload(rev, |k, _| uploaded.push(k));
+            assert!((1..=UPLOAD_CAP).contains(&(uploaded.len() - start)));
+        }
+        assert_eq!(uploaded, expected);
+    }
+
+    #[test]
+    fn infill_patch_never_bridges_an_occupied_strip() {
+        let mut face = raster_at(12., 22.);
+        for y in 0..6 {
+            face.raster.set(1, y, Cell::Occupied);
+        }
+        let (ll, ur) = raster_extent(&face.raster).unwrap();
+        assert_eq!(ll, Vec2::new(14., 22.));
+        assert_eq!(ur, Vec2::new(16., 28.));
+    }
+
+    #[test]
+    fn infill_disabled_drops_queues_and_enable_needs_no_map_edit() {
+        let mut slot = None;
+        InfillRenderer::set_enabled(&mut slot, false, || -> std::iter::Empty<_> {
+            panic!("disabled infill touched props")
+        });
+        assert!(slot.is_none());
+        InfillRenderer::set_enabled(&mut slot, true, std::iter::empty);
+        assert!(slot.as_ref().unwrap().pending.as_ref().unwrap().full);
+        InfillRenderer::set_enabled(&mut slot, true, || -> std::iter::Empty<_> {
+            panic!("idle frame requeued")
+        });
+        InfillRenderer::set_enabled(&mut slot, false, std::iter::empty);
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    #[ignore = "manual CPU benchmark without GPU submission"]
+    fn infill_frame_benchmark() {
+        use simulation::{MapPreset, SimulationOptions};
+        let mut city = scenarios::ScenarioCtx::new(SimulationOptions {
+            terrain_size: 4,
+            preset: MapPreset::Flat,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        scenarios::builders::grid_city(&mut city, Vec2::splat(32.), 25, 25, 80.);
+        let map = city.sim.map().render_snapshot();
+        let focus = ChunkID_128::new(Vec2::splat(600.));
+        let mut worker = Worker::default();
+        for epoch in 1..=2 {
+            let rev = Revision {
+                generation: 1,
+                epoch,
+                zones: 0,
+            };
+            let mut edits = Some(Edits {
+                full: epoch == 1,
+                chunks: BTreeMap::from([(
+                    SubscriberChunkID::new(Vec2::splat(512.)),
+                    UpdateType::Terrain,
+                )]),
+                ..Default::default()
+            });
+            let mut uploaded = BTreeSet::new();
+            let mut cpu = Vec::new();
+            let mut background = Vec::new();
+            loop {
+                let start = Instant::now();
+                worker.advance(&map, rev, focus, edits.take());
+                background.push(start.elapsed());
+                let start = Instant::now();
+                let before = uploaded.len();
+                worker.upload(rev, |key, (ll, ur)| {
+                    assert!(uploaded.insert(key));
+                    let mut mesh = MeshBuilder::<false>::new_without_mat();
+                    emit_patch(&map, ll, ur, &mut mesh).unwrap();
+                    std::hint::black_box(mesh);
+                });
+                cpu.push(start.elapsed());
+                assert!(uploaded.len() - before <= UPLOAD_CAP);
+                if !worker.source.has_work() && worker.ready.is_empty() {
+                    break;
+                }
+            }
+            cpu.sort();
+            background.sort();
+            assert!(!uploaded.is_empty());
+            let n = cpu.len();
+            eprintln!("infill epoch={epoch} roads={} faces={} patches={} frames={n} main_median={:?} main_max={:?} worker_median={:?} worker_max={:?}",
+                map.roads().len(),worker.source.index().len(),uploaded.len(),cpu[n/2],cpu[n-1],background[n/2],background[n-1]);
+        }
     }
 }
