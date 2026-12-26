@@ -1613,3 +1613,159 @@ fn p9b_1c_fix_reopens_when_shared_reconcile_allowance_is_spent() {
         .is_none());
     assert_eq!(resumed.hashes(), town.city.g.hashes());
 }
+
+#[test]
+fn streets_partial_pickup_expires_unclaimed_and_reopens() {
+    streets_partial_pickup(false, 5 * Q8);
+}
+
+#[test]
+fn streets_partial_pickup_expires_claimed_and_reopens() {
+    streets_partial_pickup(true, 15 * Q8);
+}
+
+fn streets_partial_pickup(expire_claimed: bool, leftover: u64) {
+    use crate::economy::Budget;
+    let mut town = town(&[153.0, 292.0]);
+    let first = town.pickup;
+    let [depot, rival] = [town.depots[0], town.depots[1]];
+    let sim = &town.city.g;
+    // Give the requests two days of history without running two days of traffic.
+    sim.write::<Budget>()
+        .shift_clock(Tick(2 * COLLECTION_INTERVAL), Tick(0));
+    let road = loop_road(sim, 410.0);
+    let direction = {
+        let map = sim.map();
+        let anchor = dwell_anchor(&map, map.get(first).unwrap().door_pos, 90).unwrap();
+        map.get(anchor.lane)
+            .unwrap()
+            .points
+            .first_dir()
+            .unwrap()
+            .x
+            .signum()
+    };
+    let second = sim
+        .map_mut()
+        .build_special_building(
+            &OBB::new(vec2(228.0 + direction * 65.0, 382.0), Vec2::Y, 20.0, 20.0),
+            BuildingKind::House,
+            BuildingGen::NoWalkway {
+                door_pos: vec2(0.0, 9.0),
+            },
+            None,
+            Some(road),
+        )
+        .unwrap();
+    sim.write::<BuildingInfos>().insert(second);
+    seed_pickup(sim, first, 25 * Q8);
+    seed_pickup(sim, second, 25 * Q8 + leftover);
+    sim.write::<GarbageFleet>()
+        .schedule_depot(rival, elapsed_ticks(sim) + 12_000);
+    until(&mut town, ServiceTripPhase::Boarding);
+    let first_truck = {
+        let waste = town.city.g.read::<WasteBook>();
+        let stop = waste
+            .stop_claim(second)
+            .expect("same truck must claim both stops");
+        assert_eq!(stop.vehicle, waste.stop_claim(first).unwrap().vehicle);
+        assert_eq!(u64::from(stop.planned_q8), 25 * Q8);
+        stop.vehicle
+    };
+    until(&mut town, ServiceTripPhase::Servicing);
+    until(&mut town, ServiceTripPhase::Outbound);
+    until(&mut town, ServiceTripPhase::Servicing);
+    let original = {
+        let sim = &town.city.g;
+        let mut fleet = sim.write::<GarbageFleet>();
+        let trip = fleet.depot(depot).unwrap().bays[0].trip.as_ref().unwrap();
+        assert_eq!(trip.onboard_q8, 25 * Q8);
+        let due = if expire_claimed {
+            trip.wake_at - 1
+        } else {
+            trip.wake_at + 1
+        };
+        let mut waste = sim.write::<WasteBook>();
+        let mut request = waste.remove_request(second).unwrap();
+        request.due_by = due;
+        request.overdue_since = due - 2 * COLLECTION_INTERVAL;
+        waste.sites.get_mut(&second).unwrap().request = Some(request);
+        waste.index_request(second, request);
+        fleet.schedule_depot(depot, due + 12_000);
+        fleet.schedule_depot(rival, due + 2);
+        request
+    };
+    until(&mut town, ServiceTripPhase::Returning);
+    {
+        let waste = town.city.g.read::<WasteBook>();
+        assert_eq!(u64::from(waste.units(second)), leftover);
+        assert!(waste.stop_claim(second).is_none());
+        assert_eq!(
+            waste.site(second).unwrap().request,
+            Some(PickupRequest {
+                outcome_booked: expire_claimed,
+                ..original
+            }),
+            "units survived but the original request was lost"
+        );
+    }
+    while elapsed_ticks(&town.city.g) <= original.due_by {
+        town.city.tick_fast();
+    }
+    {
+        let waste = town.city.g.read::<WasteBook>();
+        assert!(waste.stop_claim(second).is_none());
+        assert_eq!(
+            waste.site(second).unwrap().request,
+            Some(PickupRequest {
+                outcome_booked: true,
+                ..original
+            })
+        );
+        assert!(!waste.deadlines.contains(&(original.due_by, second)));
+    }
+    let mut resumed = reopen(&town.city.g);
+    let mut schedule = Simulation::schedule();
+    town.city.tick_fast();
+    resumed.tick(&mut schedule, []);
+    assert_eq!(town.city.g.hashes(), resumed.hashes());
+    assert_eq!(phase(&resumed, rival), Some(ServiceTripPhase::Boarding));
+    {
+        let waste = town.city.g.read::<WasteBook>();
+        let stop = waste.stop_claim(second).unwrap();
+        assert_eq!(stop.depot, rival);
+        assert_ne!(stop.vehicle, first_truck);
+        assert_eq!(
+            waste.site(second).unwrap().request.unwrap().due_by,
+            original.due_by
+        );
+    }
+    for _ in 0..12_000 {
+        town.city.tick_fast();
+        resumed.tick(&mut schedule, []);
+        if resumed.read::<WasteBook>().units(second) == 0 {
+            break;
+        }
+    }
+    assert_eq!(town.city.g.hashes(), resumed.hashes());
+    let waste = resumed.read::<WasteBook>();
+    let fleet = resumed.read::<GarbageFleet>();
+    assert_eq!(waste.units(second), 0);
+    assert!(waste.site(second).unwrap().request.is_none());
+    assert!(waste.stop_claim(second).is_none());
+    assert!(waste.ledger(&fleet).is_balanced());
+    assert_eq!(
+        fleet.depot(depot).unwrap().outcomes[&original.due_by],
+        [0, 1, 0]
+    );
+    // One on-time first stop, one late second stop, no second score on clearance.
+    assert_eq!(
+        fleet
+            .depots()
+            .flat_map(|(_, d)| d.outcomes.values())
+            .flatten()
+            .copied()
+            .sum::<u64>(),
+        2
+    );
+}

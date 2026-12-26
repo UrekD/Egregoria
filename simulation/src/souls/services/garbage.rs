@@ -302,7 +302,7 @@ impl WasteBook {
     }
 
     fn index_request(&mut self, site: BuildingID, request: PickupRequest) {
-        if !self.claims.contains_key(&site) || !request.outcome_booked {
+        if !request.outcome_booked {
             self.deadlines.insert((request.due_by, site));
         }
         if !self.claims.contains_key(&site) {
@@ -1460,23 +1460,20 @@ fn expire_requests(fleet: &mut GarbageFleet, waste: &mut WasteBook, now: u64) {
             break;
         }
         waste.deadlines.pop_first();
-        fleet
-            .routes
-            .discard_request((waste.sites[&site].request.unwrap().overdue_since, site));
-        if waste.claims.contains_key(&site) {
-            let request = waste
-                .sites
-                .get_mut(&site)
-                .unwrap()
-                .request
-                .as_mut()
-                .unwrap();
-            let previous = *request;
-            request.outcome_booked = true;
-            book_outcome(fleet, waste, previous, due, Outcome::Late);
-        } else if let Some(request) = waste.remove_request(site) {
-            book_outcome(fleet, waste, request, due, Outcome::Late);
-        }
+        // A deadline scores service once. It does not cancel collection:
+        // an unclaimed remainder stays indexed, and an in-flight one will
+        // rejoin the same queue on release.
+        let request = waste
+            .sites
+            .get_mut(&site)
+            .unwrap()
+            .request
+            .as_mut()
+            .unwrap();
+        let previous = *request;
+        request.outcome_booked = true;
+        fleet.routes.discard_request((previous.overdue_since, site));
+        book_outcome(fleet, waste, previous, due, Outcome::Late);
     }
 }
 
@@ -1646,7 +1643,7 @@ fn stop_anchor(
 ) -> Option<DirectedLaneAnchor> {
     let request = waste.site(site)?.request?;
     if request.overdue_since != overdue
-        || request.due_by <= now
+        || (request.due_by <= now && !request.outcome_booked)
         || waste.claims.contains_key(&site)
         || stops.iter().any(|stop| stop.claim.site == site)
     {
@@ -2028,14 +2025,20 @@ fn pickup(
                 waste.update_pile(building, false);
             }
         }
-        waste.remove_request(claim.site).map(|request| {
-            let outcome = if now <= request.due_by {
-                Outcome::OnTime
-            } else {
-                Outcome::Late
-            };
-            (request, outcome)
-        })
+        // Release reindexes a partial pickup, even below the threshold
+        // that opened the request. Only the final load can complete it.
+        if waste.units(claim.site) == 0 {
+            waste.remove_request(claim.site).map(|request| {
+                let outcome = if now <= request.due_by {
+                    Outcome::OnTime
+                } else {
+                    Outcome::Late
+                };
+                (request, outcome)
+            })
+        } else {
+            None
+        }
     };
     release_stop(sim, waste, claim, owner);
     trip.next_stop += 1;
@@ -2992,7 +2995,14 @@ impl WasteBook {
                         .zip(record.last_pickup)
                         .is_some_and(|(age, at)| age > at)
                     || record.request.is_some_and(|request| {
-                        record.units_q8 < PICKUP_THRESHOLD_Q8
+                        let partial = record
+                            .last_pickup
+                            .zip(record.last_pickup_delay)
+                            .is_some_and(|(at, delay)| {
+                                at.checked_sub(delay) == Some(request.overdue_since)
+                            });
+                        record.units_q8 == 0
+                            || (record.units_q8 < PICKUP_THRESHOLD_Q8 && !partial)
                             || request.overdue_since > now
                             || request.overdue_since.checked_add(2 * COLLECTION_INTERVAL)
                                 != Some(request.due_by)
