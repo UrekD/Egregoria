@@ -73,7 +73,8 @@ pub(crate) struct MapStaging {
     remaining: BTreeMap<SubscriberChunkID, UpdateType>,
     frontages: Option<FrontageInvalidation>,
     previous: Option<Arc<RenderMap>>,
-    pub(crate) road_regions: Vec<geom::AABB>,
+    road_regions: Vec<geom::AABB>,
+    reservations: Option<Vec<geom::AABB>>,
     yard_regions: Vec<geom::AABB>,
 }
 
@@ -95,11 +96,29 @@ impl MapStaging {
             frontages,
             previous,
             road_regions: Vec::new(),
+            reservations: None,
             yard_regions: Vec::new(),
         }
     }
 
-    fn resume(
+    pub(crate) fn track_infill(mut self, enabled: bool) -> Self {
+        self.reservations = (enabled && self.previous.is_some()).then(Vec::new);
+        self
+    }
+
+    /// Missing history (including enabling infill mid-stage) requires a full refresh.
+    pub(crate) fn infill_regions(&self) -> Option<impl Iterator<Item = geom::AABB> + '_> {
+        let reservations = self.reservations.as_ref()?;
+        Some(
+            self.road_regions
+                .iter()
+                .chain(&self.yard_regions)
+                .chain(reservations)
+                .copied(),
+        )
+    }
+
+    pub(super) fn resume(
         &mut self,
         map: &RenderMap,
         completed: &mut BTreeMap<SubscriberChunkID, UpdateType>,
@@ -119,6 +138,12 @@ impl MapStaging {
                     ground_changes::road_regions(before, map, chunk, &mut self.road_regions);
                 }
                 ground_changes::yard_regions(before, map, chunk, kinds, &mut self.yard_regions);
+                if let Some(regions) = &mut self.reservations {
+                    map.infill_reservation_changes(before, chunk, regions);
+                    if kinds.contains(UpdateType::Terrain) {
+                        ground_changes::tree_regions(before, map, chunk, regions);
+                    }
+                }
             }
             stage_chunk(chunk, kinds);
             completed.insert(chunk, kinds);

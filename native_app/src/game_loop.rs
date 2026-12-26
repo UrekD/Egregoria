@@ -936,7 +936,8 @@ impl State {
                     staging: MapStaging::new(
                         std::mem::take(&mut input.affected_chunks),
                         previous.map(|frame| frame.map.clone()),
-                    ),
+                    )
+                    .track_infill(self.infill.is_some()),
                     replacement: full_refresh
                         .then(|| MapRenderer::new(&mut ctx.gfx, &input.source)),
                     input,
@@ -996,9 +997,8 @@ impl State {
                 }
                 if let Some(infill) = &mut self.infill {
                     infill.promote(
-                        staged.input.full_refresh,
                         &staged.input.affected_chunks,
-                        &staged.staging.road_regions,
+                        staged.staging.infill_regions(),
                         renderer.meshb.chunk_props().cloned(),
                     );
                 }

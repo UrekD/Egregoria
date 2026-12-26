@@ -468,6 +468,89 @@ impl RenderMap {
         junction_deck(&self.map, inter)
     }
 
+    /// Compare the local reservations read by `render_block_raster` across a promotion.
+    /// Plate indices can shift anywhere in the city. Match actual oriented footprints,
+    /// retaining both extents of a move and ignoring colour-only changes.
+    pub fn infill_reservation_changes(
+        &self,
+        before: &Self,
+        chunk: super::SubscriberChunkID,
+        dirty: &mut Vec<AABB>,
+    ) {
+        let bounds = chunk.bbox();
+        if !Arc::ptr_eq(&before.zones, &self.zones) {
+            let pitch = super::ZONE_CELL_SIZE;
+            let lo = bounds.ll / pitch;
+            let hi = bounds.ur / pitch;
+            for (a, b) in [(before, self), (self, before)] {
+                for x in lo.x as i32..hi.x as i32 {
+                    let column = (x, lo.y as i32)..(x, hi.y as i32);
+                    for (&cell, _) in a.zones.cells().range(column) {
+                        if !b.zones.cells().contains_key(&cell) {
+                            dirty.push(AABB::centered(
+                                super::zonegrid::cell_center(cell),
+                                Vec2::splat(pitch),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        let lots = before.map.lots_revision() != self.map.lots_revision();
+        let buildings = before.map.buildings_revision() != self.map.buildings_revision();
+        let aprons = !Arc::ptr_eq(
+            &before.map.service_frontage_index,
+            &self.map.service_frontage_index,
+        );
+        let reservations = |map: &Self| {
+            let mut shapes = BTreeMap::new();
+            let mut reserve = |shape: &OBB| {
+                let key = shape.corners.map(|p| [p.x.to_bits(), p.y.to_bits()]);
+                shapes.insert(key, shape.bbox());
+            };
+            for cell in chunk.convert() {
+                if let Some(ids) = map.yard_by_cell.get(&cell) {
+                    for &id in ids {
+                        reserve(&map.yard[id].shape);
+                    }
+                }
+            }
+            if lots || buildings {
+                for object in map
+                    .spatial_map()
+                    .construction_candidates(bounds, ProjectFilter::LOT | ProjectFilter::BUILDING)
+                {
+                    match object {
+                        ProjectKind::Lot(id) if lots => reserve(&map.lots()[id].shape),
+                        ProjectKind::Building(id) if buildings => reserve(&map.buildings()[id].obb),
+                        _ => (),
+                    }
+                }
+            }
+            if aprons {
+                let mut budget = usize::MAX;
+                let _ = map
+                    .map
+                    .service_frontage_index
+                    .visit(bounds, &mut budget, |_, pair| {
+                        for apron in pair {
+                            reserve(apron);
+                        }
+                        false
+                    });
+            }
+            shapes
+        };
+        let [old, new] = [before, self].map(reservations);
+        for (a, b) in [(&old, &new), (&new, &old)] {
+            dirty.extend(
+                a.iter()
+                    .filter_map(|(key, &area)| (!b.contains_key(key)).then_some(area)),
+            );
+        }
+    }
+
     /// The infill raster of one block face: exterior, holes, lots, buildings, service aprons,
     /// non-own road boldlines, junction decks and wet cells inside the curb, all marked on a
     /// world-axis 1 m raster covering the face's AABB.
@@ -6516,6 +6599,40 @@ mod tests {
         assert!(marked > 0, "the fixture generates frontage lots");
         // The interior stays free: no lot, deck, stroke or water reaches it.
         assert_eq!(rendered.raster.get_at(vec2(100.0, 100.0)), Cell::Free);
+    }
+
+    #[test]
+    fn infill_reservation_changes_include_both_ends_but_skip_unchanged_plates() {
+        let (mut map, _, roads) = square_block(120., true);
+        let plate = |p| crate::map::lotfill::YardPlate {
+            shape: OBB::new(p, vec2(1., 1.).normalize(), 24., 12.),
+            color: geom::LinearColor::gray(0.5),
+        };
+        let a = vec2(100., 100.);
+        let b = vec2(1020., 100.);
+        let stable = vec2(500., 100.);
+        let before = map
+            .render_snapshot()
+            .with_yard(vec![plate(a), plate(stable)]);
+        let mut sites: HopSlotMap<BuildingID, ()> = HopSlotMap::with_key();
+        let site = sites.insert(());
+        let apron = vec2(900., 900.);
+        map.guard_service_frontage((roads[0], site, 0), [plate(apron).shape, plate(b).shape]);
+        let after = map
+            .render_snapshot()
+            .with_yard(vec![plate(stable), plate(b)]);
+        for (old, new) in [(&before, &after), (&after, &before)] {
+            let mut regions = Vec::new();
+            new.infill_reservation_changes(
+                old,
+                crate::map::SubscriberChunkID::new(a),
+                &mut regions,
+            );
+            for p in [a, b, b + vec2(10., 0.), apron] {
+                assert!(regions.iter().any(|area| area.contains(p)), "{p:?}");
+            }
+            assert!(!regions.iter().any(|area| area.contains(stable)));
+        }
     }
 
     #[test]

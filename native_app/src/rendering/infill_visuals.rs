@@ -103,8 +103,7 @@ impl Revision {
 struct Edits {
     full: bool,
     chunks: BTreeMap<SubscriberChunkID, UpdateType>,
-    props: Vec<Arc<ChunkProps>>,
-    regions: Vec<AABB>,
+    regions: Arc<Vec<AABB>>,
 }
 
 #[derive(Default)]
@@ -112,7 +111,7 @@ struct Worker {
     source: InfillSource,
     revision: Option<Revision>,
     focus: Option<ChunkID_128>,
-    props: Vec<Arc<ChunkProps>>,
+    props: Arc<[Arc<ChunkProps>]>,
     visuals: InfillVisuals,
     ready: VecDeque<BlockKey>,
     evicted: BTreeSet<BlockKey>,
@@ -129,10 +128,13 @@ impl Worker {
         let start = Instant::now();
         let mut delta = InfillDelta::default();
         if let Some(edits) = edits {
-            self.props = edits.props;
-            delta = self
-                .source
-                .refresh(map, &edits.chunks, edits.full, focus.center());
+            delta = self.source.refresh_with_regions(
+                map,
+                &edits.chunks,
+                edits.full,
+                focus.center(),
+                Some(&edits.regions),
+            );
             self.revision = Some(rev);
         } else if self.focus != Some(focus) {
             delta.invalidated = self.source.focus(focus.center());
@@ -176,12 +178,11 @@ impl Worker {
             }
             // These are the renderer's world-space model bounds, after scaling and rotation.
             for cell in self.props.iter().flat_map(|chunk| chunk.cells.values()) {
-                let ground = |bb: geom::AABB3| AABB::new_ll_ur(bb.ll.xy(), bb.ur.xy());
-                if !ground(cell.bounds).intersects(&bounds) {
+                if !ground_bounds(cell.bounds).intersects(&bounds) {
                     continue;
                 }
                 for prop in &cell.picks {
-                    raster.mark_obb(&OBB::from(&ground(prop.aabb)));
+                    raster.mark_obb(&OBB::from(&ground_bounds(prop.aabb)));
                 }
             }
             delta.rebuilt.push((key, face));
@@ -240,12 +241,48 @@ fn overlaps(regions: &[AABB], bounds: AABB) -> bool {
     regions.iter().any(|area| bounds.intersects(area))
 }
 
+fn ground_bounds(bb: geom::AABB3) -> AABB {
+    AABB::new_ll_ur(bb.ll.xy(), bb.ur.xy())
+}
+
+/// A rebuilt chunk can include many unchanged picks. Compare only the ground
+/// projections of the model boxes, skipping chunks shared across snapshots.
+fn prop_changes(before: &[Arc<ChunkProps>], after: &[Arc<ChunkProps>]) -> Vec<AABB> {
+    if before.len() == after.len() && before.iter().zip(after).all(|(a, b)| Arc::ptr_eq(a, b)) {
+        return Vec::new();
+    }
+    let boxes = |a: &[Arc<ChunkProps>], b: &[Arc<ChunkProps>]| {
+        let shared: BTreeSet<_> = b.iter().map(Arc::as_ptr).collect();
+        a.iter()
+            .filter(|chunk| !shared.contains(&Arc::as_ptr(chunk)))
+            .flat_map(|chunk| chunk.cells.values())
+            .flat_map(|cell| &cell.picks)
+            .map(|pick| {
+                let bounds = ground_bounds(pick.aabb);
+                let key = [bounds.ll.x, bounds.ll.y, bounds.ur.x, bounds.ur.y].map(f32::to_bits);
+                (key, bounds)
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let old = boxes(before, after);
+    let new = boxes(after, before);
+    let mut dirty = Vec::new();
+    for (a, b) in [(&old, &new), (&new, &old)] {
+        dirty.extend(
+            a.iter()
+                .filter_map(|(key, &area)| (!b.contains_key(key)).then_some(area)),
+        );
+    }
+    dirty
+}
+
 pub(crate) struct InfillRenderer<M = Arc<Mesh>> {
     worker: Worker,
     running: Option<mpsc::Receiver<Worker>>,
     pending: Option<Edits>,
     current: Option<(u64, Revision)>,
-    in_flight: Vec<AABB>,
+    in_flight: Arc<Vec<AABB>>,
+    latest_props: Arc<[Arc<ChunkProps>]>,
     meshes: BTreeMap<BlockKey, (Vec2, AABB, M)>,
 }
 
@@ -256,7 +293,8 @@ impl<M> Default for InfillRenderer<M> {
             running: None,
             pending: None,
             current: None,
-            in_flight: Vec::new(),
+            in_flight: Arc::default(),
+            latest_props: Arc::default(),
             meshes: BTreeMap::new(),
         }
     }
@@ -272,7 +310,7 @@ impl InfillRenderer {
             *slot = None;
         } else if slot.is_none() {
             let mut renderer = Self::default();
-            renderer.promote(true, &BTreeMap::new(), &[], props());
+            renderer.promote(&BTreeMap::new(), None::<std::iter::Empty<AABB>>, props());
             *slot = Some(renderer);
         }
     }
@@ -300,33 +338,31 @@ impl InfillRenderer {
 impl<M> InfillRenderer<M> {
     pub fn promote(
         &mut self,
-        full: bool,
         chunks: &BTreeMap<SubscriberChunkID, UpdateType>,
-        road_regions: &[AABB],
+        regions: Option<impl Iterator<Item = AABB>>,
         props: impl Iterator<Item = Arc<ChunkProps>>,
     ) {
         let edits = self.pending.get_or_insert_with(Edits::default);
-        edits.full |= full;
-        if full {
-            self.meshes.clear();
-        }
-        if !edits.full {
-            edits
-                .regions
-                .extend(road_regions.iter().map(|area| area.expand(2.)));
-            for (&chunk, &kind) in chunks {
-                // Match InfillSource's raster fringe and cross-border aprons.
-                if kind.intersects(UpdateType::Building | UpdateType::Yard) {
-                    edits.regions.push(chunk.bbox().expand(112.));
-                } else if kind
-                    .intersects(UpdateType::Water | UpdateType::Land | UpdateType::Terrain)
-                {
-                    edits.regions.push(chunk.bbox());
+        let props: Arc<[_]> = props.collect();
+        if let Some(regions) = regions {
+            if !edits.full {
+                let dirty = Arc::make_mut(&mut edits.regions);
+                // Pad once for the rounded raster fringe. The worker and draw path
+                // share these same bounds even when several promotions coalesce.
+                dirty.extend(
+                    regions
+                        .chain(prop_changes(&self.latest_props, &props))
+                        .map(|area| area.expand(2.)),
+                );
+                for (&chunk, &kind) in chunks {
+                    *edits.chunks.entry(chunk).or_insert(UpdateType::empty()) |= kind;
                 }
-                *edits.chunks.entry(chunk).or_insert(UpdateType::empty()) |= kind;
             }
+        } else {
+            self.meshes.clear();
+            edits.full = true;
         }
-        edits.props = props.collect();
+        self.latest_props = props;
     }
 
     fn prepare(
@@ -351,7 +387,7 @@ impl<M> InfillRenderer<M> {
         if let Some(rx) = &self.running {
             match rx.try_recv() {
                 Ok(worker) => {
-                    self.in_flight.clear();
+                    self.in_flight = Arc::default();
                     self.worker = worker;
                     self.running = None;
                 }
@@ -378,9 +414,10 @@ impl<M> InfillRenderer<M> {
                 || self.worker.source.has_work()
             {
                 let mut worker = std::mem::take(&mut self.worker);
-                let mut edits = self.pending.take();
-                if let Some(changes) = &mut edits {
-                    self.in_flight = std::mem::take(&mut changes.regions);
+                worker.props = self.latest_props.clone();
+                let edits = self.pending.take();
+                if let Some(changes) = &edits {
+                    self.in_flight = changes.regions.clone();
                 }
                 let map = map.clone();
                 let (tx, rx) = mpsc::channel();
@@ -607,25 +644,68 @@ mod tests {
             ..simulation::SimulationOptions::LEGACY
         });
         scenarios::builders::grid_city(&mut city, Vec2::splat(32.), 4, 4, 80.);
-        let map = Arc::new(city.sim.map().render_snapshot());
+        use crate::rendering::map_rendering::MapStaging;
+        use simulation::map::{lotfill, Density, ZoneGrid, ZoneKind};
+        use simulation::world_command::WorldCommand;
+
+        let mut changes = city.sim.map().subscribe(UpdateType::all());
+        let mut previous = None;
         let camera = Vec2::splat(160.);
         let mut renderer = InfillRenderer::<usize>::default();
         let mut job: Option<Box<dyn FnOnce() + Send>> = None;
         let mut uploaded = 0;
         let mut visible = BTreeSet::new();
-        for epoch in 1..=16 {
+        let distant = Vec2::splat(900.);
+        let mut painted = false;
+        assert_eq!(
+            SubscriberChunkID::new(camera),
+            SubscriberChunkID::new(distant)
+        );
+        for epoch in 1..=20 {
             let full = epoch == 1 || epoch == 15;
-            let position = if epoch == 13 {
-                camera
-            } else {
-                Vec2::splat(1800.)
+            let paint = |pos, on: bool| WorldCommand::ZonePaint {
+                area: OBB::new(pos, Vec2::X, 16., 16.),
+                kind: on.then_some(ZoneKind::Residential),
+                density: Density::Low,
             };
-            renderer.promote(
-                full,
-                &BTreeMap::from([(SubscriberChunkID::new(position), UpdateType::Building)]),
-                &[],
-                std::iter::empty(),
-            );
+            // Change all nine faces on frame 13, then just one on frame 19.
+            // Every other edit is in the same subscriber bucket, outside the view.
+            let mut covered = None;
+            if epoch == 13 {
+                for x in [72., 152., 232.] {
+                    for y in [72., 152., 232.] {
+                        city.sim.apply_commands([&paint(Vec2::new(x, y), true)]);
+                    }
+                }
+            } else if epoch == 19 {
+                let &(p, _, mesh) = renderer.meshes.values().next().unwrap();
+                covered = Some(mesh);
+                city.sim.apply_commands([&paint(p, true)]);
+            } else {
+                painted = !painted;
+                city.sim.apply_commands([&paint(distant, painted)]);
+            }
+            let (cleared, mut chunks) = changes.take_typed_changes(16);
+            assert!(!cleared);
+            let kind = chunks.get_mut(&SubscriberChunkID::new(camera)).unwrap();
+            assert!(kind.contains(UpdateType::Yard));
+            // Include the identical building notification from the regression.
+            *kind |= UpdateType::Building;
+            let map = {
+                let map = city.sim.map();
+                let zones = city.sim.read::<ZoneGrid>();
+                Arc::new(
+                    map.render_snapshot()
+                        .with_yard(lotfill::yard_plates(&map, &zones))
+                        .with_zones(Arc::new((*zones).clone())),
+                )
+            };
+            let mut staging =
+                MapStaging::new(chunks, previous.take().filter(|_| !full)).track_infill(true);
+            let mut completed = BTreeMap::new();
+            assert!(staging.resume(&map, &mut completed, || true, |_, _| {}));
+            renderer.promote(&completed, staging.infill_regions(), std::iter::empty());
+            previous = Some(map.clone());
             if let Some(run) = job.take() {
                 run();
             }
@@ -656,6 +736,10 @@ mod tests {
                 assert!(drawn.is_empty(), "stale geometry on frame {epoch}");
             } else {
                 assert!(!drawn.is_empty(), "worker starved on frame {epoch}");
+                if let Some(stale) = covered {
+                    assert!(visible.remove(&stale));
+                    assert!(!drawn.contains(&stale), "paint left the old patch visible");
+                }
                 assert!(visible.is_subset(&drawn), "distant edit blanked a mesh");
                 if epoch == 12 {
                     assert!(drawn.len() >= 4, "queue must keep advancing");
@@ -663,6 +747,43 @@ mod tests {
             }
             visible = drawn;
         }
+    }
+
+    #[test]
+    fn infill_prop_changes_preserve_other_picks_in_the_rebuilt_chunk() {
+        use super::super::building_props::{world_aabb, PropPick};
+        use geom::{Vec3, AABB3};
+        let props = |x| {
+            let picks = [x, 500.].map(|x| {
+                let local = AABB3::new(Vec3::ZERO, Vec3::splat(1.));
+                let instance = engine::MeshInstance {
+                    pos: Vec3::new(x, 100., 0.),
+                    dir: Vec3::X,
+                    tint: LinearColor::WHITE,
+                    occ: 0.,
+                };
+                PropPick {
+                    building: simulation::map::BuildingID::from(slotmapd::KeyData::from_ffi(1)),
+                    model: "house".into(),
+                    name: "bench".into(),
+                    kind: 0,
+                    optional: false,
+                    aabb: world_aabb(&instance, &local),
+                    local,
+                    instance,
+                }
+            });
+            std::iter::once(Arc::new(ChunkProps::new(picks.into(), Default::default())))
+        };
+        let mut renderer = InfillRenderer::<usize>::default();
+        let chunks = BTreeMap::from([(SubscriberChunkID::new(Vec2::ZERO), UpdateType::Building)]);
+        renderer.promote(&chunks, Some(std::iter::empty()), props(100.));
+        renderer.pending.take();
+        renderer.promote(&chunks, Some(std::iter::empty()), props(900.));
+        let job = renderer.pending.take().unwrap();
+        let changed = |x| job.regions.iter().any(|a| a.contains(Vec2::new(x, 100.)));
+        assert!(changed(100.) && changed(900.));
+        assert!(!changed(500.));
     }
 
     #[test]
@@ -687,6 +808,7 @@ mod tests {
             };
             let mut edits = Some(Edits {
                 full: epoch == 1,
+                regions: Arc::new(vec![SubscriberChunkID::new(Vec2::splat(512.)).bbox()]),
                 chunks: BTreeMap::from([(
                     SubscriberChunkID::new(Vec2::splat(512.)),
                     UpdateType::Terrain,
@@ -721,5 +843,56 @@ mod tests {
             eprintln!("infill epoch={epoch} roads={} faces={} patches={} frames={n} main_median={:?} main_max={:?} worker_median={:?} worker_max={:?}",
                 map.roads().len(),worker.source.index().len(),uploaded.len(),cpu[n/2],cpu[n-1],background[n/2],background[n-1]);
         }
+
+        // Compare invalidations for the same paint on a fully warm working set.
+        use crate::rendering::map_rendering::MapStaging;
+        use simulation::map::{lotfill, Density, ZoneGrid, ZoneKind};
+        let pos = Vec2::splat(900.);
+        let chunks = BTreeMap::from([(SubscriberChunkID::new(pos), UpdateType::Yard)]);
+        let painted = {
+            let city = city.sim.map();
+            let mut zones = ZoneGrid::default();
+            zones
+                .paint_on_map(
+                    &city,
+                    &OBB::new(pos, Vec2::X, 16., 16.),
+                    Some(ZoneKind::Residential),
+                    Density::Low,
+                )
+                .unwrap();
+            city.render_snapshot()
+                .with_yard(lotfill::yard_plates(&city, &zones))
+                .with_zones(Arc::new(zones))
+        };
+        let coarse = worker
+            .source
+            .refresh(&painted, &chunks, false, focus.center());
+        while worker.source.has_work() {
+            worker.source.build_next(&map);
+        }
+        let mut renderer = InfillRenderer::<()>::default();
+        let map = Arc::new(map);
+        let start = Instant::now();
+        let mut staging = MapStaging::new(chunks, Some(map)).track_infill(true);
+        let mut completed = BTreeMap::new();
+        assert!(staging.resume(&painted, &mut completed, || true, |_, _| {}));
+        renderer.promote(&completed, staging.infill_regions(), std::iter::empty());
+        let staging_time = start.elapsed();
+        let edits = renderer.pending.unwrap();
+        let precise = worker.source.refresh_with_regions(
+            &painted,
+            &completed,
+            false,
+            focus.center(),
+            Some(&edits.regions),
+        );
+        assert!(!precise.invalidated.is_empty());
+        assert!(precise.invalidated.is_subset(&coarse.invalidated));
+        assert!(precise.invalidated.len() < coarse.invalidated.len());
+        eprintln!(
+            "paint invalidated coarse={} precise={} staging={staging_time:?}",
+            coarse.invalidated.len(),
+            precise.invalidated.len()
+        );
     }
 }

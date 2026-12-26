@@ -105,6 +105,35 @@ fn ground_regions_include_both_ends_on_road_addition_and_deletion() {
     }
 }
 
+/// Construction can remove trees without changing any terrain heights.
+pub(super) fn tree_regions(
+    before: &RenderMap,
+    after: &RenderMap,
+    chunk: SubscriberChunkID,
+    dirty: &mut Vec<AABB>,
+) {
+    use simulation::map::infill::voids::ExistingTree;
+    let bounds = chunk.bbox();
+    for (a, b) in [(before, after), (after, before)] {
+        let trees = &a.environment().trees;
+        for (id, _) in trees.query_aabb(bounds.ll, bounds.ur) {
+            let Some((_, tree)) = trees.get(id) else {
+                continue;
+            };
+            let pos = tree.pos;
+            let size = tree.size;
+            if !b
+                .environment()
+                .trees
+                .get(id)
+                .is_some_and(|(_, other)| other.pos == pos && other.size == size)
+            {
+                dirty.push(AABB::new_ll_ur(pos, pos).expand(ExistingTree { pos, size }.radius()));
+            }
+        }
+    }
+}
+
 /// Only the shell ground faces, walks and driveways participate in yard
 /// clipping. Compare their actual footprints, including removed obstacles.
 pub(super) fn yard_regions(

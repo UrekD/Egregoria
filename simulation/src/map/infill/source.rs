@@ -30,7 +30,10 @@ pub struct InfillSource {
 // Query each old and new box independently. A moved stroke must not dirty every face
 // between its old and new locations. Include the rounded raster fringe.
 fn affected_by(index: &BlockIndex, bounds: AABB, dirty: &mut BTreeSet<BlockKey>) {
-    let area = bounds.expand(2.);
+    affected_region(index, bounds.expand(2.), dirty);
+}
+
+fn affected_region(index: &BlockIndex, area: AABB, dirty: &mut BTreeSet<BlockKey>) {
     for chunk in super::super::chunks_covering([area]) {
         dirty.extend(
             index
@@ -148,6 +151,19 @@ impl InfillSource {
         full_refresh: bool,
         focus: Vec2,
     ) -> InfillDelta {
+        self.refresh_with_regions(map, affected, full_refresh, focus, None)
+    }
+
+    /// The renderer supplies the same padded regions used to gate draws and uploads.
+    /// Diagnostics without a pair of pinned snapshots retain chunk invalidation.
+    pub fn refresh_with_regions(
+        &mut self,
+        map: &RenderMap,
+        affected: &BTreeMap<SubscriberChunkID, UpdateType>,
+        full_refresh: bool,
+        focus: Vec2,
+        regions: Option<&[AABB]>,
+    ) -> InfillDelta {
         let mut dirty = BTreeSet::new();
         if full_refresh
             || affected.is_empty()
@@ -168,6 +184,10 @@ impl InfillSource {
             self.pending.clear();
             self.skipped.clear();
             dirty.extend(self.rasters.keys().copied());
+        } else if let Some(regions) = regions {
+            for &area in regions {
+                affected_region(&self.index, area, &mut dirty);
+            }
         } else {
             for (&chunk, kinds) in affected {
                 if kinds.intersects(
