@@ -2876,6 +2876,9 @@ fn standby_window_open(seat_start: i32, calendar: Tick, now: Tick) -> Tick {
 enum Standby {
     Idle(Tick),
     Covered,
+    /// Last observation of an on-duty crew member idle at the station.
+    /// A hold can begin between this observation and the next roster pass.
+    Ready(Tick),
 }
 
 fn update_standby(sim: &Simulation, site: BuildingID, station: &mut Station, now: Tick) {
@@ -2885,42 +2888,50 @@ fn update_standby(sim: &Simulation, site: BuildingID, station: &mut Station, now
     let clock = sim.read::<GameTime>();
     let per_shift = spec.shift_seats() / usize::from(spec.shift_count);
     let mut window = None;
+    let mut ready = false;
     let mut idle = false;
     for (seat, &member) in station.roster.iter().take(spec.shift_seats()).enumerate() {
         let Some(id) = member else { continue };
         let start = ((seat / per_shift) * 8 * 3600) as i32;
         let age = (clock.daytime.daysec() - start).rem_euclid(24 * 3600);
-        if !(8 * 3600..16 * 3600).contains(&age) {
+        let at_station = || {
+            !on_a_call(station, id)
+                && sim.get(id).is_some_and(|h| h.location == Location::Building(site))
+        };
+        if age < 8 * 3600 {
+            ready = ready || at_station();
+            continue;
+        }
+        if age >= 16 * 3600 {
             continue;
         }
         window = Some(standby_window_open(start, clock.tick, now));
-        if holding_over(seat, &spec, &station.roster, sim, site, &clock.daytime)
-            && !on_a_call(station, id)
-            && sim
-                .get(id)
-                .is_some_and(|h| h.location == Location::Building(site))
-        {
+        if holding_over(seat, &spec, &station.roster, sim, site, &clock.daytime) && at_station() {
             idle = true;
             break;
         }
     }
 
-    match station.standby_credit {
-        Some(Standby::Idle(last)) => {
-            station.overtime_ticks += now.0.saturating_sub(last.0);
-        }
-        None if idle => {
-            station.overtime_ticks += now.0.saturating_sub(window.unwrap().0);
-        }
-        _ => {}
+    let credit_from = match station.standby_credit {
+        Some(Standby::Idle(last)) => Some(last),
+        // Only backfill a turnover crossed since the last ready sample.
+        // Losing cover during the same shift opens a hold at this pass.
+        Some(Standby::Ready(last)) if idle => window.filter(|&open| open > last),
+        None if idle => window,
+        _ => None,
+    };
+    if let Some(from) = credit_from {
+        station.overtime_ticks += now.0.saturating_sub(from.0);
     }
     station.standby_credit = if idle {
         Some(Standby::Idle(now))
-    } else if window.is_some() || station.standby_credit.is_some() {
+    } else if window.is_none() && station.standby_credit.is_none() {
+        None
+    } else if ready {
+        Some(Standby::Ready(now))
+    } else {
         // Even a completely vacant roster closes an observed interval.
         Some(Standby::Covered)
-    } else {
-        None
     };
 }
 
@@ -9263,6 +9274,51 @@ mod tests {
             let bare = FireFleet::load(&bytes[..bytes.len() - tail.len()]).unwrap();
             assert_eq!(bare.stations[&site].standby_credit, None);
         });
+    }
+
+    #[test]
+    fn fire_fix_covered_station_counts_turnover_before_the_next_scan() {
+        let (mut test, site, target, crew) = staffed_fire_at_alarm();
+        crate::souls::events::remove_incident(&test.g, target);
+        let Some(crate::SoulID::GoodsCompany(company)) = test.g.read::<BuildingInfos>().owner(site)
+        else {
+            panic!("missing station company");
+        };
+        let morning = fire_spec(&test.g.map(), site).unwrap().shift_seats() / 3;
+        for (seat, x) in [125.0, 315.0].into_iter().enumerate() {
+            let home = test.build_house_near(vec2(x, 435.0));
+            let id = seat_worker(&mut test, site, home);
+            crate::tests::staff(&mut test.g, company, id);
+            let mut fleet = test.g.write::<FireFleet>();
+            let roster = &mut fleet.stations.get_mut(&site).unwrap().roster;
+            roster[seat] = Some(crew[seat]);
+            roster[morning + seat] = Some(id);
+        }
+        let turnover = 8 * TICKS_PER_HOUR;
+        test.g
+            .apply_commands([&crate::world_command::WorldCommand::SetGameTime(
+                GameTime::new(Tick(turnover - 8)),
+            )]);
+        // The morning pair covered the overnight crew. The evening pair
+        // is missing, and this station's next visit falls after 16:00.
+        staffing_changed(&test.g, site);
+        for _ in 0..4 {
+            test.tick_fast();
+        }
+        let credit = |sim: &Simulation| service_station(sim, site).unwrap().overtime_ticks;
+        assert_eq!(credit(&test.g), 0);
+        let mut resumed = Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).unwrap();
+        let mut schedule = Simulation::schedule();
+        for _ in 0..11 {
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+        }
+        for sim in [&mut test.g, &mut resumed] {
+            staffing_changed(sim, site);
+            update_rosters(sim, elapsed_tick(sim));
+            assert_eq!(credit(sim), sim.get_tick() - turnover);
+        }
+        assert_eq!(test.g.hashes(), resumed.hashes());
     }
 
     #[test]
