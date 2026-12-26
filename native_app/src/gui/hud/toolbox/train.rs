@@ -3,6 +3,8 @@ use prototypes::{
     prototypes_iter, BuildingGen, RenderAsset, RollingStockID, RollingStockPrototype, Size2D,
 };
 use simulation::map::BuildingKind;
+use simulation::map_dynamic::transit::{MAX_PASSENGER_STOCK, MAX_RAIL_PLATFORM_M};
+use simulation::transportation::train::train_length;
 use simulation::world_command::WorldCommand;
 use yakui::widgets::List;
 use yakui::{button, divider, label, CrossAxisAlignment, MainAxisAlignment};
@@ -48,7 +50,17 @@ pub fn train_properties(uiw: &UiWorld) {
                 }
                 label(format!("Acceleration: {:.1} m/s^2", state.acceleration));
                 label(format!("Deceleration: {:.1} m/s^2", state.deceleration));
-                label(format!("Total Lenght: {} m", state.total_lenght.ceil()));
+                let length = train_length(&state.wagons).ceil();
+                label(format!("Train length: {length} m"));
+                label(format!(
+                    "Passenger lines: up to {MAX_PASSENGER_STOCK} vehicles"
+                ));
+                label(format!(
+                    "Must fit every platform (max {MAX_RAIL_PLATFORM_M} m)"
+                ));
+                if length > MAX_RAIL_PLATFORM_M {
+                    goryak::textc(goryak::error(), "Too long for passenger service");
+                }
             });
 
             mincolumn(0.5, || {

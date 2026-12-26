@@ -1,5 +1,7 @@
 use goryak::{button_secondary, mincolumn, minrow, on_secondary_container, padxy, textc, tooltip};
-use simulation::map_dynamic::transit::{tram_enabled, LineMode, RailTransit, TramTransit};
+use simulation::map_dynamic::transit::{
+    tram_enabled, LineMode, RailTransit, TramTransit, MAX_RAIL_PLATFORM_M,
+};
 use simulation::map_dynamic::{Transit, TransitLine};
 use simulation::Simulation;
 use slotmapd::Key;
@@ -113,7 +115,8 @@ pub(super) fn properties(uiworld: &UiWorld, tool: Tool) {
                             on_secondary_container(),
                             format!("Platform length · {length:.0} m"),
                         );
-                        let mut slider = yakui::widgets::Slider::new(length, 45.0, 250.0);
+                        let mut slider =
+                            yakui::widgets::Slider::new(length, 45.0, MAX_RAIL_PLATFORM_M.into());
                         slider.step = Some(1.0);
                         if let Some(value) = slider.show().value {
                             state.platform_length = value;

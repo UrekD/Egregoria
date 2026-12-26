@@ -18,7 +18,8 @@ use crate::{ParCommandBuffer, Simulation};
 
 use super::{elapsed_ticks, BusRun, LineID, Router, StopID, Transit};
 
-pub(crate) const MAX_PASSENGER_STOCK: usize = 12;
+pub const MAX_PASSENGER_STOCK: usize = 12;
+pub const MAX_RAIL_PLATFORM_M: f32 = 250.0;
 pub(super) const MAX_RAIL_PLATFORMS: usize = 1_024;
 pub(super) const MAX_RAIL_LINES: usize = 256;
 const MAX_RAIL_RUNS: usize = MAX_RAIL_LINES * 10;
@@ -292,7 +293,7 @@ pub(super) fn platform_pose(map: &Map, spec: RailPlatformSpec) -> Result<Platfor
         || track.kind != LaneKind::Rail
         || !spec.offset.is_finite()
         || !spec.length.is_finite()
-        || !(10.0..=250.0).contains(&spec.length)
+        || !(10.0..=MAX_RAIL_PLATFORM_M).contains(&spec.length)
         || spec.offset < spec.length
         || spec.offset + BERTH_TOLERANCE > track.points.length()
     {
@@ -1844,7 +1845,7 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
             || !platform.offset.is_finite()
             || !platform.length.is_finite()
             || platform.offset < platform.length
-            || !(10.0..=250.0).contains(&platform.length)
+            || !(10.0..=MAX_RAIL_PLATFORM_M).contains(&platform.length)
         {
             return Err("Invalid saved passenger rail platform");
         }
@@ -1912,6 +1913,14 @@ pub(crate) fn validate_rail_snapshot(sim: &Simulation) -> Result<(), &'static st
             })
         {
             return Err("Invalid saved passenger rail line");
+        }
+        // A pending track edit can invalidate a pose, but never changes the
+        // declared platform length. Check fit without rerouting the saved loop.
+        if !line.suspended {
+            let length = train_length(&config.consist);
+            if line.stops.iter().any(|stop| rail.platforms[stop].length < length) {
+                return Err("Saved passenger train exceeds platform length");
+            }
         }
     }
     let mut stock = BTreeMap::<TrainID, Vec<_>>::new();
@@ -2065,7 +2074,7 @@ mod tests {
         assert!(fleet_spec(&consist).is_none());
     }
 
-    fn passenger_rail_loop() -> (Simulation, LineID) {
+    fn rail_platforms(length: f32, switch: bool) -> (Simulation, Vec<StopID>) {
         use crate::map::LanePatternBuilder;
         use crate::world_command::WorldCommand;
         use geom::{vec2, Vec2, OBB};
@@ -2108,6 +2117,17 @@ mod tests {
         for (&from, &to) in corners.iter().zip(corners.iter().cycle().skip(1)) {
             connect(&mut sim, from, to, &rail);
         }
+        if switch {
+            // Split the existing track. Two collinear connections would merge.
+            let junction = vec2(east, (south + north) * 0.5);
+            let spur = WorldCommand::MapMakeConnection {
+                from: project(&sim, junction + Vec2::X * 180.0, 1.0, ProjectFilter::INTER),
+                to: project(&sim, junction, 2.0, ProjectFilter::ROAD),
+                inter: None,
+                pat: rail,
+            };
+            apply(&mut sim, spur);
+        }
         let mut platforms = Vec::new();
         for (road_y, track_y, side) in [(south, south + setback, 1.0), (north, north - setback, -1.0)] {
             let x = 850.0;
@@ -2144,7 +2164,7 @@ mod tests {
                 RailPlatformSpec {
                     station,
                     lane,
-                    length: 50.0,
+                    length,
                     offset: track
                         .points
                         .length_at_proj(track.points.project(vec2(x, track_y).z0())),
@@ -2153,14 +2173,17 @@ mod tests {
             apply(&mut sim, WorldCommand::TransitAddRailPlatform { platform: spec });
             platforms.push(*sim.read::<RailTransit>().platforms.keys().last().unwrap());
         }
-        apply(
-            &mut sim,
-            WorldCommand::TransitCreateRailLine {
-                calls: platforms,
-                consist: vec![RollingStockID::new("passenger-emu-front")],
-                schedule: RailSchedule::default(),
-            },
-        );
+        (sim, platforms)
+    }
+
+    fn passenger_rail_loop() -> (Simulation, LineID) {
+        let (mut sim, calls) = rail_platforms(50.0, false);
+        sim.apply_commands([&WorldCommand::TransitCreateRailLine {
+            calls,
+            consist: vec![RollingStockID::new("passenger-emu-front")],
+            schedule: RailSchedule::default(),
+        }]);
+        assert_eq!(rejections(&sim), []);
         let line = *sim.read::<RailTransit>().lines.keys().next().unwrap();
         (sim, line)
     }
@@ -2633,25 +2656,136 @@ mod tests {
         assert_eq!(sim.read::<crate::economy::Government>().money, money);
     }
 
-    /// Save/snapshot boundary at the new cap: a saved passenger line with
-    /// exactly MAX_PASSENGER_STOCK wagons validates, one wagon more trips the
-    /// "Oversized saved passenger consist" guard.
-    #[test]
-    fn saved_consist_at_and_over_the_cap_validate() {
-        crate::tests::init_test_simulation();
-        let (mut sim, line) = passenger_rail_loop();
-        let consist: Vec<_> = std::iter::once(RollingStockID::new("locomotive"))
-            .chain((1..MAX_PASSENGER_STOCK).map(|_| RollingStockID::new("passenger-wagon")))
-            .collect();
-        let (seats, _, upkeep) = fleet_spec(&consist).unwrap();
-        {
-            let mut rail = sim.write::<RailTransit>();
-            let config = rail.lines.get_mut(&line).unwrap();
-            config.consist = consist.clone();
-            config.capacity = seats;
-            config.daily_upkeep = upkeep;
+    fn twelve_car_command(calls: Vec<StopID>) -> WorldCommand {
+        let mut consist = vec![RollingStockID::new("passenger-wagon"); 12];
+        consist[0] = RollingStockID::new("locomotive");
+        assert_eq!(train_length(&consist), 201.0);
+        WorldCommand::TransitCreateRailLine {
+            calls,
+            consist,
+            schedule: RailSchedule {
+                anchor_elapsed: Tick(120),
+                ..RailSchedule::default()
+            },
         }
-        let train = start_train(&mut sim, line);
+    }
+
+    #[test]
+    fn twelve_car_short_platform_rejected_on_creation_and_reopen() {
+        let (mut short, calls) = rail_platforms(200.0, false);
+        short.apply_commands([&twelve_car_command(calls)]);
+        assert_eq!(rejections(&short), [Rejection::InvalidTrain]);
+        assert!(short.read::<RailTransit>().lines.is_empty());
+
+        let (mut sim, calls) = rail_platforms(201.0, false);
+        sim.apply_commands([&twelve_car_command(calls.clone())]);
+        assert_eq!(rejections(&sim), []);
+        assert!(reloads(&sim).is_ok());
+        sim.write::<RailTransit>()
+            .platforms
+            .get_mut(&calls[1])
+            .unwrap()
+            .length = 200.0;
+        assert!(
+            reloads(&sim).is_err(),
+            "active line cannot fit its second platform"
+        );
+    }
+
+    #[test]
+    fn twelve_car_frame_and_switch_resume_at_and_over_the_cap() {
+        use crate::transportation::train::TrainReservations;
+        use crate::world_command::WorldCommands;
+
+        let (mut sim, calls) = rail_platforms(210.0, true);
+        let mut frame = WorldCommands::default();
+        frame.push(twelve_car_command(calls));
+        let bytes = Bincode::encode(&frame).unwrap();
+        let decoded: WorldCommands = Bincode::decode(&bytes).unwrap();
+        assert_eq!(Bincode::encode(&decoded).unwrap(), bytes);
+        let WorldCommand::TransitCreateRailLine { consist, .. } = &mut frame.commands[0] else {
+            unreachable!()
+        };
+        consist.push(RollingStockID::new("passenger-wagon"));
+        assert!(Bincode::decode::<WorldCommands>(&Bincode::encode(&frame).unwrap()).is_err());
+
+        sim.apply_commands(decoded.iter());
+        assert_eq!(rejections(&sim), []);
+        let line = *sim.read::<RailTransit>().lines.keys().next().unwrap();
+        tick_while(&mut sim, 130, |sim| {
+            sim.read::<RailTransit>().runs.is_empty()
+        });
+        let train = *sim.read::<RailTransit>().runs.keys().next().unwrap();
+        let rider = seat_rider(&mut sim, line, train, 0, 1, 0);
+        let switch = sim
+            .map()
+            .intersections()
+            .values()
+            .find(|i| i.roads.len() == 3)
+            .unwrap()
+            .id;
+        let on_switch = |sim: &Simulation| {
+            let claims = sim.read::<TrainReservations>();
+            claims.localisations.iter().any(|(track, owners)| {
+                matches!(track, TraverseKind::Turn(turn) if turn.parent == switch)
+                    && owners.contains_key(&train)
+            })
+        };
+        tick_while(&mut sim, 3000, |sim| !on_switch(sim));
+        assert_eq!(sim.read::<TrainReservations>().reservations[&switch], train);
+        let mut resumed = reloads(&sim).unwrap();
+        let compare = |a: &Simulation, b: &Simulation| {
+            let left = a.read::<TrainReservations>();
+            let right = b.read::<TrainReservations>();
+            assert_eq!(left.localisations, right.localisations);
+            assert_eq!(left.reservations, right.reservations);
+            assert_eq!(
+                a.get(rider).unwrap().location,
+                b.get(rider).unwrap().location
+            );
+            let run = |s: &Simulation| {
+                let rail = s.read::<RailTransit>();
+                let r = &rail.runs[&train];
+                let passengers = rail.riders(train).collect::<Vec<_>>();
+                (
+                    r.next_call,
+                    r.close_at,
+                    r.slot,
+                    r.call_sequence,
+                    r.leg_started,
+                    passengers,
+                )
+            };
+            assert_eq!(run(a), run(b));
+        };
+        compare(&sim, &resumed);
+        assert_eq!(sim.hashes(), resumed.hashes());
+        assert_eq!(
+            sim.read::<RailTransit>().riders(train).collect::<Vec<_>>(),
+            [rider]
+        );
+        assert_eq!(
+            sim.get(rider).unwrap().location,
+            Location::RailTransit(train)
+        );
+        let (mut live_schedule, mut loaded_schedule) =
+            (Simulation::schedule(), Simulation::schedule());
+        for _ in 0..3000 {
+            sim.tick(&mut live_schedule, []);
+            resumed.tick(&mut loaded_schedule, []);
+            compare(&sim, &resumed);
+            if sim.read::<RailTransit>().runs[&train].call_sequence == 2 {
+                break;
+            }
+        }
+        assert!(!on_switch(&sim));
+        assert_ne!(
+            sim.get(rider).unwrap().location,
+            Location::RailTransit(train)
+        );
+        assert_eq!(sim.read::<RailTransit>().riders(train).count(), 0);
+        assert_eq!(sim.read::<RailTransit>().runs[&train].call_sequence, 2);
+        assert_eq!(sim.hashes(), resumed.hashes());
         let at_cap = sim
             .world()
             .wagons
