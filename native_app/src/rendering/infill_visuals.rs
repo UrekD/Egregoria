@@ -487,7 +487,7 @@ mod tests {
     fn infill_frame_benchmark() {
         use simulation::{MapPreset, SimulationOptions};
         let mut city = scenarios::ScenarioCtx::new(SimulationOptions {
-            terrain_size: 4,
+            terrain_size: simulation::NewGameOptions::MIN_TERRAIN_CHUNKS,
             preset: MapPreset::Flat,
             save_replay: false,
             ..SimulationOptions::LEGACY
