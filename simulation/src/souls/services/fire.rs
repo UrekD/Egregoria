@@ -8847,6 +8847,33 @@ mod tests {
     }
 
     #[test]
+    fn fire2_retired_alarm_clears_real_lane_progress_before_save() {
+        let (mut test, _, target, _, _) = fire_on_spur(true);
+        assert!(crate::souls::events::offer_fixture_fire(&test.g, target));
+        test.tick_fast();
+        let fire = fire_incident(&test.g, target).unwrap();
+        let key = (fire.alarm_tick, target, fire.id);
+        assert_eq!(test.g.read::<FireFleet>().roadside_lane.get(&key), Some(&1));
+        let reload =
+            |sim: &Simulation| Simulation::decode_snapshot(&Bincode::encode(sim).unwrap()).unwrap();
+        let resumed = reload(&test.g);
+        for sim in [&test.g, &resumed] {
+            crate::souls::events::remove_incident(sim, target);
+            let fleet = sim.read::<FireFleet>();
+            assert!(!fleet.alarms.contains_key(&key));
+            assert!(!fleet.routes.dispatch.contains_key(&key));
+            assert!(!fleet.roadside_lane.contains_key(&key));
+        }
+        let mut resumed = reload(&resumed);
+        let mut schedule = Simulation::schedule();
+        for _ in 0..=RETRY_TICKS {
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+        }
+        assert_eq!(test.g.hashes(), resumed.hashes());
+    }
+
+    #[test]
     fn p11_lost_crew_and_retired_alarm_do_not_exhaust_a_lane() {
         let (mut test, station, target, crew) = dense_street_fire();
         crate::souls::events::events_update(&mut test.g);
