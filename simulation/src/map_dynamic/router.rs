@@ -1452,13 +1452,30 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
             return;
         }
 
-        if matches!(h.router.cur_step, Some(RoutingStep::WalkTo(_)))
-            && h.router.target_dest.is_some()
-            && h.it.is_wait_for_reroute().is_some_and(|ticks| ticks > 0)
-            && h.household.on_errand()
+        if matches!(
+            h.router.cur_step,
+            Some(RoutingStep::WalkTo(_) | RoutingStep::WalkProperty(..))
+        ) && h.router.target_dest.is_some()
+            && h.it.failed_walk()
         {
-            h.router.retry_walk();
+            // A positive retry delay means a search actually failed. A
+            // zero delay is the normal first frame of a queued walk.
+            let replan = h.household.on_errand()
+                || h.router.personal_car.is_some()
+                || matches!(h.router.steps.last(), Some(RoutingStep::WaitAtStop { .. }));
+            if let Some(car) = h.router.personal_car {
+                resources.write::<DrivewayTraffic>().properties.release_arrival(car);
+            }
+            let mut parking = resources.write::<ParkingManagement>();
+            if replan {
+                h.router.clear_steps(&mut parking);
+                h.router.retry_walk();
+            } else {
+                h.router.cancel_route(&mut parking);
+                h.router.last_error = Some(RouterError::NoWalkingRoute);
+            }
             h.it = Itinerary::NONE;
+            h.decision.wait = 0;
             return;
         }
 
@@ -5654,6 +5671,29 @@ mod tests {
         ));
         assert!(h.router.target_dest.is_none() && !h.router.has_route_step());
         assert!(!h.router.has_reserved_spot(|_| true));
+    }
+
+    #[test]
+    fn routing_fix_carless_commute_ends_after_failed_walk() {
+        let (mut ctx, human, _, destination) = traffic1_owner_with_car_on(100., 400.);
+        ctx.g.world.edit_human(human, |h| {
+            h.router = Router::new(None);
+            h.router
+                .go_to_for(Destination::Outside(destination), TripPurpose::Work);
+        });
+        parkfix_tick(&mut ctx, human);
+        let mut copy: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        let mut schedule = crate::Simulation::schedule();
+        for _ in 0..30 {
+            parkfix_tick(&mut ctx, human);
+            copy.world.humans[human].decision.wait = u8::MAX;
+            copy.tick(&mut schedule, []);
+        }
+        assert_eq!(ctx.g.hashes(), copy.hashes());
+        let r = &ctx.g.world.humans[human].router;
+        assert!(r.target_dest.is_none() && !r.has_route_step());
+        assert!(matches!(r.last_error, Some(RouterError::NoWalkingRoute)));
     }
 
     #[test]

@@ -728,6 +728,12 @@ impl Itinerary {
         }
     }
 
+    pub(super) fn failed_walk(&self) -> bool {
+        matches!(self.kind, ItineraryKind::WaitForReroute {
+            kind: PathKind::Pedestrian, wait_ticks: 1.., ..
+        })
+    }
+
     pub fn wait_for_reroute(kind: PathKind, dest: Vec3) -> Self {
         Self::retry(kind, ItineraryTarget::Position(dest))
     }
@@ -3086,6 +3092,15 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                           movement: Option<&mut MovementObservation>| {
         let outside = human.location == Location::Outside;
         let has_route_step = human.router.has_route_step();
+        // Keep the diagnostic on the router. A cancelled walk has no
+        // destination to retry when a road later reopens.
+        if !has_route_step
+            && human.router.target_dest.is_none()
+            && matches!(human.router.last_error, Some(super::RouterError::NoWalkingRoute))
+            && human.it.is_wait_for_reroute().is_some()
+        {
+            human.it = Itinerary::NONE;
+        }
         let position = human.trans.pos;
         if outside && human.collider.is_none() && needs_tram_egress(position) {
             human.speed.0 = 0.0;
