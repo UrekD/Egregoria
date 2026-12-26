@@ -73,6 +73,60 @@ fn zone(kind: ZoneKind, density: Density) -> ZoneCell {
     ZoneCell { kind, density }
 }
 
+/// INFILL-2 (0c): the zones2 half of the "incremental == rebuild" comparison. On the zones2
+/// flat-city fixture — prototypes loaded, zoned parcels present — a road deletion driven through
+/// the incremental [`BlockIndex::refresh`] must converge to exactly the block graph a full
+/// [`BlockIndex::rebuild`] produces. Stage 1 deferred this half to the acceptance suite; the Lua
+/// loads run in sim tests, so the comparison lives here.
+#[test]
+fn zones2_block_index_incremental_matches_rebuild() {
+    if !load_staged_prototypes("zones2_block_index_incremental_matches_rebuild") {
+        return;
+    }
+    use crate::map::blocks::BlockIndex;
+    use crate::map::RoadID;
+    use std::collections::BTreeSet;
+
+    let mut sim = flat_city();
+    // A street grid plus a zoned parcel beside it, so the fixture carries zones2 state like the
+    // acceptance tests do.
+    sim.apply_commands([
+        &road(vec3(100.0, 180.0, 0.0), vec3(820.0, 180.0, 0.0)),
+        &road(vec3(300.0, 100.0, 0.0), vec3(300.0, 620.0, 0.0)),
+        &road(vec3(600.0, 100.0, 0.0), vec3(600.0, 620.0, 0.0)),
+        &WorldCommand::ZonePaint {
+            area: OBB::new(vec2(250.0, 230.0), Vec2::X, 40.0, 40.0),
+            kind: Some(ZoneKind::Residential),
+            density: Density::Low,
+        },
+    ]);
+    assert!(
+        !sim.read::<ZoneGrid>().cells().is_empty(),
+        "the fixture carries zoned cells"
+    );
+
+    let mut index = BlockIndex::rebuild(&sim.map());
+    assert!(index.len() >= 1, "the fixture composes at least one block");
+
+    // Remove one street incrementally, then compare against a full rebuild.
+    let victim: RoadID = {
+        let m = sim.map();
+        let pos = |i| m.intersections().get(i).unwrap().pos.xy();
+        m.roads()
+            .iter()
+            .find(|(_, r)| {
+                (pos(r.src) == vec2(100.0, 180.0) && pos(r.dst) == vec2(820.0, 180.0))
+                    || (pos(r.src) == vec2(820.0, 180.0) && pos(r.dst) == vec2(100.0, 180.0))
+            })
+            .map(|(id, _)| id)
+            .expect("the fixture's east-west street")
+    };
+    let touched: BTreeSet<RoadID> = [victim].into_iter().collect();
+    sim.map_mut().remove_road(victim);
+    index.refresh(&sim.map(), &touched);
+    assert_eq!(index, BlockIndex::rebuild(&sim.map()));
+}
+
 #[test]
 fn zones2_acceptance_high_residential_placement_has_a_tower_shell() {
     if !load_staged_prototypes("zones2_acceptance_high_residential_placement_has_a_tower_shell") {
