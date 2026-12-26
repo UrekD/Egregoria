@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use common::timestep::MAX_WARP;
 
 use crate::rendering::immediate::{ImmediateDraw, ImmediateSound};
+use crate::rendering::infill_visuals::InfillRenderer;
 use crate::rendering::world_snapshot::{
     HudSnapshot, LatestViews, MapPrepInput, SelectionView, SnapshotSource, ViewRequest,
     WorldUpdate, WorldView,
@@ -99,6 +100,7 @@ pub struct State {
     staged_map: Option<StagedMap>,
     views: LatestViews,
     prepared: Option<PreparedFrame>,
+    infill: Option<InfillRenderer>,
     report_frame_times: bool,
     immediate_renderer: MeshBuilder<true>,
     automation: Option<Automation>,
@@ -390,6 +392,7 @@ impl engine::framework::State for State {
             staged_map: None,
             views: LatestViews::default(),
             prepared: None,
+            infill: None,
             report_frame_times: std::env::var_os("EGREGORIA_FRAME_TIMINGS").is_some(),
             all_audio: GameAudio::new(&mut ctx.audio),
             sim: world,
@@ -883,6 +886,7 @@ impl State {
         self.staged_map = None;
         self.views.clear();
         self.prepared = None;
+        self.infill = None;
         self.map_renderer = None;
         self.last_live_ui = None;
         self.sampled_step = None;
@@ -931,7 +935,8 @@ impl State {
                     staging: MapStaging::new(
                         std::mem::take(&mut input.affected_chunks),
                         previous.map(|frame| frame.map.clone()),
-                    ),
+                    )
+                    .track_infill(self.infill.is_some()),
                     replacement: full_refresh
                         .then(|| MapRenderer::new(&mut ctx.gfx, &input.source)),
                     input,
@@ -977,6 +982,7 @@ impl State {
                 renderer.promote(
                     &staged.input.source,
                     &staged.input.affected_chunks,
+                    &staged.staging,
                     ctx,
                     staged.input.full_refresh,
                 );
@@ -986,6 +992,13 @@ impl State {
                         staged.input.generation,
                         staged.input.target_epoch,
                         staged.input.captured_at.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                if let Some(infill) = &mut self.infill {
+                    infill.promote(
+                        &staged.input.affected_chunks,
+                        staged.staging.infill_regions(),
+                        renderer.meshb.chunk_props().cloned(),
                     );
                 }
                 self.prepared = Some(PreparedFrame {
@@ -1474,6 +1487,17 @@ impl State {
             &mut self.uiw.write::<ImmediateDraw>(),
             ctx,
         );
+
+        InfillRenderer::set_enabled(
+            &mut self.infill,
+            self.uiw.read::<Settings>().infill_enabled,
+            || map_renderer.meshb.chunk_props().cloned(),
+        );
+        if world_draw {
+            if let Some(infill) = &mut self.infill {
+                infill.draw(&prepared.map, view.stamp, camera.pos.xy(), ctx);
+            }
+        }
 
         map_renderer
             .meshb

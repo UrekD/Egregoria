@@ -73,6 +73,72 @@ fn zone(kind: ZoneKind, density: Density) -> ZoneCell {
     ZoneCell { kind, density }
 }
 
+/// INFILL-2 (0c): the zones2 half of the "incremental == rebuild" comparison. On the zones2
+/// flat-city fixture — prototypes loaded, zoned parcels present — a road deletion driven through
+/// the incremental [`BlockIndex::refresh`] must converge to exactly the block graph a full
+/// [`BlockIndex::rebuild`] produces. Stage 1 deferred this half to the acceptance suite; the Lua
+/// loads run in sim tests, so the comparison lives here.
+#[test]
+fn zones2_block_index_incremental_matches_rebuild() {
+    if !load_staged_prototypes("zones2_block_index_incremental_matches_rebuild") {
+        return;
+    }
+    use crate::map::blocks::BlockIndex;
+    use crate::map::RoadID;
+    use std::collections::BTreeSet;
+
+    let mut sim = flat_city();
+    // Use shared intersection IDs, including the two ends of the street separating
+    // the blocks. A pair of crossing ground commands need not share a junction.
+    let victim = {
+        use crate::map::RoadSegmentKind;
+        let mut map = sim.map_mut();
+        let nodes: Vec<_> = (0..6)
+            .map(|i| {
+                map.add_intersection(vec3(
+                    100. + (i % 2) as f32 * 176.,
+                    100. + (i / 2) as f32 * 176.,
+                    0.,
+                ))
+            })
+            .collect();
+        let pat = LanePatternBuilder::default().build();
+        let roads = [(0, 1), (2, 3), (4, 5), (0, 2), (2, 4), (1, 3), (3, 5)].map(|(a, b)| {
+            map.connect(nodes[a], nodes[b], &pat, RoadSegmentKind::Straight)
+                .expect("connected grid street")
+        });
+        map.finalize_import(&nodes, &roads);
+        roads[1]
+    };
+    sim.apply_commands([&WorldCommand::ZonePaint {
+        area: OBB::new(vec2(250.0, 230.0), Vec2::X, 40.0, 40.0),
+        kind: Some(ZoneKind::Residential),
+        density: Density::Low,
+    }]);
+    assert!(
+        !sim.read::<ZoneGrid>().cells().is_empty(),
+        "the fixture carries zoned cells"
+    );
+
+    let mut index = BlockIndex::rebuild(&sim.map());
+    assert!(index.len() >= 2, "the fixture composes neighbouring blocks");
+    let adjacent = [false, true].map(|forward| {
+        index
+            .key_of(crate::map::blocks::HalfEdge {
+                road: victim,
+                forward,
+            })
+            .expect("the shared street bounds a block on each side")
+    });
+    assert_ne!(adjacent[0], adjacent[1]);
+    let touched: BTreeSet<RoadID> = [victim].into_iter().collect();
+    let faces = index.len();
+    sim.map_mut().remove_road(victim).expect("street removed");
+    index.refresh(&sim.map(), &touched);
+    assert!(index.len() < faces, "the victim really bounds a block");
+    assert_eq!(index, BlockIndex::rebuild(&sim.map()));
+}
+
 #[test]
 fn zones2_acceptance_high_residential_placement_has_a_tower_shell() {
     if !load_staged_prototypes("zones2_acceptance_high_residential_placement_has_a_tower_shell") {

@@ -65,6 +65,8 @@ mod electricity_cache;
 mod height_override;
 pub mod import;
 pub mod infill;
+pub mod junction_deck;
+pub mod lotfill;
 pub(crate) mod land_frontage;
 mod land_ownership;
 mod land_site;

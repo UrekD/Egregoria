@@ -38,6 +38,7 @@ mod compat_p02_disk;
 mod construction_history;
 mod hotfix0161;
 mod hotfix_0161_f;
+mod infill_render;
 mod lifecycle;
 mod ms_kernel;
 mod night_occ;

@@ -6,7 +6,9 @@ use engine::MeshInstance;
 use geom::{Camera, LinearColor, Transform, Vec3};
 use prototypes::{GameDuration, GameTime, Money, RollingStockID};
 use simulation::economy::Government;
-use simulation::map::{Map, MapSubscriber, RemovedProps, RenderMap, SubscriberChunkID, UpdateType};
+use simulation::map::{
+    lotfill, Map, MapSubscriber, RemovedProps, RenderMap, SubscriberChunkID, UpdateType, ZoneGrid,
+};
 use simulation::map_dynamic::{Itinerary, Transit};
 use simulation::multiplayer::chat::Message;
 use simulation::multiplayer::MultiplayerState;
@@ -62,6 +64,7 @@ pub(crate) struct MapCapture {
     changes: MapSubscriber,
     water_revision: u64,
     needs_full: bool,
+    zone_change: bool,
 }
 
 impl MapCapture {
@@ -75,17 +78,23 @@ impl MapCapture {
                 .subscribe_limited(UpdateType::all(), MAX_DIRTY_CHUNKS),
             water_revision: map.environment().water_revision(),
             needs_full: true,
+            zone_change: false,
         }
     }
 
     pub fn capture(
         &mut self,
         map: &Map,
-        sim: Option<&Simulation>,
+        sim: Option<(&Simulation, &Arc<ZoneGrid>)>,
     ) -> Option<MapPrepInput> {
         let (cleared, mut affected_chunks) = self.changes.take_typed_changes(MAX_DIRTY_CHUNKS);
         let water_revision = map.environment().water_revision();
+        let zones_changed = std::mem::take(&mut self.zone_change);
         let full_refresh = std::mem::take(&mut self.needs_full)
+            || (zones_changed
+                && !affected_chunks
+                    .values()
+                    .any(|k| k.intersects(UpdateType::Yard | UpdateType::Water)))
             || cleared
             || (water_revision != self.water_revision
                 && !affected_chunks
@@ -99,10 +108,12 @@ impl MapCapture {
         }
         let base_epoch = self.epoch;
         self.epoch += 1;
-        let source = if let Some(sim) = sim {
+        let source = if let Some((sim, zones)) = sim {
             self.changes
                 .render_snapshot(sim, full_refresh, &affected_chunks)
                 .with_parking_pavement(sim.parking_pavement_snapshot())
+                .with_yard(lotfill::yard_plates(map, zones))
+                .with_zones(zones.clone())
         } else {
             map.render_snapshot()
         };
@@ -207,6 +218,7 @@ pub(crate) struct WorldUpdate {
 #[derive(Default)]
 pub(crate) struct SnapshotSource {
     map: Option<MapCapture>,
+    zones: Option<Arc<ZoneGrid>>,
     pending_map: Option<MapPrepInput>,
     latest: Option<Arc<WorldView>>,
     pending: bool,
@@ -253,7 +265,17 @@ impl SnapshotSource {
             capture.replace_source(&map);
             self.fire_trucks.reset();
         }
-        if let Some(input) = capture.capture(&map, Some(sim)) {
+        let zones = sim.read::<ZoneGrid>();
+        let zone_change = self
+            .zones
+            .as_ref()
+            .is_none_or(|old| old.generation() != zones.generation());
+        capture.zone_change = zone_change;
+        if zone_change || capture.needs_full {
+            self.zones = Some(Arc::new((*zones).clone()));
+        }
+        let zones = self.zones.as_ref().unwrap();
+        if let Some(input) = capture.capture(&map, Some((sim, zones))) {
             if let Some(pending) = &mut self.pending_map {
                 pending.merge(input);
             } else {

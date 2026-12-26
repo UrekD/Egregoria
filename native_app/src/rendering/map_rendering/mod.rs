@@ -19,14 +19,17 @@ use terrain::TerrainRender;
 use crate::rendering::immediate::ImmediateDraw;
 use crate::rendering::map_rendering::lamps::LampsRender;
 use crate::rendering::map_rendering::trees::TreesRender;
+use crate::rendering::map_rendering::yard::YardMeshes;
 
 mod frontage;
+mod ground_changes;
 mod lamps;
 mod map_mesh;
 mod placeholder_color;
-mod terrain;
+pub(super) mod terrain;
 mod trees;
 mod water;
+pub(super) mod yard;
 
 use frontage::FrontageInvalidation;
 pub(crate) use map_mesh::intersection_mesh;
@@ -69,6 +72,10 @@ fn client_max_ground_preview_restores_debug_disc() {
 pub(crate) struct MapStaging {
     remaining: BTreeMap<SubscriberChunkID, UpdateType>,
     frontages: Option<FrontageInvalidation>,
+    previous: Option<Arc<RenderMap>>,
+    road_regions: Vec<geom::AABB>,
+    reservations: Option<Vec<geom::AABB>>,
+    yard_regions: Vec<geom::AABB>,
 }
 
 impl MapStaging {
@@ -77,6 +84,7 @@ impl MapStaging {
         previous: Option<Arc<RenderMap>>,
     ) -> Self {
         let frontages = previous
+            .clone()
             .filter(|_| {
                 remaining
                     .values()
@@ -86,10 +94,31 @@ impl MapStaging {
         Self {
             remaining,
             frontages,
+            previous,
+            road_regions: Vec::new(),
+            reservations: None,
+            yard_regions: Vec::new(),
         }
     }
 
-    fn resume(
+    pub(crate) fn track_infill(mut self, enabled: bool) -> Self {
+        self.reservations = (enabled && self.previous.is_some()).then(Vec::new);
+        self
+    }
+
+    /// Missing history (including enabling infill mid-stage) requires a full refresh.
+    pub(crate) fn infill_regions(&self) -> Option<impl Iterator<Item = geom::AABB> + '_> {
+        let reservations = self.reservations.as_ref()?;
+        Some(
+            self.road_regions
+                .iter()
+                .chain(&self.yard_regions)
+                .chain(reservations)
+                .copied(),
+        )
+    }
+
+    pub(super) fn resume(
         &mut self,
         map: &RenderMap,
         completed: &mut BTreeMap<SubscriberChunkID, UpdateType>,
@@ -104,6 +133,18 @@ impl MapStaging {
         }
         while !self.remaining.is_empty() && can_continue() {
             let (chunk, kinds) = self.remaining.pop_first().unwrap();
+            if let Some(before) = &self.previous {
+                if kinds.intersects(UpdateType::Road | UpdateType::RoadSupport) {
+                    ground_changes::road_regions(before, map, chunk, &mut self.road_regions);
+                }
+                ground_changes::yard_regions(before, map, chunk, kinds, &mut self.yard_regions);
+                if let Some(regions) = &mut self.reservations {
+                    map.infill_reservation_changes(before, chunk, regions);
+                    if kinds.contains(UpdateType::Terrain) {
+                        ground_changes::tree_regions(before, map, chunk, regions);
+                    }
+                }
+            }
             stage_chunk(chunk, kinds);
             completed.insert(chunk, kinds);
         }
@@ -118,6 +159,7 @@ pub struct MapRenderer {
     pub trees: TreesRender,
     water: WaterRender,
     pub lamps: LampsRender,
+    yard: YardMeshes,
     changes: MapSubscribers,
     debug_preview: Option<GroundOverlayDisc>,
 }
@@ -140,6 +182,7 @@ impl MapRenderer {
             terrain: TerrainRender::new(gfx, map),
             water: WaterRender::new(&changes),
             lamps: LampsRender::new(),
+            yard: YardMeshes::new(gfx),
             changes,
             debug_preview: None,
         };
@@ -188,9 +231,11 @@ impl MapRenderer {
         &mut self,
         map: &RenderMap,
         chunks: &BTreeMap<SubscriberChunkID, UpdateType>,
+        staging: &MapStaging,
         ctx: &mut Context,
         full_refresh: bool,
     ) {
+        self.yard.invalidate(staging);
         self.meshb.promote();
         self.trees.promote();
         if full_refresh {
@@ -307,6 +352,7 @@ impl MapRenderer {
 
         let map_start = ctx.gfx.profile_timer();
         self.meshb.draw(map, cam, options, ctx);
+        self.yard.draw(map, cam, ctx);
 
         Self::signals_render(map, time, cam, &ctx.gfx.frustrum, draw);
         ctx.gfx.profile_elapsed(CpuPhase::MapMesh, map_start);
