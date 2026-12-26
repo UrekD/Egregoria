@@ -1,6 +1,6 @@
 use crate::economy::{BudgetCategory, Government};
 use crate::map::building_parking::ParkingLayout;
-use crate::map::districts::{DCell, DistrictID, Districts, DistrictState, PreparedPaint};
+use crate::map::districts::{DCell, DistrictID, DistrictState, Districts, PreparedPaint};
 use crate::map::{
     same_record, BuildingID, BuildingKind, IntersectionID, LaneID, Map, MapPatch, ProjectFilter,
     ProjectKind, RecordPatch, RemovedProps, RemovedSet, RoadID, SubscriberChunkID, TraverseKind,
@@ -84,7 +84,10 @@ impl ConstructionHistory {
     ) {
         let mut entry = Entry::default();
         for &cell in &paint.cells {
-            let before = districts.cells.get(&cell).copied()
+            let before = districts
+                .cells
+                .get(&cell)
+                .copied()
                 .filter(|id| districts.defs[id].state == DistrictState::Active);
             if before != target {
                 entry.stroke.0.insert(cell, [before, target]);
@@ -523,7 +526,10 @@ impl Entry {
             for (cell, sides) in &self.stroke.0 {
                 if districts.cells.get(cell).copied() != sides[from]
                     || sides.iter().flatten().any(|id| {
-                        districts.defs.get(id).is_none_or(|d| d.state != DistrictState::Active)
+                        districts
+                            .defs
+                            .get(id)
+                            .is_none_or(|d| d.state != DistrictState::Active)
                     })
                 {
                     return Err(Rejection::ConstructionChanged);
@@ -531,10 +537,12 @@ impl Entry {
             }
             drop(districts);
             let debit = if redo { self.spent } else { -self.spent };
-            let cost = WorldCommand::affordable_cost(sim, i64::try_from(debit).ok().map(Money::new_inner))?;
-            sim.write::<Districts>().restore_stroke(
-                self.stroke.0.iter().map(|(&cell, sides)| (cell, sides[to])),
-            );
+            let cost = WorldCommand::affordable_cost(
+                sim,
+                i64::try_from(debit).ok().map(Money::new_inner),
+            )?;
+            sim.write::<Districts>()
+                .restore_stroke(self.stroke.0.iter().map(|(&cell, sides)| (cell, sides[to])));
             WorldCommand::charge_construction(sim, cost, BudgetCategory::Construction);
             return Ok(());
         }

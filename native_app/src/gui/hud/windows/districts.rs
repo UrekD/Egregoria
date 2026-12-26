@@ -217,7 +217,11 @@ impl DistrictWindow {
                                     }
                                     *creating = None;
                                 }
-                                textc(on_primary_container(), format!("{cells} cells"));
+                                let paid = districts.last_tax_receipts(id);
+                                textc(
+                                    on_primary_container(),
+                                    format!("{cells} cells · {paid} last hour"),
+                                );
                             });
                         }
                     });
@@ -364,6 +368,11 @@ fn edit_form(
         quoted_button(uiw, sim, "Save name and color", command);
     }
 
+    let receipts = sim.read::<Districts>().last_tax_receipts(id);
+    textc(
+        on_primary_container(),
+        format!("Taxes collected last hour · {receipts}"),
+    );
     textc(on_primary_container(), "Local tax adjustments");
     let budget = sim.read::<Budget>();
     for (zone, delta) in ZoneKind::TAXABLE

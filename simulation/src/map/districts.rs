@@ -77,6 +77,8 @@ pub struct Districts {
     pub(crate) next_id: u32,
     pub defs: BTreeMap<DistrictID, District>,
     pub cells: BTreeMap<DCell, DistrictID>,
+    /// Nonzero deposits from the last completed budget hour.
+    pub(crate) receipts: BTreeMap<DistrictID, Money>,
     #[serde(skip)]
     pub cells_by_district: BTreeMap<DistrictID, BTreeSet<DCell>>,
     // Separate queues let already-empty definitions spend the shared budget first.
@@ -94,6 +96,7 @@ pub struct Districts {
 impl PartialEq for Districts {
     fn eq(&self, other: &Self) -> bool {
         self.next_id == other.next_id && self.defs == other.defs && self.cells == other.cells
+            && self.receipts == other.receipts
     }
 }
 
@@ -224,6 +227,10 @@ pub(crate) fn validate_district_paint_area(area: &OBB) -> Result<(), Rejection> 
 }
 
 impl Districts {
+    pub fn last_tax_receipts(&self, id: DistrictID) -> Money {
+        self.receipts.get(&id).copied().unwrap_or(Money::ZERO)
+    }
+
     /// Cells of districts being removed read as undistricted.
     pub fn at(&self, p: Vec2) -> Option<DistrictID> {
         if !p.is_finite() {
@@ -360,7 +367,10 @@ impl Districts {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    pub(crate) fn restore_stroke(&mut self, cells: impl Iterator<Item = (DCell, Option<DistrictID>)>) {
+    pub(crate) fn restore_stroke(
+        &mut self,
+        cells: impl Iterator<Item = (DCell, Option<DistrictID>)>,
+    ) {
         for (cell, target) in cells {
             self.set_cell(cell, target);
         }
@@ -421,6 +431,11 @@ impl Districts {
                 .map_err(|reason| format!("invalid district {id:?}: {reason:?}"))?;
         }
 
+        for (id, amount) in &self.receipts {
+            if !self.defs.contains_key(id) || *amount <= Money::ZERO {
+                return Err(format!("invalid tax receipt for {id:?}"));
+            }
+        }
         let bounds = map.environment().bounds();
         for (&cell, id) in &self.cells {
             if !self.defs.contains_key(id) {
@@ -481,6 +496,7 @@ pub fn districts_removal_update(sim: &mut Simulation) {
             break;
         };
         districts.defs.remove(&id);
+        districts.receipts.remove(&id);
         removed += 1;
         districts.bump_revision();
     }
@@ -501,6 +517,7 @@ pub fn districts_removal_update(sim: &mut Simulation) {
             districts.cells_by_district.remove(&id);
             districts.removing.remove(&id);
             districts.defs.remove(&id);
+            districts.receipts.remove(&id);
         }
         districts.bump_revision();
     }
@@ -542,6 +559,10 @@ impl WireDecode for Districts {
             })?,
             cells: r.map_entries(MIN_DISTRICT_CELL_ENTRY_BYTES, |r| {
                 Ok(((r.i32()?, r.i32()?), DistrictID(r.u32()?)))
+            })?,
+            // Two varints, each at least one byte.
+            receipts: r.map_entries(2, |r| {
+                Ok((DistrictID(r.u32()?), Money::new_inner(r.i64()?)))
             })?,
             ..Self::default()
         })
@@ -761,6 +782,67 @@ mod tests {
             assert_eq!(districts.removed_last_tick, removed);
             assert_eq!(districts.defs.contains_key(&id), remaining != 0);
         }
+    }
+
+    #[test]
+    fn district_large_map_paint_and_tax_lookup_cost() {
+        use std::time::Instant;
+
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(16, 0).unwrap();
+        let map = sim.map();
+        let mut districts = Districts::default();
+        let id = DistrictID(0);
+        districts
+            .quote_create("West", 0)
+            .unwrap()
+            .commit(&mut districts);
+        districts
+            .quote_policy(
+                id,
+                Policy {
+                    tax_delta_permille: [17, 0, 0, 0],
+                    ..Policy::default()
+                },
+            )
+            .unwrap()
+            .commit(&mut districts);
+
+        let side = (map.environment().bounds().size().x / DISTRICT_CELL_M) as i32;
+        assert_eq!(side, 256);
+        let width = (ZoneGrid::MAX_PAINT_SIDE / DISTRICT_CELL_M) as i32;
+        let mut strokes = 0;
+        let mut work = 0;
+        let started = Instant::now();
+        PAINT_RASTER_PASSES.with(|v| v.set(0));
+        for x in (0..side).step_by(width as usize) {
+            for y in (0..side).step_by(width as usize) {
+                let size =
+                    vec2(width.min(side - x) as f32, width.min(side - y) as f32) * DISTRICT_CELL_M;
+                let center = vec2(x as f32, y as f32) * DISTRICT_CELL_M + size * 0.5;
+                let area = OBB::new(center, Vec2::X, size.x, size.y);
+                let paint = districts
+                    .prepare_paint(&map, &area, Some(id), &mut DistrictMeter::default())
+                    .unwrap();
+                assert!(paint.work <= PAINT_WIRE_DESCRIPTORS as u64);
+                assert_eq!(paint.cost, Money::new_bucks(paint.cells.len() as i64));
+                work += paint.work;
+                PreparedDistrictEdit::Paint(Some(id), paint).commit(&mut districts);
+                strokes += 1;
+            }
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(PAINT_RASTER_PASSES.with(std::cell::Cell::get), strokes);
+        assert_eq!(districts.cells.len(), 65_536);
+        let started = Instant::now();
+        let mut sum = 0_u64;
+        for i in 0..65_536 {
+            let center = vec2((i % side) as f32 + 0.5, (i / side) as f32 + 0.5) * DISTRICT_CELL_M;
+            sum += u64::from(districts.effective_rate(90, ZoneKind::Residential, center));
+        }
+        let lookup = started.elapsed();
+        assert_eq!(sum, 65_536 * 107);
+        eprintln!("District cost for 65,536 cells: {strokes} strokes in {elapsed:?}, {work} work units, 65,536 tax lookups in {lookup:?}");
     }
 
     #[test]

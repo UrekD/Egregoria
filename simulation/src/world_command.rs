@@ -1195,7 +1195,8 @@ impl PreparedAction<'_> {
                 if budget.track_district_strokes {
                     if let PreparedDistrictEdit::Paint(target, paint) = &edit {
                         let districts = sim.resources.read::<Districts>();
-                        sim.construction_history.record_stroke(&districts, *target, paint);
+                        sim.construction_history
+                            .record_stroke(&districts, *target, paint);
                     }
                 }
                 WorldCommand::charge_construction(sim, edit.cost(), construction);
@@ -2963,7 +2964,9 @@ impl WorldCommand {
                     validate_district_name(name).and_then(|_| validate_district_color(*color)),
                 );
             }
-            DistrictPaint { area, .. } => return district_shape(validate_district_paint_area(area)),
+            DistrictPaint { area, .. } => {
+                return district_shape(validate_district_paint_area(area))
+            }
             DistrictSetPolicy { policy, .. } => {
                 return district_shape(validate_district_policy(*policy))
             }

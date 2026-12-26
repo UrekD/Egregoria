@@ -1,7 +1,7 @@
 pub use crate::economy::balance::DEFAULT_TAX_RATE_PERMILLE;
 use crate::economy::income::DemandP10;
 use crate::economy::Government;
-use crate::map::districts::Districts;
+use crate::map::districts::{DistrictID, Districts};
 use crate::map::{Building, BuildingKind, Map, ZoneKind};
 use crate::map_dynamic::{active_business, BuildingInfos};
 use crate::souls::residence::Residences;
@@ -244,19 +244,27 @@ pub fn budget_update(world: &mut World, resources: &mut Resources) {
     let publish_local_rates = districts.next_id != 0;
     let budget = resources.read::<Budget>();
     let mut rates_by_building = BTreeMap::new();
+    let mut local_weights = BTreeMap::<(ZoneKind, DistrictID), i128>::new();
     let mut taxable_levels = BTreeMap::<ZoneKind, (i128, i128)>::new();
     let mut add_tax_base = |building: &Building, zone, levels| {
         let (total, weighted) = taxable_levels.entry(zone).or_default();
         *total += levels;
         if use_local_rates {
-            let rates: &mut [u16; 4] = rates_by_building.entry(building.id).or_insert_with(|| {
-                let policy = districts
-                    .at_building(building)
-                    .map_or_else(Default::default, |id| districts.defs[&id].policy);
-                std::array::from_fn(|i| policy.rate_at_index(budget.tax_rate(ZoneKind::TAXABLE[i]), i))
+            let (district, rates) = rates_by_building.entry(building.id).or_insert_with(|| {
+                let district = districts.at_building(building);
+                let policy =
+                    district.map_or_else(Default::default, |id| districts.defs[&id].policy);
+                let rates: [u16; 4] = std::array::from_fn(|i| {
+                    policy.rate_at_index(budget.tax_rate(ZoneKind::TAXABLE[i]), i)
+                });
+                (district, rates)
             });
             let index = ZoneKind::TAXABLE.iter().position(|&kind| kind == zone).unwrap();
-            *weighted += levels * i128::from(rates[index]);
+            let weight = levels * i128::from(rates[index]);
+            *weighted += weight;
+            if let Some(id) = *district {
+                *local_weights.entry((zone, id)).or_default() += weight;
+            }
         }
     };
     for human in world.humans.values().filter(|human| human.work.is_some()) {
@@ -305,6 +313,7 @@ pub fn budget_update(world: &mut World, resources: &mut Resources) {
         }
     }
     drop(budget);
+    drop(districts);
 
     let lane_metres: f64 = map
         .roads()
@@ -347,6 +356,7 @@ pub fn budget_update(world: &mut World, resources: &mut Resources) {
     let mut budget = resources.write::<Budget>();
     let day = budget_day(hour * TICKS_PER_HOUR);
     let mut effective_tax_permille = [None; 4];
+    let mut receipts = BTreeMap::new();
     for (zone, (levels, weighted)) in taxable_levels {
         let weighted = if use_local_rates {
             weighted
@@ -357,13 +367,31 @@ pub fn budget_update(world: &mut World, resources: &mut Resources) {
             let index = ZoneKind::TAXABLE.iter().position(|&kind| kind == zone).unwrap();
             effective_tax_permille[index] = Some((weighted / levels) as u16);
         }
-        budget.accrue_hour(
-            &mut government,
-            day,
-            BudgetCategory::Tax(zone),
-            weighted * i128::from(TAX_BASE_PER_LEVEL_DAY.inner()),
-            1000,
-        );
+        // Settle in district ID order followed by the undistricted share.
+        // All portions use the same category remainder, preserving the city's
+        // rounding. Record only what actually fit in the treasury.
+        let mut outside = weighted;
+        let mut settle = |weight| {
+            let opening = government.money;
+            budget.accrue_hour(
+                &mut government,
+                day,
+                BudgetCategory::Tax(zone),
+                weight * i128::from(TAX_BASE_PER_LEVEL_DAY.inner()),
+                1000,
+            );
+            government.money - opening
+        };
+        for (&(_, id), &weight) in
+            local_weights.range((zone, DistrictID(0))..=(zone, DistrictID(u32::MAX)))
+        {
+            outside -= weight;
+            let paid = settle(weight);
+            if paid > Money::ZERO {
+                *receipts.entry(id).or_insert(Money::ZERO) += paid;
+            }
+        }
+        settle(outside);
     }
     budget.accrue_hour(
         &mut government,
@@ -386,6 +414,7 @@ pub fn budget_update(world: &mut World, resources: &mut Resources) {
     Budget::apply(resources, BudgetCategory::ServiceUpkeep, service_delta);
     // Keep an unedited city's optional resource at its hash-neutral default.
     if publish_local_rates {
+        resources.write::<Districts>().receipts = receipts;
         resources.write::<DemandP10>().effective_tax_permille = effective_tax_permille;
     }
 }
@@ -409,7 +438,121 @@ mod tests {
         BuildingGen, FreightStationPrototypeID, GameTime, GoodsCompanyID, ResidencePrototypeID,
     };
 
-    fn advance_budget_ticks(sim: &mut Simulation, ticks: u64) {
+    #[test]
+    fn district_player_taxes_repaint_resume_and_replay() {
+        use crate::map::districts::{DistrictID, Policy, DISTRICT_CELL_M};
+        use crate::utils::replay::SimulationReplayLoader;
+        use common::saveload::SnapshotRevision;
+        use WorldCommand::*;
+
+        // Begin at a staffed city checkpoint. Both workers share one mixed-use
+        // employer but live in different districts.
+        let (mut ctx, mixed, company) = crate::map_dynamic::accounting_site(true);
+        let house = ctx.build_house_near(vec2(385.0, 130.0));
+        for home in [mixed, house] {
+            let worker = spawn_human(&mut ctx.g, home).unwrap();
+            let world = ctx.g.world_mut_unchecked();
+            world.humans[worker].work = Some(Work::new(mixed, WorkKind::Worker, 0.0));
+            world.companies[company].workers.0.push(worker);
+        }
+        crate::tests::reseat(&ctx.g);
+        let mut city = ctx.g;
+        let checkpoint = Bincode::encode(&city).unwrap();
+        let a = DistrictID(0);
+        let b = DistrictID(1);
+        let paint = |home: crate::map::BuildingID, district| {
+            let center = city.map().get(home).unwrap().obb.center();
+            let cell = (center / DISTRICT_CELL_M).floor() + Vec2::splat(0.5);
+            DistrictPaint {
+                area: OBB::new(
+                    cell * DISTRICT_CELL_M,
+                    Vec2::X,
+                    DISTRICT_CELL_M,
+                    DISTRICT_CELL_M,
+                ),
+                district: Some(district),
+            }
+        };
+        let draw = [
+            DistrictCreate {
+                name: "Market".into(),
+                color: 2,
+            },
+            DistrictCreate {
+                name: "Hill".into(),
+                color: 4,
+            },
+            paint(mixed, a),
+            paint(house, b),
+        ];
+        let raise = [DistrictSetPolicy {
+            id: b,
+            policy: Policy {
+                tax_delta_permille: [30, 0, 0, 0],
+                ..Policy::default()
+            },
+        }];
+        let repaint = [paint(house, a)];
+        let receipts =
+            |sim: &Simulation| [a, b].map(|id| sim.read::<Districts>().last_tax_receipts(id));
+        let total = |sim: &Simulation| {
+            ZoneKind::TAXABLE
+                .into_iter()
+                .map(|z| sim.read::<Budget>().total(BudgetCategory::Tax(z)))
+                .sum::<i128>()
+        };
+        let settle = |sim: &mut Simulation, edits: &[WorldCommand]| {
+            let before = total(sim);
+            sim.apply_commands(edits);
+            advance_budget_ticks(sim, TICKS_PER_HOUR);
+            let paid = receipts(sim);
+            assert_eq!(
+                total(sim) - before,
+                i128::from(paid.into_iter().sum::<Money>().inner())
+            );
+            paid
+        };
+        assert_eq!(
+            settle(&mut city, &draw),
+            [Money::new_cents(225), Money::new_cents(75)]
+        );
+        assert_eq!(
+            settle(&mut city, &raise),
+            [Money::new_cents(225), Money::new_bucks(1)]
+        );
+        city.apply_commands(&repaint);
+        let mut resumed: Simulation = Bincode::decode(&Bincode::encode(&city).unwrap()).unwrap();
+        assert_eq!(
+            receipts(&resumed),
+            [Money::new_cents(225), Money::new_bucks(1)]
+        );
+        assert_eq!(resumed.hashes(), city.hashes());
+        for sim in [&mut city, &mut resumed] {
+            assert_eq!(settle(sim, &[]), [Money::new_bucks(3), Money::ZERO]);
+        }
+        assert_eq!(resumed.hashes(), city.hashes());
+
+        let mut playback: Simulation = Bincode::decode(&checkpoint).unwrap();
+        let mut loader = SimulationReplayLoader::checkpoint_playback(
+            Tick(playback.get_tick()),
+            SnapshotRevision::new(1),
+            3 * TICKS_PER_HOUR,
+            [
+                (0, false, draw.as_slice()),
+                (TICKS_PER_HOUR, false, raise.as_slice()),
+                (2 * TICKS_PER_HOUR, false, repaint.as_slice()),
+            ],
+        )
+        .unwrap();
+        loader.speed = TICKS_PER_HOUR as usize;
+        let mut schedule = budget_schedule();
+        for hour in 1..=3 {
+            assert_eq!(loader.advance_tick(&mut playback, &mut schedule), hour == 3);
+        }
+        assert_eq!(playback.hashes(), city.hashes());
+    }
+
+    fn budget_schedule() -> SeqSchedule {
         let mut schedule = SeqSchedule::default();
         schedule.add_system(Box::new(RunnableFn {
             name: "budget_update",
@@ -418,6 +561,11 @@ mod tests {
                 budget_update(world, resources);
             },
         }));
+        schedule
+    }
+
+    fn advance_budget_ticks(sim: &mut Simulation, ticks: u64) {
+        let mut schedule = budget_schedule();
         for _ in 0..ticks {
             sim.tick(&mut schedule, &[]);
         }

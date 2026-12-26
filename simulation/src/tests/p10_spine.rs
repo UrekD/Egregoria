@@ -247,6 +247,7 @@ fn sample_resources(
                 ..sample_district()
             },
         )]),
+        receipts: BTreeMap::from([(district, prototypes::Money::new_inner(12345))]),
         cells: BTreeMap::from([
             ((-(index as i32), index as i32), district),
             ((0, 0), district),
@@ -423,7 +424,7 @@ fn wire_reader_rejects_duplicate_and_non_ascending_keys() {
     for xs in [[1, 1], [2, 1]] {
         let cells = xs.map(|x| ((x, 0_i32), DistrictID(0)));
         let defs = BTreeMap::from([(DistrictID(0), sample_district())]);
-        let bytes = Bincode::encode(&(1_u32, &defs, cells.as_slice())).unwrap();
+        let bytes = Bincode::encode(&(1_u32, &defs, cells.as_slice(), 0_u64)).unwrap();
         assert!(Bincode::decode::<Districts>(&bytes).is_ok());
         assert!(WireReader::decode::<Districts>(&bytes)
             .unwrap_err()
@@ -956,10 +957,8 @@ fn p10_accepts_district_variants_in_versioned_replays() {
             .unwrap_or_else(|error| panic!("{}: {error}", command.kind()));
         assert!(!replay.obsolete_recording_discarded());
         assert_eq!(replay.command_count(), 1);
-        let replay =
-            ReplayJson::decode_snapshot(bytes.as_bytes()).unwrap_or_else(|error| {
-                panic!("{}: {error}", command.kind())
-            });
+        let replay = ReplayJson::decode_snapshot(bytes.as_bytes())
+            .unwrap_or_else(|error| panic!("{}: {error}", command.kind()));
         assert!(!replay.obsolete_recording_discarded());
         assert_eq!(replay.command_count(), 1);
     }
@@ -972,7 +971,10 @@ fn p10_rejects_stale_protocol_even_for_ordinary_commands() {
     let command = String::from_utf8(JSON::encode(&WorldCommand::MapLoadParis).unwrap()).unwrap();
     let bytes = format!(
         r#"{{"version":"{}+commands.9","registry":{registry},"revision":1,"enabled":true,"commands":[[1,{command}]],"last_tick_recorded":1}}"#,
-        crate::utils::replay::replay_version().split_once('+').unwrap().0
+        crate::utils::replay::replay_version()
+            .split_once('+')
+            .unwrap()
+            .0
     );
     assert!(matches!(
         ReplayJson::decode_sidecar(bytes.as_bytes(), Some(SnapshotRevision::new(1))),
@@ -1042,7 +1044,9 @@ fn p10_saves_slot_with_district_commands_in_its_replay() {
         ..NewGameOptions::default()
     })
     .unwrap();
-    let root = Scratch(std::path::Path::new(".sefke/tmp").join(format!("egr-p10-export-{}", std::process::id())));
+    let root = Scratch(
+        std::path::Path::new(".sefke/tmp").join(format!("egr-p10-export-{}", std::process::id())),
+    );
     fs::create_dir_all(&root.0).unwrap();
     let slot = SlotId::new("p10-export").unwrap();
     assert!(matches!(
@@ -1058,7 +1062,10 @@ fn p10_saves_slot_with_district_commands_in_its_replay() {
     let before = city.read::<crate::Replay>().command_count();
     let commands = district_commands();
     city.apply_commands(&commands);
-    assert_eq!(city.read::<Districts>().defs[&DistrictID(0)].state, DistrictState::Removing);
+    assert_eq!(
+        city.read::<Districts>().defs[&DistrictID(0)].state,
+        DistrictState::Removing
+    );
     assert!(matches!(
         city.save_to_slot(&root.0, &slot, SnapshotRevision::new(2)),
         Ok(crate::SavePhase::Complete)
@@ -1069,7 +1076,10 @@ fn p10_saves_slot_with_district_commands_in_its_replay() {
     assert!(!replay.obsolete_recording_discarded());
     let count = replay.command_count();
     assert_eq!(count, before + commands.len());
-    let last = replay.commands(count - 1..count).next().expect("last command");
+    let last = replay
+        .commands(count - 1..count)
+        .next()
+        .expect("last command");
     assert!(matches!(last, WorldCommand::DistrictRemove { .. }));
     let (mut playback, mut loader) = Simulation::from_replay(replay);
     assert!(loader.advance_tick(&mut playback, &mut Simulation::schedule()));
@@ -1610,6 +1620,13 @@ fn validate_households_rejects_each_negative_fixture() {
     };
     *sim.write::<Districts>() = fresh_districts();
     validate_households(sim).unwrap();
+    check_district("orphan receipts", "invalid tax receipt", &|d| {
+        d.receipts
+            .insert(DistrictID(99), prototypes::Money::new_bucks(1));
+    });
+    check_district("negative receipts", "invalid tax receipt", &|d| {
+        d.receipts.insert(id, prototypes::Money::new_inner(-1));
+    });
     check_district("off-map cell", "off the map", &|districts| {
         districts.cells.insert((-1, 0), id);
     });

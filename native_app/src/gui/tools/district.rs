@@ -195,13 +195,21 @@ fn draw_districts(sim: &Simulation, uiw: &UiWorld, districts: &Districts) {
     for x in low.x as i32..=high.x as i32 {
         let column = (x, low.y as i32)..=(x, high.y as i32);
         for (&(x, y), id) in districts.cells.range(column) {
-            let Some(district) = districts.defs.get(id).filter(|d| d.state == DistrictState::Active) else {
+            let Some(district) = districts
+                .defs
+                .get(id)
+                .filter(|d| d.state == DistrictState::Active)
+            else {
                 continue;
             };
             let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * DISTRICT_CELL_M;
             let area = OBB::new(center, Vec2::X, DISTRICT_CELL_M, DISTRICT_CELL_M);
-            let z = env.true_height(center).unwrap_or_default().max(water_floor(env, &area));
-            draw.obb(area, z + 0.4).color(linear_color(swatch(district.color)).a(0.35));
+            let z = env
+                .true_height(center)
+                .unwrap_or_default()
+                .max(water_floor(env, &area));
+            draw.obb(area, z + 0.4)
+                .color(linear_color(swatch(district.color)).a(0.35));
         }
     }
 }
@@ -582,9 +590,22 @@ mod tests {
     fn district_tool_opens_panel_and_displays_active_cells() {
         let (uiw, sim) = fixture();
         let mut districts = sim.write::<Districts>();
-        for (i, state) in [DistrictState::Active, DistrictState::Active, DistrictState::Removing].into_iter().enumerate() {
+        for (i, state) in [
+            DistrictState::Active,
+            DistrictState::Active,
+            DistrictState::Removing,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let id = DistrictID(i as u32);
-            districts.defs.insert(id, District { color: i as u8, ..district(state) });
+            districts.defs.insert(
+                id,
+                District {
+                    color: i as u8,
+                    ..district(state)
+                },
+            );
             districts.cells.insert((i as i32, 1), id);
         }
         drop(districts);
@@ -599,11 +620,13 @@ mod tests {
         assert!(*uiw.read::<Tool>() == Tool::District);
         assert!(uiw.commands().is_empty());
         let draw = uiw.read::<ImmediateDraw>();
-        let colors: Vec<_> = draw.orders.iter().filter_map(|order| {
-            matches!(order.kind, OrderKind::OBB { .. }).then_some(order.color)
-        }).collect();
+        let colors: Vec<_> = draw
+            .orders
+            .iter()
+            .filter_map(|order| matches!(order.kind, OrderKind::OBB { .. }).then_some(order.color))
+            .collect();
         assert_eq!(colors.len(), 2);
-        assert_ne!(colors[0], colors[1]);
+        assert_ne!(colors[0].r, colors[1].r);
     }
 
     #[test]
