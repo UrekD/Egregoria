@@ -768,6 +768,7 @@ pub enum Rejection {
     DistrictWorkLimit,
     DistrictCellUnowned(DCell),
     DistrictOutOfMap(DCell),
+    DemolitionInProgress,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -4601,6 +4602,10 @@ impl WorldCommand {
         let mut quotes = Vec::new();
         for &id in sites {
             let building = map.get(id).ok_or(Rejection::MissingReference)?;
+            let demolition = crate::souls::demolition::demolition_status(sim, id);
+            if demolition.is_some_and(|view| view.phase.is_some()) {
+                return Err(Rejection::DemolitionInProgress);
+            }
             if map.lot_origin(id).is_none()
                 || !matches!(
                     building.kind,
@@ -4609,7 +4614,7 @@ impl WorldCommand {
             {
                 return Err(Rejection::ProtectedPlacementBuilding);
             }
-            if crate::souls::demolition::demolition_status(sim, id).is_some()
+            if demolition.is_some()
                 || crate::souls::service_dispatch::clearance_blocked(sim, id)
                 || crate::souls::events::fire_incident(sim, id).is_some()
                 || sim

@@ -1556,3 +1556,24 @@ fn replacement_paused_undo_restores_upgrade_progress() {
     assert_eq!(hours(&city), 4);
     assert_eq!(hours(&reopen(&city)), 4);
 }
+
+#[test]
+fn replacement_waits_for_active_demolition() {
+    let (mut city, house) = road_house_fixture();
+    let road = road_over(&city, house);
+    let quote = crate::souls::demolition::demolition_quote(&city, house)
+        .unwrap()
+        .quote;
+    apply(
+        &mut city,
+        &[WorldCommand::MapStartDemolition { site: house, quote }],
+    );
+    assert!(crate::souls::demolition::demolition_status(&city, house)
+        .unwrap()
+        .phase
+        .is_some());
+    assert_eq!(
+        road.preview(&city).unwrap_err(),
+        Rejection::DemolitionInProgress
+    );
+}

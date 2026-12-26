@@ -40,7 +40,9 @@ impl RoadEditorResource {
     fn placement_needs_retry(&self) -> bool {
         matches!(
             self.placement,
-            None | Some(Err(Rejection::BusyConflict | Rejection::StaleRoadQuote))
+            None | Some(Err(Rejection::BusyConflict
+                | Rejection::StaleRoadQuote
+                | Rejection::DemolitionInProgress))
         ) && self
             .placement_checked_at
             .is_none_or(|at| at.elapsed() >= PREVIEW_REFRESH)
@@ -668,6 +670,15 @@ mod tests {
         state.placement_checked_at = Some(Instant::now() - PREVIEW_REFRESH);
         assert!(state.placement_needs_retry());
 
+        state.placement = Some(Err(Rejection::DemolitionInProgress));
+        assert!(state.placement_needs_retry());
+        for command in ["MapMakeConnection", "MapConvertRoundabout"] {
+            let message = crate::gui::notifications::command_message(
+                command,
+                Rejection::DemolitionInProgress,
+            );
+            assert!(message.contains("Wait for demolition"));
+        }
         state.placement = None;
         assert!(state.placement_needs_retry());
         state.placement = Some(Err(Rejection::InvalidConnection));

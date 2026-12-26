@@ -1212,6 +1212,7 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         (_, StaleDemolitionQuote) => "The demolition quote changed. Review the site again.",
         (_, FireAccess(_)) => "The fire station needs a clear truck bay and a legal return loop",
         (_, StaleFireApronQuote) => "The apron quote changed. Review the frontage again.",
+        (_, DemolitionInProgress) => "Wait for demolition to finish before building here",
         (_, DemolitionWorkLimit) => "The clearance queue or the batch reached its work limit",
         (_, InvalidJunctionRules(JunctionRuleError::Signalized)) => {
             "Approach priorities require an unsignalized junction"
