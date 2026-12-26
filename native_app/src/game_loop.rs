@@ -3567,6 +3567,62 @@ mod p4_fix_esc_tests {
         (uiw, save, progress)
     }
 
+    fn save_world(city: Simulation, slot: SlotId) -> (UiWorld, Arc<RwLock<Simulation>>) {
+        let mut uiw = playing_ui();
+        let camera = Camera::new(vec3(4000.0, 4000.0, 25.0), 1280.0, 720.0);
+        uiw.insert(camera);
+        uiw.insert(OrbitCamera::from_camera(camera));
+        assert!(uiw.read::<SaveCoordinator>().try_swap(1));
+        let sim = session::install_world(&uiw, WorldReplacement::NewGame(city, slot), 1);
+        uiw.write::<SessionState>().interaction_blocked = false;
+        (uiw, Arc::new(RwLock::new(sim)))
+    }
+
+    fn dispatch_and_finish(
+        uiw: &UiWorld,
+        root: &std::path::Path,
+        city: &Arc<RwLock<Simulation>>,
+        exit: bool,
+    ) -> bool {
+        let mut target = if exit {
+            uiw.write::<SessionState>().departure = Some(session::PendingDeparture {
+                destination: Departure::Exit,
+                phase: DeparturePhase::SaveRequested,
+            });
+            Some(DepartureTarget::Ready(
+                session::departure_save_plan(uiw)(root).unwrap(),
+            ))
+        } else {
+            None
+        };
+        State::dispatch_save(uiw, root, city, None, &Fence::Open, &mut None, &mut target);
+        let save = uiw
+            .write::<SaveLoadState>()
+            .save_result
+            .take()
+            .expect("save dispatched");
+        let result = save.result.recv_timeout(Duration::from_secs(60)).unwrap();
+        let ok = result.is_ok();
+        apply_save_result(uiw, save, result, SaveDisposition::Current);
+        ok
+    }
+
+    #[test]
+    fn fix_first_save_and_exit_keeps_unloadable_city_open() {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let slot = SlotId::new("first").unwrap();
+        let root = std::env::temp_dir().join(format!("first-{}", session::random_seed()));
+        std::fs::create_dir(&root).unwrap();
+        let (uiw, city) = save_world(Simulation::new(false), slot);
+        let saved = dispatch_and_finish(&uiw, &root, &city, true);
+        let io = uiw.read::<SaveLoadState>();
+        assert!(!io.exit_requested && !saved && io.saved_progress.is_none());
+        assert!(uiw.read::<SessionState>().departure.unwrap().phase == DeparturePhase::SaveFailed);
+        assert!(std::fs::read_dir(&root).unwrap().next().is_none());
+        std::fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn p01_timed_autosave_protects_originals_through_refresh_and_world_changes() {
         use crate::gui::windows::settings::AutoSaveEvery;

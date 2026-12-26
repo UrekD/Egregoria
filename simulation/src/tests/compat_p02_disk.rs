@@ -707,3 +707,35 @@ fn fix_prior_file_is_bounded_even_when_inflated_city_is_small() {
         fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn fix_first_raw_save_must_restart() {
+    let dir = claim_save_dir("vacant");
+    let _test = TestCtx::new_fast();
+    let save = "p02vacant";
+    let paths = slot_paths(&dir, &SlotId::new(save).unwrap()).unwrap();
+    assert_eq!(
+        Simulation::new(false).save_snapshot_and_replay(save),
+        SaveOutcome::Refused
+    );
+    assert!(!paths.zip.exists() && !paths.replay.exists());
+}
+
+#[test]
+fn fix_first_slot_save_must_restart_before_permit() {
+    let dir = claim_save_dir("firstslot");
+    let _test = TestCtx::new_fast();
+    let slot = SlotId::new("p02firstslot").unwrap();
+    let paths = slot_paths(&dir, &slot).unwrap();
+    let mut acquired = false;
+    let result = Simulation::new(false)
+        .encode_slot(SnapshotRevision::new(1))
+        .unwrap()
+        .publish_with_gate(&dir, &slot, || {
+            acquired = true;
+            Some(())
+        });
+    assert!(matches!(result, Some(Err(_))));
+    assert!(!acquired);
+    assert!(!paths.zip.exists() && !paths.replay.exists() && !paths.meta.exists());
+}

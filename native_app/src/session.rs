@@ -1651,14 +1651,15 @@ mod p4_fix_ac_tests {
         assert_eq!(request.slot.as_str(), "harbor_2");
         assert_eq!(request.name, "Harbor");
 
-        let sim = Simulation::new(false);
+        let sim = Simulation::new_authored_flat(2, 41).unwrap();
         sim.save_to_slot(&root, &request.slot, SnapshotRevision::new(1))
             .unwrap();
         let manual_path = root.join("harbor_2.zip");
         let manual_bytes = std::fs::read(&manual_path).unwrap();
 
         for index in 0..3 {
-            Simulation::new(false)
+            Simulation::new_authored_flat(2, 42)
+                .unwrap()
                 .save_to_slot(
                     &root,
                     &SlotId::autosave(index),
@@ -1790,7 +1791,8 @@ mod p4_fix_ac_tests {
         let root = std::env::temp_dir().join(format!("p4-fix-final-open-{}", random_seed()));
         std::fs::create_dir(&root).unwrap();
         let slot = SlotId::new("city").unwrap();
-        Simulation::new(false)
+        Simulation::new_authored_flat(2, 41)
+            .unwrap()
             .save_to_slot(&root, &slot, SnapshotRevision::new(1))
             .unwrap();
         let listed = discover_slots(&root).unwrap().pop().unwrap().0;
@@ -1815,11 +1817,12 @@ mod p4_fix_ac_tests {
         let root = std::env::temp_dir().join(format!("p4-fix-ac-catalog-{}", random_seed()));
         std::fs::create_dir(&root).unwrap();
         let slot = SlotId::new("city").unwrap();
-        // The normal writer supplies a compatible header, but a world with no
-        // terrain fails when the selected snapshot is decoded.
-        Simulation::new(false)
-            .save_to_slot(&root, &slot, SnapshotRevision::new(1))
-            .unwrap();
+        // Build an intentionally corrupt reader fixture without publishing it.
+        let bytes = Simulation::new(false)
+            .encode_slot(SnapshotRevision::new(1))
+            .unwrap()
+            .into_snapshot_bytes();
+        std::fs::write(root.join("city.zip"), bytes).unwrap();
         let mut state = SessionState::default();
         let catalog = discover_slots(&root).unwrap();
         let entry = continue_slot(&catalog).unwrap().clone();

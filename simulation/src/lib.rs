@@ -2609,10 +2609,17 @@ impl EncodedSlot {
         if let Err(error) = self.replay.check_publication() {
             return Some(Err(SaveLoadError::Encode(error)));
         }
+        // A successful encoding need not be restartable. Validate the actual
+        // compressed bytes even on first save, before staging or locking.
+        if let Err(error) = decompress_snapshot(&self.snapshot, MAX_SNAPSHOT_BYTES)
+            .and_then(|bytes| Simulation::decode_snapshot(&bytes))
+        {
+            return Some(Err(error));
+        }
         let commit = || {
             let guard = acquire()?;
             let result = recheck()
-                .and_then(|_| preflight_pair(paths, &self.snapshot))
+                .and_then(|_| preflight_pair(paths))
                 .map_err(AtomicWriteError::PreCommit)
                 .and_then(|()| saveload::write_atomic(&paths.zip, &self.snapshot));
             Some(match result {
@@ -2692,7 +2699,7 @@ fn verify_readable(path: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-fn preflight_pair(paths: &saveload::SlotPaths, replacement: &[u8]) -> io::Result<()> {
+fn preflight_pair(paths: &saveload::SlotPaths) -> io::Result<()> {
     let present = match open_snapshot(&paths.zip, &paths.bc) {
         Ok((file, kind, _)) => {
             if !current_snapshot_file(file, kind).map_err(io::Error::other)? {
@@ -2706,13 +2713,6 @@ fn preflight_pair(paths: &saveload::SlotPaths, replacement: &[u8]) -> io::Result
         Err(SaveLoadError::NotFound) => false,
         Err(error) => return Err(io::Error::other(error)),
     };
-    if present {
-        // A successful serialization alone does not guarantee a restartable
-        // world. Exercise the restart decoder before discarding the old city.
-        let bytes =
-            decompress_snapshot(replacement, MAX_SNAPSHOT_BYTES).map_err(io::Error::other)?;
-        Simulation::decode_snapshot(&bytes).map_err(io::Error::other)?;
-    }
     // Read through EOF without allocating another copy of a large recording.
     // Missing is allowed, but never consume an orphan or follow a symlink.
     if verify_readable(&paths.replay)? && !present {
