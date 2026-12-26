@@ -4840,7 +4840,18 @@ pub(super) fn validate_apron(
     pending_edit: bool,
     roadside: bool,
 ) -> Result<(), &'static str> {
-    let bad_anchor = |anchor: DirectedLaneAnchor, endpoint: Vec3| {
+    validate_geometry(Some(map), apron, pending_edit, roadside)
+}
+
+// A spent scene describes history. Its road, lane and curb may all be gone.
+// Still bound the entire footprint, including the short roadside approaches.
+fn validate_geometry(
+    map: Option<&Map>,
+    apron: &FireApronPreview,
+    pending_edit: bool,
+    roadside: bool,
+) -> Result<(), &'static str> {
+    let bad_anchor = |map: &Map, anchor: DirectedLaneAnchor, endpoint: Vec3| {
         map.get(anchor.lane).is_none_or(|lane| {
             let offset = anchor.offset_cm as f32 / 100.0;
             lane.kind != crate::map::LaneKind::Driving
@@ -4862,21 +4873,25 @@ pub(super) fn validate_apron(
             .iter()
             .any(|corner| !corner.is_finite())
         || (!pending_edit
-            && (map.get(apron.road).is_none()
-                || bad_anchor(apron.arrival, apron.arrival_sweep[0])
-                || bad_anchor(apron.departure, apron.departure_sweep[16])
-                || apron.parking_displacements.iter().any(|&spot| {
-                    map.parking.get(spot).is_none_or(|p| {
-                        map.get(p.parent)
-                            .is_none_or(|lane| lane.parent != apron.road)
+            && map.is_some_and(|map| {
+                map.get(apron.road).is_none()
+                    || bad_anchor(map, apron.arrival, apron.arrival_sweep[0])
+                    || bad_anchor(map, apron.departure, apron.departure_sweep[16])
+                    || apron.parking_displacements.iter().any(|&spot| {
+                        map.parking.get(spot).is_none_or(|p| {
+                            map.get(p.parent)
+                                .is_none_or(|lane| lane.parent != apron.road)
+                        })
                     })
-                })))
+            }))
     {
         return Err("invalid persisted fire apron");
     }
     let shapes = apron.protected_footprints();
     let bounds = shapes[0].bbox().union(shapes[1].bbox());
-    let max_edge = map.get(apron.road).map_or(128.0, |road| road.width + 128.0);
+    let max_edge = map
+        .and_then(|m| m.get(apron.road))
+        .map_or(128.0, |road| road.width + 128.0);
     let size = bounds.ur - bounds.ll;
     // A roadside stop drives its sweeps along the lane itself, far beyond the
     // bay envelope; validate those paths against their own lane footprint
@@ -4885,6 +4900,9 @@ pub(super) fn validate_apron(
     let entry_offset = apron.arrival.offset_cm as f32 / 100.0;
     let exit_offset = apron.departure.offset_cm as f32 / 100.0;
     let in_lane_corridor = |point: &Vec3| -> bool {
+        let Some(map) = map else {
+            return point.distance2(apron.bay.pos) <= 32.0 * 32.0;
+        };
         let Some(lane) = map.get(lane_id) else {
             return false;
         };
@@ -5106,22 +5124,28 @@ impl FireFleet {
                     return Err("invalid persisted fire response");
                 }
                 let owner = response_owner(site, bay, trip.incident);
-                // A persisted scene (active or released) whose geometry fails
-                // validation is dropped with one log line: the save always loads
-                // and the attached truck returns home (HOTFIX-J fallback). A
-                // reserved scene whose door no longer matches the map building
-                // takes the same drop path — never an abort that refuses the
-                // save before the fallback can run (HOTFIX-J item 1).
-                let scene_error = validate_apron(&map, &trip.scene, false, is_roadside_stop(&trip.scene))
-                    .err()
-                    .or((trip.scene_reserved
-                        && map
-                            .get(trip.site)
-                            .is_none_or(|scene| {
-                                scene.door_pos != trip.scene.door
-                                    || scene.connected_road != Some(trip.scene.road)
-                            }))
-                    .then_some("invalid persisted fire scene"));
+                // Patrols have no reservation even on the way out. Only the
+                // homeward phases no longer consume any scene geometry.
+                let spent = !trip.scene_reserved
+                    && matches!(
+                        trip.phase,
+                        ServiceTripPhase::Returning
+                            | ServiceTripPhase::Docking
+                            | ServiceTripPhase::LeavingTruck
+                    );
+                let scene_error = validate_geometry(
+                    (!spent).then_some(&map),
+                    &trip.scene,
+                    false,
+                    is_roadside_stop(&trip.scene),
+                )
+                .err()
+                .or((trip.scene_reserved
+                    && map.get(trip.site).is_none_or(|scene| {
+                        scene.door_pos != trip.scene.door
+                            || scene.connected_road != Some(trip.scene.road)
+                    }))
+                .then_some("invalid persisted fire scene"));
                 if let Some(error) = scene_error {
                     log::warn!(
                         "dropped invalid persisted fire scene: station={site:?} incident={} reason={error:?}",
@@ -5196,6 +5220,24 @@ impl FireFleet {
                 } else {
                     self.routes.current_extra.contains(&unit_key)
                 };
+                if has_current_route && trip.phase == ServiceTripPhase::Returning {
+                    if let Some(route) = vehicle.it.get_route() {
+                        let home = unit.apron.arrival;
+                        if vehicle.it.target()
+                            != Some(crate::map_dynamic::ItineraryTarget::DirectedLane(
+                                home.lane,
+                                home.offset_cm as f32 / 100.0,
+                            ))
+                            || route.cur.raw_points(&map).is_none()
+                            || route
+                                .reversed_route
+                                .iter()
+                                .any(|leg| leg.raw_points(&map).is_none())
+                        {
+                            return Err("invalid fire return route");
+                        }
+                    }
+                }
                 if has_current_route
                     && scene_error.is_none()
                     && (trip.outbound.as_ref().is_some_and(|route| {
@@ -8420,10 +8462,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn p11_fire_exhausted_lane_advances_the_cursor_and_survives_reload() {
+    fn fire_on_spur(dense: bool) -> (
+        crate::tests::TestCtx,
+        BuildingID,
+        BuildingID,
+        Vec<HumanID>,
+        RoadID,
+    ) {
         use crate::map::{LanePatternBuilder, ProjectFilter};
-        use crate::souls::events::{offer_fixture_fire, remove_incident};
+        use crate::souls::events::remove_incident;
 
         let (mut test, station, old_target, crew) = staffed_fire_at_alarm();
         remove_incident(&test.g, old_target);
@@ -8464,6 +8511,9 @@ mod tests {
                 Some(spur_road),
             )
             .unwrap();
+        if !dense {
+            return (test, station, spur_target, crew, spur_road);
+        }
         // Neighbours box the spur in the way the dense fixture boxes its
         // street: no station-sized pull-off fits, so the response has to walk
         // a temporary roadside stop and the lane cursor applies.
@@ -8487,6 +8537,13 @@ mod tests {
                 )
                 .unwrap();
         }
+        (test, station, spur_target, crew, spur_road)
+    }
+
+    #[test]
+    fn p11_fire_exhausted_lane_advances_the_cursor_and_survives_reload() {
+        use crate::souls::events::offer_fixture_fire;
+        let (mut test, station, spur_target, crew, spur_road) = fire_on_spur(true);
         // Two eligible frontage lanes, so the exhausted first lane has a
         // working second one to walk. Computed before the first tick: the
         // eligibility check reads live traffic.
@@ -9012,82 +9069,63 @@ mod tests {
         );
     }
 
-    /// HOTFIX-J fallback: a returning truck's released scene whose lane is
-    /// gone is DROPPED on load — the save reloads, the scene is dropped with
-    /// one log line, and its truck returns home on a failed trip (no
-    /// orphaned state).
     #[test]
-    fn p9_hotfix_0161j_fallback_released_scene_with_removed_lane_is_dropped_on_load() {
-        let (mut test, station, _target, _crew) = dense_street_fire();
-        // Run until the scene is released: the truck has left the stop and
-        // the trip is heading home with a released scene.
-        let mut released = false;
+    fn fire2_removing_released_scene_road_preserves_success() {
+        let (mut test, station, target, _, road) = fire_on_spur(false);
+        assert!(crate::souls::events::offer_fixture_fire(&test.g, target));
+        reach_phase(&mut test, station, ServiceTripPhase::Returning);
+        let (truck, lane) = {
+            let fleet = test.g.read::<FireFleet>();
+            let unit = &fleet.stations[&station].units[0];
+            let trip = unit.trip.as_ref().unwrap();
+            assert!(!trip.failed && !trip.scene_reserved);
+            (unit.truck, unit.apron.arrival.lane)
+        };
+        for _ in 0..28_000 {
+            if test.g.world.vehicles[truck]
+                .it
+                .get_travers()
+                .is_some_and(|t| t.kind == TraverseKind::Lane(lane))
+            {
+                break;
+            }
+            test.tick_fast();
+        }
+        assert_eq!(
+            test.g.world.vehicles[truck].it.get_travers().unwrap().kind,
+            TraverseKind::Lane(lane)
+        );
+        assert_eq!(
+            service_station(&test.g, station).unwrap().phase,
+            Some(ServiceTripPhase::Returning)
+        );
+        test.g
+            .apply_commands([&crate::world_command::WorldCommand::MapRemoveRoad(road)]);
+        assert!(test.g.map().get(road).is_none());
+        let mut resumed = Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).unwrap();
+        let outcome = |sim: &Simulation| {
+            let fleet = sim.read::<FireFleet>();
+            let station = &fleet.stations[&station];
+            (
+                station.returned,
+                station.recovered,
+                fleet.events().copied().collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(test.g.hashes(), resumed.hashes());
+        let mut schedule = Simulation::schedule();
         for _ in 0..28_000 {
             test.tick_fast();
-            released = test.g.read::<FireFleet>().stations[&station].units.iter().any(
-                |unit| {
-                    unit.trip.as_ref().is_some_and(|trip| {
-                        !trip.scene_reserved && trip.phase == ServiceTripPhase::Returning
-                    })
-                },
-            );
-            if released {
+            resumed.tick(&mut schedule, []);
+            if service_station(&test.g, station).unwrap().phase.is_none() {
                 break;
             }
         }
-        assert!(released, "the truck never released the scene");
-        // The lane the scene stop sits on is gone: the released scene now
-        // references a lane the map does not carry, exactly as a removed road
-        // would leave it.
-        {
-            let mut fleet = test.g.write::<FireFleet>();
-            let station = fleet.stations.get_mut(&station).unwrap();
-            for unit in &mut station.units {
-                if let Some(trip) = unit.trip.as_mut() {
-                    if !trip.scene_reserved {
-                        trip.scene.arrival.lane = crate::map::LaneID::default();
-                        trip.scene.departure.lane = crate::map::LaneID::default();
-                    }
-                }
-            }
-        }
-        // The save always loads: the invalid scene is dropped instead of
-        // refusing the decode.
-        let bytes = Bincode::encode(&test.g).unwrap();
-        let mut restored: Simulation =
-            Bincode::decode(&bytes).expect("an invalid scene must not refuse the save");
-        {
-            let fleet = restored.read::<FireFleet>();
-            let trip = fleet.stations[&station].units[0]
-                .trip
-                .as_ref()
-                .expect("the returning trip survives the load");
-            assert!(
-                trip.failed,
-                "the dropped scene must send its truck home on a failed trip"
-            );
-            assert!(!trip.scene_reserved, "the dropped scene stays released");
-            assert!(trip.outbound.is_none() && trip.inbound.is_none());
-        }
-        // The truck returns to station on the failed trip.
-        let mut schedule = Simulation::schedule();
-        let mut home = false;
-        for _ in 0..28_000 {
-            restored.tick(&mut schedule, []);
-            let fleet = restored.read::<FireFleet>();
-            let station = &fleet.stations[&station];
-            if station.units.iter().all(|unit| unit.trip.is_none()) {
-                home = true;
-                assert_eq!(
-                    station.recovered,
-                    1,
-                    "the dropped scene's truck returns as a recovery"
-                );
-                assert_eq!(station.returned, 0);
-                break;
-            }
-        }
-        assert!(home, "the truck never returned after its scene was dropped");
+        let (returned, recovered, events) = outcome(&test.g);
+        assert_eq!((returned, recovered), (1, 0));
+        assert_eq!(events.last().unwrap().kind, FireResponseEventKind::Returned);
+        assert_eq!(outcome(&test.g), outcome(&resumed));
+        assert_eq!(test.g.hashes(), resumed.hashes());
     }
 
     /// HOTFIX-J fallback: a station bay's sweep outside its envelope fails
