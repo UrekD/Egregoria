@@ -425,6 +425,12 @@ impl Environment {
 
                 let sample = cellpos + vec2(jitterx, jittery) * TCELLW;
 
+                // Even with jitter < 1, adding it to the last cell can round
+                // to 512. The upper edge belongs to the next chunk.
+                if sample.x >= TerrainChunkID::SIZE_F32 || sample.y >= TerrainChunkID::SIZE_F32 {
+                    continue;
+                }
+
                 let tdens = tree_density(pchunk + sample);
 
                 if dens_test < tdens && chunk.height_unchecked(sample) >= 0.0 {
