@@ -88,24 +88,28 @@ fn zones2_block_index_incremental_matches_rebuild() {
     use std::collections::BTreeSet;
 
     let mut sim = flat_city();
-    // Project each endpoint onto the preceding junction. Crossing two unrelated
-    // streets does not make the deleted street part of a closed face.
-    let corners = [
-        vec3(100., 180., 0.),
-        vec3(820., 180., 0.),
-        vec3(820., 380., 0.),
-        vec3(100., 380., 0.),
-    ];
-    for i in 0..4 {
-        let project = |p| sim.map().project(p, 0., crate::map::ProjectFilter::INTER);
-        let command = WorldCommand::MapMakeConnection {
-            from: project(corners[i]),
-            to: project(corners[(i + 1) % 4]),
-            inter: None,
-            pat: LanePatternBuilder::default().build(),
-        };
-        sim.apply_commands([&command]);
-    }
+    // Use shared intersection IDs, including the two ends of the street separating
+    // the blocks. A pair of crossing ground commands need not share a junction.
+    let victim = {
+        use crate::map::RoadSegmentKind;
+        let mut map = sim.map_mut();
+        let nodes: Vec<_> = (0..6)
+            .map(|i| {
+                map.add_intersection(vec3(
+                    100. + (i % 2) as f32 * 176.,
+                    100. + (i / 2) as f32 * 176.,
+                    0.,
+                ))
+            })
+            .collect();
+        let pat = LanePatternBuilder::default().build();
+        let roads = [(0, 1), (2, 3), (4, 5), (0, 2), (2, 4), (1, 3), (3, 5)].map(|(a, b)| {
+            map.connect(nodes[a], nodes[b], &pat, RoadSegmentKind::Straight)
+                .expect("connected grid street")
+        });
+        map.finalize_import(&nodes, &roads);
+        roads[1]
+    };
     sim.apply_commands([&WorldCommand::ZonePaint {
         area: OBB::new(vec2(250.0, 230.0), Vec2::X, 40.0, 40.0),
         kind: Some(ZoneKind::Residential),
@@ -117,21 +121,16 @@ fn zones2_block_index_incremental_matches_rebuild() {
     );
 
     let mut index = BlockIndex::rebuild(&sim.map());
-    assert!(index.len() >= 1, "the fixture composes at least one block");
-
-    // Remove one street incrementally, then compare against a full rebuild.
-    let victim: RoadID = {
-        let m = sim.map();
-        let pos = |i| m.intersections().get(i).unwrap().pos.xy();
-        m.roads()
-            .iter()
-            .find(|(_, r)| {
-                (pos(r.src) == vec2(100.0, 180.0) && pos(r.dst) == vec2(820.0, 180.0))
-                    || (pos(r.src) == vec2(820.0, 180.0) && pos(r.dst) == vec2(100.0, 180.0))
+    assert!(index.len() >= 2, "the fixture composes neighbouring blocks");
+    let adjacent = [false, true].map(|forward| {
+        index
+            .key_of(crate::map::blocks::HalfEdge {
+                road: victim,
+                forward,
             })
-            .map(|(id, _)| id)
-            .expect("the fixture's east-west street")
-    };
+            .expect("the shared street bounds a block on each side")
+    });
+    assert_ne!(adjacent[0], adjacent[1]);
     let touched: BTreeSet<RoadID> = [victim].into_iter().collect();
     let faces = index.len();
     sim.map_mut().remove_road(victim).expect("street removed");
