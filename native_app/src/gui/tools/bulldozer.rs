@@ -66,54 +66,61 @@ pub(crate) fn auto_bulldoze_sweep(sim: &Simulation, uiworld: &UiWorld) {
     {
         return;
     }
-    let staged_sites = |commands: &[WorldCommand]| -> BTreeSet<BuildingID> {
-        commands
-            .iter()
-            .filter_map(|command| match command {
-                WorldCommand::MapStartDemolition { site, .. } => Some(*site),
-                _ => None,
-            })
-            .collect()
-    };
-    let pending = staged_sites(uiworld.read::<BulldozerState>().pending_demolitions.as_slice());
-    let queued = staged_sites(uiworld.commands().as_ref());
-    // Sorted target set: deterministic pass order regardless of slot-map order.
-    let map = sim.map();
-    let mut targets = BTreeSet::new();
-    for id in map.buildings().keys() {
-        let Some(building) = map.buildings().get(id) else {
-            continue;
-        };
-        if !building.is_abandoned_growable() {
-            continue;
-        }
-        if matches!(
-            building.kind,
-            BuildingKind::ParkingGarage(_)
-                | BuildingKind::ParkingLot { .. }
-                | BuildingKind::ExternalTrading
-        ) {
-            // Demolition cannot touch these; leave them for the player.
-            continue;
-        }
-        if pending.contains(&id) || queued.contains(&id) {
-            continue;
-        }
-        targets.insert(id);
-        if targets.len() >= AUTO_BULLDOZE_MAX_PER_PASS {
-            break;
-        }
+    // A frame is a single undo entry. Never mix automatic edits with a
+    // pending confirmation, a player edit or an undo/redo.
+    if !uiworld.commands().is_empty()
+        || !uiworld
+            .read::<BulldozerState>()
+            .pending_demolitions
+            .is_empty()
+        || uiworld
+            .read::<super::roadbuild::RoadBuildResource>()
+            .pending_replacement
+            .is_some()
+        || uiworld
+            .read::<super::roadeditor::RoadEditorResource>()
+            .placement
+            .is_some()
+    {
+        return;
     }
+    let map = sim.map();
+    let targets: BTreeSet<_> = map
+        .buildings()
+        .iter()
+        .filter_map(|(id, building)| {
+            (building.is_abandoned_growable()
+                && matches!(
+                    building.kind,
+                    BuildingKind::House | BuildingKind::GoodsCompany(_)
+                ))
+            .then_some(id)
+        })
+        .collect();
+    drop(map);
+    let mut funds = sim.read::<simulation::economy::Government>().money;
     let mut staged = Vec::new();
     for site in targets {
-        if demolition_status(sim, site).is_some_and(|status| status.quote.is_some()) {
+        if demolition_status(sim, site).is_some() {
             continue;
         }
-        if let Ok(preview) = demolition_quote(sim, site) {
-            staged.push(WorldCommand::MapStartDemolition {
-                site,
-                quote: preview.quote,
-            });
+        let Ok(preview) = demolition_quote(sim, site) else {
+            continue;
+        };
+        if preview.quote.price > funds {
+            continue;
+        }
+        let command = WorldCommand::MapStartDemolition {
+            site,
+            quote: preview.quote,
+        };
+        if command.preview(sim).is_err() {
+            continue;
+        }
+        funds -= preview.quote.price;
+        staged.push(command);
+        if staged.len() == AUTO_BULLDOZE_MAX_PER_PASS {
+            break;
         }
     }
     uiworld.write::<AutoBulldozeState>().last_pass = Some(now);
@@ -1615,10 +1622,7 @@ mod tests {
             .expect("the house record must be inside the map encoding");
         let option = start + record.len() - 1;
         assert_eq!(encoded[option], 0, "a built house has no development yet");
-        encoded.splice(
-            option..=option,
-            Bincode::encode(&Some(profile)).unwrap(),
-        );
+        encoded.splice(option..=option, Bincode::encode(&Some(profile)).unwrap());
         *city.sim.write::<Map>() = Bincode::decode(&encoded).unwrap();
         assert!(
             city.sim.map().get(house).unwrap().is_abandoned_growable(),
@@ -1671,7 +1675,10 @@ mod tests {
         ui.write::<Settings>().auto_bulldoze_abandoned = true;
         ui.commands().push(WorldCommand::UndoConstruction);
         auto_bulldoze_sweep(&city.sim, &ui);
-        assert!(matches!(ui.commands().as_ref(), [WorldCommand::UndoConstruction]));
+        assert!(matches!(
+            ui.commands().as_ref(),
+            [WorldCommand::UndoConstruction]
+        ));
     }
 
     #[test]

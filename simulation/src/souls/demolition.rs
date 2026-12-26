@@ -259,6 +259,11 @@ fn quote(
     #[allow(deprecated)]
     let mut hash = std::hash::SipHasher::new_with_keys(0, 0);
     hash.write(&terms);
+    // Automatic orders use the ordinary demolition path. An old quote
+    // cannot authorize removal of a live site after a change of state.
+    if building.is_abandoned_growable() {
+        hash.write(b"abandoned");
+    }
     Ok(DemolitionPreview {
         site,
         cause,

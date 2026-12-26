@@ -131,13 +131,16 @@ fn bulldozer_options(settings: &mut Settings) {
                     "Confirm before bulldozing",
                 );
             });
-            tooltip("Automatically demolish abandoned buildings; also in Settings", || {
-                checkbox_value(
-                    &mut settings.auto_bulldoze_abandoned,
-                    on_secondary_container(),
-                    "Auto-bulldoze abandoned buildings",
-                );
-            });
+            tooltip(
+                "Automatically demolish abandoned buildings; also in Settings",
+                || {
+                    checkbox_value(
+                        &mut settings.auto_bulldoze_abandoned,
+                        on_secondary_container(),
+                        "Auto-bulldoze abandoned buildings",
+                    );
+                },
+            );
         });
     });
 }
@@ -895,7 +898,10 @@ mod toolbar1_tests {
 
         let mut settings = Settings::default();
         assert!(settings.confirm_before_bulldozing);
-        assert!(!settings.auto_bulldoze_abandoned, "the sweep defaults to off");
+        assert!(
+            !settings.auto_bulldoze_abandoned,
+            "the sweep defaults to off"
+        );
         let mut ui = Yakui::new();
         let viewport = Vec2::new(1280.0, 720.0);
         ui.set_surface_size(viewport);
