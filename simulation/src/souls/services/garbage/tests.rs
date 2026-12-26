@@ -1725,6 +1725,10 @@ fn streets_partial_pickup(expire_claimed: bool, leftover: u64) {
         assert!(!waste.deadlines.contains(&(original.due_by, second)));
     }
     let mut resumed = reopen(&town.city.g);
+    assert!(!resumed
+        .read::<WasteBook>()
+        .deadlines
+        .contains(&(original.due_by, second)));
     let mut schedule = Simulation::schedule();
     town.city.tick_fast();
     resumed.tick(&mut schedule, []);
@@ -1785,4 +1789,79 @@ fn streets_full_planned_pickup_leaves_fresh_accrual_for_the_next_request() {
     assert!(waste.site(site).unwrap().request.is_none());
     assert!(waste.stop_claim(site).is_none());
     assert!(waste.ledger(&fleet).is_balanced());
+}
+
+#[test]
+fn streets_exact_payload_closes_before_fresh_unit_expires() {
+    streets_payload_deadline(false);
+}
+
+#[test]
+fn streets_truncated_payload_keeps_original_unit_until_expiry() {
+    streets_payload_deadline(true);
+}
+
+fn streets_payload_deadline(truncated: bool) {
+    let mut town = town(&[220.0]);
+    let site = town.pickup;
+    let depot = town.depots[0];
+    town.city
+        .g
+        .write::<crate::economy::Budget>()
+        .shift_clock(Tick(2 * COLLECTION_INTERVAL), Tick(0));
+    seed_pickup(&town.city.g, site, (50 + u64::from(truncated)) * Q8);
+    until(&mut town, ServiceTripPhase::Outbound);
+    if !truncated {
+        town.city.g.write::<WasteBook>().credit(site, Q8);
+    }
+    until(&mut town, ServiceTripPhase::Servicing);
+    let due = {
+        let sim = &town.city.g;
+        let mut fleet = sim.write::<GarbageFleet>();
+        let trip = fleet.depot(depot).unwrap().bays[0].trip.as_ref().unwrap();
+        let due = trip.wake_at + 1;
+        fleet.schedule_depot(depot, due + 12000);
+        let mut waste = sim.write::<WasteBook>();
+        assert_eq!(
+            u64::from(waste.stop_claim(site).unwrap().planned_q8),
+            50 * Q8
+        );
+        let mut request = waste.remove_request(site).unwrap();
+        request.due_by = due;
+        request.overdue_since = due - 2 * COLLECTION_INTERVAL;
+        waste.sites.get_mut(&site).unwrap().request = Some(request);
+        waste.index_request(site, request);
+        due
+    };
+    let mut resumed = reopen(&town.city.g);
+    let mut schedule = Simulation::schedule();
+    while elapsed_ticks(&resumed) <= due {
+        town.city.tick_fast();
+        resumed.tick(&mut schedule, []);
+    }
+    assert_eq!(town.city.g.hashes(), resumed.hashes());
+    let fleet = resumed.read::<GarbageFleet>();
+    let waste = resumed.read::<WasteBook>();
+    assert_eq!(u64::from(waste.units(site)), Q8);
+    assert!(waste.ledger(&fleet).is_balanced());
+    assert!(waste.stop_claim(site).is_none());
+    let request = waste.site(site).unwrap().request;
+    assert_eq!(
+        request.map(|r| (r.due_by, r.outcome_booked)),
+        truncated.then_some((due, true))
+    );
+    assert_eq!(
+        fleet
+            .depot(depot)
+            .unwrap()
+            .outcomes
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        if truncated {
+            vec![[0, 1, 0]]
+        } else {
+            vec![[1, 0, 0]]
+        }
+    );
 }

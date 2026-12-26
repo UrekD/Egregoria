@@ -588,6 +588,7 @@ impl GarbageTrip {
 #[derive(Serialize, Deserialize)]
 struct PlannedStop {
     claim: StopClaim,
+    truncated: bool,
     leg: DriveLeg,
 }
 
@@ -1612,7 +1613,11 @@ fn plan_route(
             expires: now + 2 * ticks + dwell,
         };
         from = going.to;
-        stops.push(PlannedStop { claim, leg: going });
+        stops.push(PlannedStop {
+            claim,
+            truncated: planned_q8 < waste.units(site),
+            leg: going,
+        });
         returning = Some((back_ticks, back));
         used += u64::from(planned_q8);
         ticks += dwell;
@@ -2000,7 +2005,8 @@ fn pickup(
     owner: ClaimOwner,
     now: u64,
 ) -> Option<(PickupRequest, Outcome)> {
-    let claim = trip.stops[usize::from(trip.next_stop)].claim;
+    let stop = &trip.stops[usize::from(trip.next_stop)];
+    let claim = stop.claim;
     let take = take_units(waste, trip, spec, claim);
     let result = if take == 0 {
         waste.counters.empty_stops += 1;
@@ -2025,13 +2031,10 @@ fn pickup(
                 waste.update_pile(building, false);
             }
         }
-        // Planning takes the whole pile unless the payload limit cuts it
-        // short. With room left, a small balance is fresh production since
-        // dispatch. Let it accrue toward the next request. A full truck
-        // must leave even a small remainder indexed under the old deadline.
-        let remaining = waste.units(claim.site);
-        if remaining == 0
-            || (remaining < PICKUP_THRESHOLD_Q8 && trip.onboard_q8 < payload_q8(spec))
+        // A full load can be an exact fit. Once the planned pile is gone,
+        // new production accrues toward a separate request on the next visit.
+        if waste.units(claim.site) == 0
+            || (!stop.truncated && take == u64::from(claim.planned_q8))
         {
             waste.remove_request(claim.site).map(|request| {
                 let outcome = if now <= request.due_by {
