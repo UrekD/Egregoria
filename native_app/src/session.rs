@@ -5,6 +5,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::saveload::{self, SlotCamera, SlotEntry, SlotId, SnapshotKind, SnapshotRevision};
@@ -84,7 +85,7 @@ fn slot_camera(entry: &SlotEntry) -> Option<SlotCamera> {
 pub struct SessionState {
     pub active_slot: Option<SlotId>,
     recovery_slot: Option<SlotId>,
-    dormant_snapshot: Option<DormantSnapshot>,
+    dormant_snapshot: Option<SnapshotIdentity>,
     pub generation: u64,
     pub(crate) interaction_blocked: bool,
     pub(crate) departure: Option<PendingDeparture>,
@@ -135,8 +136,9 @@ pub(crate) type DiscoveredSlots = Vec<(SlotEntry, SlotCompatibility)>;
 #[derive(Default)]
 pub(crate) struct FailedSnapshots(BTreeMap<SlotId, SlotEntry>);
 
-enum DormantSnapshot {
-    Loaded(SlotEntry),
+#[derive(Clone)]
+pub(crate) enum SnapshotIdentity {
+    Listed(Arc<SlotEntry>),
     Published(SnapshotRevision),
 }
 
@@ -175,11 +177,11 @@ impl SessionState {
     }
 
     pub(crate) fn remember_loaded_snapshot(&mut self, entry: SlotEntry) {
-        self.dormant_snapshot = Some(DormantSnapshot::Loaded(entry));
+        self.dormant_snapshot = Some(SnapshotIdentity::Listed(Arc::new(entry)));
     }
 
     pub(crate) fn remember_published_snapshot(&mut self, revision: SnapshotRevision) {
-        self.dormant_snapshot = Some(DormantSnapshot::Published(revision));
+        self.dormant_snapshot = Some(SnapshotIdentity::Published(revision));
     }
 
     pub(crate) fn scanning_slots(&self) -> bool {
@@ -288,8 +290,8 @@ fn can_resume_dormant(uiw: &UiWorld, sim: Option<&Simulation>, entry: &SlotEntry
     let session = uiw.read::<SessionState>();
     session.snapshot_slot() == Some(&entry.id)
         && match &session.dormant_snapshot {
-            Some(DormantSnapshot::Loaded(loaded)) => loaded.same_snapshot_as(entry),
-            Some(DormantSnapshot::Published(revision)) => entry.revision == Some(*revision),
+            Some(SnapshotIdentity::Listed(loaded)) => loaded.same_snapshot_as(entry),
+            Some(SnapshotIdentity::Published(revision)) => entry.revision == Some(*revision),
             None => false,
         }
         && sim.is_some_and(|sim| {
@@ -756,6 +758,8 @@ pub(crate) enum SaveKind {
 
 #[derive(Clone)]
 pub(crate) struct SaveRequest {
+    /// None requires vacancy, even if a later scan finds a compatible city.
+    pub expected: Option<SnapshotIdentity>,
     pub slot: SlotId,
     pub name: String,
     pub kind: SaveKind,
@@ -769,6 +773,19 @@ pub(crate) struct SaveInFlight {
 }
 
 pub(crate) fn request_save(uiw: &UiWorld, target: Option<(SlotId, String)>) {
+    queue_save(uiw, target, None);
+}
+
+pub(crate) fn request_overwrite(uiw: &UiWorld, entry: SlotEntry, name: String) {
+    let slot = entry.id.clone();
+    queue_save(
+        uiw,
+        Some((slot, name)),
+        Some(SnapshotIdentity::Listed(Arc::new(entry))),
+    );
+}
+
+fn queue_save(uiw: &UiWorld, target: Option<(SlotId, String)>, expected: Option<SnapshotIdentity>) {
     if !can_save(uiw) {
         return;
     }
@@ -779,6 +796,7 @@ pub(crate) fn request_save(uiw: &UiWorld, target: Option<(SlotId, String)>) {
     let request = match target {
         Some((slot, _)) if slot.is_autosave() => return,
         Some((slot, name)) => SaveRequest {
+            expected,
             slot,
             name,
             kind: SaveKind::SaveAs,
@@ -792,6 +810,7 @@ pub(crate) fn request_save(uiw: &UiWorld, target: Option<(SlotId, String)>) {
                 return;
             };
             SaveRequest {
+                expected: state.dormant_snapshot.clone(),
                 slot,
                 name: state.city_name.clone(),
                 kind: SaveKind::Manual,
@@ -814,6 +833,7 @@ pub(crate) fn request_named_save(uiw: &UiWorld, name: String) {
     io.named_save = Some(receiver);
     std::thread::spawn(move || {
         let result = choose_city_slot(saveload::save_dir(), &name, known).map(|slot| SaveRequest {
+            expected: None,
             slot,
             name,
             kind: SaveKind::SaveAs,
@@ -847,14 +867,15 @@ pub(crate) fn poll_named_save(uiw: &UiWorld) {
 pub(crate) fn departure_save_plan(
     uiw: &UiWorld,
 ) -> impl FnOnce(&Path) -> io::Result<SaveRequest> + Send + 'static {
-    let (slot, name) = {
+    let (slot, name, expected) = {
         let state = uiw.read::<SessionState>();
         let name = if state.active_slot.is_some() {
             state.city_name.clone()
         } else {
             state.city_name.trim_end_matches(" (autosave)").to_owned()
         };
-        (state.active_slot.clone(), name)
+        let expected = state.active_slot.as_ref().and(state.dormant_snapshot.clone());
+        (state.active_slot.clone(), name, expected)
     };
     let known = known_slot_ids(uiw);
     move |root| {
@@ -863,6 +884,7 @@ pub(crate) fn departure_save_plan(
             None => choose_city_slot(root, &name, known)?,
         };
         Ok(SaveRequest {
+            expected,
             slot,
             name,
             kind: SaveKind::Departure,

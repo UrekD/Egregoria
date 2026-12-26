@@ -2,7 +2,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use common::saveload::{self, SlotEntry, SlotId};
+use super::SnapshotIdentity;
+use common::saveload::{self, SlotId, SnapshotKind};
 
 #[derive(Clone, Default)]
 pub(crate) struct SaveCoordinator(Arc<Mutex<Publication>>);
@@ -23,14 +24,10 @@ pub(crate) struct SavePermit {
     pub id: u64,
     generation: u64,
     cancelled: Arc<AtomicBool>,
-    listed: Option<Arc<SlotEntry>>,
+    pub(crate) expected: Option<SnapshotIdentity>,
 }
 
 impl SavePermit {
-    pub(crate) fn expect_autosave(&mut self, listed: Option<&SlotEntry>) {
-        self.listed = listed.cloned().map(Arc::new);
-    }
-
     pub(crate) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
@@ -54,7 +51,7 @@ impl SaveCoordinator {
             id: state.next_id,
             generation,
             cancelled,
-            listed: None,
+            expected: None,
         })
     }
 
@@ -65,9 +62,8 @@ impl SaveCoordinator {
         state.allows(permit).then_some(PublicationGuard { state })
     }
 
-    /// Bind an autosave to the exact catalog entry seen at dispatch. If the
-    /// catalog had no entry, every member must still be absent. Keep the
-    /// generation lock through the writer's full payload and sidecar checks.
+    /// Recheck what the player loaded, saved or confirmed. A catalog
+    /// refresh cannot confer permission to overwrite a different city.
     pub(crate) fn begin_slot_publish(
         &self,
         permit: &SavePermit,
@@ -78,15 +74,26 @@ impl SaveCoordinator {
         if guard.state.request.as_ref()?.0 != *slot {
             return None;
         }
-        if slot.is_autosave() {
-            if let Some(entry) = &permit.listed {
+        match &permit.expected {
+            Some(SnapshotIdentity::Listed(entry)) => {
                 if entry.id != *slot {
                     return None;
                 }
                 simulation::Simulation::validate_listed_snapshot(root, entry).ok()?;
-            } else if !super::autosave_available(root, slot, false).ok()? {
-                return None;
             }
+            Some(SnapshotIdentity::Published(revision)) => {
+                let paths = saveload::slot_paths(root, slot).ok()?;
+                let header = simulation::Simulation::read_slot_snapshot_header(
+                    &paths.zip,
+                    SnapshotKind::Zip,
+                )
+                .ok()?;
+                if header.revision != Some(*revision) {
+                    return None;
+                }
+            }
+            None if !super::autosave_available(root, slot, false).ok()? => return None,
+            None => {}
         }
         Some(guard)
     }

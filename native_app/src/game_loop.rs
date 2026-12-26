@@ -2555,6 +2555,11 @@ impl State {
                 }
             };
             SaveRequest {
+                expected: state
+                    .slots
+                    .iter()
+                    .find(|(entry, _)| entry.id == slot)
+                    .map(|(entry, _)| session::SnapshotIdentity::Listed(Arc::new(entry.clone()))),
                 slot,
                 name: format!(
                     "{} (autosave)",
@@ -2569,15 +2574,7 @@ impl State {
         let Some(mut permit) = coordinator.request(session.generation, &request.slot) else {
             return;
         };
-        if matches!(request.kind, SaveKind::Autosave) {
-            permit.expect_autosave(
-                session
-                    .slots
-                    .iter()
-                    .find(|(entry, _)| entry.id == request.slot)
-                    .map(|(entry, _)| entry),
-            );
-        }
+        permit.expected = request.expected.clone();
         let (sender, result) = mpsc::channel();
         let id = permit.id;
         let revision = session::snapshot_revision();
@@ -3558,6 +3555,7 @@ mod p4_fix_esc_tests {
             id: 7,
             revision: session::snapshot_revision(),
             request: SaveRequest {
+                expected: None,
                 slot,
                 name: "Saved city".into(),
                 kind: SaveKind::Manual,
@@ -3621,6 +3619,88 @@ mod p4_fix_esc_tests {
         assert!(uiw.read::<SessionState>().departure.unwrap().phase == DeparturePhase::SaveFailed);
         assert!(std::fs::read_dir(&root).unwrap().next().is_none());
         std::fs::remove_dir(root).unwrap();
+    }
+
+    fn saveable_city() -> Simulation {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        Simulation::new_with_options(simulation::SimulationOptions {
+            terrain_size: 1,
+            save_replay: true,
+            ..simulation::SimulationOptions::LEGACY
+        })
+    }
+
+    #[test]
+    fn fix_manual_and_exit_preserve_an_intervening_city() {
+        for exit in [false, true] {
+            let root = std::env::temp_dir().join(format!("manual-{}", session::random_seed()));
+            let slot = SlotId::new("same").unwrap();
+            let (first_ui, first) = save_world(saveable_city(), slot.clone());
+            let (second_ui, second) = save_world(saveable_city(), slot.clone());
+            session::request_save(&first_ui, None);
+            assert!(dispatch_and_finish(&first_ui, &root, &first, false));
+            // An immediate repeat must use the published revision without a scan.
+            session::request_save(&first_ui, None);
+            assert!(dispatch_and_finish(&first_ui, &root, &first, false));
+            let p = saveload::slot_paths(&root, &slot).unwrap();
+            std::fs::write(&p.bc, b"legacy").unwrap();
+            let files =
+                || [&p.zip, &p.replay, &p.meta, &p.bc].map(|path| std::fs::read(path).unwrap());
+            let before = files();
+            second_ui
+                .write::<SessionState>()
+                .update_slot_catalog(session::discover_slots(&root));
+            if !exit {
+                session::request_save(&second_ui, None);
+            }
+            let saved = dispatch_and_finish(&second_ui, &root, &second, exit);
+            assert!(before == files(), "the other city changed (exit={exit})");
+            assert!(!saved && !second_ui.read::<SaveLoadState>().exit_requested);
+            assert!(second_ui.read::<SaveLoadState>().saved_progress.is_none());
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn manual_requests_keep_the_loaded_published_or_confirmed_identity() {
+        let root = std::env::temp_dir().join(format!("identity-{}", session::random_seed()));
+        let slot = SlotId::new("same").unwrap();
+        let other = saveable_city();
+        other
+            .save_to_slot(&root, &slot, session::snapshot_revision())
+            .unwrap();
+        let listed = || session::discover_slots(&root).unwrap().pop().unwrap().0;
+        let loaded = listed();
+        let (uiw, city) = save_world(
+            Simulation::load_listed_snapshot(&root, &loaded).unwrap(),
+            slot.clone(),
+        );
+        uiw.write::<SessionState>()
+            .remember_loaded_snapshot(loaded.clone());
+        session::request_save(&uiw, None);
+        assert!(dispatch_and_finish(&uiw, &root, &city, false));
+        let confirmed = listed();
+        other
+            .save_to_slot(&root, &slot, session::snapshot_revision())
+            .unwrap();
+        let p = saveload::slot_paths(&root, &slot).unwrap();
+        let files = || [&p.zip, &p.replay, &p.meta].map(|path| std::fs::read(path).unwrap());
+        let before = files();
+        uiw.write::<SessionState>()
+            .update_slot_catalog(session::discover_slots(&root));
+        session::request_save(&uiw, None);
+        assert!(!dispatch_and_finish(&uiw, &root, &city, false));
+        uiw.write::<SessionState>().remember_loaded_snapshot(loaded);
+        session::request_save(&uiw, None);
+        assert!(!dispatch_and_finish(&uiw, &root, &city, false));
+        session::request_overwrite(&uiw, confirmed, "Same".into());
+        assert!(!dispatch_and_finish(&uiw, &root, &city, false));
+        assert!(before == files());
+        session::request_overwrite(&uiw, listed(), "Same".into());
+        assert!(dispatch_and_finish(&uiw, &root, &city, false));
+        assert!(before != files());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4012,6 +4092,7 @@ mod p4_fix_esc_tests {
             id: 1,
             revision: session::snapshot_revision(),
             request: SaveRequest {
+                expected: None,
                 slot: SlotId::autosave(0),
                 name: "City".into(),
                 kind: SaveKind::Autosave,
