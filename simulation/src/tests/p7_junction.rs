@@ -2401,15 +2401,15 @@ fn roundabout_recovery_with_traffic(crosswalk_offset: Option<f32>) {
 
 #[test]
 fn roundabout_hotfix_dense_sidewalk_does_not_close_entries() {
-    assert!(roundabout_dense_sidewalk_allows_entry(260));
+    assert!(roundabout_dense_sidewalk_allows_entry(260, false));
 }
 
 #[test]
-fn roundabout_hotfix_overfull_sample_defers_entry() {
-    assert!(!roundabout_dense_sidewalk_allows_entry(520));
+fn roundabout_hotfix_overfull_incomplete_sample_defers_entry() {
+    assert!(!roundabout_dense_sidewalk_allows_entry(520, true));
 }
 
-fn roundabout_dense_sidewalk_allows_entry(count: u32) -> bool {
+fn roundabout_dense_sidewalk_allows_entry(count: u32, incomplete: bool) -> bool {
     let (mut ctx, junction, ends) =
         roundabout_fixture(&[0.0, 38.0, 119.0, 194.0, 279.0], 28.0, false);
     let mut schedule = roundabout_hotfix_movement_only();
@@ -2442,6 +2442,14 @@ fn roundabout_dense_sidewalk_allows_entry(count: u32) -> bool {
         let position = sidewalk.point_along(2.0);
         let route = Itinerary::simple(vec![sidewalk.point_along(5.0), sidewalk.point_along(85.0)]);
         roundabout_hotfix_walker(&mut ctx.g, house, position, route);
+    }
+    if incomplete {
+        // Even a collider beyond the old discovery cap must veto admission
+        // when ownership cannot be resolved.
+        crate::transportation::put_pedestrian_in_transport_grid(
+            &mut ctx.g.write::<TransportGrid>(),
+            sidewalk.point_along(2.0),
+        );
     }
     let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 8.0);
     for _ in 0..350 {
@@ -5556,4 +5564,313 @@ fn removals_beside_a_ring_keep_it_a_ring_after_a_save_and_load() {
 #[test]
 fn staged_removals_beside_a_ring_keep_it_a_ring_after_a_save_and_load() {
     removals_beside_a_ring(true);
+}
+
+fn streets_dense_junction() -> (TestCtx, LaneID, LaneID, TurnID) {
+    let mut ctx = TestCtx::new();
+    let (from, to, turn) = controlled_straight(&mut ctx, ApproachRole::Yield);
+    let center = ctx.g.map().get(turn.parent).unwrap().pos;
+    // 288 local vehicle owners on other decks, present for the entire run.
+    for z in [10.0, 20.0] {
+        for x in 0..12 {
+            for y in 0..12 {
+                let pos = center + vec3(5.0 * x as f32 - 27.5, 5.0 * y as f32 - 27.5, z);
+                spawn_driving_vehicle(&mut ctx.g, VehicleKind::Car, Transform::new(pos)).unwrap();
+            }
+        }
+    }
+    (ctx, from, to, turn)
+}
+
+#[test]
+fn p7_junction_streets_sustained_dense_throughput() {
+    let (mut ctx, from, to, turn) = streets_dense_junction();
+    let mut tick = ctx.g.get_tick();
+    for round in 0..12 {
+        let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 4.0);
+        let mut crossed = false;
+        for _ in 0..60 {
+            tick += 1;
+            ctx.g.world.vehicles[car].speed.0 = 60.0;
+            update_at(&mut ctx.g, tick);
+            let vehicle = &ctx.g.world.vehicles[car];
+            crossed |= vehicle.it.get_travers() == Some(&forward_lane(to));
+            if crossed
+                && vehicle
+                    .trans
+                    .pos
+                    .distance(ctx.g.map().get(to).unwrap().points.first())
+                    > 10.0
+            {
+                break;
+            }
+        }
+        assert!(crossed, "car {round} never cleared {turn:?}");
+        ctx.g.world.vehicles[car].trans.pos.z += 100.0 + round as f32 * 10.0;
+        ctx.g.world.vehicles[car].it = Itinerary::NONE;
+    }
+}
+
+#[test]
+#[ignore = "dense admission microbenchmark"]
+fn p7_junction_streets_dense_cost() {
+    let (mut ctx, from, to, _) = streets_dense_junction();
+    let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 3.0);
+    ctx.g.world.vehicles[car].speed.0 = 60.0;
+    let (world, resources) = ctx.g.world_res();
+    crate::transportation::transport_grid_synchronize(world, resources);
+    let grid = resources.read::<TransportGrid>();
+    let map = resources.read::<Map>();
+    let mut state = JunctionAdmission::default();
+    let start = std::time::Instant::now();
+    for tick in 1..=2000 {
+        std::hint::black_box(JunctionFrame::prepare(
+            world,
+            &map,
+            &grid,
+            &mut state,
+            tick,
+            &|_| false,
+        ));
+    }
+    eprintln!("289 owners, 2000 frames: {:?}", start.elapsed());
+}
+
+#[test]
+fn p7_junction_streets_destination_before_clearance_replans() {
+    let mut ctx = TestCtx::new();
+    let (from, to, _) = controlled_straight(&mut ctx, ApproachRole::Yield);
+    let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 3.0);
+    let end = ctx.g.map().get(to).unwrap().points.point_along(1.0);
+    let vehicle = &mut ctx.g.world.vehicles[car];
+    let ItineraryKind::Route(route, _) = &mut vehicle.it.kind else {
+        panic!()
+    };
+    route.end_pos = end;
+    route.target = ItineraryTarget::DirectedLane(to, 1.0);
+    vehicle.speed.0 = 60.0;
+    let tick = ctx.g.get_tick();
+    update_at(&mut ctx.g, tick + 1);
+    assert!(ctx.g.world.vehicles[car].it.is_wait_for_reroute().is_some());
+}
+
+#[test]
+fn p7_junction_streets_short_exit_checks_the_continuation() {
+    let mut ctx = TestCtx::new();
+    let a = vec3(70.0, 200.0, 0.0);
+    let b = vec3(270.0, 200.0, 0.0);
+    let c = vec3(286.0, 200.0, 0.0);
+    let d = vec3(286.0, 60.0, 0.0);
+    {
+        use crate::map::{LanePatternBuilder, MapProject, ProjectKind};
+        let mut map = ctx.g.map_mut();
+        let pattern = LanePatternBuilder::new().build();
+        map.make_connection(MapProject::ground(a), MapProject::ground(b), None, &pattern)
+            .unwrap();
+        // Both intersection footprints cover c. Select the intended endpoint
+        // explicitly instead of snapping it back to the first intersection.
+        for (src, dst) in [(b, vec3(270.0, 410.0, 0.0)), (b, c), (c, d)] {
+            let start = MapProject {
+                pos: src,
+                kind: ProjectKind::Intersection(junction_at(&map, src)),
+            };
+            map.make_connection(start, MapProject::ground(dst), None, &pattern)
+                .unwrap();
+        }
+    }
+    let (from, short, to, approach, junction, next, end, obstacle) = {
+        let map = ctx.g.map();
+        let from = lane_at(&map, a, b);
+        let short = lane_at(&map, b, c);
+        let to = lane_at(&map, c, d);
+        let next = TurnID::new(junction_at(&map, c), short, to, false);
+        let lane = map.get(short).unwrap();
+        assert!(
+            lane.points.length() < VehicleKind::Bus.width(),
+            "{}",
+            lane.points.length()
+        );
+        (
+            from,
+            short,
+            to,
+            map.get(from).unwrap().parent,
+            junction_at(&map, b),
+            next,
+            map.get(to).unwrap().points.point_along(50.0),
+            map.get(next.parent)
+                .unwrap()
+                .find_turn(next)
+                .unwrap()
+                .points
+                .point_along(3.0),
+        )
+    };
+    ctx.g
+        .map_mut()
+        .update_intersection(junction, |inter| inter.light_policy = LightPolicy::NoLights);
+    ctx.g.map_mut().install_junction_rules(
+        junction,
+        JunctionRules::new(vec![(approach, ApproachRole::Yield)], vec![]).unwrap(),
+    );
+    let bus = staged_vehicle(&mut ctx.g, VehicleKind::Bus, from, short, 5.0);
+    let ItineraryKind::Route(route, _) = &mut ctx.g.world.vehicles[bus].it.kind else {
+        panic!()
+    };
+    route.reversed_route.splice(
+        0..0,
+        [
+            forward_lane(to),
+            Traversable::new(TraverseKind::Turn(next), TraverseDirection::Forward),
+        ],
+    );
+    route.end_pos = end;
+    route.target = ItineraryTarget::DirectedLane(to, 50.0);
+    let blocker = spawn_driving_vehicle(
+        &mut ctx.g,
+        VehicleKind::Car,
+        Transform::new_dir(obstacle, Vec3::X),
+    )
+    .unwrap();
+    let tick = ctx.g.get_tick();
+    ctx.g.world.vehicles[bus].speed.0 = 60.0;
+    update_at(&mut ctx.g, tick + 1);
+    assert_eq!(ctx.g.world.vehicles[bus].speed.0, 0.0);
+    assert!(ctx.g.world.vehicles[bus].it.get_route().is_some());
+    ctx.g.world.vehicles[blocker].trans.pos.z += 10.0;
+    ctx.g.world.vehicles[bus].speed.0 = 60.0;
+    update_at(&mut ctx.g, tick + 2);
+    assert!(ctx.g.world.vehicles[bus].speed.0 > 0.0);
+}
+
+#[test]
+fn p7_junction_streets_exit_geometry_costs_work() {
+    use crate::transportation::junction_admission::probe_exit_budget;
+    let mut ctx = TestCtx::new();
+    let (from, to, _) = controlled_straight(&mut ctx, ApproachRole::Yield);
+    let id = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 3.0);
+    ctx.g.world.vehicles[id].speed.0 = 60.0;
+    let probe = |work: &mut usize| probe_exit_budget(ctx.g.world(), &ctx.g.map(), id, work);
+    let mut work = 1;
+    assert_eq!(
+        probe(&mut work),
+        None,
+        "one probe cannot cover both geometry and vehicles"
+    );
+    assert_eq!(work, 0);
+    assert_eq!(probe(&mut 256), Some(true));
+}
+
+#[test]
+fn p7_junction_streets_roundabout_complete_crowd_progresses() {
+    assert!(roundabout_dense_sidewalk_allows_entry(520, false));
+}
+
+#[test]
+fn p7_junction_streets_dense_exit_blocker_is_never_sampled_out() {
+    let (mut ctx, from, to, _) = streets_dense_junction();
+    let car = staged_vehicle(&mut ctx.g, VehicleKind::Car, from, to, 3.0);
+    let at = ctx.g.map().get(to).unwrap().points.point_along(3.0);
+    let blocker = spawn_driving_vehicle(
+        &mut ctx.g,
+        VehicleKind::Car,
+        Transform::new_dir(at, Vec3::X),
+    )
+    .unwrap();
+    let tick = ctx.g.get_tick();
+    for dt in 1..=16 {
+        ctx.g.world.vehicles[car].speed.0 = 60.0;
+        update_at(&mut ctx.g, tick + dt);
+        assert_eq!(ctx.g.world.vehicles[car].speed.0, 0.0);
+        assert!(ctx.g.world.vehicles[car].it.get_route().is_some());
+    }
+    ctx.g.world.vehicles[blocker].trans.pos.z += 10.0;
+    ctx.g.world.vehicles[car].speed.0 = 60.0;
+    update_at(&mut ctx.g, tick + 17);
+    assert!(ctx.g.world.vehicles[car].speed.0 > 0.0);
+}
+
+#[test]
+fn p7_junction_streets_all_257_contenders_get_a_turn() {
+    let mut ctx = TestCtx::new();
+    let (_, _, turn) = controlled_straight(&mut ctx, ApproachRole::Yield);
+    let house = ctx.build_house_near(geom::vec2(160.0, 200.0));
+    ctx.g
+        .write::<crate::souls::residence::Residences>()
+        .by_building
+        .get_mut(&house)
+        .unwrap()
+        .capacity = 257;
+    let (position, itinerary) = {
+        let map = ctx.g.map();
+        let crossing = map
+            .get(turn.parent)
+            .unwrap()
+            .turns()
+            .find(|t| t.kind == TurnKind::Crosswalk)
+            .unwrap();
+        let lane = map.get(crossing.id.src).unwrap();
+        let exit = map.get(crossing.id.dst).unwrap();
+        let start = crossing.points.first();
+        let end = exit.points.middle();
+        let position = start + (lane.points.middle() - start).normalize() * 0.31;
+        let itinerary = Itinerary {
+            kind: ItineraryKind::Route(
+                Route {
+                    reversed_route: vec![
+                        Traversable::new(TraverseKind::Lane(exit.id), exit.dir_from(turn.parent)),
+                        Traversable::new(
+                            TraverseKind::Turn(crossing.id),
+                            TraverseDirection::Forward,
+                        ),
+                    ],
+                    end_pos: end,
+                    cur: Traversable::new(
+                        TraverseKind::Lane(lane.id),
+                        lane.dir_from(if lane.src == turn.parent {
+                            lane.dst
+                        } else {
+                            lane.src
+                        }),
+                    ),
+                    target: ItineraryTarget::Position(end),
+                },
+                PathKind::Pedestrian,
+            ),
+            reversed_local_path: vec![start],
+            ..Itinerary::default()
+        };
+        (position, itinerary)
+    };
+    let mut walkers = Vec::new();
+    for _ in 0..257 {
+        let id = roundabout_hotfix_walker(&mut ctx.g, house, position, itinerary.clone());
+        ctx.g.world.edit_human(id, |human| human.speed.0 = 1.5);
+        walkers.push(EntryOwner::Human(id));
+    }
+    let (world, resources) = ctx.g.world_res();
+    crate::transportation::transport_grid_synchronize(world, resources);
+    let grid = resources.read::<TransportGrid>();
+    let map = resources.read::<Map>();
+    let boundary = entry_boundary(&map, &itinerary, position, 1.5 * DELTA, 0.3).unwrap();
+    let mut state = JunctionAdmission::default();
+    let mut served = BTreeSet::new();
+    // Keep every contender present even after a grant. A fixed prefix
+    // would give all 257 frames to the same owner.
+    for tick in 1..=257 {
+        let mut frame = JunctionFrame::prepare(world, &map, &grid, &mut state, tick, &|_| false);
+        let mut probe = state.clone();
+        let winners = walkers
+            .iter()
+            .copied()
+            .filter(|&owner| {
+                frame
+                    .try_enter(&map, &mut probe, owner, &boundary, true)
+                    .is_ok()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(winners.len(), 1);
+        assert!(served.insert(winners[0]));
+    }
+    assert_eq!(served.len(), 257);
 }

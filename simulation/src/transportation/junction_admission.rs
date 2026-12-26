@@ -13,9 +13,9 @@ use prototypes::{game_secs_to_ticks, DELTA};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Limit the waiting list considered for grants, never the occupied view.
 const MAX_LOCAL_OWNERS: usize = 256;
-// Include sidewalk traffic in the discovery budget, separate from the
-// entries and occupied movements that can participate in arbitration.
+// Ring telemetry counts sidewalk traffic separately from active movements.
 const MAX_ROUNDABOUT_CANDIDATES: usize = 512;
 const MAX_REQUESTS: usize = crate::map::MAX_CONFIGURED_JUNCTIONS * MAX_LOCAL_OWNERS;
 const LOCAL_MARGIN: f32 = 36.0;
@@ -382,7 +382,8 @@ impl EntryBoundary {
     }
 }
 
-struct EntryRequest {
+struct EntryRequest<'a> {
+    itinerary: Option<&'a Itinerary>,
     user: MovingOwner,
     crossing: Crossing,
     role: ApproachRole,
@@ -787,7 +788,10 @@ impl JunctionFrame {
             let roundabout = map.is_yield_roundabout(junction);
             let reach = Vec2::splat(inter.radius + LOCAL_MARGIN);
             let center = inter.pos.xy();
-            let mut owners = BTreeSet::new();
+            // The broad phase must see every body, even when the waiting list
+            // overflows. Do one pass over the local grid, without pair tests.
+            // Canonical order keeps the work budget independent of grid order.
+            let mut owners = Vec::new();
             let candidate_limit = if roundabout {
                 MAX_ROUNDABOUT_CANDIDATES
             } else {
@@ -796,19 +800,16 @@ impl JunctionFrame {
             let mut complete = true;
             let mut capped = false;
             for (i, (handle, position)) in grid.query(center - reach, center + reach).enumerate() {
-                if i == candidate_limit {
-                    capped = true;
-                    break;
-                }
+                capped |= i >= candidate_limit;
                 if roundabout && !position.is_close(center, reach.x) {
                     continue;
                 }
                 match grid.collider_owner(world, handle) {
                     ColliderOwnerLookup::Owned(TraversalOwner::Vehicle(id)) => {
-                        owners.insert(EntryOwner::Vehicle(id));
+                        owners.push(EntryOwner::Vehicle(id));
                     }
                     ColliderOwnerLookup::Owned(TraversalOwner::Human(id)) => {
-                        owners.insert(EntryOwner::Human(id));
+                        owners.push(EntryOwner::Human(id));
                     }
                     ColliderOwnerLookup::Deferred => complete = false,
                     _ => {}
@@ -820,13 +821,15 @@ impl JunctionFrame {
                     super::junction_work::query(capped);
                 }
             };
-            if !complete || capped {
+            if !complete {
                 #[cfg(feature = "junction-work")]
                 record_query(capped);
                 deferred.insert(junction);
                 continue;
             }
             let local = occupied.entry(junction).or_default();
+            owners.sort_unstable();
+            owners.dedup();
             let actors: Vec<_> = owners
                 .into_iter()
                 .filter_map(|owner| Actor::get(world, owner))
@@ -837,14 +840,19 @@ impl JunctionFrame {
                         .is_close(center, inter.radius + LOCAL_MARGIN)
                 })
                 .collect();
-            let vehicles = actors
-                .iter()
-                .filter(|actor| matches!(actor.owner.owner, EntryOwner::Vehicle(_)))
-                .collect::<Vec<_>>();
-            let mut active_owners = vehicles.len();
+            let mut vehicles = Vec::new();
+            let mut active_owners = 0;
             let mut requests = Vec::new();
             let mut recoveries = Vec::new();
             for actor in &actors {
+                if matches!(actor.owner.owner, EntryOwner::Vehicle(_)) {
+                    // Route-less bodies can still obstruct an exit or recovery.
+                    vehicles.push(actor);
+                    active_owners += 1;
+                }
+                if actor.itinerary.get_travers().is_none() {
+                    continue;
+                }
                 if actor.itinerary.egress_junction(map) == Some(junction) {
                     if let Some(path) = actor.itinerary.recovery_path(map, actor.position) {
                         active_owners += 1;
@@ -916,6 +924,7 @@ impl JunctionFrame {
                     }
                 };
                 requests.push(EntryRequest {
+                    itinerary: Some(actor.itinerary),
                     user: actor.owner,
                     crossing: boundary.crossing,
                     role,
@@ -923,10 +932,10 @@ impl JunctionFrame {
                     speed: actor.speed,
                 });
             }
-            let capped = active_owners > MAX_LOCAL_OWNERS;
+            capped |= active_owners > MAX_LOCAL_OWNERS;
             #[cfg(feature = "junction-work")]
             record_query(capped);
-            if !complete || capped {
+            if !complete {
                 deferred.insert(junction);
                 continue;
             }
@@ -936,10 +945,11 @@ impl JunctionFrame {
                 &mut waiting,
                 tick,
                 local,
-                &vehicles,
+                vehicles,
                 &recoveries,
                 requests,
                 junction,
+                capped,
                 outbound_fire,
             );
         }
@@ -992,16 +1002,26 @@ impl JunctionFrame {
         waiting: &mut BTreeMap<EntryOwner, WaitClock>,
         tick: u64,
         occupied: &mut Sweeps<'_>,
-        vehicles: &[&Actor<'_>],
+        mut vehicles: Vec<&Actor<'_>>,
         recoveries: &[Recovery<'_>],
-        requests: Vec<EntryRequest>,
+        requests: Vec<EntryRequest<'_>>,
         junction: IntersectionID,
+        dense: bool,
         outbound_fire: &impl Fn(VehicleID) -> bool,
     ) {
         let roundabout = map.is_yield_roundabout(junction);
-        let mut work = MAX_TURN_SEGMENT_PAIRS;
-        for recovery in recoveries {
-            if recovery_can_move(map, junction, recovery, vehicles, &mut work) {
+        let mut recovery_work = MAX_TURN_SEGMENT_PAIRS;
+        let start = if dense && !recoveries.is_empty() {
+            (tick % recoveries.len() as u64) as usize
+        } else {
+            0
+        };
+        let (before, after) = recoveries.split_at(start);
+        for recovery in after.iter().chain(before).take(MAX_LOCAL_OWNERS) {
+            if recovery_work == 0 {
+                break;
+            }
+            if recovery_can_move(map, junction, recovery, &vehicles, &mut recovery_work) {
                 self.recoveries.insert(recovery.owner.owner, junction);
             }
         }
@@ -1062,10 +1082,47 @@ impl JunctionFrame {
                 request,
             ));
         }
-        eligible
-            .sort_unstable_by_key(|&(unaged, role, emergency, since, owner, _)| {
-                (unaged, role, emergency, since, owner)
-            });
+        eligible.sort_unstable_by_key(|&(unaged, role, emergency, since, owner, _)| {
+            (unaged, role, emergency, since, owner)
+        });
+        // Preserve dwell and age for every lane head, including those outside
+        // this tick's window. Under overload rotate the first probe as well as
+        // the window: a permanently blocked prefix cannot consume every tick.
+        // The tick and owner order are reproducible across save and load.
+        if dense {
+            // Give old requests first access to the full budget even if the
+            // queue itself is short but each exit has many bodies to probe.
+            let aged = eligible.partition_point(|entry| !entry.0);
+            let rotate = if eligible.len() > MAX_LOCAL_OWNERS && aged == 0 {
+                eligible.len()
+            } else {
+                aged
+            };
+            if rotate > 1 {
+                eligible[..rotate].rotate_left((tick % rotate as u64) as usize);
+            }
+            eligible.truncate(MAX_LOCAL_OWNERS);
+        }
+        if vehicles.len() > MAX_LOCAL_OWNERS {
+            // Narrow the physical view once, after recovery checks. A queue
+            // outside every requested exit must not spend the exit budget.
+            // Include the full route prefix in every direction, even on bends.
+            let exits = eligible
+                .iter()
+                .filter_map(|(_, _, _, _, owner, request)| {
+                    if !matches!(owner, EntryOwner::Vehicle(_)) {
+                        return None;
+                    }
+                    let start = map.get(request.crossing.to_lane())?.points.first();
+                    let reach = receiving_storage(request.user.half_extent * 2.0) + 3.0;
+                    Some(geom::AABB3::new(start, start).expand(reach))
+                })
+                .reduce(geom::AABB3::union);
+            if let Some(bounds) = exits {
+                vehicles.retain(|v| bounds.contains_within(v.position, v.owner.half_extent));
+            }
+        }
+        let mut work = MAX_TURN_SEGMENT_PAIRS;
         let mut aged_holds = Sweeps::default();
         let mut pedestrian_gaps = Vec::new();
         if roundabout {
@@ -1104,16 +1161,12 @@ impl JunctionFrame {
         for (unaged, _, _, _, owner, request) in eligible {
             let sweep = Sweep::pending(request.user, request.crossing, request.speed);
             if matches!(owner, EntryOwner::Vehicle(_)) {
-                match receiving_room(map, &request, vehicles, &mut work) {
-                    Some(true) => {}
-                    Some(false) => {
-                        self.denied.insert(owner, HoldReason::ExitFull);
-                        continue;
+                if let Err(reason) = receiving_room(map, &request, &vehicles, &mut work) {
+                    self.denied.insert(owner, reason);
+                    if reason == HoldReason::InvalidTraversal {
+                        waiting.remove(&owner);
                     }
-                    None => {
-                        self.denied.insert(owner, HoldReason::Conflict);
-                        continue;
-                    }
+                    continue;
                 }
             }
             if roundabout
@@ -1257,6 +1310,7 @@ pub(super) fn tram_receiving_room(
         half_extent,
     };
     let request = EntryRequest {
+        itinerary: None,
         user,
         crossing,
         role: ApproachRole::Priority,
@@ -1304,26 +1358,131 @@ pub(super) fn tram_receiving_room(
     let vehicles: Vec<_> = actors.iter().collect();
     let receiving = receiving_room(map, &request, &vehicles, &mut 32_768);
     #[cfg(feature = "junction-work")]
-    if receiving.is_none() {
+    if receiving == Err(HoldReason::Conflict) {
         super::junction_work::record(|work| work.capped_queries += 1);
     }
-    receiving == Some(true)
+    receiving.is_ok()
+}
+
+fn charge_exit(work: &mut usize, amount: usize) -> Result<(), HoldReason> {
+    *work = work.checked_sub(amount).ok_or(HoldReason::Conflict)?;
+    Ok(())
+}
+
+// Trace only the needed prefix. A short link may continue through a free
+// connector, but a second stop line requires its own independent admission.
+// Never infer a continuation by picking an arbitrary turn from the map.
+fn exit_path(
+    map: &Map,
+    request: &EntryRequest<'_>,
+    mut remaining: f32,
+    work: &mut usize,
+) -> Result<Vec<Segment3>, HoldReason> {
+    use crate::map_dynamic::ItineraryTarget;
+    use HoldReason::InvalidTraversal as Invalid;
+
+    let mut path = Vec::new();
+    let mut lane_id = request.crossing.to_lane();
+    // Ring geometry already reserves a full receiving pocket on each arm.
+    // Trams use their separate grant and check just the receiving track.
+    let route = request
+        .itinerary
+        .filter(|_| !map.is_yield_roundabout(request.crossing.turn.parent))
+        .and_then(Itinerary::get_route);
+    let mut legs = route
+        .map_or(&[][..], |r| r.reversed_route.as_slice())
+        .iter()
+        .rev()
+        .peekable();
+    legs.next(); // The crossing being requested.
+    loop {
+        charge_exit(work, 1)?;
+        let lane = map.get(lane_id).ok_or(Invalid)?;
+        if let Some(route) = route {
+            let step = legs.next().ok_or(Invalid)?;
+            if step.dir != TraverseDirection::Forward || step.kind != TraverseKind::Lane(lane_id) {
+                return Err(Invalid);
+            }
+            if legs.len() == 0 {
+                let offset = match request.itinerary.and_then(Itinerary::target) {
+                    Some(ItineraryTarget::DirectedLane(id, offset)) if id == lane_id => offset,
+                    Some(ItineraryTarget::Position(_)) => {
+                        charge_exit(work, lane.points.len() * 2)?;
+                        crate::map_dynamic::distance_on_path(&lane.points, route.end_pos)
+                    }
+                    _ => return Err(Invalid),
+                };
+                if offset < remaining {
+                    return Err(Invalid);
+                }
+            }
+        }
+        let mut append = |points: &geom::PolyLine3, work: &mut usize| -> Result<bool, HoldReason> {
+            for segment in points.segments() {
+                charge_exit(work, 1)?;
+                let length = segment.src.distance(segment.dst);
+                if length == 0.0 {
+                    continue;
+                }
+                if remaining <= length {
+                    path.push(Segment3::new(
+                        segment.src,
+                        segment.src + segment.vec() * (remaining / length),
+                    ));
+                    return Ok(true);
+                }
+                path.push(segment);
+                remaining -= length;
+            }
+            Ok(false)
+        };
+        if append(&lane.points, work)? {
+            return Ok(path);
+        }
+        charge_exit(work, 1)?;
+        let step = legs.next().ok_or(Invalid)?;
+        let TraverseKind::Turn(id) = step.kind else {
+            return Err(Invalid);
+        };
+        if step.dir != TraverseDirection::Forward
+            || id.src != lane_id
+            || id.parent != lane.dst
+            || !lane.control.is_always()
+            || configured(map, id.parent).is_some()
+            || legs.peek().copied()
+                != Some(&Traversable::new(
+                    TraverseKind::Lane(id.dst),
+                    TraverseDirection::Forward,
+                ))
+        {
+            return Err(Invalid);
+        }
+        let turn = map
+            .get(id.parent)
+            .and_then(|i| i.find_turn(id))
+            .filter(|t| t.kind == TurnKind::Driving)
+            .ok_or(Invalid)?;
+        if append(&turn.points, work)? {
+            return Ok(path);
+        }
+        lane_id = id.dst;
+    }
 }
 
 fn receiving_room(
     map: &Map,
-    request: &EntryRequest,
+    request: &EntryRequest<'_>,
     vehicles: &[&Actor<'_>],
     work: &mut usize,
-) -> Option<bool> {
-    let lane = map.get(request.crossing.to_lane())?;
+) -> Result<(), HoldReason> {
     let needed = receiving_storage(request.user.half_extent * 2.0);
-    if lane.points.length() < needed {
-        return Some(false);
-    }
+    let path = exit_path(map, request, needed, work)?;
+    let lane = map
+        .get(request.crossing.to_lane())
+        .ok_or(HoldReason::InvalidTraversal)?;
     let start = lane.points.first();
     for actor in vehicles {
-        *work = work.checked_sub(1)?;
+        charge_exit(work, 1)?;
         if actor.owner.owner == request.user.owner
             || (map.is_yield_roundabout(request.crossing.turn.parent)
                 && (actor.speed > 0.5
@@ -1341,37 +1500,30 @@ fn receiving_room(
         let body = actor.direction.xy().z0() * (actor.owner.half_extent - VEHICLE_BODY_RADIUS);
         let scale = |p: Vec3| p.xy().z(p.z * 2.0);
         let vehicle = Segment3::new(scale(actor.position - body), scale(actor.position + body));
-        let mut remaining = needed;
-        for segment in lane.points.segments() {
-            *work = work.checked_sub(1)?;
+        for segment in &path {
+            charge_exit(work, 1)?;
             let length = segment.src.distance(segment.dst);
             if length == 0.0 {
                 continue;
             }
             let tangent = segment.vec() / length;
-            let storage_length = remaining.min(length);
             let center = (actor.position - segment.src).dot(tangent);
             let extent = body.dot(tangent).abs() + VEHICLE_BODY_RADIUS;
             // The entrance and its far edge are transverse cuts. Side
             // clearance must not inflate a bumper's longitudinal extent.
-            if center + extent >= 0.0 && center - extent < storage_length {
-                let end = segment.src + tangent * storage_length;
-                let storage = Segment3::new(scale(segment.src), scale(end));
+            if center + extent >= 0.0 && center - extent < length {
+                let storage = Segment3::new(scale(segment.src), scale(segment.dst));
                 if segments_close(
                     vehicle,
                     storage,
                     (VEHICLE_BODY_RADIUS + lane.kind.width() * 0.5).powi(2),
                 ) {
-                    return Some(false);
+                    return Err(HoldReason::ExitFull);
                 }
-            }
-            remaining -= length;
-            if remaining <= 0.0 {
-                break;
             }
         }
     }
-    Some(true)
+    Ok(())
 }
 
 fn at_directed_approach(map: &Map, crossing: Crossing, actor: &Actor<'_>) -> bool {
@@ -2024,5 +2176,29 @@ fn p7_junction_counts_roundabout_queries_at_the_active_owner_limit() {
         let work = junction_work::finish().unwrap();
         assert_eq!(work.queries, 1, "{owners} active owners");
         assert_eq!(work.capped_queries, capped, "{owners} active owners");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn probe_exit_budget(
+    world: &World,
+    map: &Map,
+    id: VehicleID,
+    work: &mut usize,
+) -> Option<bool> {
+    let actor = Actor::get(world, EntryOwner::Vehicle(id)).unwrap();
+    let boundary = actor.boundary(map).unwrap();
+    let request = EntryRequest {
+        itinerary: Some(actor.itinerary),
+        user: actor.owner,
+        crossing: boundary.crossing,
+        role: ApproachRole::Yield,
+        boundary,
+        speed: actor.speed,
+    };
+    match receiving_room(map, &request, &[&actor], work) {
+        Ok(()) => Some(true),
+        Err(HoldReason::Conflict) => None,
+        Err(_) => Some(false),
     }
 }
