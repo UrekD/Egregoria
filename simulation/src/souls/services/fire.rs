@@ -4426,8 +4426,9 @@ fn step_trip(
                 (from, apron.arrival, false)
             };
             if !outbound && trip.phase == Merging {
+                // The cached return starts at the scene. Keep both claims
+                // until the new route actually takes us out of Merging.
                 trip.inbound = None;
-                release_scene(sim, unit_key, trip);
             }
             if route_from(
                 sim,
@@ -6010,6 +6011,64 @@ mod tests {
             test.tick_fast();
         }
         panic!("never reached {phase:?}");
+    }
+
+    #[test]
+    fn fire_fix_turnback_during_merge_reopens_with_pending_route() {
+        use ServiceTripPhase::*;
+
+        let (mut test, station, target, crew) = dense_street_fire();
+        // Side streets make the loop home take more than one recovery slice.
+        for (x, end) in [(70.0, 15.0), (420.0, 480.0)] {
+            for y in [145.0, 195.0, 245.0, 295.0, 345.0] {
+                test.build_roads(&[vec3(x, y, 0.0), vec3(end, y, 0.0)]);
+            }
+        }
+        reach_phase(&mut test, station, Merging);
+        crate::souls::events::remove_incident(&test.g, target);
+        let truck = service_station(&test.g, station).unwrap().truck;
+        for _ in 0..2_000 {
+            test.tick_fast();
+            if test
+                .g
+                .read::<FireFleet>()
+                .routes
+                .recoveries
+                .contains_key(&truck)
+            {
+                break;
+            }
+        }
+        assert!(test
+            .g
+            .read::<FireFleet>()
+            .routes
+            .recoveries
+            .contains_key(&truck));
+        let mut resumed = Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert_eq!(test.g.hashes(), resumed.hashes());
+        for sim in [&test.g, &resumed] {
+            let fleet = sim.read::<FireFleet>();
+            let trip = fleet.stations[&station].units[0].trip.as_ref().unwrap();
+            assert_eq!(trip.phase, Merging);
+            assert!(trip.scene_reserved && !trip.failed);
+            assert_eq!(trip.crew, [Some(crew[0]), Some(crew[1])]);
+        }
+        let mut schedule = Simulation::schedule();
+        let mut docking = false;
+        for _ in 0..28_000 {
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+            let phase = service_station(&test.g, station).unwrap().phase;
+            docking |= phase == Some(Docking);
+            if phase.is_none() {
+                break;
+            }
+        }
+        let view = service_station(&test.g, station).unwrap();
+        assert!(docking);
+        assert_eq!((view.returned, view.recovered), (1, 0));
+        assert_eq!(test.g.hashes(), resumed.hashes());
     }
 
     #[test]
