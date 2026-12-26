@@ -786,6 +786,11 @@ impl BlockIndex {
         self.full_invalidate
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_journal_cap(&mut self, cap: usize) {
+        self.journal_cap = cap;
+    }
+
     /// Takes the full-invalidation flag; drains like [`BlockIndex::take_dirty_faces`].
     pub fn take_full_invalidation(&mut self) -> bool {
         std::mem::take(&mut self.full_invalidate)

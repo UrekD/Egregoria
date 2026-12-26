@@ -64,6 +64,7 @@ pub(crate) struct MapCapture {
     changes: MapSubscriber,
     water_revision: u64,
     needs_full: bool,
+    zone_change: bool,
 }
 
 impl MapCapture {
@@ -77,6 +78,7 @@ impl MapCapture {
                 .subscribe_limited(UpdateType::all(), MAX_DIRTY_CHUNKS),
             water_revision: map.environment().water_revision(),
             needs_full: true,
+            zone_change: false,
         }
     }
 
@@ -87,7 +89,12 @@ impl MapCapture {
     ) -> Option<MapPrepInput> {
         let (cleared, mut affected_chunks) = self.changes.take_typed_changes(MAX_DIRTY_CHUNKS);
         let water_revision = map.environment().water_revision();
+        let zones_changed = std::mem::take(&mut self.zone_change);
         let full_refresh = std::mem::take(&mut self.needs_full)
+            || (zones_changed
+                && !affected_chunks
+                    .values()
+                    .any(|k| k.intersects(UpdateType::Yard | UpdateType::Water)))
             || cleared
             || (water_revision != self.water_revision
                 && !affected_chunks
@@ -202,6 +209,7 @@ pub(crate) struct WorldUpdate {
 #[derive(Default)]
 pub(crate) struct SnapshotSource {
     map: Option<MapCapture>,
+    zones: Option<Arc<ZoneGrid>>,
     pending_map: Option<MapPrepInput>,
     latest: Option<Arc<WorldView>>,
     pending: bool,
@@ -248,12 +256,20 @@ impl SnapshotSource {
             capture.replace_source(&map);
             self.fire_trucks.reset();
         }
+        let zones = sim.read::<ZoneGrid>();
+        let zone_change = self
+            .zones
+            .as_ref()
+            .is_none_or(|old| old.generation() != zones.generation());
+        capture.zone_change = zone_change;
+        if zone_change || capture.needs_full {
+            self.zones = Some(Arc::new((*zones).clone()));
+        }
         if let Some(input) = capture.capture(&map, |map| {
-            // Render-only yard plates: the zone grid is read alongside the snapshot.
-            let zones = sim.read::<ZoneGrid>();
             map.render_snapshot()
                 .with_parking_pavement(sim.parking_pavement_snapshot())
                 .with_yard(lotfill::yard_plates(map, &zones))
+                .with_zones(self.zones.as_ref().unwrap().clone())
                 .with_occupancy(simulation::souls::residence::window_occupancy(sim))
         }) {
             if let Some(pending) = &mut self.pending_map {

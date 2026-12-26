@@ -433,7 +433,9 @@ pub struct RenderMap {
     /// 1 = fully occupied). Empty means "unknown" and renders dark.
     occupancy: BTreeMap<BuildingID, f32>,
     /// Render-only committed yard plates (PI-LOTFILL-R2), ordered by centre.
-    yard: Vec<super::lotfill::YardPlate>,
+    yard: Arc<[super::lotfill::YardPlate]>,
+    yard_by_cell: BTreeMap<common::ChunkID_128, Vec<usize>>,
+    zones: Arc<super::ZoneGrid>,
 }
 
 /// Presentation inputs for one block face's infill raster (INFILL-1): the occupancy raster
@@ -526,6 +528,32 @@ impl RenderMap {
                 raster.mark_obb(&building.obb);
             }
         }
+        // A developed lot can have a smaller building, or no remaining lot record. Reserve
+        // the actual ordered plate footprints, including rotated corners, across cell borders.
+        let lo = common::ChunkID_128::new(bounds.ll);
+        let hi = common::ChunkID_128::new(bounds.ur);
+        let mut plates = BTreeSet::new();
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                if let Some(ids) = self.yard_by_cell.get(&common::ChunkID_128::new_i16(x, y)) {
+                    plates.extend(ids.iter().copied());
+                }
+            }
+        }
+        for i in plates {
+            raster.mark_obb(&self.yard[i].shape);
+        }
+        // Painted runs belong to yards before a lot exists. The 8 m grid aligns with
+        // world raster cells. Scan only grid columns in this face, once per revision.
+        let pitch = super::ZONE_CELL_SIZE;
+        let lo = (bounds.ll / pitch).floor();
+        let hi = (bounds.ur / pitch).ceil();
+        for x in lo.x as i32..hi.x as i32 {
+            for (&coord, _) in self.zones.cells().range((x, lo.y as i32)..(x, hi.y as i32)) {
+                let center = super::zonegrid::cell_center(coord);
+                raster.mark_obb(&OBB::new(center, Vec2::X, pitch, pitch));
+            }
+        }
         // Service aprons: indexed separately, so an apron whose building lies outside the
         // query above is still found (H1/H6). Queried over the same rounded raster extent.
         let mut budget = usize::MAX;
@@ -568,7 +596,12 @@ impl RenderMap {
             }
         }
         for id in junctions {
-            raster.mark_inside(&junction_deck(&self.map, id));
+            let deck = junction_deck(&self.map, id);
+            raster.mark_inside(&deck);
+            // Centre classification alone misses narrow corners of a deck.
+            for edge in deck.segments() {
+                raster.mark_stroke(&[edge.src, edge.dst], 0.);
+            }
         }
         // Wet cells inside the curb.
         let environment = &self.map.environment;
@@ -633,8 +666,35 @@ impl RenderMap {
 
     /// Attaches the committed yard plates computed from the live zone grid.
     pub fn with_yard(mut self, yard: Vec<super::lotfill::YardPlate>) -> Self {
-        self.yard = yard;
+        self.yard_by_cell.clear();
+        for (i, plate) in yard.iter().enumerate() {
+            let bb = plate.shape.bbox();
+            let lo = common::ChunkID_128::new(bb.ll);
+            let hi = common::ChunkID_128::new(bb.ur);
+            for x in lo.0..=hi.0 {
+                for y in lo.1..=hi.1 {
+                    self.yard_by_cell
+                        .entry(common::ChunkID_128::new_i16(x, y))
+                        .or_default()
+                        .push(i);
+                }
+            }
+        }
+        self.yard = yard.into();
         self
+    }
+
+    pub fn with_zones(mut self, zones: Arc<super::ZoneGrid>) -> Self {
+        self.zones = zones;
+        self
+    }
+
+    pub fn zone_generation(&self) -> u64 {
+        self.zones.generation()
+    }
+
+    pub fn yard_snapshot(&self) -> Arc<[super::lotfill::YardPlate]> {
+        self.yard.clone()
     }
 
     pub fn yard(&self) -> &[super::lotfill::YardPlate] {
@@ -896,7 +956,9 @@ impl Map {
             },
             parking_pavement: BTreeMap::new(),
             occupancy: BTreeMap::new(),
-            yard: Vec::new(),
+            yard: Arc::default(),
+            yard_by_cell: BTreeMap::new(),
+            zones: Arc::default(),
         }
     }
 

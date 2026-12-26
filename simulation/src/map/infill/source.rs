@@ -1,332 +1,269 @@
-//! INFILL-2 (stage 2, first consumer): the renderer-side invalidation source.
-//!
-//! Owns the [`BlockIndex`] and a per-face raster cache. Every capture the renderer stages goes
-//! through [`InfillSource::update`]: it diffs the full optional road edges (endpoints and
-//! water-dependent eligibility included — [`RoadEdge::from_road`] is the diff unit), refreshes
-//! the index incrementally, drains the dirty-face journal, evicts cached rasters whose old or
-//! new stroke/deck footprint moved (binding review H3), and rebuilds only the affected faces
-//! (design §3). Pure presentation logic: nothing here writes simulation state.
+//! Render-only block invalidation. The native worker owns this state and advances it against
+//! promoted snapshots. Graph eligibility and physical road/deck coverage are independent.
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::map::blocks::{BlockIndex, BlockKey};
+use crate::map::{BlockRaster, IntersectionID, RenderMap, RoadID, SubscriberChunkID, UpdateType};
+use geom::{Intersect, Vec2, AABB};
 
-use geom::{AABB, Vec2};
-use slotmapd::Key;
+pub const MAX_LAYOUTS: usize = 512;
 
-use crate::map::blocks::{BlockIndex, BlockKey, RoadEdge};
-use crate::map::{BlockRaster, RenderMap, RoadID, SubscriberChunkID, UpdateType};
-
-/// One refresh's invalidation + rebuild report for the renderer.
 #[derive(Default)]
 pub struct InfillDelta {
-    /// Every cached face must be dropped and rebuilt: a full refresh, or the block index's
-    /// invalidation journal overflowed (INFILL-2, 0a).
     pub full: bool,
-    /// Cached keys whose rasters went stale and were dropped — the renderer frees their
-    /// visuals. A key may appear here and in `rebuilt`: replace the visual.
     pub invalidated: BTreeSet<BlockKey>,
-    /// Freshly rendered rasters, in face order. Deleted faces are never rebuilt; they only
-    /// appear in `invalidated`.
     pub rebuilt: Vec<(BlockKey, BlockRaster)>,
 }
 
-/// The stroke capsule and junction-deck footprints of one road, as the last update saw them.
-#[derive(Clone, Copy)]
-struct Footprint {
-    /// Boldline bounding box grown by the stroke radius and a cell of reach.
-    stroke: AABB,
-    /// Union of the endpoint junction decks' boxes; `None` when neither endpoint has a deck.
-    decks: Option<AABB>,
-}
-
-impl Footprint {
-    fn union(self, other: Self) -> Self {
-        let merge = |a: Option<AABB>, b: Option<AABB>| match (a, b) {
-            (Some(a), Some(b)) => Some(a.union(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        Self {
-            stroke: self.stroke.union(other.stroke),
-            decks: merge(self.decks, other.decks),
-        }
-    }
-
-    fn intersects_face(self, face: AABB) -> bool {
-        let face = face.expand(FOOTPRINT_FACE_MARGIN_M);
-        aabb_touches(self.stroke, face)
-            || self.decks.is_some_and(|decks| aabb_touches(decks, face))
-    }
-}
-
-fn aabb_touches(a: AABB, b: AABB) -> bool {
-    a.ll.x <= b.ur.x && b.ll.x <= a.ur.x && a.ll.y <= b.ur.y && b.ll.y <= a.ur.y
-}
-
-/// A face cell of margin beyond the footprint: rasters cover `floor(ll)..ceil(ur)` and marks
-/// reach one cell past the queried extent, so an obstacle just outside still marks edge cells.
-const FOOTPRINT_FACE_MARGIN_M: f32 = 2.0;
-
-/// The renderer's infill state: block index + quantised edge hashes + raster cache.
 #[derive(Default)]
 pub struct InfillSource {
     index: BlockIndex,
-    /// Quantised [`RoadEdge`] hash per live road; a mismatch means the road was added, removed
-    /// or reshaped (geometry, endpoints or water eligibility).
-    hashes: BTreeMap<RoadID, u64>,
-    /// Footprints of the last update, keyed like the roads they came from.
-    footprints: BTreeMap<RoadID, Footprint>,
+    // Include flyovers and ineligible spans. Their geometry still masks the ground.
+    footprints: BTreeMap<RoadID, (Vec<Vec2>, f32)>,
+    decks: BTreeMap<IntersectionID, Vec<Vec2>>,
     rasters: BTreeMap<BlockKey, BlockRaster>,
-    pending_rebuild: Vec<(BlockKey, BlockRaster)>,
+    pending: VecDeque<BlockKey>,
+    // Oversized layouts are skipped until the face changes.
+    skipped: BTreeSet<BlockKey>,
+}
+
+// Query each old and new box independently. A moved stroke must not dirty every face
+// between its old and new locations. Include the rounded raster fringe.
+fn affected_by(index: &BlockIndex, bounds: AABB, dirty: &mut BTreeSet<BlockKey>) {
+    let area = bounds.expand(2.);
+    for chunk in super::super::chunks_covering([area]) {
+        dirty.extend(
+            index
+                .blocks_in_chunk(chunk)
+                .filter(|&key| index.get(key).is_some_and(|b| b.aabb.intersects(&area))),
+        );
+    }
+}
+
+fn diff_bounds<K: Ord, V: PartialEq>(
+    old: &BTreeMap<K, V>,
+    new: &BTreeMap<K, V>,
+    bounds: impl Fn(&V) -> Option<AABB>,
+    index: &BlockIndex,
+    dirty: &mut BTreeSet<BlockKey>,
+) {
+    for (a, b) in [(old, new), (new, old)] {
+        for (key, value) in a {
+            if b.get(key) != Some(value) {
+                if let Some(area) = bounds(value) {
+                    affected_by(index, area, dirty);
+                }
+            }
+        }
+    }
 }
 
 impl InfillSource {
-    /// Full build: indexes every road edge and renders every face once.
     pub fn new(map: &RenderMap) -> Self {
-        let mut this = Self {
-            index: BlockIndex::from_edges(map.road_edges()),
-            ..Self::default()
-        };
-        // The rebuild journals every face; the full build below subsumes that journal.
-        this.index.take_full_invalidation();
-        this.hashes = map
-            .road_edges()
-            .into_iter()
-            .map(|(id, edge)| (id, hash_edge(Some(&edge))))
-            .collect();
-        this.refresh_all(map);
-        // The full build subsumes the journal: `from_edges` journals every composed face, and
-        // the first capture must not mistake that backlog for a pending invalidation.
-        this.index.take_dirty_faces();
-        this.index.take_full_invalidation();
-        this
+        let mut source = Self::default();
+        source.update(map, &BTreeMap::new(), true);
+        source
     }
 
-    /// Processes one staged capture: diff, incremental refresh, journal drain, footprint
-    /// eviction and rebuild of the affected faces only.
+    /// Synchronous convenience for diagnostics. Native rendering uses refresh and drain
+    /// separately, so a large capture never requires building every face on one frame.
     pub fn update(
         &mut self,
         map: &RenderMap,
         affected: &BTreeMap<SubscriberChunkID, UpdateType>,
         full_refresh: bool,
     ) -> InfillDelta {
-        if full_refresh {
-            self.index = BlockIndex::from_edges(map.road_edges());
-            self.index.take_full_invalidation();
-            self.hashes.clear();
-            self.footprints.clear();
-            self.rasters.clear();
-            let mut delta = InfillDelta {
-                full: true,
-                ..Default::default()
-            };
-            self.refresh_all(map);
-            delta.rebuilt = std::mem::take(&mut self.pending_rebuild);
-            return delta;
-        }
-
-        // 1. Diff the full optional road edges: every road is re-hashed (O(#roads) per event,
-        // not per frame, design §3). The hash covers endpoints (src/dst + points) and the
-        // water-dependent eligibility folded into `RoadEdge::from_road`, so Water edits that
-        // flip a bridge edge show up here even without touching the road.
-        let edges = map.road_edges();
-        let mut changed: BTreeSet<RoadID> = BTreeSet::new();
-        for (id, edge) in &edges {
-            let hash = hash_edge(Some(edge));
-            if self.hashes.get(id) != Some(&hash) {
-                changed.insert(*id);
-            }
-        }
-        for id in self.hashes.keys().filter(|id| !edges.contains_key(*id)) {
-            changed.insert(*id);
-        }
-        self.hashes
-            .retain(|id, _| edges.contains_key(id));
-        for (id, edge) in &edges {
-            self.hashes.insert(*id, hash_edge(Some(edge)));
-        }
-
-        // 2. Incremental refresh through the same edge map (`refresh`'s body: edges in, faces
-        // re-walked). Roads that did not change keep their faces.
-        if !changed.is_empty() {
-            let changes: BTreeMap<RoadID, Option<RoadEdge>> = changed
-                .iter()
-                .map(|&id| (id, edges.get(&id).cloned()))
-                .collect();
-            self.index.update(changes);
-        }
-
-        // 3. Drain the journal (deletions included, INFILL-2 0a). An overflow drops the
-        // journal and raises the flag: treat every face as dirty instead of acting on a
-        // truncated set.
-        let mut dirty = self.index.take_dirty_faces();
-        if self.index.take_full_invalidation() {
-            dirty = self.index.blocks().map(|(k, _)| k).collect();
-        }
-
-        // 4. Footprint eviction (H3): a changed road's OLD or NEW stroke/deck footprint may
-        // cross faces the index never touched — non-boundary boldlines are stroked onto every
-        // face they reach, and decks mark cells regardless of the face graph.
-        let mut evicted: BTreeSet<BlockKey> = BTreeSet::new();
-        for &id in &changed {
-            let old = self.footprints.remove(&id);
-            let new = footprint_of(map, id);
-            let bounds = match (old, new) {
-                (Some(o), Some(n)) => Some(o.union(n)),
-                (Some(o), None) => Some(o),
-                (None, Some(n)) => Some(n),
-                (None, None) => None,
-            };
-            let Some(bounds) = bounds else {
-                continue;
-            };
-            if let Some(fp) = new {
-                self.footprints.insert(id, fp);
-            }
-            for (&key, _) in &self.rasters {
-                let Some(block) = self.index.get(key) else {
-                    continue;
-                };
-                if bounds.intersects_face(block.aabb) {
-                    evicted.insert(key);
-                }
-            }
-        }
-
-        // 5. Chunk-driven keys: Building/Land/Water/Terrain edits change obstacles under
-        // existing faces (design §3/§5) even when the road graph is untouched.
-        let mut chunk_keys: BTreeSet<BlockKey> = BTreeSet::new();
-        for (chunk, kinds) in affected {
-            if kinds.intersects(
-                UpdateType::Building
-                    | UpdateType::Land
-                    | UpdateType::Water
-                    | UpdateType::Terrain,
-            ) {
-                chunk_keys.extend(self.index.blocks_in_chunk(*chunk));
-            }
-        }
-
-        // 6. Rebuild the union; deleted faces are evictions only.
-        let mut rebuild: BTreeSet<BlockKey> = dirty;
-        rebuild.extend(evicted.iter().copied());
-        rebuild.extend(chunk_keys);
-        let mut delta = InfillDelta::default();
-        delta.invalidated = self
-            .rasters
-            .keys()
-            .filter(|key| rebuild.contains(key))
-            .copied()
-            .collect();
-        for key in &rebuild {
-            let Some(block) = self.index.get(*key) else {
-                self.rasters.remove(key);
-                continue;
-            };
-            match map.render_block_raster(block) {
-                Some(raster) => {
-                    delta.rebuilt.push((*key, raster.clone()));
-                    self.rasters.insert(*key, raster);
-                }
-                None => {
-                    // Over the raster cell cap: never cached, always "stale".
-                    self.rasters.remove(key);
-                    delta.invalidated.insert(*key);
-                }
+        let mut delta = self.refresh(map, affected, full_refresh, Vec2::ZERO);
+        while self.has_work() {
+            if let Some(key) = self.build_next(map) {
+                delta.rebuilt.push((key, self.rasters[&key].clone()));
             }
         }
         delta
     }
 
-    /// Renders every face of the current index (used by the full build and full refreshes).
-    fn refresh_all(&mut self, map: &RenderMap) {
-        self.pending_rebuild.clear();
-        for (key, block) in self.index.blocks() {
-            if let Some(raster) = map.render_block_raster(block) {
-                self.pending_rebuild.push((key, raster.clone()));
-                self.rasters.insert(key, raster);
-            } else {
-                self.rasters.remove(&key);
+    fn refresh_roads(&mut self, map: &RenderMap, full: bool, dirty: &mut BTreeSet<BlockKey>) {
+        let edges = map.road_edges();
+        if full {
+            self.index = BlockIndex::from_edges(edges);
+        } else {
+            // Compare complete optional edges, without quantisation, including None -> Some
+            // transitions after water edits. Every old graph edge also had a stroke.
+            let mut changes = BTreeMap::new();
+            for id in self
+                .footprints
+                .keys()
+                .filter(|id| !edges.contains_key(*id))
+                .chain(edges.keys())
+            {
+                let edge = edges.get(id);
+                if self.index.edge(*id) != edge {
+                    changes.insert(*id, edge.cloned());
+                }
             }
+            if !changes.is_empty() {
+                self.index.update(changes);
+            }
+        }
+        let strokes = map
+            .roads()
+            .iter()
+            .map(|(id, road)| {
+                let bold = road.boldline();
+                (id, (bold.line.as_slice().to_vec(), bold.radius))
+            })
+            .collect();
+        let decks = map
+            .intersections()
+            .keys()
+            .map(|id| (id, map.junction_deck(id).0))
+            .collect();
+        if !full {
+            let bounds = |pts: &[Vec2]| {
+                geom::minmax(pts.iter().copied()).map(|(a, b)| AABB::new_ll_ur(a, b))
+            };
+            diff_bounds(
+                &self.footprints,
+                &strokes,
+                |(line, r)| bounds(line).map(|a| a.expand(*r)),
+                &self.index,
+                dirty,
+            );
+            diff_bounds(
+                &self.decks,
+                &decks,
+                |points| bounds(points),
+                &self.index,
+                dirty,
+            );
+        }
+        self.footprints = strokes;
+        self.decks = decks;
+    }
+
+    pub fn refresh(
+        &mut self,
+        map: &RenderMap,
+        affected: &BTreeMap<SubscriberChunkID, UpdateType>,
+        full_refresh: bool,
+        focus: Vec2,
+    ) -> InfillDelta {
+        let mut dirty = BTreeSet::new();
+        if full_refresh
+            || affected.is_empty()
+            || affected.values().any(|k| {
+                k.intersects(
+                    UpdateType::Road
+                        | UpdateType::RoadSupport
+                        | UpdateType::Water
+                        | UpdateType::Land,
+                )
+            })
+        {
+            self.refresh_roads(map, full_refresh, &mut dirty);
+        }
+        dirty.extend(self.index.take_dirty_faces());
+        let full = self.index.take_full_invalidation() || full_refresh;
+        if full {
+            self.pending.clear();
+            self.skipped.clear();
+            dirty.extend(self.rasters.keys().copied());
+        } else {
+            for (&chunk, kinds) in affected {
+                if kinds.intersects(
+                    UpdateType::Building
+                        | UpdateType::Land
+                        | UpdateType::Water
+                        | UpdateType::Terrain
+                        | UpdateType::Yard,
+                ) {
+                    // A building, service apron or a painted parcel can straddle the border.
+                    if kinds.intersects(UpdateType::Building | UpdateType::Yard) {
+                        affected_by(&self.index, chunk.bbox().expand(110.), &mut dirty);
+                    } else {
+                        dirty.extend(self.index.blocks_in_chunk(chunk));
+                    }
+                }
+            }
+        }
+        let mut delta = InfillDelta {
+            full,
+            ..Default::default()
+        };
+        for key in dirty {
+            if self.rasters.remove(&key).is_some() {
+                delta.invalidated.insert(key);
+            }
+            self.skipped.remove(&key);
+        }
+        delta.invalidated.extend(self.focus(focus));
+        delta
+    }
+
+    /// A bounded working set. Retain the queue order of survivors when edits arrive, so
+    /// repeated invalidation of the same low key cannot starve the rest of the view.
+    pub fn focus(&mut self, focus: Vec2) -> BTreeSet<BlockKey> {
+        let mut candidates: Vec<_> = self
+            .index
+            .blocks()
+            .filter(|(k, _)| !self.skipped.contains(k))
+            .map(|(k, b)| {
+                (
+                    ordered_float::OrderedFloat(b.aabb.center().distance2(focus)),
+                    k,
+                )
+            })
+            .collect();
+        if candidates.len() > MAX_LAYOUTS {
+            candidates.select_nth_unstable(MAX_LAYOUTS);
+            candidates.truncate(MAX_LAYOUTS);
+        }
+        candidates.sort_unstable();
+        let mut wanted: BTreeSet<_> = candidates.iter().map(|&(_, k)| k).collect();
+        let mut evicted = BTreeSet::new();
+        self.rasters.retain(|&key, _| {
+            if wanted.remove(&key) {
+                true
+            } else {
+                evicted.insert(key);
+                false
+            }
+        });
+        self.pending.retain(|key| wanted.remove(key));
+        self.pending.extend(
+            candidates
+                .into_iter()
+                .map(|(_, k)| k)
+                .filter(|k| wanted.contains(k)),
+        );
+        evicted
+    }
+
+    pub fn has_work(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn build_next(&mut self, map: &RenderMap) -> Option<BlockKey> {
+        let key = self.pending.pop_front()?;
+        let block = self.index.get(key)?;
+        if let Some(raster) = map.render_block_raster(block) {
+            self.rasters.insert(key, raster);
+            Some(key)
+        } else {
+            self.skipped.insert(key);
+            None
         }
     }
 
-    /// The cached rasters, for diagnostics and tests.
     pub fn cached_keys(&self) -> impl Iterator<Item = BlockKey> + '_ {
         self.rasters.keys().copied()
     }
-
-    /// One cached raster (tests): the incremental cache must converge to what a full build
-    /// produces, cell for cell.
     pub fn raster(&self, key: BlockKey) -> Option<&BlockRaster> {
         self.rasters.get(&key)
     }
-
-    /// The block index behind the cache (diagnostics and tests).
     pub fn index(&self) -> &BlockIndex {
         &self.index
     }
-}
-
-/// 1 cm quantisation of a world coordinate into the edge hash. Sub-centimetre drift is below
-/// the raster's resolution; the quantisation keeps float noise from churning the diff.
-fn quantise(v: f32) -> u64 {
-    (v * 100.0).round() as i64 as u64
-}
-
-const NONE_EDGE_HASH: u64 = 0x9e37_79b9_7f4a_7c15;
-
-/// FNV-1a over the quantised edge: endpoints, points and width. `None` (a road the block graph
-/// ignores — water deck, flyover over dry land, degenerate) hashes to a fixed sentinel, so an
-/// eligibility flip between `None` and an edge always changes the hash.
-fn hash_edge(edge: Option<&RoadEdge>) -> u64 {
-    let Some(edge) = edge else {
-        return NONE_EDGE_HASH;
-    };
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut push = |h: &mut u64, v: u64| {
-        *h ^= v;
-        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    push(&mut h, edge.src.data().as_ffi());
-    push(&mut h, edge.dst.data().as_ffi());
-    push(&mut h, quantise(edge.width));
-    for p in &edge.points {
-        push(&mut h, quantise(p.x));
-        push(&mut h, quantise(p.y));
-    }
-    h
-}
-
-/// The stroke + deck footprint of one road as of this map. `None` when the road is gone.
-fn footprint_of(map: &RenderMap, id: RoadID) -> Option<Footprint> {
-    let road = map.roads().get(id)?;
-    let bold = road.boldline();
-    let radius = bold.radius.max(0.0);
-    let mut lo = Vec2::splat(f32::MAX);
-    let mut hi = Vec2::splat(f32::MIN);
-    for &p in bold.line.iter() {
-        lo = lo.min(p);
-        hi = hi.max(p);
-    }
-    if lo.x > hi.x {
-        return None; // empty boldline: nothing to invalidate
-    }
-    let stroke = AABB::new_ll_ur(lo - Vec2::splat(radius + 1.0), hi + Vec2::splat(radius + 1.0));
-    let decks = [road.src, road.dst]
-        .into_iter()
-        .filter_map(|inter| {
-            let deck = map.junction_deck(inter);
-            let mut lo = Vec2::splat(f32::MAX);
-            let mut hi = Vec2::splat(f32::MIN);
-            for &p in deck.0.iter() {
-                lo = lo.min(p);
-                hi = hi.max(p);
-            }
-            (lo.x <= hi.x).then(|| AABB::new_ll_ur(lo, hi))
-        })
-        .reduce(|a, b| a.union(b));
-    Some(Footprint { stroke, decks })
 }
 
 #[cfg(test)]
@@ -339,12 +276,16 @@ mod tests {
     /// A 3×3 intersection grid on a flat plain: nine intersections, twelve streets, the four
     /// interior faces composed around them.
     fn grid_fixture() -> (Simulation, Vec<geom::Vec3>, Vec<IntersectionID>) {
+        grid_at(200.)
+    }
+
+    fn grid_at(center: f32) -> (Simulation, Vec<geom::Vec3>, Vec<IntersectionID>) {
         crate::tests::init_test_simulation();
-        let mut sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let sim = Simulation::new_authored_flat(if center > 800. { 4 } else { 2 }, 0).unwrap();
         let (corners, inter) = {
             let mut map = sim.map_mut();
             let pattern = LanePatternBuilder::default().build();
-            let c = |dx: f32, dy: f32| vec3(200.0 + dx * 176.0, 200.0 + dy * 176.0, 0.0);
+            let c = |dx: f32, dy: f32| vec3(center + dx * 176.0, center + dy * 176.0, 0.0);
             let pts = [
                 c(-1.0, -1.0),
                 c(0.0, -1.0),
@@ -408,7 +349,7 @@ mod tests {
 
     #[test]
     fn infill_source_road_deletion_rebuilds_only_affected_faces() {
-        let (mut sim, pts, _) = grid_fixture();
+        let (sim, pts, _) = grid_fixture();
         let map = render(&sim);
         let mut source = InfillSource::new(&map);
         let all: BTreeSet<BlockKey> = source.cached_keys().collect();
@@ -418,7 +359,9 @@ mod tests {
             let m = sim.map();
             m.roads()
                 .iter()
-                .find(|(_, r)| pos_of(&sim, r.src) == pts[3].xy() && pos_of(&sim, r.dst) == pts[4].xy())
+                .find(|(_, r)| {
+                    pos_of(&sim, r.src) == pts[3].xy() && pos_of(&sim, r.dst) == pts[4].xy()
+                })
                 .map(|(id, _)| id)
                 .unwrap()
         };
@@ -446,8 +389,14 @@ mod tests {
         let gone: BTreeSet<BlockKey> = before_keys.difference(&after_keys).copied().collect();
         assert!(!gone.is_empty(), "the deletion removed a face");
         for key in &gone {
-            assert!(delta.invalidated.contains(key), "deleted face {key:?} is evicted");
-            assert!(!rebuilt.contains(key), "deleted face {key:?} is not rebuilt");
+            assert!(
+                delta.invalidated.contains(key),
+                "deleted face {key:?} is evicted"
+            );
+            assert!(
+                !rebuilt.contains(key),
+                "deleted face {key:?} is not rebuilt"
+            );
         }
         // Incremental == rebuild at the source level: after the edit, the cache converges to
         // what a fresh full build produces — same faces, same rasters.
@@ -503,7 +452,7 @@ mod tests {
 
     #[test]
     fn infill_source_reshaped_road_evicts_footprint_faces_without_index_change() {
-        let (mut sim, pts, inter) = grid_fixture();
+        let (sim, pts, inter) = grid_fixture();
         let map = render(&sim);
         let mut source = InfillSource::new(&map);
         let keys_before: BTreeSet<BlockKey> = source.cached_keys().collect();
@@ -516,7 +465,9 @@ mod tests {
             let m = sim.map();
             m.roads()
                 .iter()
-                .find(|(_, r)| pos_of(&sim, r.src) == pts[0].xy() && pos_of(&sim, r.dst) == pts[1].xy())
+                .find(|(_, r)| {
+                    pos_of(&sim, r.src) == pts[0].xy() && pos_of(&sim, r.dst) == pts[1].xy()
+                })
                 .map(|(id, _)| id)
                 .unwrap()
         };
@@ -573,5 +524,245 @@ mod tests {
         assert!(delta.full);
         let rebuilt: BTreeSet<BlockKey> = delta.rebuilt.iter().map(|(k, _)| *k).collect();
         assert_eq!(rebuilt, all, "a full refresh rebuilds every face");
+    }
+
+    #[test]
+    fn infill_full_refresh_drains_journal_and_seeds_footprints() {
+        let (sim, _, _) = grid_fixture();
+        let map = render(&sim);
+        let mut source = InfillSource::default();
+        assert!(source.update(&map, &BTreeMap::new(), true).full);
+        let idle = source.update(&map, &BTreeMap::new(), false);
+        assert!(idle.rebuilt.is_empty() && idle.invalidated.is_empty());
+        assert_eq!(source.footprints.len(), map.roads().len());
+    }
+
+    #[test]
+    fn infill_yard_change_rebuilds_painted_chunk() {
+        let (sim, _, _) = grid_fixture();
+        let map = render(&sim);
+        let mut source = InfillSource::new(&map);
+        let mut zones = crate::map::ZoneGrid::default();
+        let p = vec2(112., 112.);
+        zones.paint(
+            geom::OBB::new(p, Vec2::X, 24., 24.),
+            Some(crate::map::ZoneKind::Residential),
+            crate::map::Density::Low,
+        );
+        let map = sim
+            .map()
+            .render_snapshot()
+            .with_zones(std::sync::Arc::new(zones));
+        let changes =
+            BTreeMap::from([(SubscriberChunkID::new(vec2(196., 196.)), UpdateType::Yard)]);
+        let delta = source.update(&map, &changes, false);
+        assert_eq!(delta.rebuilt.len(), 4);
+        let (key, _) = source
+            .index()
+            .blocks()
+            .find(|(_, b)| b.curb.contains(p))
+            .unwrap();
+        assert_eq!(
+            source.raster(key).unwrap().raster.get_at(p),
+            crate::map::infill::voids::Cell::Occupied
+        );
+    }
+
+    #[test]
+    fn infill_reserves_rotated_committed_plate_even_without_lot() {
+        let (sim, _, _) = grid_fixture();
+        let p = vec2(112., 112.);
+        let plate = crate::map::lotfill::YardPlate {
+            shape: geom::OBB::new(p, vec2(1., 1.).normalize(), 10., 8.),
+            color: geom::LinearColor::gray(0.5),
+        };
+        let map = sim.map().render_snapshot().with_yard(vec![plate]);
+        let source = InfillSource::new(&map);
+        let (key, _) = source
+            .index()
+            .blocks()
+            .find(|(_, b)| b.curb.contains(p))
+            .unwrap();
+        let raster = &source.raster(key).unwrap().raster;
+        for v in plate.shape.corners.into_iter().chain([p]) {
+            assert_eq!(raster.get_at(v), crate::map::infill::voids::Cell::Occupied);
+        }
+    }
+
+    #[test]
+    #[ignore = "manual large-map CPU benchmark"]
+    fn infill_large_grid_benchmark() {
+        use std::time::Instant;
+        crate::tests::init_test_simulation();
+        let sim = Simulation::new_authored_flat(2, 0).unwrap();
+        const N: usize = 25;
+        {
+            let mut m = sim.map_mut();
+            let nodes: Vec<_> = (0..N * N)
+                .map(|i| {
+                    m.add_intersection(vec3(
+                        32. + 80. * (i % N) as f32,
+                        32. + 80. * (i / N) as f32,
+                        0.,
+                    ))
+                })
+                .collect();
+            let pat = LanePatternBuilder::default().build();
+            let mut ids = Vec::new();
+            for i in 0..nodes.len() {
+                for j in [
+                    (i % N != N - 1).then_some(i + 1),
+                    (i / N != N - 1).then_some(i + N),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    ids.push(
+                        m.connect(nodes[i], nodes[j], &pat, RoadSegmentKind::Straight)
+                            .unwrap(),
+                    );
+                }
+            }
+            m.finalize_import(&nodes, &ids);
+        }
+        let map = render(&sim);
+        let start = Instant::now();
+        let mut source = InfillSource::new(&map);
+        let cold = start.elapsed();
+        assert_eq!(source.index().len(), (N - 1) * (N - 1));
+        let changes = BTreeMap::from([(
+            SubscriberChunkID::new(vec2(100., 100.)),
+            UpdateType::Terrain,
+        )]);
+        let mut edits = Vec::new();
+        let mut counts = Vec::new();
+        for _ in 0..7 {
+            let start = Instant::now();
+            let delta = source.update(&map, &changes, false);
+            edits.push(start.elapsed());
+            counts.push(delta.rebuilt.len());
+        }
+        edits.sort();
+        assert_eq!(source.cached_keys().count(), MAX_LAYOUTS);
+        let original: BTreeSet<_> = source.cached_keys().collect();
+        let evicted = source.focus(Vec2::splat(1900.));
+        assert!(!evicted.is_empty());
+        while source.has_work() {
+            source.build_next(&map);
+        }
+        source.focus(Vec2::ZERO);
+        while source.has_work() {
+            source.build_next(&map);
+        }
+        assert_eq!(source.cached_keys().collect::<BTreeSet<_>>(), original);
+        eprintln!(
+            "infill grid roads={} faces={} cold={cold:?} edit_median={:?} rebuilt={counts:?}",
+            map.roads().len(),
+            source.index().len(),
+            edits[3]
+        );
+    }
+
+    #[test]
+    fn infill_non_graph_stroke_tracks_addition_and_deletion() {
+        let (sim, _, _) = grid_fixture();
+        let mut source = InfillSource::new(&render(&sim));
+        let p = vec2(112., 112.);
+        let (key, _) = source
+            .index()
+            .blocks()
+            .find(|(_, b)| b.curb.contains(p))
+            .unwrap();
+        let before = render(&sim);
+        let id = {
+            let mut m = sim.map_mut();
+            let start = vec3(68., 112., 12.);
+            let end = vec3(156., 112., 12.);
+            let a = m.add_intersection(start);
+            let b = m.add_intersection(end);
+            // Pin an elevated profile independent of the fixture terrain and construction cuts.
+            let id = crate::map::Road::insert_profile(
+                m.roads.edit([]),
+                a,
+                b,
+                geom::PolyLine3::new(vec![start, end]),
+                10.,
+                true,
+            );
+            let road = m.roads[id].clone();
+            m.spatial_map.insert(&road);
+            id
+        };
+        let added = render(&sim);
+        assert!(!added.road_edges().contains_key(&id));
+        for map in [added, before] {
+            let delta = source.update(&map, &BTreeMap::new(), false);
+            assert!(delta.invalidated.contains(&key));
+            let fresh = InfillSource::new(&map);
+            assert_eq!(source.raster(key), fresh.raster(key));
+        }
+    }
+
+    #[test]
+    fn infill_overflow_evicts_deleted_faces_too() {
+        let (sim, _, _) = grid_fixture();
+        let mut source = InfillSource::new(&render(&sim));
+        source.index.set_test_journal_cap(0);
+        let road = sim.map().roads().keys().next().unwrap();
+        sim.map_mut().remove_road(road).unwrap();
+        let map = render(&sim);
+        let delta = source.update(&map, &BTreeMap::new(), false);
+        assert!(delta.full);
+        assert_eq!(
+            source.cached_keys().collect::<Vec<_>>(),
+            InfillSource::new(&map).cached_keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn infill_subcentimetre_change_is_an_edge_change() {
+        let (sim, _, _) = grid_fixture();
+        let mut source = InfillSource::new(&render(&sim));
+        let id = sim.map().roads().keys().next().unwrap();
+        sim.map_mut().roads[id].width += 0.001;
+        let map = render(&sim);
+        source.update(&map, &BTreeMap::new(), false);
+        assert_eq!(source.index().edge(id), map.road_edges().get(&id));
+    }
+
+    #[test]
+    fn infill_cross_chunk_deletion_and_sustained_edits() {
+        let (sim, pts, _) = grid_at(980.);
+        let map = render(&sim);
+        let mut source = InfillSource::new(&map);
+        let all: BTreeSet<_> = source.cached_keys().collect();
+        assert_eq!(all.len(), 4);
+        let chunks = BTreeMap::from([
+            (SubscriberChunkID::new_i16(0, 0), UpdateType::Terrain),
+            (SubscriberChunkID::new_i16(1, 0), UpdateType::Terrain),
+        ]);
+        let mut built = BTreeSet::new();
+        for _ in 0..all.len() {
+            source.refresh(&map, &chunks, false, pts[4].xy());
+            assert!(built.insert(source.build_next(&map).unwrap()));
+        }
+        assert_eq!(built, all);
+        let road = map
+            .roads()
+            .iter()
+            .find(|(_, r)| pos_of(&sim, r.src) == pts[4].xy() && pos_of(&sim, r.dst) == pts[5].xy())
+            .unwrap()
+            .0;
+        sim.map_mut().remove_road(road).unwrap();
+        let next = render(&sim);
+        let delta = source.update(
+            &next,
+            &BTreeMap::from([(SubscriberChunkID::new_i16(1, 0), UpdateType::Road)]),
+            false,
+        );
+        assert!(!delta.invalidated.is_empty());
+        let fresh = InfillSource::new(&next);
+        assert_eq!(source.index(), fresh.index());
+        assert_eq!(source.rasters, fresh.rasters);
     }
 }
