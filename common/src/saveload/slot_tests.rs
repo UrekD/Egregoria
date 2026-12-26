@@ -152,6 +152,27 @@ fn slot_case_variants_share_identity_and_keep_their_paths() {
 }
 
 #[test]
+fn polish_autosave_blocks_only_the_selected_snapshot_directory() {
+    let root = TestRoot::new();
+    fs::create_dir(root.0.join("autosave_0.bc")).unwrap();
+    fs::create_dir(root.0.join("autosave_1.zip")).unwrap();
+    root.file("autosave_1.bc", b"legacy", 100);
+    let occupied = autosave_occupancy(&root.0).unwrap();
+    for n in [0, 1] {
+        assert!(matches!(
+            occupied[&SlotId::autosave(n)],
+            AutosaveOccupancy::Blocked
+        ));
+    }
+    let zip = root.file("autosave_0.zip", b"snapshot", 100);
+    let occupied = autosave_occupancy(&root.0).unwrap();
+    assert!(matches!(
+        &occupied[&SlotId::autosave(0)],
+        AutosaveOccupancy::Snapshot(path, SnapshotKind::Zip) if path == &zip
+    ));
+}
+
+#[test]
 fn slot_listing_reports_zip_directory_as_obstructed() {
     let root = TestRoot::new();
     root.file("Harbor.bc", b"legacy", 100);

@@ -25,15 +25,25 @@ impl ImmediateSound {
 pub struct SurfaceBatch {
     quads: Vec<[Vec3; 4]>,
     color: LinearColor,
-    mesh: OnceLock<engine::Mesh>,
+    mesh: Option<OnceLock<engine::Mesh>>,
 }
 
 impl SurfaceBatch {
     pub fn new(quads: Vec<[Vec3; 4]>, color: LinearColor) -> Arc<Self> {
         Arc::new(Self {
+            mesh: (quads.len() > 4).then(OnceLock::new),
             quads,
             color,
-            mesh: OnceLock::new(),
+        })
+    }
+
+    /// Drag previews change every frame. Append them to the shared immediate
+    /// mesh instead of allocating dedicated vertex and index buffers.
+    pub fn transient(quads: Vec<[Vec3; 4]>, color: LinearColor) -> Arc<Self> {
+        Arc::new(Self {
+            mesh: None,
+            quads,
+            color,
         })
     }
 
@@ -55,21 +65,19 @@ impl SurfaceBatch {
     }
 
     fn draw(&self, tess: &mut Tesselator<'_>, ctx: &mut FrameContext<'_>) {
-        // A single cell (including the moving preview) belongs in the
-        // immediate mesh. Avoid a buffer pair for each preview cell.
-        if self.quads.len() <= 4 {
+        let Some(cache) = &self.mesh else {
             self.tessellate(tess);
             return;
-        }
-        if self.mesh.get().is_none() {
+        };
+        if cache.get().is_none() {
             let mut builder = engine::MeshBuilder::<false>::new(ctx.gfx.tess_material);
             self.tessellate(&mut builder.mk_tess());
             if let Some(mut mesh) = builder.build(ctx.gfx) {
                 mesh.skip_depth = true;
-                let _ = self.mesh.set(mesh);
+                let _ = cache.set(mesh);
             }
         }
-        if let Some(mesh) = self.mesh.get() {
+        if let Some(mesh) = cache.get() {
             ctx.draw(mesh.clone());
         }
     }

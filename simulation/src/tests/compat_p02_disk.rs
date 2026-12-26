@@ -614,6 +614,55 @@ fn disk_and_slot_never_replace_or_remove_a_linked_recording() {
 }
 
 #[test]
+fn polish_append_at_snapshot_limit_is_retryable() {
+    let limit = 8;
+    let appended = [0; 9];
+    let result = crate::read_snapshot_bytes(&appended[..], limit as u64, limit);
+    assert!(
+        matches!(result, Err(SaveLoadError::SnapshotChanged)),
+        "{result:?}"
+    );
+    assert!(matches!(
+        crate::read_snapshot_bytes(&appended[..], appended.len() as u64, limit),
+        Err(SaveLoadError::SnapshotTooLarge { limit: 8 })
+    ));
+    assert_eq!(
+        crate::read_snapshot_bytes(&appended[..limit], limit as u64, limit).unwrap(),
+        appended[..limit]
+    );
+}
+
+#[test]
+fn polish_changed_snapshot_refuses_startup_backup() {
+    let save = "p02changing";
+    let (test, paths) = recorded(save);
+    let before = pair(&paths);
+    fs::write(&paths.meta, b"preserve").unwrap();
+    let result = Simulation::finish_startup(save, Err(SaveLoadError::SnapshotChanged));
+    assert!(matches!(result, Err(ref message) if message.contains("retry")));
+    assert_eq!(pair(&paths), before);
+    assert_eq!(fs::read(&paths.meta).unwrap(), b"preserve");
+    let (reopened, message) = Simulation::load_or_new(save).unwrap();
+    assert!(message.is_none());
+    assert_eq!(reopened.hashes(), test.g.hashes());
+}
+
+#[test]
+fn polish_large_plain_header_read_failure_is_retryable() {
+    let path = claim_save_dir("prefix").join("p02prefix.bc");
+    // A write-only file allows metadata and seek but fails the prefix read.
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(crate::MAX_SNAPSHOT_BYTES as u64 + 1).unwrap();
+    let result = crate::read_snapshot(file, SnapshotKind::Bc);
+    fs::remove_file(path).unwrap();
+    assert!(
+        matches!(result, Err(SaveLoadError::Io(_))),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[test]
 fn fix_recovery_backs_up_family_and_can_resume_after_save() {
     let dir = claim_save_dir("recover");
     let _test = TestCtx::new_fast();

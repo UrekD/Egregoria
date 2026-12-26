@@ -1758,7 +1758,14 @@ impl Simulation {
     /// with an explicit untouched-file error: it is never backed up and never
     /// replaced by a fresh world.
     pub fn load_or_new(save_name: &str) -> Result<(Self, Option<String>), String> {
-        let error = match Self::load_from_disk(save_name) {
+        Self::finish_startup(save_name, Self::load_from_disk(save_name))
+    }
+
+    fn finish_startup(
+        save_name: &str,
+        loaded: Result<Self, SaveLoadError>,
+    ) -> Result<(Self, Option<String>), String> {
+        let error = match loaded {
             Ok(sim) => return Ok((sim, None)),
             Err(SaveLoadError::NotFound) => {
                 require_vacant_world(save_name)?;
@@ -1782,12 +1789,14 @@ impl Simulation {
             SaveLoadError::IncompatibleReplay { .. } => {
                 return Err(format!("{error}. The save was left untouched."));
             }
+            SaveLoadError::SnapshotChanged => {
+                return Err("Save changed while loading. Please retry.".into());
+            }
             // Load-side errors that carry no version and are not refused
             // above: back them up like any other unreadable save. NotFound
             // and Io are returned by the load above before this match runs;
             // the arm keeps the pattern exhaustive.
-            SaveLoadError::SnapshotChanged
-            | SaveLoadError::Encode(_)
+            SaveLoadError::Encode(_)
             | SaveLoadError::SnapshotWrite(_)
             | SaveLoadError::NotFound
             | SaveLoadError::Io(_) => None,
@@ -2886,12 +2895,21 @@ fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, Save
     if kind == SnapshotKind::Bc && len > MAX_SNAPSHOT_BYTES as u64 {
         // Plain worlds predate the slot budget. Inspect only the bounded
         // prefix before allowing the extra space for an unrevisioned file.
-        let header = read_snapshot_header(&mut file, kind);
-        if !header.is_ok_and(|header| header.revision.is_none()) {
-            limit = MAX_SNAPSHOT_BYTES;
+        match read_snapshot_header(&mut file, kind) {
+            Ok(header) if header.revision.is_none() => {}
+            Err(error @ SaveLoadError::Io(_)) => return Err(error),
+            _ => limit = MAX_SNAPSHOT_BYTES,
         }
         file.rewind().map_err(SaveLoadError::Io)?;
     }
+    let bytes = read_snapshot_bytes(file, len, limit)?;
+    if kind == SnapshotKind::Bc {
+        return Ok(bytes);
+    }
+    decompress_snapshot(&bytes, MAX_SNAPSHOT_BYTES)
+}
+
+fn read_snapshot_bytes(file: impl Read, len: u64, limit: usize) -> Result<Vec<u8>, SaveLoadError> {
     if len > limit as u64 {
         return Err(SaveLoadError::SnapshotTooLarge { limit });
     }
@@ -2900,16 +2918,12 @@ fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, Save
     file.take(len + 1)
         .read_to_end(&mut bytes)
         .map_err(SaveLoadError::Io)?;
-    if bytes.len() > limit {
-        return Err(SaveLoadError::SnapshotTooLarge { limit });
-    }
+    // The metadata length already fits. Even at the limit, the extra
+    // byte indicates a concurrent change and startup must retry.
     if bytes.len() as u64 != len {
         return Err(SaveLoadError::SnapshotChanged);
     }
-    if kind == SnapshotKind::Bc {
-        return Ok(bytes);
-    }
-    decompress_snapshot(&bytes, MAX_SNAPSHOT_BYTES)
+    Ok(bytes)
 }
 
 fn decompress_snapshot(bytes: &[u8], limit: usize) -> Result<Vec<u8>, SaveLoadError> {

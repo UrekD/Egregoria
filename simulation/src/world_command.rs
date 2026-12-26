@@ -5010,6 +5010,13 @@ impl WorldCommand {
                     .any(|&id| map.lot_origin(id).is_none()))
             && !clearance.buildings.is_empty()
         {
+            // A closing building still occupies the ring until its job finishes.
+            if clearance.buildings.iter().any(|&id| {
+                crate::souls::demolition::demolition_status(sim, id)
+                    .is_some_and(|view| view.phase.is_some())
+            }) {
+                return Err(Rejection::DemolitionInProgress);
+            }
             return Err(Rejection::BuildingOverlap);
         }
         clearance

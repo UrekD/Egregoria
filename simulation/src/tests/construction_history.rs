@@ -1032,7 +1032,7 @@ fn construction_history_move_uses_shared_work_before_authorizing_source() {
     assert!(sim.map().get(site).is_some());
 }
 
-fn ring_house_fixture() -> (Simulation, crate::map::BuildingID, WorldCommand) {
+fn ring_house_fixture(manual: bool) -> (Simulation, crate::map::BuildingID, WorldCommand) {
     use crate::map::RoundaboutPolicy;
     super::init_test_simulation();
     let mut city = Simulation::new_with_options(SimulationOptions {
@@ -1079,7 +1079,20 @@ fn ring_house_fixture() -> (Simulation, crate::map::BuildingID, WorldCommand) {
             .unwrap();
         (joint.id, joint.turn_policy, joint.light_policy, lot.id)
     };
-    let house = grow_house(&mut city, lot);
+    let house = if manual {
+        apply(&mut city, &[WorldCommand::MapBuildHouse(lot)]);
+        let id = city
+            .map()
+            .buildings()
+            .iter()
+            .find(|(_, building)| building.kind == crate::map::BuildingKind::House)
+            .expect("manually built house")
+            .0;
+        assert!(city.map().lot_origin(id).is_none());
+        id
+    } else {
+        grow_house(&mut city, lot)
+    };
     turn.roundabout = Some(RoundaboutPolicy {
         radius: RoundaboutPolicy::MAX_RADIUS,
     });
@@ -1094,10 +1107,28 @@ fn ring_house_fixture() -> (Simulation, crate::map::BuildingID, WorldCommand) {
 }
 
 #[test]
+fn polish_roundabout_waits_for_manual_house_demolition() {
+    let (mut city, site, ring) = ring_house_fixture(true);
+    assert_eq!(ring.preview(&city).unwrap_err(), Rejection::BuildingOverlap);
+    let quote = crate::souls::demolition::demolition_quote(&city, site)
+        .unwrap()
+        .quote;
+    apply(&mut city, &[WorldCommand::MapStartDemolition { site, quote }]);
+    assert!(crate::souls::demolition::demolition_status(&city, site)
+        .unwrap()
+        .phase
+        .is_some());
+    assert_eq!(
+        ring.preview(&city).unwrap_err(),
+        Rejection::DemolitionInProgress
+    );
+}
+
+#[test]
 fn replacement_roundabout_quotes_clearance_undo_replay() {
     use crate::map::BuildingKind;
-    let (mut sim, house, mut convert) = ring_house_fixture();
-    let (playback, _, _) = ring_house_fixture();
+    let (mut sim, house, mut convert) = ring_house_fixture(false);
+    let (playback, _, _) = ring_house_fixture(false);
     let preview = convert.preview(&sim).unwrap();
     assert!(preview.clearance.buildings.contains(&house));
     assert!(preview.cost > prototypes::Money::ZERO);
@@ -1319,7 +1350,7 @@ fn road_over(sim: &Simulation, house: crate::map::BuildingID) -> WorldCommand {
 fn replacement_prices_match_government_estimates() {
     let (sim, house) = road_house_fixture();
     let road = road_over(&sim, house);
-    let (junction, _, ring) = ring_house_fixture();
+    let (junction, _, ring) = ring_house_fixture(false);
     for (city, action) in [(&sim, road), (&junction, ring)] {
         let quoted = action.preview(city).unwrap().cost;
         assert!(quoted > prototypes::Money::ZERO);
