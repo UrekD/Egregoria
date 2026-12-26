@@ -188,7 +188,11 @@ fn item4_fully_legacy_autosave_rotation_allocates_fresh_target() {
         ..Default::default()
     };
     let target = autosave_target(&session, 0, &blocked, &root).unwrap();
-    assert_eq!(target, SlotId::autosave(3), "fresh target past the legacy series");
+    assert_eq!(
+        target,
+        SlotId::autosave(3),
+        "fresh target past the legacy series"
+    );
 
     // After the first publish, later autosaves reuse the recovery slot.
     let session = SessionState {
@@ -211,17 +215,63 @@ fn item4_fully_legacy_autosave_rotation_allocates_fresh_target() {
         SlotId::autosave(4)
     );
 
-    // Non-migrated sessions keep rotating through the three slots.
+    // An ordinary session honors the same blocklist and takes the first free
+    // stem after the occupied/blocked rotation.
     let session = SessionState::default();
     assert_eq!(
         autosave_target(&session, 2, &blocked, &root).unwrap(),
-        SlotId::autosave(2)
+        SlotId::autosave(4)
     );
 
     // Legacy originals are untouched.
     for (path, bytes) in legacy {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn p01_ordinary_autosave_honors_blocked_rotation() {
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let root = std::env::temp_dir().join(format!("egregoria-p01-ordinary-{0}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let blocked_slot = SlotId::autosave(0);
+    let blocked_paths = saveload::slot_paths(&root, &blocked_slot).unwrap();
+    std::fs::write(&blocked_paths.zip, b"blocked-original").unwrap();
+    let blocked = vec![blocked_slot.clone()];
+
+    // An ordinary (non-migrated) session must honor the same blocklist as a
+    // migrated city and use the next eligible rotation slot.
+    let session = SessionState::default();
+    assert_eq!(
+        autosave_target(&session, 0, &blocked, &root).unwrap(),
+        SlotId::autosave(1)
+    );
+    assert_eq!(
+        std::fs::read(&blocked_paths.zip).unwrap(),
+        b"blocked-original"
+    );
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn p01_autosave_target_fails_closed_on_unreadable_existing_snapshot() {
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let root =
+        std::env::temp_dir().join(format!("egregoria-p01-inspection-{0}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let slot = SlotId::autosave(0);
+    let paths = saveload::slot_paths(&root, &slot).unwrap();
+    std::fs::write(&paths.zip, b"not-a-save-snapshot").unwrap();
+
+    // The catalog has not inspected this new file yet. Target selection must
+    // not treat an unreadable existing snapshot as safely replaceable.
+    let session = SessionState::default();
+    assert!(autosave_target(&session, 0, &[], &root).is_err());
 
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -257,7 +307,10 @@ fn item1_f2_loadable_legacy_rotation_slots_stay_protected_before_and_after_adopt
     session.update_slot_catalog(Ok(slots));
     let blocked = autosave_blocklist(&session);
     for n in 0..3u8 {
-        assert!(blocked.contains(&SlotId::autosave(n)), "autosave_{n} must be blocked");
+        assert!(
+            blocked.contains(&SlotId::autosave(n)),
+            "autosave_{n} must be blocked"
+        );
     }
     // A fresh session keeps rotating: compatibility-only blocking stays empty.
     assert!(autosave_blocklist(&SessionState::default()).is_empty());
@@ -691,4 +744,53 @@ fn scale_t1_screen_transition_retains_staged_input() {
         .push(WorldCommand::SpawnRandomCars { n_cars: 0 });
     assert!(set_screen(&uiw, SessionScreen::MainMenu));
     assert_eq!(uiw.commands().as_ref().len(), 1);
+}
+
+#[test]
+fn p01_missing_catalog_cannot_forget_a_blocked_autosave() {
+    let root = std::env::temp_dir().join(format!("p01-missing-{}", std::process::id()));
+    let mut session = SessionState::default();
+    session.update_slot_catalog(Err(io::Error::other("scan failed")));
+    assert!(autosave_target(&session, 0, &autosave_blocklist(&session), &root).is_err());
+}
+
+#[test]
+fn p01_reserved_rotation_stem_uses_free_fallback() {
+    let root = std::env::temp_dir().join(format!("p01-reserved-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("autosave_0.json");
+    std::fs::write(&file, b"reserved").unwrap();
+    assert_eq!(
+        autosave_target(&SessionState::default(), 0, &[], &root).unwrap(),
+        SlotId::autosave(1)
+    );
+    assert_eq!(std::fs::read(file).unwrap(), b"reserved");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn p01_blocked_turn_prefers_a_free_slot_to_an_occupied_neighbor() {
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let root = std::env::temp_dir().join(format!("p01-turn-{}", random_seed()));
+    let occupied = SlotId::autosave(1);
+    let city = Simulation::new_with_options(SimulationOptions {
+        terrain_size: 1,
+        save_replay: false,
+        ..SimulationOptions::LEGACY
+    });
+    city.save_to_slot(&root, &occupied, snapshot_revision())
+        .unwrap();
+    let mut session = SessionState::default();
+    session.update_slot_catalog(discover_slots(&root));
+    let blocked = [SlotId::autosave(0)];
+    assert_eq!(
+        autosave_target(&session, 0, &blocked, &root).unwrap(),
+        SlotId::autosave(2)
+    );
+    assert_eq!(
+        autosave_target(&session, 1, &blocked, &root).unwrap(),
+        occupied
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }

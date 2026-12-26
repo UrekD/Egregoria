@@ -371,7 +371,7 @@ impl SlotFamily {
 
 /// Resolve paths under `root`, rejecting stems already used by standalone JSON files.
 pub fn slot_paths(root: &Path, id: &SlotId) -> io::Result<SlotPaths> {
-    let family = read_families(root, Some(id))?
+    let family = read_families(root, Scan::Slot(id))?
         .remove(id)
         .unwrap_or_default();
     family.require_unreserved(id)?;
@@ -384,7 +384,7 @@ pub fn slot_paths(root: &Path, id: &SlotId) -> io::Result<SlotPaths> {
 /// A directory at any spelling of the ZIP path returns `ErrorKind::IsADirectory`
 /// before any member of the slot is removed.
 pub fn delete_slot(root: &Path, id: &SlotId) -> io::Result<()> {
-    let family = read_families(root, Some(id))?
+    let family = read_families(root, Scan::Slot(id))?
         .remove(id)
         .unwrap_or_default();
     family.require_unreserved(id)?;
@@ -457,7 +457,7 @@ pub fn list_slots_with_revisions(
     root: &Path,
     mut snapshot_revision: impl FnMut(&Path, SnapshotKind) -> Option<SnapshotRevision>,
 ) -> io::Result<Vec<SlotEntry>> {
-    let families = read_families(root, None)?;
+    let families = read_families(root, Scan::Catalog)?;
     let mut slots = Vec::with_capacity(families.len());
     for (id, family) in families {
         if family.reserved {
@@ -520,7 +520,46 @@ pub fn list_slots_with_revisions(
     Ok(slots)
 }
 
-fn read_families(root: &Path, only: Option<&SlotId>) -> io::Result<BTreeMap<SlotId, SlotFamily>> {
+/// A missing key is vacant. Only a snapshot can be considered for replacement.
+pub enum AutosaveOccupancy {
+    Blocked,
+    Snapshot(PathBuf, SnapshotKind),
+}
+
+/// Resolve the whole rotation from one strict directory scan. The writer
+/// still reopens the selected family under its publication guard.
+pub fn autosave_occupancy(root: &Path) -> io::Result<BTreeMap<SlotId, AutosaveOccupancy>> {
+    let mut occupied = BTreeMap::new();
+    for (id, family) in read_families(root, Scan::Autosaves)? {
+        // Re-evaluate replay obstructions on every scan, even if the
+        // snapshot identity is unchanged after the player moves one aside.
+        let replay_blocked = family
+            .member(MemberKind::Replay)
+            .is_some_and(|member| !member.metadata.is_file());
+        let state = if family.reserved || replay_blocked {
+            AutosaveOccupancy::Blocked
+        } else if let Some(zip) = family.member(MemberKind::Zip) {
+            AutosaveOccupancy::Snapshot(zip.path.clone(), SnapshotKind::Zip)
+        } else if let Some(bc) = family.member(MemberKind::Bc) {
+            AutosaveOccupancy::Snapshot(bc.path.clone(), SnapshotKind::Bc)
+        } else if !family.members.is_empty() {
+            AutosaveOccupancy::Blocked
+        } else {
+            continue;
+        };
+        occupied.insert(id, state);
+    }
+    Ok(occupied)
+}
+
+#[derive(Clone, Copy)]
+enum Scan<'a> {
+    Catalog,
+    Slot(&'a SlotId),
+    Autosaves,
+}
+
+fn read_families(root: &Path, scan: Scan<'_>) -> io::Result<BTreeMap<SlotId, SlotFamily>> {
     let mut families = BTreeMap::<_, SlotFamily>::new();
     let dir = match fs::read_dir(root) {
         Ok(dir) => dir,
@@ -531,7 +570,7 @@ fn read_families(root: &Path, only: Option<&SlotId>) -> io::Result<BTreeMap<Slot
     for entry in dir {
         let entry = match report_entry_error(entry, root) {
             Ok(entry) => entry,
-            Err(error) if only.is_some() => return Err(error),
+            Err(error) if !matches!(scan, Scan::Catalog) => return Err(error),
             Err(_) => continue,
         };
         let filename = entry.file_name();
@@ -545,13 +584,15 @@ fn read_families(root: &Path, only: Option<&SlotId>) -> io::Result<BTreeMap<Slot
         let Ok(id) = SlotId::from_disk(stem) else {
             continue;
         };
-        if only.is_some_and(|only| only != &id) {
-            continue;
+        match scan {
+            Scan::Slot(only) if only != &id => continue,
+            Scan::Autosaves if !id.is_autosave() => continue,
+            _ => {}
         }
         let path = entry.path();
         let metadata = match report_entry_error(path.symlink_metadata(), &path) {
             Ok(metadata) => metadata,
-            Err(error) if only.is_some() && error.kind() != ErrorKind::NotFound => {
+            Err(error) if !matches!(scan, Scan::Catalog) && error.kind() != ErrorKind::NotFound => {
                 return Err(error)
             }
             Err(_) => continue,
@@ -680,6 +721,8 @@ impl CompressedBincode {
 }
 
 fn open_regular(path: &Path) -> io::Result<File> {
+    #[cfg(feature = "test-seams")]
+    super::faults::check(super::faults::Operation::Read, path)?;
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]

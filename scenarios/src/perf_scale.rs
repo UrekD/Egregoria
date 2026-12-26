@@ -1176,6 +1176,85 @@ mod tests {
     use geom::vec2;
     use simulation::utils::scheduler::KernelStats;
 
+    /// Run alone in release mode with --ignored --nocapture so VmHWM describes
+    /// this city and setup avoids debug-only map checks on each house.
+    #[test]
+    #[ignore = "large city publication benchmark"]
+    fn measure_max_grid_publication() {
+        let case = PerfCase {
+            agents: MAX_LAYOUT_AGENTS,
+            warmup_ticks: 0,
+            measured_ticks: 1,
+            workers: 4,
+        };
+        let mut ctx = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 36,
+            preset: MapPreset::Flat,
+            persons_per_agent: PopulationScale::REALISTIC.persons_per_agent(),
+            ..perf::OPTIONS
+        });
+        ctx.set_sim_threads(thread_setting(case.workers)).unwrap();
+        let grid = GridFixture::new(PerfLayout::Compact, case);
+        setup_grid(&mut ctx, grid.grid_side, case.agents).unwrap();
+        assert_eq!(ctx.sim.world().humans.len(), case.agents);
+        let root = std::env::temp_dir().join(format!("grid-publish-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let slot = SlotId::new("bench").unwrap();
+        struct TimedGuard<'a> {
+            _lock: std::sync::MutexGuard<'a, ()>,
+            start: Instant,
+            elapsed: &'a mut std::time::Duration,
+        }
+        impl Drop for TimedGuard<'_> {
+            fn drop(&mut self) {
+                *self.elapsed = self.start.elapsed();
+            }
+        }
+        let gate = std::sync::Mutex::new(());
+        eprintln!(
+            "agents={} rss_kib={:?} peak_kib={:?}",
+            case.agents,
+            memory_kib("VmRSS"),
+            memory_kib("VmHWM")
+        );
+        for revision in 1..=4 {
+            let start = Instant::now();
+            let capture = ctx
+                .sim
+                .capture_slot(SnapshotRevision::new(revision))
+                .unwrap();
+            let captured = Instant::now();
+            let encoded = capture.encode().unwrap();
+            let publish = Instant::now();
+            let mut locked = std::time::Duration::ZERO;
+            let phase = encoded
+                .publish_with_gate(&root, &slot, || {
+                    Some(TimedGuard {
+                        _lock: gate.lock().unwrap(),
+                        start: Instant::now(),
+                        elapsed: &mut locked,
+                    })
+                })
+                .unwrap()
+                .unwrap();
+            let end = Instant::now();
+            assert!(matches!(phase, simulation::SavePhase::Complete));
+            eprintln!(
+                "rev={revision} capture_ms={:.1} encode_ms={:.1} publish_ms={:.1} \
+                 gate_ms={:.1} total_ms={:.1} peak_kib={:?}",
+                milliseconds(captured - start),
+                milliseconds(publish - captured),
+                milliseconds(end - publish),
+                milliseconds(locked),
+                milliseconds(end - start),
+                memory_kib("VmHWM")
+            );
+        }
+        let restored = Simulation::load_from_slot(&root, &slot).unwrap();
+        assert_eq!(restored.hashes(), ctx.sim.hashes());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn scale_l3_parallel_benchmark_preserves_world_checkpoints() {
         use simulation::utils::scheduler::ParPolicy;

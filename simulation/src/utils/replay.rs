@@ -463,6 +463,34 @@ impl Replay {
         }
         self.commands.push((tick, command));
     }
+
+    pub(crate) fn check_publication(&self) -> io::Result<()> {
+        if self.version != replay_version() {
+            return Err(replay_version_error(&self.version));
+        }
+        if self.enabled || self.registry.is_some() {
+            self.check_registry()?;
+        }
+        if self.migrated_city
+            && (self.enabled || self.command_count() != 0 || self.timeline.is_some())
+        {
+            return Err(invalid_replay("migrated city contains an active recording"));
+        }
+        Ok(())
+    }
+
+    /// The recording as it must be exported: an enabled recording without a
+    /// registry fingerprint gets the live one stamped, so the sidecar passes
+    /// the registry check on the next load.
+    pub(crate) fn exportable(&self) -> std::borrow::Cow<'_, Self> {
+        if self.enabled && self.registry.is_none() {
+            let mut owned = self.clone();
+            owned.registry = prototypes::try_prototypes().map(|p| p.fingerprint());
+            std::borrow::Cow::Owned(owned)
+        } else {
+            std::borrow::Cow::Borrowed(self)
+        }
+    }
 }
 
 fn invalid_replay(message: &'static str) -> io::Error {

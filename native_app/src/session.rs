@@ -5,6 +5,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::saveload::{self, SlotCamera, SlotEntry, SlotId, SnapshotRevision};
@@ -84,7 +85,7 @@ fn slot_camera(entry: &SlotEntry) -> Option<SlotCamera> {
 pub struct SessionState {
     pub active_slot: Option<SlotId>,
     recovery_slot: Option<SlotId>,
-    dormant_snapshot: Option<DormantSnapshot>,
+    dormant_snapshot: Option<SnapshotIdentity>,
     pub generation: u64,
     pub(crate) interaction_blocked: bool,
     pub(crate) departure: Option<PendingDeparture>,
@@ -103,10 +104,12 @@ pub struct SessionState {
     /// no save slot of its own yet. It may still create a new save (Save As,
     /// autosave, save-and-exit); it must not overwrite the source slot.
     pub(crate) migrated: bool,
-    /// Autosave slot a migrated city published into. Legacy rotation slots
-    /// (autosave_0..3) may hold originals the simulation gate protects, so
-    /// the migrated series extends past them and keeps reusing this slot.
+    /// Last successful recovery for this world, cleared on replacement.
     pub(crate) autosave_recovery: Option<SlotId>,
+    pub(crate) autosave_revision: Option<SnapshotRevision>,
+    // A readable header may hide a broken payload.
+    // Avoid the failed target until that snapshot changes or the world swaps.
+    refused_autosaves: BTreeMap<SlotId, SlotEntry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,8 +136,9 @@ pub(crate) type DiscoveredSlots = Vec<(SlotEntry, SlotCompatibility)>;
 #[derive(Default)]
 pub(crate) struct FailedSnapshots(BTreeMap<SlotId, SlotEntry>);
 
-enum DormantSnapshot {
-    Loaded(SlotEntry),
+#[derive(Clone)]
+pub(crate) enum SnapshotIdentity {
+    Listed(Arc<SlotEntry>),
     Published(SnapshotRevision),
 }
 
@@ -173,11 +177,11 @@ impl SessionState {
     }
 
     pub(crate) fn remember_loaded_snapshot(&mut self, entry: SlotEntry) {
-        self.dormant_snapshot = Some(DormantSnapshot::Loaded(entry));
+        self.dormant_snapshot = Some(SnapshotIdentity::Listed(Arc::new(entry)));
     }
 
     pub(crate) fn remember_published_snapshot(&mut self, revision: SnapshotRevision) {
-        self.dormant_snapshot = Some(DormantSnapshot::Published(revision));
+        self.dormant_snapshot = Some(SnapshotIdentity::Published(revision));
     }
 
     pub(crate) fn scanning_slots(&self) -> bool {
@@ -192,6 +196,11 @@ impl SessionState {
             }
         }
         self.refresh_slots = true;
+    }
+
+    pub(crate) fn refuse_autosave(&mut self, entry: &SlotEntry) {
+        self.refused_autosaves
+            .insert(entry.id.clone(), entry.clone());
     }
 
     pub(crate) fn update_slot_catalog(&mut self, result: io::Result<DiscoveredSlots>) {
@@ -280,8 +289,8 @@ fn can_resume_dormant(uiw: &UiWorld, sim: Option<&Simulation>, entry: &SlotEntry
     let session = uiw.read::<SessionState>();
     session.snapshot_slot() == Some(&entry.id)
         && match &session.dormant_snapshot {
-            Some(DormantSnapshot::Loaded(loaded)) => loaded.same_snapshot_as(entry),
-            Some(DormantSnapshot::Published(revision)) => entry.revision == Some(*revision),
+            Some(SnapshotIdentity::Listed(loaded)) => loaded.same_snapshot_as(entry),
+            Some(SnapshotIdentity::Published(revision)) => entry.revision == Some(*revision),
             None => false,
         }
         && sim.is_some_and(|sim| {
@@ -330,20 +339,9 @@ fn known_slot_ids(uiw: &UiWorld) -> Vec<SlotId> {
 fn choose_city_slot(root: &Path, name: &str, mut existing: Vec<SlotId>) -> io::Result<SlotId> {
     loop {
         let slot = city_slot(name, &existing);
-        match saveload::slot_paths(root, &slot) {
-            Ok(paths) => {
-                let mut occupied = false;
-                for path in [paths.zip, paths.bc, paths.meta, paths.replay] {
-                    match path.symlink_metadata() {
-                        Ok(_) => occupied = true,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                if !occupied {
-                    return Ok(slot);
-                }
-            }
+        match slot_vacant(root, &slot) {
+            Ok(true) => return Ok(slot),
+            Ok(false) => {}
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
             Err(error) => return Err(error),
         }
@@ -351,80 +349,121 @@ fn choose_city_slot(root: &Path, name: &str, mut existing: Vec<SlotId>) -> io::R
     }
 }
 
-/// First unoccupied autosave stem at or after `from`. Rotation slots belong to
-/// fresh sessions; a migrated city whose rotation slots all hold legacy
-/// originals extends the series instead of touching them.
-fn free_autosave_slot(root: &Path, from: u8) -> io::Result<SlotId> {
-    for n in from..=u8::MAX {
-        let slot = SlotId::autosave(n);
-        match saveload::slot_paths(root, &slot) {
-            Ok(paths) => {
-                let occupied = [paths.zip, paths.bc, paths.meta, paths.replay]
-                    .iter()
-                    .any(|path| path.symlink_metadata().is_ok());
-                if !occupied {
-                    return Ok(slot);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
+fn slot_vacant(root: &Path, id: &SlotId) -> io::Result<bool> {
+    let paths = saveload::slot_paths(root, id)?;
+    for path in [paths.zip, paths.bc, paths.meta, paths.replay] {
+        match path.symlink_metadata() {
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
     }
-    Err(io::Error::other("No free autosave slot"))
+    Ok(true)
 }
 
-/// Autosave target for the current session. Fresh sessions rotate
-/// autosave_0..3. `blocked` lists slots the catalog reports as holding
-/// legacy/unreadable snapshots the simulation gate would reject. A migrated
-/// city must not overwrite those, so it reuses its published recovery slot
-/// when still accepted, otherwise the rotating slot when not blocked,
-/// otherwise the first free stem of the extended series.
+#[derive(Debug)]
+pub(crate) enum AutosaveError {
+    Exhausted,
+    Inspection(io::Error),
+}
+
+impl From<io::Error> for AutosaveError {
+    fn from(error: io::Error) -> Self {
+        Self::Inspection(error)
+    }
+}
+
+/// Rotate eligible slots in order. Only reuse an extended slot published by
+/// this world, and only while its revision still belongs to this session.
 pub(crate) fn autosave_target(
     session: &SessionState,
     index: u8,
     blocked: &[SlotId],
     root: &Path,
-) -> io::Result<SlotId> {
-    let rotating = SlotId::autosave(index);
-    if !session.migrated {
-        return Ok(rotating);
+) -> Result<SlotId, AutosaveError> {
+    if let Some(error) = &session.slot_error {
+        return Err(io::Error::other(error.clone()).into());
     }
-    let is_blocked = |slot: &SlotId| blocked.iter().any(|b| b == slot);
-    if let Some(slot) = &session.autosave_recovery {
-        if !is_blocked(slot) {
-            return Ok(slot.clone());
+    let occupied = saveload::autosave_occupancy(root)?;
+    let eligible = |id: &SlotId| -> io::Result<bool> {
+        if blocked.contains(id) {
+            return Ok(false);
+        }
+        match occupied.get(id) {
+            None => Ok(true),
+            Some(saveload::AutosaveOccupancy::Blocked) => Ok(false),
+            Some(saveload::AutosaveOccupancy::Snapshot(path, kind)) => {
+                simulation::slot_snapshot_is_current_format(path, *kind)
+            }
+        }
+    };
+    let recovery = || -> io::Result<Option<SlotId>> {
+        let Some(id) = &session.autosave_recovery else {
+            return Ok(None);
+        };
+        if let Some(revision) = session.autosave_revision {
+            if !session
+                .slots
+                .iter()
+                .any(|(entry, _)| entry.id == *id && entry.revision == Some(revision))
+            {
+                return Ok(None);
+            }
+        }
+        Ok(eligible(id)?.then(|| id.clone()))
+    };
+    if session.migrated {
+        if let Some(id) = recovery()? {
+            return Ok(id);
         }
     }
-    if !is_blocked(&rotating) {
+    let rotating = SlotId::autosave(index);
+    if eligible(&rotating)? {
         return Ok(rotating);
     }
-    free_autosave_slot(root, 3)
+    // A blocked turn does not grant permission to replace a different
+    // occupied neighbor. Use a vacant rotation slot when possible.
+    for n in 0..3 {
+        let id = SlotId::autosave(n);
+        if !blocked.contains(&id) && !occupied.contains_key(&id) {
+            return Ok(id);
+        }
+    }
+    if !session.migrated {
+        if let Some(id) = recovery()? {
+            return Ok(id);
+        }
+    }
+    for n in 3..=u8::MAX {
+        let id = SlotId::autosave(n);
+        if !blocked.contains(&id) && !occupied.contains_key(&id) {
+            return Ok(id);
+        }
+    }
+    Err(AutosaveError::Exhausted)
 }
 
-/// Slots an autosave must not target: entries the catalog reports as
-/// legacy/unreadable or load-incompatible, plus — for a migrated city —
-/// entries whose snapshot predates the current format. Overwrite eligibility
-/// is tracked separately from load compatibility: a v0.15.1 snapshot loads,
-/// but the simulation's migration gate refuses to publish over the original.
+/// Load-compatible imports also need protection. Inspect only autosaves,
+/// never every manual city on the main thread.
 pub(crate) fn autosave_blocklist(state: &SessionState) -> Vec<SlotId> {
-    let mut blocked: Vec<SlotId> = state
+    state
         .slots
         .iter()
-        .filter(|(_, compatibility)| !matches!(compatibility, SlotCompatibility::Compatible))
+        .filter(|(entry, status)| {
+            *status != SlotCompatibility::Compatible
+                || state
+                    .refused_autosaves
+                    .get(&entry.id)
+                    .is_some_and(|failed| failed.same_snapshot_as(entry))
+                || (entry.id.is_autosave()
+                    && !simulation::slot_snapshot_is_current_format(
+                        entry.snapshot_path(),
+                        entry.snapshot,
+                    )
+                    .unwrap_or(false))
+        })
         .map(|(entry, _)| entry.id.clone())
-        .collect();
-    if state.migrated {
-        blocked.extend(state.slots.iter().filter_map(|(entry, compatibility)| {
-            if !matches!(compatibility, SlotCompatibility::Compatible) {
-                return None;
-            }
-            let current =
-                simulation::slot_snapshot_is_current_format(entry.snapshot_path(), entry.snapshot)
-                    .unwrap_or(false);
-            (!current).then(|| entry.id.clone())
-        }));
-    }
-    blocked
+        .collect()
 }
 
 pub(crate) fn random_seed() -> u64 {
@@ -623,10 +662,10 @@ pub(crate) fn close_modal(uiw: &UiWorld) {
         return;
     }
     let mut session = uiw.write::<SessionState>();
-    if let Some(departure) = session.departure {
+    if let Some(departure) = &session.departure {
         if matches!(
             departure.phase,
-            DeparturePhase::Confirm | DeparturePhase::SaveFailed
+            DeparturePhase::Confirm | DeparturePhase::SaveFailed | DeparturePhase::SaveWarning(_)
         ) {
             session.departure = None;
             drop(session);
@@ -708,19 +747,52 @@ pub(crate) enum SaveKind {
 
 #[derive(Clone)]
 pub(crate) struct SaveRequest {
+    /// None requires vacancy, even if a later scan finds a compatible city.
+    pub expected: Option<SnapshotIdentity>,
     pub slot: SlotId,
     pub name: String,
     pub kind: SaveKind,
 }
 
+#[derive(Debug)]
+pub(crate) enum SaveFailure {
+    Retry(String),
+    Blocked(String),
+}
+
+impl From<SaveLoadError> for SaveFailure {
+    fn from(error: SaveLoadError) -> Self {
+        if error.prior_snapshot_refused() {
+            Self::Blocked(error.to_string())
+        } else {
+            Self::Retry(error.to_string())
+        }
+    }
+}
+
+pub(crate) type SaveResult = Result<(CityProgress, simulation::SavePhase), SaveFailure>;
+
 pub(crate) struct SaveInFlight {
     pub id: u64,
     pub request: SaveRequest,
     pub revision: SnapshotRevision,
-    pub result: Receiver<Result<(CityProgress, simulation::SavePhase), String>>,
+    pub result: Receiver<SaveResult>,
 }
 
 pub(crate) fn request_save(uiw: &UiWorld, target: Option<(SlotId, String)>) {
+    queue_save(uiw, target, None);
+}
+
+pub(crate) fn request_overwrite(uiw: &UiWorld, entry: SlotEntry, name: String) {
+    let slot = entry.id.clone();
+    queue_save(
+        uiw,
+        Some((slot, name)),
+        Some(SnapshotIdentity::Listed(Arc::new(entry))),
+    );
+}
+
+fn queue_save(uiw: &UiWorld, target: Option<(SlotId, String)>, expected: Option<SnapshotIdentity>) {
     if !can_save(uiw) {
         return;
     }
@@ -731,6 +803,7 @@ pub(crate) fn request_save(uiw: &UiWorld, target: Option<(SlotId, String)>) {
     let request = match target {
         Some((slot, _)) if slot.is_autosave() => return,
         Some((slot, name)) => SaveRequest {
+            expected,
             slot,
             name,
             kind: SaveKind::SaveAs,
@@ -744,6 +817,7 @@ pub(crate) fn request_save(uiw: &UiWorld, target: Option<(SlotId, String)>) {
                 return;
             };
             SaveRequest {
+                expected: state.dormant_snapshot.clone(),
                 slot,
                 name: state.city_name.clone(),
                 kind: SaveKind::Manual,
@@ -766,6 +840,7 @@ pub(crate) fn request_named_save(uiw: &UiWorld, name: String) {
     io.named_save = Some(receiver);
     std::thread::spawn(move || {
         let result = choose_city_slot(saveload::save_dir(), &name, known).map(|slot| SaveRequest {
+            expected: None,
             slot,
             name,
             kind: SaveKind::SaveAs,
@@ -799,14 +874,18 @@ pub(crate) fn poll_named_save(uiw: &UiWorld) {
 pub(crate) fn departure_save_plan(
     uiw: &UiWorld,
 ) -> impl FnOnce(&Path) -> io::Result<SaveRequest> + Send + 'static {
-    let (slot, name) = {
+    let (slot, name, expected) = {
         let state = uiw.read::<SessionState>();
         let name = if state.active_slot.is_some() {
             state.city_name.clone()
         } else {
             state.city_name.trim_end_matches(" (autosave)").to_owned()
         };
-        (state.active_slot.clone(), name)
+        let expected = state
+            .active_slot
+            .as_ref()
+            .and(state.dormant_snapshot.clone());
+        (state.active_slot.clone(), name, expected)
     };
     let known = known_slot_ids(uiw);
     move |root| {
@@ -815,6 +894,7 @@ pub(crate) fn departure_save_plan(
             None => choose_city_slot(root, &name, known)?,
         };
         Ok(SaveRequest {
+            expected,
             slot,
             name,
             kind: SaveKind::Departure,
@@ -858,15 +938,16 @@ pub(crate) enum Departure {
     Exit,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum DeparturePhase {
     Confirm,
     SaveRequested,
     Saving(u64),
     SaveFailed,
+    SaveWarning(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct PendingDeparture {
     pub destination: Departure,
     pub phase: DeparturePhase,
@@ -943,6 +1024,21 @@ pub(crate) fn decide_departure(uiw: &UiWorld, progress: CityProgress, destinatio
     } else {
         finish_departure(uiw, destination);
     }
+}
+
+pub(crate) fn acknowledge_save_warning(uiw: &UiWorld) {
+    let mut state = uiw.write::<SessionState>();
+    let Some(PendingDeparture {
+        destination,
+        phase: DeparturePhase::SaveWarning(_),
+    }) = &state.departure
+    else {
+        return;
+    };
+    let destination = *destination;
+    state.departure = None;
+    drop(state);
+    finish_departure(uiw, destination);
 }
 
 pub(crate) fn finish_departure(uiw: &UiWorld, destination: Departure) {
@@ -1102,6 +1198,8 @@ pub(crate) fn install_world(
         // A replacement world must not inherit the previous city's recovery
         // target, or a second imported city would overwrite its autosave.
         session.autosave_recovery = None;
+        session.autosave_revision = None;
+        session.refused_autosaves.clear();
         session.set_snapshot_slot(slot);
         session.replay_requested = false;
         session.interaction_blocked = true;
@@ -1601,14 +1699,15 @@ mod p4_fix_ac_tests {
         assert_eq!(request.slot.as_str(), "harbor_2");
         assert_eq!(request.name, "Harbor");
 
-        let sim = Simulation::new(false);
+        let sim = Simulation::new_authored_flat(2, 41).unwrap();
         sim.save_to_slot(&root, &request.slot, SnapshotRevision::new(1))
             .unwrap();
         let manual_path = root.join("harbor_2.zip");
         let manual_bytes = std::fs::read(&manual_path).unwrap();
 
         for index in 0..3 {
-            Simulation::new(false)
+            Simulation::new_authored_flat(2, 42)
+                .unwrap()
                 .save_to_slot(
                     &root,
                     &SlotId::autosave(index),
@@ -1692,12 +1791,21 @@ mod p4_fix_ac_tests {
     #[test]
     fn p4_fix_final_continue_checks_the_dormant_snapshot_revision() {
         let uiw = ui_with_camera();
-        let sim = Simulation::new(false);
+        // The second publication must replace a city the restart reader can
+        // open. A terrain-free test world is deliberately ineligible.
+        let sim = Simulation::new_with_options(simulation::SimulationOptions {
+            terrain_size: 1,
+            save_replay: false,
+            ..simulation::SimulationOptions::LEGACY
+        });
         let root = std::env::temp_dir().join(format!("p4-fix-final-continue-{}", random_seed()));
         std::fs::create_dir(&root).unwrap();
         let slot = SlotId::new("city").unwrap();
         sim.save_to_slot(&root, &slot, SnapshotRevision::new(1))
             .unwrap();
+        let (reopened, header) = Simulation::load_revisioned_slot(&root, &slot).unwrap();
+        assert_eq!(header.revision, Some(SnapshotRevision::new(1)));
+        assert_eq!(reopened.hashes(), sim.hashes());
         let listed = discover_slots(&root).unwrap().pop().unwrap().0;
         uiw.write::<SessionState>()
             .set_snapshot_slot(Some(slot.clone()));
@@ -1709,6 +1817,9 @@ mod p4_fix_ac_tests {
 
         sim.save_to_slot(&root, &slot, SnapshotRevision::new(2))
             .unwrap();
+        let (reopened, header) = Simulation::load_revisioned_slot(&root, &slot).unwrap();
+        assert_eq!(header.revision, Some(SnapshotRevision::new(2)));
+        assert_eq!(reopened.hashes(), sim.hashes());
         let replacement = discover_slots(&root).unwrap().pop().unwrap().0;
         assert!(matches!(
             Simulation::validate_listed_snapshot(&root, &listed),
@@ -1728,7 +1839,8 @@ mod p4_fix_ac_tests {
         let root = std::env::temp_dir().join(format!("p4-fix-final-open-{}", random_seed()));
         std::fs::create_dir(&root).unwrap();
         let slot = SlotId::new("city").unwrap();
-        Simulation::new(false)
+        Simulation::new_authored_flat(2, 41)
+            .unwrap()
             .save_to_slot(&root, &slot, SnapshotRevision::new(1))
             .unwrap();
         let listed = discover_slots(&root).unwrap().pop().unwrap().0;
@@ -1753,11 +1865,12 @@ mod p4_fix_ac_tests {
         let root = std::env::temp_dir().join(format!("p4-fix-ac-catalog-{}", random_seed()));
         std::fs::create_dir(&root).unwrap();
         let slot = SlotId::new("city").unwrap();
-        // The normal writer supplies a compatible header, but a world with no
-        // terrain fails when the selected snapshot is decoded.
-        Simulation::new(false)
-            .save_to_slot(&root, &slot, SnapshotRevision::new(1))
-            .unwrap();
+        // Build an intentionally corrupt reader fixture without publishing it.
+        let bytes = Simulation::new(false)
+            .encode_slot(SnapshotRevision::new(1))
+            .unwrap()
+            .into_snapshot_bytes();
+        std::fs::write(root.join("city.zip"), bytes).unwrap();
         let mut state = SessionState::default();
         let catalog = discover_slots(&root).unwrap();
         let entry = continue_slot(&catalog).unwrap().clone();

@@ -255,6 +255,8 @@ fn p4a_production_snapshot_accepts_exact_inflate_limit() {
     );
     let paths = slot_paths(&root.0, &id).unwrap();
     let previous = fs::read(&paths.zip).unwrap();
+    let meta = fs::read(&paths.meta).unwrap();
+    assert!(!paths.replay.exists());
     let mut capture = city.capture_slot(revision).unwrap();
     capture
         .resources
@@ -264,6 +266,8 @@ fn p4a_production_snapshot_accepts_exact_inflate_limit() {
         Err(SaveLoadError::SnapshotTooLarge { limit: actual }) if actual == limit
     ));
     assert_eq!(fs::read(&paths.zip).unwrap(), previous);
+    assert_eq!(fs::read(&paths.meta).unwrap(), meta);
+    assert!(!paths.replay.exists());
 }
 
 #[test]
@@ -542,6 +546,48 @@ fn p7_snapshot_loads_p6_slot_with_recorded_replay() {
     assert!(!reopened
         .read::<crate::Replay>()
         .obsolete_recording_discarded());
+}
+
+#[test]
+fn p01_ordinary_publish_refuses_existing_legacy_snapshot() {
+    let options = options();
+    let root = TestRoot::new();
+    let id = SlotId::autosave(0);
+    let paths = slot_paths(&root.0, &id).unwrap();
+    let original = include_bytes!("fixtures/v0151-recorded-slot.zip");
+    fs::write(&paths.zip, original).unwrap();
+    let city = Simulation::new_game_with_replay(&options).unwrap();
+
+    // Ordinary cities get the same source-preservation check as migrated
+    // cities: a load-compatible old snapshot is not an eligible overwrite.
+    assert!(matches!(
+        city.save_to_slot(&root.0, &id, SnapshotRevision::new(2)),
+        Err(SaveLoadError::SnapshotWrite(AtomicWriteError::PreCommit(_)))
+    ));
+    assert_eq!(fs::read(&paths.zip).unwrap(), original);
+}
+
+#[test]
+fn p01_ordinary_publish_rechecks_target_after_selection() {
+    let options = options();
+    let root = TestRoot::new();
+    let id = SlotId::autosave(0);
+    let paths = slot_paths(&root.0, &id).unwrap();
+    let city = Simulation::new_game_with_replay(&options).unwrap();
+    let encoded = city.encode_slot(SnapshotRevision::new(2)).unwrap();
+
+    // A source can appear after the caller selected this (previously free)
+    // target. The publication permit must inspect it before writing.
+    fs::write(
+        &paths.zip,
+        include_bytes!("fixtures/v0151-recorded-slot.zip"),
+    )
+    .unwrap();
+    assert!(matches!(
+        encoded.publish(&root.0, &id),
+        Err(SaveLoadError::SnapshotWrite(AtomicWriteError::PreCommit(_)))
+    ));
+    assert!(Simulation::load_from_slot(&root.0, &id).is_ok());
 }
 
 #[test]
@@ -907,4 +953,37 @@ fn s5b_deliver_load_survives_slot_round_trip() {
         restored.get(driver).unwrap().decision.kind,
         HumanDecisionKind::Yield
     ));
+}
+
+#[test]
+fn p01_gate_rechecks_resolved_paths_and_orphan_members() {
+    let city = Simulation::new_game_with_replay(&options()).unwrap();
+    let id = SlotId::autosave(0);
+    for filename in [
+        "AUTOSAVE_0.ZIP",
+        "autosave_0_replay.json",
+        "autosave_0.meta.json",
+        "autosave_0.json",
+    ] {
+        let root = TestRoot::new();
+        let member = root.0.join(filename);
+        let result = city
+            .encode_slot(SnapshotRevision::new(1))
+            .unwrap()
+            .publish_with_gate(&root.0, &id, || {
+                fs::write(&member, b"appeared during capture").unwrap();
+                Some(())
+            });
+        assert!(
+            matches!(
+                result,
+                Some(Err(SaveLoadError::SnapshotWrite(
+                    AtomicWriteError::PreCommit(_)
+                )))
+            ),
+            "{filename}: {result:?}"
+        );
+        assert_eq!(fs::read(&member).unwrap(), b"appeared during capture");
+        assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+    }
 }

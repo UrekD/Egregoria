@@ -2163,7 +2163,7 @@ mod life_course_tests {
             .get_mut(&parent)
             .unwrap()
             .cohorts = [None; 3];
-        let result = roundtrip_slot(&ctx.g, "p10-links");
+        let result = crate::tests::load_invalid_slot_fixture(&ctx.g, "p10-links");
         assert!(
             matches!(result, Err(crate::SaveLoadError::Corrupt { reason, .. })
             if reason.contains("no reciprocal parent")),
@@ -2185,7 +2185,7 @@ mod life_course_tests {
         demo.due.remove(&retire_event);
         drop(demo);
 
-        let result = roundtrip_slot(&ctx.g, "p10-premature-retirement");
+        let result = crate::tests::load_invalid_slot_fixture(&ctx.g, "p10-premature-retirement");
         assert!(
             matches!(result, Err(crate::SaveLoadError::Corrupt { reason, .. })
                 if reason.contains("retirement")),

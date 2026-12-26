@@ -6,12 +6,12 @@ use yakui::widgets::Pad;
 
 use super::{self as session, SessionState, SessionUi};
 use crate::uiworld::{SaveLoadState, UiWorld};
-use common::saveload::SlotId;
+use common::saveload::SlotEntry;
 
 #[derive(Default)]
 pub(super) struct SaveAsForm {
     name: String,
-    overwrite: Option<(SlotId, String)>,
+    overwrite: Option<(SlotEntry, String)>,
     empty: bool,
 }
 
@@ -54,19 +54,23 @@ pub(super) fn render(uiw: &UiWorld) {
         child_spacing: 8.0,
     }
     .show(|| {
-        if let Some((slot, name)) = form.overwrite.clone() {
+        if let Some((entry, name)) = &form.overwrite {
             textc(
                 on_secondary_container(),
-                format!("Replace the save in {slot}?"),
+                format!("Replace the save in {}?", entry.id),
             );
+            let mut back = false;
             minrow(8.0, || {
                 if button_primary("Overwrite").show().clicked {
-                    target = Some((slot, name));
+                    target = Some((entry.clone(), name.clone()));
                 }
                 if button_secondary("Back").show().clicked {
-                    form.overwrite = None;
+                    back = true;
                 }
             });
+            if back {
+                form.overwrite = None;
+            }
             return;
         }
 
@@ -90,7 +94,7 @@ pub(super) fn render(uiw: &UiWorld) {
                             || session::display_name(entry).eq_ignore_ascii_case(&name))
                 });
                 if let Some((entry, _)) = existing {
-                    form.overwrite = Some((entry.id.clone(), name));
+                    form.overwrite = Some((entry.clone(), name));
                 } else {
                     new_name = Some(name);
                 }
@@ -102,8 +106,8 @@ pub(super) fn render(uiw: &UiWorld) {
         ui.save_as = None;
         drop(ui);
         session::reset_interaction(uiw);
-        if let Some(target) = target {
-            session::request_save(uiw, Some(target));
+        if let Some((entry, name)) = target {
+            session::request_overwrite(uiw, entry, name);
         } else if let Some(name) = new_name {
             session::request_named_save(uiw, name);
         }

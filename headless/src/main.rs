@@ -67,7 +67,7 @@ fn main() {
     };
     log::info!("server started!");
 
-    let mut last_saved = Instant::now();
+    let mut last_attempt = Instant::now();
 
     loop {
         if let ServerPollResult::Input(inputs) = server.poll(&w, Frame(w.get_tick()), None) {
@@ -81,9 +81,15 @@ fn main() {
             }
         }
 
-        if last_saved.elapsed().as_secs() > opt.autosave {
-            w.save_to_disk("world");
-            last_saved = Instant::now();
+        if last_attempt.elapsed().as_secs() > opt.autosave {
+            match w.save_snapshot_and_replay("world") {
+                simulation::SaveOutcome::Saved => {}
+                outcome => log::warn!(
+                    "Autosave incomplete ({outcome:?}). Retrying in {} seconds.",
+                    opt.autosave
+                ),
+            }
+            last_attempt = Instant::now();
         }
 
         std::thread::sleep(Duration::from_millis(1));

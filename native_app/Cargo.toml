@@ -37,3 +37,6 @@ debug-ground-overlay = []
 profile = ["profiling/profile-with-tracy"]
 multiplayer = ["networking"]
 
+
+[dev-dependencies]
+common = { path = "../common", features = ["test-seams"] }

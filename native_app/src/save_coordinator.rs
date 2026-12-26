@@ -2,7 +2,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use common::saveload::{self, SlotId};
+use super::SnapshotIdentity;
+use common::saveload::{self, SlotId, SnapshotKind};
 
 #[derive(Clone, Default)]
 pub(crate) struct SaveCoordinator(Arc<Mutex<Publication>>);
@@ -15,7 +16,7 @@ struct Publication {
 }
 
 pub(crate) struct PublicationGuard<'a> {
-    _state: MutexGuard<'a, Publication>,
+    state: MutexGuard<'a, Publication>,
 }
 
 #[derive(Clone)]
@@ -23,6 +24,7 @@ pub(crate) struct SavePermit {
     pub id: u64,
     generation: u64,
     cancelled: Arc<AtomicBool>,
+    pub(crate) expected: Option<SnapshotIdentity>,
 }
 
 impl SavePermit {
@@ -49,6 +51,7 @@ impl SaveCoordinator {
             id: state.next_id,
             generation,
             cancelled,
+            expected: None,
         })
     }
 
@@ -56,9 +59,43 @@ impl SaveCoordinator {
     /// through snapshot replacement and the sidecar updates.
     pub(crate) fn begin_publish(&self, permit: &SavePermit) -> Option<PublicationGuard<'_>> {
         let state = self.0.lock().unwrap();
-        state
-            .allows(permit)
-            .then_some(PublicationGuard { _state: state })
+        state.allows(permit).then_some(PublicationGuard { state })
+    }
+
+    /// Recheck what the player loaded, saved or confirmed. A catalog
+    /// refresh cannot confer permission to overwrite a different city.
+    pub(crate) fn begin_slot_publish(
+        &self,
+        permit: &SavePermit,
+        root: &Path,
+        slot: &SlotId,
+    ) -> Option<PublicationGuard<'_>> {
+        let guard = self.begin_publish(permit)?;
+        if guard.state.request.as_ref()?.0 != *slot {
+            return None;
+        }
+        match &permit.expected {
+            Some(SnapshotIdentity::Listed(entry)) => {
+                if entry.id != *slot {
+                    return None;
+                }
+                simulation::Simulation::validate_listed_snapshot(root, entry).ok()?;
+            }
+            Some(SnapshotIdentity::Published(revision)) => {
+                let paths = saveload::slot_paths(root, slot).ok()?;
+                let header = simulation::Simulation::read_slot_snapshot_header(
+                    &paths.zip,
+                    SnapshotKind::Zip,
+                )
+                .ok()?;
+                if header.revision != Some(*revision) {
+                    return None;
+                }
+            }
+            None if !super::slot_vacant(root, slot).ok()? => return None,
+            None => {}
+        }
+        Some(guard)
     }
 
     #[cfg(test)]

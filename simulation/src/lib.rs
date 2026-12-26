@@ -31,6 +31,7 @@ use std::io::{Read, Seek, Write};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::ptr::addr_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 use utils::rand_provider::RandProvider;
@@ -1740,13 +1741,20 @@ impl Simulation {
 
     /// Load the world, or back up a refused save before creating its replacement.
     /// The optional message describes the recovery for the caller to display.
+    /// A snapshot whose embedded recording cannot drive this build is refused
+    /// with an explicit untouched-file error: it is never backed up and never
+    /// replaced by a fresh world.
     pub fn load_or_new(save_name: &str) -> Result<(Self, Option<String>), String> {
         let error = match Self::load_from_disk(save_name) {
             Ok(sim) => return Ok((sim, None)),
-            Err(SaveLoadError::NotFound) => return Ok((Self::new(true), None)),
+            Err(SaveLoadError::NotFound) => {
+                require_vacant_world(save_name)?;
+                return Ok((Self::new(true), None));
+            }
             Err(SaveLoadError::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                let message = format!("Could not read save ({error}). Started a new world with the obstructed save left in place.");
-                return Ok((Self::new(true), Some(message)));
+                return Err(format!(
+                    "Cannot start a new world. Please move the obstruction and retry. {error}"
+                ));
             }
             Err(error @ SaveLoadError::Io(_)) => return Err(error.to_string()),
             Err(error) => error,
@@ -1755,11 +1763,26 @@ impl Simulation {
             SaveLoadError::Incompatible { version } => Some(version.as_str()),
             SaveLoadError::Corrupt { version, .. } => version.as_deref(),
             SaveLoadError::SnapshotTooLarge { .. } | SaveLoadError::PrototypeRegistry => None,
-            _ => unreachable!(),
+            // The snapshot is readable but its recording cannot drive this
+            // build: surface the diagnostic and keep the city untouched,
+            // rather than backing it up and starting a new world.
+            SaveLoadError::IncompatibleReplay { .. } => {
+                return Err(format!("{error}. The save was left untouched."));
+            }
+            // Load-side errors that carry no version and are not refused
+            // above: back them up like any other unreadable save. NotFound
+            // and Io are returned by the load above before this match runs;
+            // the arm keeps the pattern exhaustive.
+            SaveLoadError::SnapshotChanged
+            | SaveLoadError::Encode(_)
+            | SaveLoadError::SnapshotWrite(_)
+            | SaveLoadError::NotFound
+            | SaveLoadError::Io(_) => None,
         };
         let backups = saveload::backup_save_files(save_name, version).map_err(|backup_error| {
             format!("{error}. Could not back up the save: {backup_error}")
         })?;
+        require_vacant_world(save_name)?;
         let message = format!(
             "{error}. Moved {} save file(s) to .bak files in {} and started a new world.",
             backups.len(),
@@ -1788,6 +1811,7 @@ impl Simulation {
         revision: SnapshotRevision,
         limit: usize,
     ) -> Result<SlotCapture, SaveLoadError> {
+        let limit = limit.min(MAX_SNAPSHOT_BYTES);
         let header = RegistrySlotSnapshotHeader {
             slot: SlotSnapshotHeader {
                 magic: REGISTRY_SLOT_MAGIC,
@@ -1805,7 +1829,7 @@ impl Simulation {
             Ok((prefix.bytes, resources))
         })()
         .map_err(|error| slot_encode_error(error, limit))?;
-        let replay = self.read::<Replay>().clone();
+        let replay = self.read::<Replay>().exportable().into_owned();
         let scale = self.population_scale();
         Ok(SlotCapture {
             prefix,
@@ -1828,36 +1852,72 @@ impl Simulation {
         self.save_snapshot_and_replay(save_name);
     }
 
-    /// Saves through the usual snapshot and replay paths and reports snapshot success.
-    pub fn save_snapshot_and_replay(&self, save_name: &str) -> bool {
-        if self.read::<Replay>().migrated_city() {
-            let zip = CompressedBincode::filename(save_name);
-            let bc = Bincode::filename(save_name);
-            match open_snapshot(&zip, &bc) {
-                Ok((file, kind, _)) => {
-                    if !current_snapshot_file(file, kind).unwrap_or(false) {
-                        log::error!("Save the migrated city to a new slot to preserve the original");
-                        return false;
-                    }
-                }
-                Err(SaveLoadError::NotFound) => {}
-                Err(error) => {
-                    log::error!("Could not check the original snapshot: {error}");
-                    return false;
+    /// Publish the snapshot first. A failed ZIP rename must leave the entire
+    /// previous pair intact, even if the replay has already been staged.
+    pub fn save_snapshot_and_replay(&self, save_name: &str) -> SaveOutcome {
+        self.save_snapshot_and_replay_with_limit(save_name, MAX_SNAPSHOT_BYTES)
+    }
+
+    /// A caller may request a smaller budget than the restart reader allows.
+    pub fn save_snapshot_and_replay_with_limit(
+        &self,
+        save_name: &str,
+        limit: usize,
+    ) -> SaveOutcome {
+        let paths = raw_save_paths(save_name);
+        let revision = Self::fresh_snapshot_revision();
+        let result = self
+            .capture_slot_with_limit(revision, limit)
+            .and_then(|capture| capture.encode_with_limit(limit))
+            .and_then(|encoded| {
+                // Raw names may contain a directory. They have no desktop
+                // catalog, permit or metadata publication.
+                encoded
+                    .publish_pair(&paths, || Some(()), || Ok(()))
+                    .unwrap()
+            });
+        match result {
+            Err(error) => {
+                log::error!("Save {save_name} refused before publication: {error}");
+                SaveOutcome::Refused
+            }
+            Ok(PublishedPair {
+                snapshot_uncertain: snapshot,
+                replay: Err(AtomicWriteError::PreCommit(error)),
+                ..
+            }) => {
+                log::error!("Saved {save_name}, but could not update its replay: {error}");
+                SaveOutcome::PartiallySaved {
+                    snapshot_uncertain: snapshot,
                 }
             }
+            Ok(PublishedPair {
+                snapshot_uncertain: false,
+                replay: Ok(()),
+                ..
+            }) => SaveOutcome::Saved,
+            Ok(PublishedPair {
+                snapshot_uncertain: snapshot,
+                replay,
+                ..
+            }) => SaveOutcome::SavedDurabilityUncertain {
+                snapshot,
+                replay: replay.is_err(),
+            },
         }
-        if CompressedBincode::save(self, save_name).is_none() {
-            return false;
-        }
-        let replay = self.read::<Replay>();
-        let name = format!("{save_name}_replay");
-        if replay.enabled {
-            saveload::JSONPretty::save(&*replay, &name);
-        } else if let Err(error) = remove_replay(&ReplayJson::filename(&name)) {
-            log::error!("Could not remove replay {name}: {error}");
-        }
-        true
+    }
+
+    /// A fresh, non-zero snapshot revision for every save: time entropy
+    /// mixed with a per-process sequence, so two saves never share a
+    /// revision even on a coarse clock.
+    fn fresh_snapshot_revision() -> SnapshotRevision {
+        static SAVE_REVISION_SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let seq = SAVE_REVISION_SEQ.fetch_add(1, Ordering::Relaxed);
+        SnapshotRevision::new((nanos << 64) | (u128::from(seq) + 1))
     }
 
     pub fn pos<E: WorldTransform>(&self, id: E) -> Option<Vec3> {
@@ -2161,6 +2221,28 @@ fn deserialize_save_header<'de, D: Deserializer<'de>>(
     Ok(header)
 }
 
+/// The publication outcome of a disk save. Only [`SaveOutcome::Refused`]
+/// guarantees the previous save is intact.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// The snapshot and any replay change were published and synced.
+    Saved,
+    /// All changes are visible. Flags identify the failed directory syncs.
+    SavedDurabilityUncertain { snapshot: bool, replay: bool },
+    /// The snapshot is visible but its replay could not be replaced or removed.
+    PartiallySaved { snapshot_uncertain: bool },
+    /// Refused before any replacement: the previous save is intact.
+    Refused,
+}
+
+impl SaveOutcome {
+    /// True when the save was published, durably or not: callers must not
+    /// claim the previous save is unchanged.
+    pub fn is_saved(&self) -> bool {
+        !matches!(self, SaveOutcome::Refused)
+    }
+}
+
 #[derive(Debug)]
 pub enum SaveLoadError {
     NotFound,
@@ -2190,7 +2272,7 @@ impl Display for SaveLoadError {
             Self::NotFound => f.write_str("Save not found"),
             Self::SnapshotChanged => f.write_str("Save changed since it was listed"),
             Self::SnapshotTooLarge { limit } => {
-                write!(f, "Save exceeds the inflate size limit of {limit} bytes")
+                write!(f, "Save exceeds the snapshot size limit of {limit} bytes")
             }
             Self::Incompatible { version } => {
                 write!(
@@ -2224,14 +2306,27 @@ impl std::error::Error for SaveLoadError {
     }
 }
 
-/// Returned after a durable snapshot replacement.
+/// Returned only after snapshot publication. Each sidecar error distinguishes
+/// a failed replacement or removal from a committed change with a failed sync.
 #[derive(Debug)]
 pub enum SavePhase {
+    /// Snapshot and all sidecars published durably.
     Complete,
+    /// At least one sidecar could not be updated. An old file may remain.
     SidecarsFailed {
         replay: Option<AtomicWriteError>,
         meta: Option<AtomicWriteError>,
     },
+    /// Snapshot rename committed and visible, but its post-rename directory
+    /// sync failed: crash durability uncertain. Never rolled back.
+    SnapshotNotDurable {
+        replay: Option<AtomicWriteError>,
+        meta: Option<AtomicWriteError>,
+    },
+    /// Snapshot published durably; every sidecar that should exist is
+    /// committed and visible, but at least one post-rename directory sync
+    /// failed: those sidecars' crash durability is uncertain.
+    SidecarsNotDurable { replay: bool, meta: bool },
 }
 
 /// Owned state for a single revision of a city.
@@ -2331,6 +2426,7 @@ impl SlotCapture {
     }
 
     pub fn encode_with_limit(self, limit: usize) -> Result<EncodedSlot, SaveLoadError> {
+        let limit = limit.min(MAX_SNAPSHOT_BYTES);
         let Self {
             prefix: mut bytes,
             mut resources,
@@ -2377,12 +2473,14 @@ impl SlotCapture {
             Ok(CompressedBincode::compress(&bytes))
         })()
         .map_err(|error| slot_encode_error(error, limit))?;
-        let migrated_city = replay.migrated_city();
-        let replay = (replay.enabled && !migrated_city).then_some(replay);
+        if snapshot.len() > MAX_SNAPSHOT_FILE_BYTES {
+            return Err(SaveLoadError::SnapshotTooLarge {
+                limit: MAX_SNAPSHOT_FILE_BYTES,
+            });
+        }
         Ok(EncodedSlot {
             snapshot,
             replay,
-            migrated_city,
             display_name: None,
             camera: None,
             revision,
@@ -2394,10 +2492,15 @@ impl SlotCapture {
     }
 }
 
+struct PublishedPair<G> {
+    snapshot_uncertain: bool,
+    replay: Result<(), AtomicWriteError>,
+    guard: G,
+}
+
 pub struct EncodedSlot {
     snapshot: Vec<u8>,
-    replay: Option<Replay>,
-    migrated_city: bool,
+    replay: Replay,
     display_name: Option<String>,
     camera: Option<SlotCamera>,
     revision: SnapshotRevision,
@@ -2424,7 +2527,8 @@ impl EncodedSlot {
     }
 
     /// Publishes a snapshot followed by its sidecars. The caller coordinates
-    /// publication and deletion of the same slot.
+    /// publication and deletion of the same slot. An existing non-current
+    /// snapshot is preserved; use a fresh slot for that city.
     pub fn publish(self, root: &Path, id: &SlotId) -> Result<SavePhase, SaveLoadError> {
         self.publish_with_gate(root, id, || Some(())).unwrap()
     }
@@ -2445,56 +2549,22 @@ impl EncodedSlot {
                 )))
             }
         };
-        let mut acquire = Some(acquire);
-        let mut guard = None;
-        let mut snapshot_result = None;
-        let mut commit_snapshot = || {
-            snapshot_result
-                .get_or_insert_with(|| {
-                    guard = acquire.take().unwrap()();
-                    guard.as_ref()?;
-                    let preserve_source = || -> io::Result<()> {
-                        if !self.migrated_city {
-                            return Ok(());
-                        }
-                        match open_snapshot(&paths.zip, &paths.bc) {
-                            Ok((file, kind, _)) => {
-                                if !current_snapshot_file(file, kind).map_err(io::Error::other)? {
-                                    return Err(io::Error::new(io::ErrorKind::AlreadyExists,
-                                        "Save the migrated city to a new slot to preserve the original"));
-                                }
-                            }
-                            Err(SaveLoadError::NotFound) => {}
-                            Err(error) => return Err(io::Error::other(error)),
-                        }
-                        Ok(())
-                    };
-                    Some(preserve_source().map_err(AtomicWriteError::PreCommit)
-                        .and_then(|_| saveload::write_atomic(&paths.zip, &self.snapshot)))
-                })
-                .as_ref()
-                .is_some_and(Result::is_ok)
+        // Resolve paths again under the guard. A case variant or a new
+        // standalone JSON reservation may have appeared while staging.
+        let result = self.publish_pair(&paths, acquire, || {
+            if saveload::slot_paths(root, id)? != paths {
+                return Err(io::Error::other("The save paths changed during capture"));
+            }
+            Ok(())
+        })?;
+        let PublishedPair {
+            snapshot_uncertain,
+            replay,
+            guard: _guard,
+        } = match result {
+            Ok(published) => published,
+            Err(error) => return Some(Err(error)),
         };
-
-        // The buffered writer has flushed the full pretty JSON before the
-        // gate is taken. If staging fails, still try to publish the snapshot.
-        let staged_replay = self.replay.as_ref().map(|replay| {
-            saveload::write_atomic_with(&paths.replay, |output| {
-                ReplayJson::write_sidecar(replay, self.revision, &mut *output)?;
-                output.flush()?;
-                if commit_snapshot() {
-                    Ok(())
-                } else {
-                    Err(io::Error::other("Snapshot was not published"))
-                }
-            })
-        });
-        commit_snapshot();
-        if let Err(error) = snapshot_result.unwrap()? {
-            return Some(Err(SaveLoadError::SnapshotWrite(error)));
-        }
-        let replay = staged_replay
-            .unwrap_or_else(|| remove_replay(&paths.replay).map_err(AtomicWriteError::PreCommit));
         let meta = SlotMeta {
             display_name: self.display_name.unwrap_or_else(|| id.to_string()),
             game_tick: self.game_tick,
@@ -2508,22 +2578,192 @@ impl EncodedSlot {
             revision: Some(self.revision.get()),
             camera: self.camera,
         };
-        let meta = saveload::write_slot_meta(root, id, &meta);
-        Some(Ok(match (replay, meta) {
-            (Ok(()), Ok(())) => SavePhase::Complete,
-            (replay, meta) => SavePhase::SidecarsFailed {
-                replay: replay.err(),
-                meta: meta.err(),
+        let meta = verify_readable(&paths.meta)
+            .map_err(AtomicWriteError::PreCommit)
+            .and_then(|_| saveload::write_slot_meta(root, id, &meta));
+        let (replay, meta) = (replay.err(), meta.err());
+        if snapshot_uncertain {
+            return Some(Ok(SavePhase::SnapshotNotDurable { replay, meta }));
+        }
+        let pre_commit = |error: &Option<AtomicWriteError>| {
+            matches!(error, Some(AtomicWriteError::PreCommit(_)))
+        };
+        let post_commit = |error: &Option<AtomicWriteError>| {
+            matches!(error, Some(AtomicWriteError::PostCommitDurability(_)))
+        };
+        Some(Ok(match (&replay, &meta) {
+            (None, None) => SavePhase::Complete,
+            // A sidecar that failed before its rename is not visible; that
+            // outweighs any durability nuance of the other sidecars.
+            _ if pre_commit(&replay) || pre_commit(&meta) => SavePhase::SidecarsFailed { replay, meta },
+            // Every failed sidecar committed and is visible: report which
+            // ones have uncertain durability instead of "could not save".
+            _ => SavePhase::SidecarsNotDurable {
+                replay: post_commit(&replay),
+                meta: post_commit(&meta),
             },
+        }))
+    }
+
+    /// Stage the recording outside the lock. Commit the ZIP before any
+    /// replay change, returning the guard so metadata stays protected too.
+    fn publish_pair<G>(
+        &self,
+        paths: &saveload::SlotPaths,
+        acquire: impl FnOnce() -> Option<G>,
+        recheck: impl FnOnce() -> io::Result<()>,
+    ) -> Option<Result<PublishedPair<G>, SaveLoadError>> {
+        if let Err(error) = self.replay.check_publication() {
+            return Some(Err(SaveLoadError::Encode(error)));
+        }
+        // A successful encoding need not be restartable. Validate the actual
+        // compressed bytes even on first save, before staging or locking.
+        if let Err(error) = decompress_snapshot(&self.snapshot, MAX_SNAPSHOT_BYTES)
+            .and_then(|bytes| Simulation::decode_snapshot(&bytes))
+        {
+            return Some(Err(error));
+        }
+        let commit = || {
+            let guard = acquire()?;
+            let result = recheck()
+                .and_then(|_| preflight_pair(paths))
+                .map_err(AtomicWriteError::PreCommit)
+                .and_then(|()| saveload::write_atomic(&paths.zip, &self.snapshot));
+            Some(match result {
+                Ok(()) => Ok((false, guard)),
+                Err(AtomicWriteError::PostCommitDurability(error)) => {
+                    log::warn!(
+                        "Snapshot {} replaced but sync failed: {error}",
+                        paths.zip.display()
+                    );
+                    Ok((true, guard))
+                }
+                Err(error) => Err(SaveLoadError::SnapshotWrite(error)),
+            })
+        };
+        let mut commit = Some(commit);
+        let mut published = None;
+        let staged = self.replay.enabled.then(|| {
+            saveload::write_atomic_with(&paths.replay, |output| {
+                ReplayJson::write_sidecar(&self.replay, self.revision, &mut *output)?;
+                output.flush()?;
+                published = commit.take().unwrap()();
+                if published.as_ref().is_some_and(Result::is_ok) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("Snapshot was not published"))
+                }
+            })
+        });
+        // With recording off, or a staging failure, still save the city.
+        if let Some(commit) = commit {
+            published = commit();
+        }
+        Some(published?.map(|(uncertain, guard)| {
+            let replay = staged.unwrap_or_else(|| saveload::remove_durable(&paths.replay));
+            PublishedPair {
+                snapshot_uncertain: uncertain,
+                replay,
+                guard,
+            }
         }))
     }
 }
 
-fn remove_replay(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+fn raw_save_paths(name: &str) -> saveload::SlotPaths {
+    saveload::SlotPaths {
+        zip: CompressedBincode::filename(name),
+        bc: Bincode::filename(name),
+        replay: ReplayJson::filename(&format!("{name}_replay")),
+        meta: saveload::JSONPretty::filename(&format!("{name}.meta")),
     }
+}
+
+// Backups skip directories, and a missing snapshot may still have companions.
+// Never accept play in a replacement world that the raw writer cannot publish.
+fn require_vacant_world(name: &str) -> Result<(), String> {
+    let paths = raw_save_paths(name);
+    for path in [paths.zip, paths.bc, paths.replay, paths.meta] {
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Cannot inspect {}. {error}", path.display())),
+            Ok(_) => {
+                return Err(format!(
+                    "Cannot save a new world. Please move {} aside and restart.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_readable(path: &Path) -> io::Result<bool> {
+    let Some(mut file) = open_slot_member(path)? else {
+        return Ok(false);
+    };
+    io::copy(&mut file, &mut io::sink())?;
+    Ok(true)
+}
+
+// Keep the pre-commit error contract while distinguishing a refused prior
+// world from ordinary filesystem failures (including staging name collisions).
+#[derive(Debug)]
+struct ProtectedSnapshot(String);
+
+impl Display for ProtectedSnapshot {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProtectedSnapshot {}
+
+impl SaveLoadError {
+    pub fn prior_snapshot_refused(&self) -> bool {
+        matches!(self, Self::SnapshotWrite(AtomicWriteError::PreCommit(cause))
+            if cause.get_ref().is_some_and(|error| error.is::<ProtectedSnapshot>()))
+    }
+}
+
+fn preflight_pair(paths: &saveload::SlotPaths) -> io::Result<()> {
+    let present = match open_snapshot(&paths.zip, &paths.bc) {
+        Ok((file, kind, _)) => {
+            let current = current_snapshot_file(file, kind).map_err(|error| match error {
+                SaveLoadError::Io(_) | SaveLoadError::SnapshotChanged | SaveLoadError::NotFound => {
+                    io::Error::other(error)
+                }
+                // A failed decode is a property of the prior snapshot, unlike
+                // a read or rename error. Keep this distinction for autosave.
+                _ => io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    ProtectedSnapshot(error.to_string()),
+                ),
+            })?;
+            if !current {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    ProtectedSnapshot(
+                        "Save to a new slot to preserve the existing snapshot".into(),
+                    ),
+                ));
+            }
+            true
+        }
+        Err(SaveLoadError::NotFound) => false,
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    // Read through EOF without allocating another copy of a large recording.
+    // Missing is allowed, but never consume an orphan or follow a symlink.
+    if verify_readable(&paths.replay)? && !present {
+        return Err(io::Error::other(
+            "A standalone recording occupies this slot",
+        ));
+    }
+    if !present && open_slot_member(&paths.meta)?.is_some() {
+        return Err(io::Error::other("Orphan metadata occupies this slot"));
+    }
+    Ok(())
 }
 
 fn open_snapshot<'a>(
@@ -2568,7 +2808,13 @@ fn read_snapshot_header(
     // The envelope contains magic, a version string and a u128 revision.
     let mut prefix = [0u8; 256];
     let len = if kind == SnapshotKind::Zip {
-        CompressedBincode::read_prefix(file, &mut prefix).map_err(corrupt_header)?
+        CompressedBincode::read_prefix(file, &mut prefix).map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidData {
+                corrupt_header(error)
+            } else {
+                SaveLoadError::Io(error)
+            }
+        })?
     } else {
         let mut bytes = Vec::new();
         file.take(prefix.len() as u64)
@@ -2581,6 +2827,9 @@ fn read_snapshot_header(
 }
 
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+// Leave room for deflate framing on incompressible, full-budget worlds.
+// Unenveloped plain files also have a separate input budget from slot payloads.
+const MAX_SNAPSHOT_FILE_BYTES: usize = MAX_SNAPSHOT_BYTES + 4 * 1024 * 1024;
 
 fn current_snapshot_file(mut file: fs::File, kind: SnapshotKind) -> Result<bool, SaveLoadError> {
     let header = read_snapshot_header(&mut file, kind)?;
@@ -2595,19 +2844,22 @@ fn current_snapshot_file(mut file: fs::File, kind: SnapshotKind) -> Result<bool,
     let (_, payload) = snapshot_header(&bytes)?;
     let snapshot: SimulationDeser = Bincode::decode_bounded(payload).map_err(corrupt_header)?;
     snapshot.check_header_registry(header.registry)?;
-    Ok(snapshot.schema()? == SnapshotSchema::Current)
+    if snapshot.schema()? != SnapshotSchema::Current {
+        return Ok(false);
+    }
+    // A readable header cannot establish that the resources and embedded
+    // recording can be loaded. Refuse to overwrite a rejected payload.
+    let sim = snapshot.into_sim()?;
+    let has_terrain = sim
+        .resources
+        .try_read::<Map>()
+        .is_ok_and(|map| map.environment().size().0 != 0);
+    Ok(has_terrain)
 }
 
-/// Header-only twin of [`current_snapshot_file`]: whether the snapshot at
-/// `path` is already in the current format, which is exactly what the
-/// migrated-city publication gate requires before overwriting a slot.
-/// Overwrite eligibility is tracked separately from load compatibility: an
-/// older release loads, but a migrated city may not publish over it. The
-/// gate still re-checks with the full decode at publish time.
-pub fn slot_snapshot_is_current_format(
-    path: &Path,
-    kind: SnapshotKind,
-) -> io::Result<bool> {
+/// Fast catalog filter. The writer validates the whole selected snapshot
+/// under the publication permit before replacing any files.
+pub fn slot_snapshot_is_current_format(path: &Path, kind: SnapshotKind) -> io::Result<bool> {
     let header = Simulation::read_slot_snapshot_header(path, kind).map_err(io::Error::other)?;
     Ok(match header.registry {
         Some(registry) if check_prototype_registry(Some(registry)).is_err() => false,
@@ -2616,8 +2868,31 @@ pub fn slot_snapshot_is_current_format(
 }
 
 fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, SaveLoadError> {
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(SaveLoadError::Io)?;
+    let len = file.metadata().map_err(SaveLoadError::Io)?.len();
+    let mut limit = MAX_SNAPSHOT_FILE_BYTES;
+    if kind == SnapshotKind::Bc && len > MAX_SNAPSHOT_BYTES as u64 {
+        // Plain worlds predate the slot budget. Inspect only the bounded
+        // prefix before allowing the extra space for an unrevisioned file.
+        let header = read_snapshot_header(&mut file, kind);
+        if !header.is_ok_and(|header| header.revision.is_none()) {
+            limit = MAX_SNAPSHOT_BYTES;
+        }
+        file.rewind().map_err(SaveLoadError::Io)?;
+    }
+    if len > limit as u64 {
+        return Err(SaveLoadError::SnapshotTooLarge { limit });
+    }
+    // A concurrent append can invalidate the size check. Bound the read too.
+    let mut bytes = Vec::with_capacity(len as usize + 1);
+    file.take(len + 1)
+        .read_to_end(&mut bytes)
+        .map_err(SaveLoadError::Io)?;
+    if bytes.len() > limit {
+        return Err(SaveLoadError::SnapshotTooLarge { limit });
+    }
+    if bytes.len() as u64 != len {
+        return Err(SaveLoadError::SnapshotChanged);
+    }
     if kind == SnapshotKind::Bc {
         return Ok(bytes);
     }
@@ -3606,8 +3881,19 @@ mod p4_fix_ac_tests {
         let prefix = output.stream_position().unwrap();
         output.into_inner().unwrap().set_len(prefix + PAYLOAD).unwrap();
         let loaded = Simulation::load_from_slot(&root, &SlotId::new("large").unwrap());
-        fs::remove_dir_all(&root).unwrap();
         assert!(loaded.is_ok(), "{:?}", loaded.err());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("large.bc"))
+            .unwrap()
+            .set_len(MAX_SNAPSHOT_FILE_BYTES as u64 + 1)
+            .unwrap();
+        let oversized = Simulation::load_from_slot(&root, &SlotId::new("large").unwrap());
+        fs::remove_dir_all(&root).unwrap();
+        assert!(matches!(
+            oversized,
+            Err(SaveLoadError::SnapshotTooLarge { limit: MAX_SNAPSHOT_FILE_BYTES })
+        ));
     }
 
     #[test]
