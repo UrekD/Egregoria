@@ -9170,6 +9170,92 @@ mod tests {
     }
 
     #[test]
+    fn fire_fix_new_crew_revisits_first_lane_with_second_occupied() {
+        let (mut test, station, target, crew, road) = fire_on_spur(true, 2);
+        // Allow a U-turn at the end of the spur. Both lanes now have a
+        // loop to the local station, but only the isolated crew is home.
+        let end = test.g.map().get(road).unwrap().dst;
+        test.g
+            .map_mut()
+            .update_intersection(end, |j| j.turn_policy.back_turns = true);
+        let remote = add_isolated_crew(&mut test);
+        add_dispatch_generator(&mut test.g, remote, vec2(535.0, 130.0));
+        assert!(crate::souls::events::offer_fixture_fire(&test.g, target));
+        for &id in &crew {
+            test.g
+                .world
+                .edit_human(id, |h| h.location = Location::Building(h.home.house));
+        }
+        let door = test.g.map().get(target).unwrap().door_pos;
+        let stop = |sim: &Simulation, skip, work: &mut AccessBudget| {
+            check_scene_roadside_stop(sim, Some(road), door, work, skip)
+        };
+        let first = stop(&test.g, 0, &mut AccessBudget(APRON_WORK)).unwrap();
+        let second = stop(&test.g, 1, &mut AccessBudget(APRON_WORK)).unwrap();
+        // Sit near the far curb so the car only intersects the second sweep.
+        let mut parked = second.bay;
+        parked.pos += (second.bay.pos - first.bay.pos).normalize() * 3.5;
+        let car =
+            crate::transportation::spawn_driving_vehicle(&mut test.g, VehicleKind::Car, parked)
+                .unwrap();
+        let mut work = AccessBudget(APRON_WORK);
+        assert_eq!(stop(&test.g, 0, &mut work).unwrap().arrival, first.arrival);
+        assert!(matches!(
+            stop(&test.g, 1, &mut AccessBudget(APRON_WORK - work.0)),
+            Err(AccessError::WorkLimit)
+        ));
+        assert!(matches!(
+            stop(&test.g, 1, &mut AccessBudget(APRON_WORK)),
+            Err(AccessError::NoReturnLoop)
+        ));
+        test.tick_fast();
+        let fire = fire_incident(&test.g, target).unwrap();
+        let key = (fire.alarm_tick, target, fire.id);
+        assert_eq!(test.g.read::<FireFleet>().roadside_lane[&key].skipped, 1);
+        let apron = commissioned_apron(&test.g, station).unwrap();
+        for (from, to) in [
+            (apron.departure, first.arrival),
+            (first.departure, apron.arrival),
+        ] {
+            DriveSearch::new(from, to)
+                .advance(&test.g.map(), &mut AccessBudget(DISPATCH_ROUTE_WORK))
+                .unwrap();
+        }
+        for &id in &crew {
+            test.g
+                .world
+                .edit_human(id, |h| h.location = Location::Building(station));
+        }
+        staffing_changed(&test.g, station);
+        let mut resumed = Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).unwrap();
+        let mut schedule = Simulation::schedule();
+        for _ in 0..=2 * RETRY_TICKS {
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+            if test
+                .g
+                .read::<FireFleet>()
+                .assignments
+                .contains_key(&fire.id)
+            {
+                break;
+            }
+        }
+        for sim in [&test.g, &resumed] {
+            assert_eq!(sim.get(car).unwrap().trans.pos, parked.pos);
+            let fleet = sim.read::<FireFleet>();
+            let trip = fleet.stations[&station].units[0]
+                .trip
+                .as_ref()
+                .expect("revisit lane one");
+            assert_eq!(trip.scene.arrival, first.arrival);
+            assert_eq!(trip.crew, [Some(crew[0]), Some(crew[1])]);
+            assert!(!fleet.roadside_lane.contains_key(&key));
+        }
+        assert_eq!(test.g.hashes(), resumed.hashes());
+    }
+
+    #[test]
     fn fire2_retired_alarm_clears_real_lane_progress_before_save() {
         let (mut test, _, target, _, _) = fire_on_spur(true, 1);
         assert!(crate::souls::events::offer_fixture_fire(&test.g, target));

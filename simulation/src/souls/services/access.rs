@@ -382,7 +382,6 @@ pub(crate) fn check_scene_roadside_stop(
                 // This lane physically fits, but its round trip failed and
                 // the caller is retrying the next eligible lane in order.
                 eligible += 1;
-                failure = AccessError::NoReturnLoop;
                 continue;
             }
             return Ok(FireApronPreview {
@@ -407,7 +406,13 @@ pub(crate) fn check_scene_roadside_stop(
         }
         failure = AccessError::MissingSidewalk;
     }
-    Err(failure)
+    // A later blocked curb cannot hide the end of the eligible list.
+    // Budget exhaustion returns early above and keeps the current cursor.
+    if eligible > 0 {
+        Err(AccessError::NoReturnLoop)
+    } else {
+        Err(failure)
+    }
 }
 
 pub(super) fn check_garbage_apron(
