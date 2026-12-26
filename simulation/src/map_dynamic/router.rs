@@ -2960,11 +2960,17 @@ impl Router {
             return fallback(budget);
         };
 
-        let needs_pickup = *location != Location::Vehicle(car);
-        let pickup_gate = needs_pickup.then(|| properties.pedestrian_gate(car)).flatten();
-        if pickup_gate.is_some_and(|gate| budget.prepare_pickup(map, pedestrian, gate).is_none())
-        {
-            return fallback(budget);
+        let pickup = (*location != Location::Vehicle(car))
+            .then(|| properties.pedestrian_gate(car).unwrap_or(actor.trans.pos));
+        if let Some(point) = pickup {
+            // An expired selection can still enter the one curb rescue.
+            // Charge pickup to that search if it hasn't been paid for yet.
+            if budget.exhausted && allow_shared && !budget.rescuing() {
+                budget.start_rescue();
+            }
+            if budget.prepare_pickup(map, pedestrian, point).is_none() {
+                return fallback(budget);
+            }
         }
 
         // A public site tried ahead of the curb must also be a short walk, not a trip around the
@@ -3187,21 +3193,16 @@ impl Router {
         let Some((plan, park, egress)) = selected else {
             return fallback(budget);
         };
-        if needs_pickup {
-            if let Some(gate) = pickup_gate {
-                let Some(pickup) = budget.pickup.take().and_then(|plan| plan.into_itinerary(map))
-                else {
-                    match park {
-                        RoutingStep::Park(_, Some(reservation)) => parking.free(reservation),
-                        RoutingStep::ParkProperty(..) => properties.release_arrival(car),
-                        _ => unreachable!(),
-                    }
-                    return fallback(budget);
-                };
-                steps.push(RoutingStep::WalkProperty(gate, Box::new(pickup)));
-            } else {
-                steps.push(RoutingStep::WalkTo(actor.trans.pos));
-            }
+        if let Some(point) = pickup {
+            let Some(plan) = budget.pickup.take().and_then(|plan| plan.into_itinerary(map)) else {
+                match park {
+                    RoutingStep::Park(_, Some(reservation)) => parking.free(reservation),
+                    RoutingStep::ParkProperty(..) => properties.release_arrival(car),
+                    _ => unreachable!(),
+                }
+                return fallback(budget);
+            };
+            steps.push(RoutingStep::WalkProperty(point, Box::new(plan)));
             steps.push(RoutingStep::GetInVehicle(car));
         }
         if source.is_none()
@@ -5556,6 +5557,63 @@ mod tests {
             }
             assert_eq!(f.ctx.g.hashes(), copy.hashes());
         }
+    }
+
+    #[test]
+    fn routing_fix_unreachable_curb_pickup_cannot_hold_property_bay() {
+        let (mut ctx, human, car, _) = traffic1_owner_with_car_on(400., 400.);
+        let lot = {
+            let map = ctx.g.map();
+            map.lots()
+                .values()
+                .filter(|lot| !crate::map::Lot::footprint_obstructed(&map, lot.shape, false))
+                .min_by_key(|lot| lot.shape.center().distance2(vec2(650., 435.)) as i32)
+                .unwrap()
+                .id
+        };
+        let site = ctx
+            .g
+            .place_zoned_growable(
+                lot,
+                crate::map::ZoneCell {
+                    kind: crate::map::ZoneKind::Commercial,
+                    density: crate::map::Density::Low,
+                },
+            )
+            .unwrap()
+            .building;
+        assert!(ctx
+            .g
+            .read::<DrivewayTraffic>()
+            .properties
+            .arrival_target(site, car, None)
+            .is_some());
+        let start = RouteFixture::sidewalk_at(&ctx, vec3(300., 100., 0.));
+        ctx.g.world.edit_human(human, |h| {
+            h.trans.pos = start;
+            h.work = Some(Work::new(site, WorkKind::Worker, 0.));
+            h.router.go_to_work(site, None);
+        });
+        let mut copy: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        for sim in [&mut ctx.g, &mut copy] {
+            let (world, res) = sim.world_res();
+            for _ in 0..10 {
+                routing_changed_system(world, res);
+                assert!(!res
+                    .read::<DrivewayTraffic>()
+                    .properties
+                    .has_arrival(car, site, human));
+            }
+            let r = &world.humans[human].router;
+            assert!(
+                matches!(r.last_error, Some(RouterError::NoWalkingRoute)),
+                "{:?}",
+                r.steps
+            );
+            assert!(!r.has_reserved_spot(|_| true));
+        }
+        assert_eq!(ctx.g.hashes(), copy.hashes());
     }
 
     #[test]
