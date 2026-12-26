@@ -2468,9 +2468,9 @@ impl SlotCapture {
             Ok(CompressedBincode::compress(&bytes))
         })()
         .map_err(|error| slot_encode_error(error, limit))?;
-        if snapshot.len() > MAX_ZIP_BYTES {
+        if snapshot.len() > MAX_SNAPSHOT_FILE_BYTES {
             return Err(SaveLoadError::SnapshotTooLarge {
-                limit: MAX_ZIP_BYTES,
+                limit: MAX_SNAPSHOT_FILE_BYTES,
             });
         }
         Ok(EncodedSlot {
@@ -2823,7 +2823,8 @@ fn read_snapshot_header(
 
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 // Leave room for deflate framing on incompressible, full-budget worlds.
-const MAX_ZIP_BYTES: usize = MAX_SNAPSHOT_BYTES + 4 * 1024 * 1024;
+// Unenveloped plain files also have a separate input budget from slot payloads.
+const MAX_SNAPSHOT_FILE_BYTES: usize = MAX_SNAPSHOT_BYTES + 4 * 1024 * 1024;
 
 fn current_snapshot_file(mut file: fs::File, kind: SnapshotKind) -> Result<bool, SaveLoadError> {
     let header = read_snapshot_header(&mut file, kind)?;
@@ -2861,13 +2862,18 @@ pub fn slot_snapshot_is_current_format(path: &Path, kind: SnapshotKind) -> io::R
     })
 }
 
-fn read_snapshot(file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, SaveLoadError> {
-    let limit = if kind == SnapshotKind::Zip {
-        MAX_ZIP_BYTES
-    } else {
-        MAX_SNAPSHOT_BYTES
-    };
+fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, SaveLoadError> {
     let len = file.metadata().map_err(SaveLoadError::Io)?.len();
+    let mut limit = MAX_SNAPSHOT_FILE_BYTES;
+    if kind == SnapshotKind::Bc && len > MAX_SNAPSHOT_BYTES as u64 {
+        // Plain worlds predate the slot budget. Inspect only the bounded
+        // prefix before allowing the extra space for an unrevisioned file.
+        let header = read_snapshot_header(&mut file, kind);
+        if !header.is_ok_and(|header| header.revision.is_none()) {
+            limit = MAX_SNAPSHOT_BYTES;
+        }
+        file.rewind().map_err(SaveLoadError::Io)?;
+    }
     if len > limit as u64 {
         return Err(SaveLoadError::SnapshotTooLarge { limit });
     }
@@ -3870,8 +3876,19 @@ mod p4_fix_ac_tests {
         let prefix = output.stream_position().unwrap();
         output.into_inner().unwrap().set_len(prefix + PAYLOAD).unwrap();
         let loaded = Simulation::load_from_slot(&root, &SlotId::new("large").unwrap());
-        fs::remove_dir_all(&root).unwrap();
         assert!(loaded.is_ok(), "{:?}", loaded.err());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("large.bc"))
+            .unwrap()
+            .set_len(MAX_SNAPSHOT_FILE_BYTES as u64 + 1)
+            .unwrap();
+        let oversized = Simulation::load_from_slot(&root, &SlotId::new("large").unwrap());
+        fs::remove_dir_all(&root).unwrap();
+        assert!(matches!(
+            oversized,
+            Err(SaveLoadError::SnapshotTooLarge { limit: MAX_SNAPSHOT_FILE_BYTES })
+        ));
     }
 
     #[test]

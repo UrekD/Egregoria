@@ -676,7 +676,7 @@ fn fix_prior_file_is_bounded_even_when_inflated_city_is_small() {
     let before = pair(&paths);
     let plain = CompressedBincode::decompress(&before[0]).unwrap();
     for (path, prefix, limit) in [
-        (&paths.zip, &before[0], crate::MAX_ZIP_BYTES),
+        (&paths.zip, &before[0], crate::MAX_SNAPSHOT_FILE_BYTES),
         (&paths.bc, &plain, crate::MAX_SNAPSHOT_BYTES),
     ] {
         fs::write(path, prefix).unwrap();
