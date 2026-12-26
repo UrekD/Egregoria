@@ -371,7 +371,8 @@ pub(super) fn settle_abandonment(
     }
 }
 
-fn evict_from_homes(
+/// Homes must be sorted by building ID so every source is excluded from relocation.
+pub(super) fn evict_from_homes(
     sim: &mut Simulation,
     homes: &[(BuildingID, Vec3)],
     use_vacancy_index: bool,

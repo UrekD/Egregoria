@@ -1623,3 +1623,110 @@ fn replacement_diagonal_corner_clearance_uses_strip_distance() {
         assert_eq!(city.map().get(house).is_none(), clears);
     }
 }
+
+fn occupied_replacement(background: usize, with_vacancies: bool) {
+    use crate::souls::{human::spawn_human, residence::Residences};
+    let mut city = flat_city();
+    city.map_mut()
+        .set_lot_layout(crate::map::LotLayout::Uniform);
+    apply(&mut city, &[road(100., 900.)]);
+    let row = |above: bool| {
+        let map = city.map();
+        let mut lots = map
+            .lots()
+            .values()
+            .filter(|lot| (lot.shape.center().y > 100.) == above)
+            .collect::<Vec<_>>();
+        lots.sort_by(|a, b| a.shape.center().x.total_cmp(&b.shape.center().x));
+        lots.into_iter().map(|lot| lot.id).collect::<Vec<_>>()
+    };
+    let (doomed, safe) = (row(false), row(true));
+    assert!(doomed.len() >= 20);
+    assert_eq!(safe.len(), doomed.len());
+    let mut residents = Vec::new();
+    for &lot in &doomed {
+        let house = grow_house(&mut city, lot);
+        residents.push(spawn_human(&mut city, house).unwrap());
+    }
+    let mut destinations = Vec::new();
+    for (i, &lot) in safe.iter().enumerate() {
+        if !with_vacancies {
+            break;
+        }
+        let home = grow_house(&mut city, lot);
+        destinations.push(home);
+        // Concentrate the background population across the street, leaving
+        // space in every survivor for the displaced residents.
+        let count = background / safe.len() + usize::from(i < background % safe.len());
+        city.write::<Residences>()
+            .by_building
+            .get_mut(&home)
+            .unwrap()
+            .capacity += count as u32;
+        for _ in 0..count {
+            spawn_human(&mut city, home).unwrap();
+        }
+    }
+    let mut edit = WorldCommand::MapReplaceConnection {
+        from: MapProject::ground(vec3(100., 75., 0.)),
+        to: MapProject::ground(vec3(900., 75., 0.)),
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+        quote: None,
+    };
+    let preview = edit.preview(&city).unwrap();
+    assert_eq!(preview.clearance.buildings.len(), doomed.len());
+    let WorldCommand::MapReplaceConnection { quote, .. } = &mut edit else {
+        unreachable!()
+    };
+    *quote = preview.replacement_quote;
+    let start = std::time::Instant::now();
+    apply(&mut city, &[edit]);
+    eprintln!(
+        "Replacement across {} homes with {} residents took {:?}",
+        doomed.len(),
+        background + doomed.len(),
+        start.elapsed()
+    );
+    assert_eq!(city.map().roads().len(), 2);
+    if with_vacancies {
+        assert_eq!(city.world.humans.len(), background + doomed.len());
+        for (resident, destination) in residents.into_iter().zip(destinations) {
+            assert_eq!(city.world.humans[resident].home.house, destination);
+            assert!(city
+                .read::<crate::map_dynamic::BuildingInfos>()
+                .get(destination)
+                .unwrap()
+                .residents
+                .contains(&crate::SoulID::Human(resident)));
+        }
+    } else {
+        assert_eq!(city.world.humans.len(), 0);
+    }
+    if background == 0 {
+        apply(&mut city, &[WorldCommand::UndoConstruction]);
+        assert_eq!(city.map().roads().len(), 1);
+        assert!(preview
+            .clearance
+            .buildings
+            .iter()
+            .all(|&id| city.map().get(id).is_some()));
+        reopen_and_continue(&mut city);
+    }
+}
+
+#[test]
+fn replacement_relocates_directly_to_surviving_homes() {
+    occupied_replacement(0, true);
+}
+
+#[test]
+fn replacement_settles_departures_without_vacancies() {
+    occupied_replacement(0, false);
+}
+
+#[test]
+#[ignore = "large city clearance timing"]
+fn replacement_large_city_clearance() {
+    occupied_replacement(100_000, true);
+}

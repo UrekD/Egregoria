@@ -4686,9 +4686,7 @@ impl WorldCommand {
         for &id in sites {
             crate::transportation::evacuate_site_parking(sim, id);
         }
-        for &id in sites {
-            crate::souls::lifecycle::remove_prepared_site(sim, id);
-        }
+        crate::souls::lifecycle::remove_prepared_sites(sim, sites);
     }
 
     fn prepare_surface_placement(

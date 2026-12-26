@@ -175,7 +175,7 @@ pub(crate) fn close_site(
         .properties
         .remove_empty(id, &mut sim.write::<ParkingManagement>());
     residence::on_building_removed(sim, id);
-    remove_building(sim, original, was_external_target, Some(cause));
+    remove_building(sim, original, was_external_target, Some(cause), None);
     true
 }
 
@@ -204,7 +204,7 @@ fn remove_site_inner(sim: &mut Simulation, id: BuildingID) -> bool {
     }
     let was_external_target = sim.map().external_train_stations.first() == Some(&id);
     let removed = sim.map_mut().remove_building(id);
-    finish_site_removal(sim, removed, was_external_target)
+    finish_site_removal(sim, removed, was_external_target, None)
 }
 
 pub(crate) fn check_site_move(
@@ -298,20 +298,75 @@ pub(crate) fn reanchor_moved_site(sim: &mut Simulation, id: BuildingID) {
     });
 }
 
-/// Placement has authorized removal of every site and settled its parking claims.
-pub(crate) fn remove_prepared_site(sim: &mut Simulation, id: BuildingID) {
-    let was_external_target = sim.map().external_train_stations.first() == Some(&id);
-    let building = sim
-        .map_mut()
-        .clear_prepared_building(id)
-        .expect("prepared placement clearance contains a live site");
-    finish_site_removal(sim, Some(building), was_external_target);
+/// Placement has authorized the whole footprint and settled its parking claims.
+pub(crate) fn remove_prepared_sites(sim: &mut Simulation, sites: &BTreeSet<BuildingID>) {
+    if sites.is_empty() {
+        return;
+    }
+    // Preserve ID order and exclude the entire footprint before assigning
+    // vacancies. A second eviction would move a household away from its origin.
+    let homes: Vec<_> = {
+        let map = sim.map();
+        let sweeps = sim.read::<ClosureSweeps>();
+        sites
+            .iter()
+            .filter_map(|&id| {
+                let site = &map.buildings()[id];
+                (site.has_residential_use() && !sweeps.pending_site(id))
+                    .then_some((id, site.door_pos))
+            })
+            .collect()
+    };
+    for &(id, _) in &homes {
+        record_household_losses(sim, id);
+    }
+    let departing = residence::evict_from_homes(sim, &homes, false);
+    let mut addresses = BTreeMap::new();
+    for &id in sites {
+        let was_external_target = sim.map().external_train_stations.first() == Some(&id);
+        let building = sim
+            .map_mut()
+            .clear_prepared_building(id)
+            .expect("prepared placement clearance contains a live site");
+        finish_site_removal(
+            sim,
+            Some(building),
+            was_external_target,
+            Some(&mut addresses),
+        );
+    }
+    if !addresses.is_empty() {
+        clear_references(sim, &addresses, None, false);
+    }
+    if departing.len() > 1 {
+        let batch = departing
+            .into_iter()
+            .map(|id| (id, Departure::default()))
+            .collect();
+        prepare_human_departures(sim, batch, None);
+    }
+}
+
+fn record_household_losses(sim: &mut Simulation, id: BuildingID) -> u32 {
+    let (world, resources) = sim.world_res();
+    let infos = resources.read::<BuildingInfos>();
+    let Some(info) = infos.get(id) else { return 0 };
+    let mut market = resources.write::<Market>();
+    for &resident in &info.residents {
+        if let SoulID::Human(human) = resident {
+            world.edit_human(human, |human| {
+                market.record_household_losses(std::mem::take(&mut human.household.on_hand));
+            });
+        }
+    }
+    info.residents.len() as u32
 }
 
 fn finish_site_removal(
     sim: &mut Simulation,
     removed: Option<Building>,
     was_external_target: bool,
+    placement: Option<&mut BTreeMap<BuildingID, Option<Vec3>>>,
 ) -> bool {
     let Some(building) = removed else {
         return false;
@@ -327,7 +382,7 @@ fn finish_site_removal(
     residence::on_building_removed(sim, id);
     if !sim.read::<ClosureSweeps>().pending_site(id) {
         sim.read::<crate::service_demand::ServiceDemand>().site_settled(id);
-        remove_building(sim, building, was_external_target, None);
+        remove_building(sim, building, was_external_target, None, placement);
     }
     true
 }
@@ -337,6 +392,7 @@ fn remove_building(
     building: Building,
     was_external_target: bool,
     cause: Option<super::demolition::SiteRemnantCause>,
+    placement: Option<&mut BTreeMap<BuildingID, Option<Vec3>>>,
 ) -> Vec<HumanID> {
     let id = building.id;
     crate::info_views::fields::regional_site_removed(sim, id, building.obb.center());
@@ -363,23 +419,10 @@ fn remove_building(
     };
     let mut local_units = injury_probes;
     let mut local_bound = injury_probes;
-    let departing = if building.has_residential_use() {
-        let (world, resources) = sim.world_res();
-        let infos = resources.read::<BuildingInfos>();
-        if let Some(info) = infos.get(id) {
-            local_units += info.residents.len() as u32;
-            local_bound += 2 * info.residents.len() as u32;
-            let mut market = resources.write::<Market>();
-            for &resident in &info.residents {
-                if let SoulID::Human(human) = resident {
-                    world.edit_human(human, |human| {
-                        market
-                            .record_household_losses(std::mem::take(&mut human.household.on_hand));
-                    });
-                }
-            }
-        }
-        drop(infos);
+    let departing = if building.has_residential_use() && placement.is_none() {
+        let count = record_household_losses(sim, id);
+        local_units += count;
+        local_bound += 2 * count;
         residence::evict_residents(sim, id, building.door_pos, staged)
     } else {
         Vec::new()
@@ -463,7 +506,11 @@ fn remove_building(
         _ => {}
     }
     if !staged {
-        clear_building_references(sim, id, Some(building.door_pos));
+        if let Some(addresses) = placement {
+            addresses.insert(id, Some(building.door_pos));
+        } else {
+            clear_building_references(sim, id, Some(building.door_pos));
+        }
     }
     departing
 }
