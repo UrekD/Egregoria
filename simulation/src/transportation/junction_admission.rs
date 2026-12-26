@@ -138,6 +138,11 @@ impl TryFrom<SavedAdmission> for JunctionAdmission {
 }
 
 impl JunctionAdmission {
+    #[cfg(test)]
+    pub(crate) fn waiting_count(&self) -> usize {
+        self.waiting.len()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.waiting.clear();
         self.crossings.clear();

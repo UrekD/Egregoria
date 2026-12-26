@@ -5937,3 +5937,128 @@ fn p7_junction_streets_all_257_contenders_get_a_turn() {
     }
     assert_eq!(served.len(), 257);
 }
+
+#[test]
+#[ignore = "junction and ordinary search timings"]
+fn p7_junction_streets_concentrated_cost() {
+    fn measure(ctx: &mut TestCtx, expected: usize, label: &str) {
+        let (world, resources) = ctx.g.world_res();
+        crate::transportation::transport_grid_synchronize(world, resources);
+        let grid = resources.read::<TransportGrid>();
+        let map = resources.read::<Map>();
+        let mut state = JunctionAdmission::default();
+        for run in 0..3 {
+            let start = std::time::Instant::now();
+            for tick in 1..=100 {
+                std::hint::black_box(JunctionFrame::prepare(
+                    world,
+                    &map,
+                    &grid,
+                    &mut state,
+                    run * 100 + tick,
+                    &|_| false,
+                ));
+            }
+            eprintln!("{label}, 100 frames: {:?}", start.elapsed());
+            assert_eq!(state.waiting_count(), expected);
+        }
+    }
+    let mut ctx = TestCtx::new();
+    let (_, _, turn) = controlled_straight(&mut ctx, ApproachRole::Yield);
+    streets_walkers(&mut ctx, turn, 512);
+    measure(&mut ctx, 512, "512 requesters, one junction");
+
+    let mut ctx = TestCtx::new();
+    ctx.g = Simulation::new_authored_flat(1, 21).unwrap();
+    ctx.build_roads(&[vec3(60.0, 25.0, 0.0), vec3(460.0, 25.0, 0.0)]);
+    let house = ctx.build_house_near(geom::vec2(160.0, 25.0));
+    let z = ctx
+        .g
+        .map()
+        .environment()
+        .height(geom::vec2(60.0, 60.0))
+        .unwrap();
+    let point = |x: i32, y: i32| vec3(60.0 + x as f32 * 50.0, 60.0 + y as f32 * 50.0, z);
+    {
+        use crate::map::{LanePatternBuilder, RoadSegmentKind};
+        let mut map = ctx.g.map_mut();
+        let pattern = LanePatternBuilder::new().build();
+        let mut nodes = Vec::new();
+        for y in 0..=8 {
+            for x in 0..=8 {
+                let id = map.add_intersection(point(x, y));
+                for delta in [1, 9] {
+                    if (delta == 1 && x > 0) || (delta == 9 && y > 0) {
+                        map.connect(
+                            nodes[nodes.len() - delta],
+                            id,
+                            &pattern,
+                            RoadSegmentKind::Straight,
+                        )
+                        .unwrap();
+                    }
+                }
+                nodes.push(id);
+            }
+        }
+        for id in nodes {
+            map.try_update_intersection(id, |i| i.light_policy = LightPolicy::NoLights)
+                .unwrap();
+        }
+    }
+    let mut turns = Vec::new();
+    for y in 1..8 {
+        for x in 1..8 {
+            let (junction, from, to, road) = {
+                let map = ctx.g.map();
+                let from = lane_at(&map, point(x - 1, y), point(x, y));
+                let to = lane_at(&map, point(x, y), point(x + 1, y));
+                let lane = map.get(from).unwrap();
+                (lane.dst, from, to, lane.parent)
+            };
+            ctx.g.map_mut().install_junction_rules(
+                junction,
+                JunctionRules::new(vec![(road, ApproachRole::Yield)], vec![]).unwrap(),
+            );
+            turns.push(TurnID::new(junction, from, to, false));
+        }
+    }
+    {
+        use crate::map::Pathfinder;
+        let map = ctx.g.map();
+        assert_eq!(map.configured_junctions().count(), 49);
+        assert!(map
+            .configured_junctions()
+            .all(|id| crate::transportation::junction_admission::configured(&map, id).is_some()));
+        let start = forward_lane(turns.first().unwrap().src);
+        let end = turns.last().unwrap().dst;
+        for _ in 0..5 {
+            let clock = std::time::Instant::now();
+            for tick in 1..=10000 {
+                std::hint::black_box(
+                    PathKind::Vehicle
+                        .path(&map, Tick(tick), start, end)
+                        .unwrap(),
+                );
+            }
+            eprintln!("10000 ordinary driving searches: {:?}", clock.elapsed());
+        }
+    }
+    ctx.g
+        .write::<crate::souls::residence::Residences>()
+        .by_building
+        .get_mut(&house)
+        .unwrap()
+        .capacity = 100000;
+    for turn in turns {
+        streets_walkers_from(&mut ctx, turn, 300, house);
+    }
+    for _ in 49 * 300..100000 {
+        crate::souls::human::spawn_human(&mut ctx.g, house).unwrap();
+    }
+    measure(
+        &mut ctx,
+        49 * 300,
+        "100k residents, 49 overlapping junctions x 300 requesters",
+    );
+}
