@@ -8554,6 +8554,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn p11_standby_credit_uses_the_station_trailer() {
+        let (test, site) = fire_station_on_parking_loop();
+        let stamp = Tick(12345);
+        test.g.write::<FireFleet>().stations.get_mut(&site).unwrap().standby_credit = Some(stamp);
+        let mut bytes = Vec::new();
+        FireFleet::save(&test.g, &mut bytes).unwrap();
+        DecodeLimits {
+            buildings: test.g.map().buildings().len(),
+            input_bytes: bytes.len(),
+            ..DecodeLimits::current()
+        }
+        .scope(|| {
+            let restored = FireFleet::load(&bytes).unwrap();
+            assert_eq!(restored.stations[&site].standby_credit, Some(stamp));
+
+            // End the wire exactly after the route state, before FleetExtension.
+            let mut tail = bytes.as_slice();
+            let _: FireFleet = Bincode::decode_bounded_prefix(&mut tail).unwrap();
+            let _: RouteWork = Bincode::decode_bounded_prefix(&mut tail).unwrap();
+            assert!(!tail.is_empty());
+            let bare = FireFleet::load(&bytes[..bytes.len() - tail.len()]).unwrap();
+            assert_eq!(bare.stations[&site].standby_credit, None);
+        });
+    }
+
     /// HOTFIX-J review: an early arrival needs no hold-over. The morning pair,
     /// already indoors at the turnover, keeps its official window; the
     /// overnight crew is not extended and the call is answered on time.
