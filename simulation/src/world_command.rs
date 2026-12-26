@@ -2548,6 +2548,12 @@ impl WorldCommand {
 
     /// Returns true if the command can be applied without any systems needed to be run afterward
     pub fn is_instant(&self) -> bool {
+        if matches!(
+            self,
+            DistrictCreate { .. } | DistrictEdit { .. } | DistrictSetPolicy { .. }
+        ) {
+            return self.validate_district_wire().is_ok();
+        }
         matches!(
             self,
             MapBuildHouse(_)
