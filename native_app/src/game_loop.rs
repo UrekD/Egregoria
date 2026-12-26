@@ -2490,6 +2490,7 @@ impl State {
         let departure_save = uiw
             .read::<SessionState>()
             .departure
+            .as_ref()
             .is_some_and(|departure| departure.phase == DeparturePhase::SaveRequested);
         let autosave_allowed = session::world_interaction(uiw);
         let mut io = uiw.write::<SaveLoadState>();
@@ -2968,10 +2969,12 @@ fn apply_save_result(
         disposition,
         SaveDisposition::Deleted | SaveDisposition::Retired { deleted: true }
     );
-    let departure = session.departure.filter(|departure| {
-        current_generation && departure.phase == DeparturePhase::Saving(save.id)
+    let departure = session.departure.as_ref().and_then(|departure| {
+        (current_generation && departure.phase == DeparturePhase::Saving(save.id))
+            .then_some(departure.destination)
     });
     let mut destination = None;
+    let mut pending_phase = DeparturePhase::SaveFailed;
     let notice = match result {
         Ok(_) if deleted => departure.map(|_| "The save was deleted.".into()),
         Ok((progress, phase)) => {
@@ -2994,17 +2997,22 @@ fn apply_save_result(
                     session.remember_published_snapshot(save.revision);
                 }
             }
-            destination = departure.map(|departure| departure.destination);
-            if !matches!(phase, simulation::SavePhase::Complete) {
+            if matches!(phase, simulation::SavePhase::Complete) {
+                destination = departure;
+                matches!(save.request.kind, SaveKind::Manual | SaveKind::SaveAs)
+                    .then(|| "City saved.".into())
+            } else {
                 log::warn!(
                     "Snapshot {} published with issues: {phase:?}",
                     save.request.slot
                 );
-                Some(publication_notice(phase))
-            } else if matches!(save.request.kind, SaveKind::Manual | SaveKind::SaveAs) {
-                Some("City saved.".into())
-            } else {
-                None
+                let warning = publication_notice(phase);
+                if departure.is_some() {
+                    pending_phase = DeparturePhase::SaveWarning(warning);
+                    None
+                } else {
+                    Some(warning)
+                }
             }
         }
         Err(error) => {
@@ -3018,7 +3026,7 @@ fn apply_save_result(
         }
     };
     if departure.is_some() && destination.is_none() {
-        session.departure.as_mut().unwrap().phase = DeparturePhase::SaveFailed;
+        session.departure.as_mut().unwrap().phase = pending_phase;
     }
     drop(io);
     drop(session);
@@ -3616,7 +3624,10 @@ mod p4_fix_esc_tests {
         let saved = dispatch_and_finish(&uiw, &root, &city, true);
         let io = uiw.read::<SaveLoadState>();
         assert!(!io.exit_requested && !saved && io.saved_progress.is_none());
-        assert!(uiw.read::<SessionState>().departure.unwrap().phase == DeparturePhase::SaveFailed);
+        assert!(
+            uiw.read::<SessionState>().departure.as_ref().unwrap().phase
+                == DeparturePhase::SaveFailed
+        );
         assert!(std::fs::read_dir(&root).unwrap().next().is_none());
         std::fs::remove_dir(root).unwrap();
     }
@@ -3701,6 +3712,50 @@ mod p4_fix_esc_tests {
         assert!(dispatch_and_finish(&uiw, &root, &city, false));
         assert!(before != files());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fix_exit_waits_for_publication_warning_acknowledgement() {
+        use saveload::faults::{during, Operation};
+        for fault in [Operation::Sync, Operation::Rename] {
+            let (uiw, mut save, _) = save_ack_fixture();
+            save.request.kind = SaveKind::Departure;
+            uiw.write::<SessionState>().departure = Some(session::PendingDeparture {
+                destination: Departure::Exit,
+                phase: DeparturePhase::Saving(save.id),
+            });
+            let root = std::env::temp_dir().join(format!("warning-{}", session::random_seed()));
+            let p = saveload::slot_paths(&root, &save.request.slot).unwrap();
+            let path = if fault == Operation::Sync {
+                &p.zip
+            } else {
+                &p.replay
+            };
+            let city = saveable_city();
+            let phase = during(&[(fault, path)], || {
+                city.save_to_slot(&root, &save.request.slot, save.revision)
+            })
+            .unwrap();
+            assert!(!matches!(phase, simulation::SavePhase::Complete));
+            let progress = CityProgress::capture(&city);
+            apply_save_result(&uiw, save, Ok((progress, phase)), SaveDisposition::Current);
+            assert!(uiw.read::<SaveLoadState>().saved_progress == Some(progress));
+            assert!(!uiw.read::<SaveLoadState>().exit_requested);
+            let expected = if fault == Operation::Sync {
+                "Snapshot durability uncertain"
+            } else {
+                "Could not save replay"
+            };
+            assert!(matches!(
+                &uiw.read::<SessionState>().departure.as_ref().unwrap().phase,
+                DeparturePhase::SaveWarning(text) if text.contains(expected)
+            ));
+            assert!(!ready_to_exit(&uiw));
+            session::acknowledge_save_warning(&uiw);
+            assert!(ready_to_exit(&uiw));
+            assert!(p.zip.exists());
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

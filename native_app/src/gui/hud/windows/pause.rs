@@ -9,7 +9,7 @@ use crate::gui::windows::settings;
 use crate::uiworld::{SaveLoadState, UiWorld};
 
 pub(crate) fn render_modal(uiw: &UiWorld, sim: Option<&Simulation>) {
-    let departure = uiw.read::<SessionState>().departure;
+    let departure = uiw.read::<SessionState>().departure.clone();
     if let Some(departure) = departure {
         render_departure(uiw, departure);
         return;
@@ -130,13 +130,33 @@ pub(crate) fn render_departure(uiw: &UiWorld, departure: session::PendingDepartu
     let mut opened = true;
     let mut cancel = false;
     Window {
-        title: "Save changes?".into(),
+        title: if matches!(departure.phase, DeparturePhase::SaveWarning(_)) {
+            "Save warning"
+        } else {
+            "Save changes?"
+        }
+        .into(),
         pad: Pad::all(16.0),
         radius: 10.0,
         opened: &mut opened,
         child_spacing: 8.0,
     }
     .show(|| {
+        if let DeparturePhase::SaveWarning(message) = &departure.phase {
+            textc(error(), message.clone());
+            let label = if matches!(departure.destination, Departure::Exit) {
+                "Exit anyway"
+            } else {
+                "Continue"
+            };
+            minrow(8.0, || {
+                if button_primary(label).show().clicked {
+                    session::acknowledge_save_warning(uiw);
+                }
+                cancel = button_secondary("Stay").show().clicked;
+            });
+            return;
+        }
         if departure.phase == DeparturePhase::SaveFailed {
             textc(error(), "Could not save the city.");
         }

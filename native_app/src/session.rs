@@ -673,10 +673,10 @@ pub(crate) fn close_modal(uiw: &UiWorld) {
         return;
     }
     let mut session = uiw.write::<SessionState>();
-    if let Some(departure) = session.departure {
+    if let Some(departure) = &session.departure {
         if matches!(
             departure.phase,
-            DeparturePhase::Confirm | DeparturePhase::SaveFailed
+            DeparturePhase::Confirm | DeparturePhase::SaveFailed | DeparturePhase::SaveWarning(_)
         ) {
             session.departure = None;
             drop(session);
@@ -928,15 +928,16 @@ pub(crate) enum Departure {
     Exit,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum DeparturePhase {
     Confirm,
     SaveRequested,
     Saving(u64),
     SaveFailed,
+    SaveWarning(String),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct PendingDeparture {
     pub destination: Departure,
     pub phase: DeparturePhase,
@@ -1013,6 +1014,21 @@ pub(crate) fn decide_departure(uiw: &UiWorld, progress: CityProgress, destinatio
     } else {
         finish_departure(uiw, destination);
     }
+}
+
+pub(crate) fn acknowledge_save_warning(uiw: &UiWorld) {
+    let mut state = uiw.write::<SessionState>();
+    let Some(PendingDeparture {
+        destination,
+        phase: DeparturePhase::SaveWarning(_),
+    }) = &state.departure
+    else {
+        return;
+    };
+    let destination = *destination;
+    state.departure = None;
+    drop(state);
+    finish_departure(uiw, destination);
 }
 
 pub(crate) fn finish_departure(uiw: &UiWorld, destination: Departure) {

@@ -110,7 +110,7 @@ pub(super) fn main_menu(uiw: &UiWorld, settings_open: &mut bool, _: bool) {
 }
 
 pub(super) fn render_departure(uiw: &UiWorld) {
-    let departure = uiw.read::<crate::session::SessionState>().departure;
+    let departure = uiw.read::<crate::session::SessionState>().departure.clone();
     if let Some(departure) = departure {
         session::render_departure(uiw, departure);
     }
