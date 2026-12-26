@@ -39,12 +39,6 @@ macro_rules! gen_prototypes {
             )+
             pub(crate) orderings: Orderings,
             pub(crate) fingerprint: u64,
-            pub(crate) fire_fingerprint: u64,
-            pub(crate) pre_fire_fingerprint: u64,
-            pub(crate) pre_parking_fingerprint: u64,
-            pub(crate) pathpark_fingerprint: u64,
-            pub(crate) pre_passenger_fingerprint: u64,
-            pub(crate) pre_tram_fingerprint: u64,
             declared_types: std::collections::BTreeMap<String, &'static str>,
             conflicting_declarations: std::collections::BTreeSet<String>,
         }
@@ -119,28 +113,6 @@ macro_rules! gen_prototypes {
                 Ok(())
             }
 
-            pub(crate) fn legacy_fingerprints(&self) -> std::io::Result<(u64, u64, u64)> {
-                use common::saveload::{Bincode, Encoder};
-                use std::hash::Hasher;
-
-                let mut hash = self.fingerprint_prefix()?;
-                let without_fire = hash.finish();
-                // This was the positional fire-station encoding through v0.15.1.
-                let fire = self.service.iter().filter_map(|(id, service)| {
-                    service.fire.map(|spec| (*id, (
-                        spec.ignition_hourly_denominator,
-                        spec.bays,
-                        spec.crew_per_trip,
-                        spec.shift_count,
-                        spec.max_response_m,
-                    )))
-                }).collect::<std::collections::BTreeMap<_, _>>();
-                hash.write(&Bincode::encode(&fire)?);
-                let with_fire = hash.finish();
-                self.hash_passenger_stock(&mut hash)?;
-                Ok((without_fire, with_fire, hash.finish()))
-            }
-
             pub(crate) fn compute_fingerprint(&self) -> std::io::Result<u64> {
                 use common::saveload::{Bincode, Encoder};
                 use std::hash::Hasher;
@@ -163,16 +135,6 @@ macro_rules! gen_prototypes {
                     hash.write(&Bincode::encode(&waste_rates)?);
                 }
                 Ok(hash.finish())
-            }
-
-            /// Identifies the pre-P9 effective prototype encoding for stock city imports.
-            pub fn pre_fire_fingerprint(&self) -> u64 {
-                self.pre_fire_fingerprint
-            }
-
-            /// Identifies the PathPark preview registry before P9 was merged.
-            pub fn pathpark_fingerprint(&self) -> u64 {
-                self.pathpark_fingerprint
             }
 
             pub(crate) fn compute_orderings(&mut self) {

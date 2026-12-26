@@ -2663,11 +2663,6 @@ impl Market {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn remove_job_openings_for_test(&mut self) {
-        assert!(self.markets.remove(&ItemID::new("job-opening")).is_some());
-    }
-
     pub(super) fn rebuild_job_applicants(&mut self, demo: &Demography) {
         let jobs = self.m(ItemID::new("job-opening"));
         let mut pools = ApplicantPools::default();

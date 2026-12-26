@@ -7,7 +7,7 @@ use crate::transportation::{
 };
 use crate::utils::replay::{replay_version, ReplayJson};
 use crate::world_command::{CommandOutcomes, PrepareBudget, Rejection, WorldCommand};
-use crate::{Replay, SaveLoadError, Simulation, SimulationDeser, SnapshotSchema};
+use crate::{Replay, SaveLoadError, Simulation, SimulationDeser};
 use common::saveload::{Bincode, Encoder, SnapshotRevision, JSON};
 use geom::{vec3, Color, Transform};
 
@@ -241,161 +241,27 @@ fn tram_a0_vehicle_factory_rejects_trams_before_mutating_the_world() {
     assert!(result.is_err());
 }
 
-fn assert_migrated(sim: &Simulation, recorded: bool) {
-    {
-        let replay = sim.read::<Replay>();
-        assert!(replay.migrated_city());
-        assert!(replay.migrated_from_legacy_slot());
-        assert_eq!(replay.obsolete_recording_discarded(), recorded);
-        assert!(!replay.enabled);
-        assert_eq!(replay.command_count(), 0);
-        assert!(!replay.has_timeline());
-        assert_eq!(replay.version, replay_version());
-    }
-    let bytes = sim
-        .encode_slot(SnapshotRevision::new(1))
-        .unwrap()
-        .into_snapshot_bytes();
-    let reloaded = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
-    assert_eq!(sim.hashes(), reloaded.hashes());
-    let replay = reloaded.read::<Replay>();
-    assert!(replay.migrated_city());
-    assert!(!replay.migrated_from_legacy_slot());
-    assert!(!replay.enabled);
-}
-
 #[test]
-fn tram_a0_migrates_embedded_recordings() {
+fn tram_a0_released_slots_are_refused_before_world_decode() {
     super::init_test_simulation();
-    let sim = Simulation::new_authored_flat(2, 6042).unwrap();
-    let bytes = Bincode::encode(&sim).unwrap();
-    let snapshot = || Bincode::decode::<SimulationDeser>(&bytes).unwrap();
-    for (_, version, recorded) in ARCHIVES {
-        let mut old = snapshot();
-        old._header.version = PRE_TRAM_RELEASE.into();
-        for name in ["passenger_tram", "mode_costs", "removed_props"]
-            .into_iter()
-            .chain(crate::NEW_SERVICE_RESOURCES)
-            .chain(crate::HOUSEHOLD_RESOURCES)
-        {
-            assert!(old.res.remove(name).is_some());
-        }
-        let registry = SnapshotSchema::PreTram.registry().unwrap();
-        old.res.insert(
-            "prototype_registry".into(),
-            Bincode::encode(&registry).unwrap(),
-        );
-        let commands = if recorded {
-            r#"[[1,"MapLoadParis"]]"#
-        } else {
-            "[]"
-        };
-        let recording = |registry| {
-            format!(
-                r#"{{"version":"{version}","enabled":{recorded},"registry":{registry},"commands":{commands},"last_tick_recorded":1}}"#
-            )
-            .into_bytes()
-        };
-        let bytes = recording(registry);
-        assert!(matches!(
-            Simulation::decode_replay_sidecar(&bytes, None),
-            Err(SaveLoadError::IncompatibleReplay { .. })
-        ));
-        let decoded =
-            ReplayJson::decode_snapshot(&recording(prototypes::prototypes().fingerprint()));
-        if version == "0.15.0+commands.8" {
-            // H2 (INT-B): master's pre-roof acceptance block keeps v0.15.0
-            // commands.8 dev replays loading with their recording discarded.
-            let replay = decoded.unwrap();
-            assert_eq!(replay.obsolete_recording_discarded(), recorded);
-            assert!(!replay.enabled);
-        } else {
-            assert!(decoded.is_err());
-        }
-        old.res.insert("replay".into(), bytes);
-        let migrated = old.into_sim().unwrap();
-        assert_migrated(&migrated, recorded);
-        let old_resources = migrated.snapshot_resources(true, usize::MAX).unwrap();
-        for (resource, bytes) in snapshot().res {
-            if !["replay", "prototype_registry"].contains(&resource.as_str())
-                && !crate::NEW_SERVICE_RESOURCES.contains(&resource.as_str())
-                && !crate::HOUSEHOLD_RESOURCES.contains(&resource.as_str())
-            {
-                assert_eq!(old_resources[&resource], bytes, "{resource}");
-            }
-        }
-    }
-}
-
-#[test]
-fn tram_a0_released_slots_discard_active_recordings_and_continue() {
-    #[derive(serde::Deserialize)]
-    struct ReleasedRecording {
-        version: String,
-        enabled: bool,
-        commands: Vec<serde::de::IgnoredAny>,
-    }
-
-    super::init_test_simulation();
-    // Both slots were written by the tagged release's save pipeline on a one-chunk
-    // procedural map with recording enabled. Each records a road build and two ticks.
-    for (release, identity, bytes) in [
+    for (release, bytes) in [
         (
             "0.15.0",
-            "0.15.0+commands.9",
             include_bytes!("fixtures/v0150-recorded-slot.zip").as_slice(),
         ),
         (
             "0.15.1",
-            "0.15.1+commands.9",
             include_bytes!("fixtures/v0151-recorded-slot.zip").as_slice(),
         ),
     ] {
         let plain = crate::decompress_snapshot(bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
         let (header, payload) = crate::snapshot_header(&plain).unwrap();
         assert_eq!(header.version, release);
-        assert_eq!(
-            header.registry,
-            Some(SnapshotSchema::PreTram.registry().unwrap())
+        assert!(Bincode::decode::<SimulationDeser>(payload).is_err());
+        assert!(
+            matches!(Simulation::load_compressed_snapshot(bytes, crate::MAX_SNAPSHOT_BYTES),
+            Err(SaveLoadError::Incompatible { version }) if version == release)
         );
-        assert!(SnapshotSchema::Current
-            .check_registry(header.registry)
-            .is_err());
-        let snapshot: SimulationDeser = Bincode::decode(payload).unwrap();
-        for name in ["passenger_tram", "mode_costs", "removed_props"] {
-            assert!(!snapshot.res.contains_key(name), "{release}: {name}");
-        }
-        let replay: ReleasedRecording =
-            JSON::decode(&snapshot.res[ReplayJson::RESOURCE_NAME]).unwrap();
-        assert_eq!(replay.version, identity);
-        assert!(replay.enabled && !replay.commands.is_empty(), "{release}");
-
-        let mut sim = Simulation::load_compressed_snapshot(bytes, crate::MAX_SNAPSHOT_BYTES)
-            .unwrap_or_else(|error| panic!("{release}: {error}"));
-        assert_eq!(
-            *sim.read::<crate::map_dynamic::mode_choice::ModeCosts>(),
-            Default::default(),
-            "{release}",
-        );
-        assert_eq!(
-            *sim.read::<crate::map::RemovedProps>(),
-            Default::default(),
-            "{release}",
-        );
-        let tick = sim.get_tick();
-        let roads = sim.map().roads().len();
-        assert!(roads > 0, "{release}");
-        let mut schedule = Simulation::schedule();
-        for _ in 0..16 {
-            sim.tick(&mut schedule, &[]);
-        }
-        assert_eq!(sim.get_tick(), tick + 16, "{release}");
-        assert_eq!(sim.map().roads().len(), roads, "{release}");
-        assert!(!sim
-            .read::<crate::souls::demography::Demography>()
-            .is_active());
-        assert!(!sim.read::<crate::economy::jobtiers::JobTiers>().indexed);
-        assert_migrated(&sim, true);
     }
 }
 
@@ -414,20 +280,33 @@ fn tram_a0_archived_save_gate() {
             panic!("set {variable} to the {identity} archive (recording enabled: {recorded})")
         });
         let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"));
-        let replay = {
-            let plain = crate::decompress_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
-            let (_, payload) = crate::snapshot_header(&plain).unwrap();
-            let snapshot: SimulationDeser = Bincode::decode(payload).unwrap();
-            JSON::decode::<ArchivedReplayHeader>(&snapshot.res[ReplayJson::RESOURCE_NAME]).unwrap()
-        };
+        let plain = crate::decompress_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES).unwrap();
+        let (header, _) = crate::snapshot_header(&plain).unwrap();
+        assert_eq!(header.version, PRE_TRAM_RELEASE);
+        // Inspect the archived JSON without invoking a historical World reader.
+        let key = Bincode::encode(&ReplayJson::RESOURCE_NAME).unwrap();
+        let replay = plain
+            .windows(key.len())
+            .enumerate()
+            .find_map(|(offset, name)| {
+                if name != key {
+                    return None;
+                }
+                let mut field = &plain[offset + key.len()..];
+                let data: Vec<u8> = Bincode::decode_bounded_prefix(&mut field).ok()?;
+                JSON::decode::<ArchivedReplayHeader>(&data).ok()
+            })
+            .expect("archived recording");
         assert_eq!(
             (replay.version.as_str(), replay.enabled),
             (identity, recorded),
             "{variable}"
         );
-        let migrated = Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES)
-            .unwrap_or_else(|error| panic!("{variable}: {error}"));
-        assert_migrated(&migrated, recorded);
+        assert!(
+            matches!(Simulation::load_compressed_snapshot(&bytes, crate::MAX_SNAPSHOT_BYTES),
+            Err(SaveLoadError::Incompatible { version }) if version == PRE_TRAM_RELEASE)
+        );
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
 }
 
@@ -446,98 +325,24 @@ fn tram_a0_overlay_is_required_only_by_current_schema() {
 }
 
 #[test]
-fn tram_a0_legacy_schemas_accept_saves_only_without_the_overlay() {
-    use SnapshotSchema::*;
-
+fn tram_a0_refuses_old_layouts_even_with_the_live_registry() {
     super::init_test_simulation();
     let sim = Simulation::new_authored_town(crate::AuthoredTownOptions::default()).unwrap();
     let bytes = Bincode::encode(&sim).unwrap();
-    for (schema, version, replay_version) in [
-        (PreTram, crate::PRE_TRAM_VERSION, "0.15.0+commands.9"),
-        (
-            PrePassenger,
-            crate::PRE_PASSENGER_VERSION,
-            "0.14.0+commands.7",
-        ),
-        (P9Wave1, crate::PRE_FLEET_VERSION, "0.13.0+commands.3"),
-        (
-            PathPark,
-            crate::PATHPARK_SNAPSHOT_VERSION,
-            "0.12.0+commands.6",
-        ),
-        (P7P8, "0.12.0", "0.12.0+commands.2"),
-        (P6, crate::PRE_P7_VERSION, "0.11.1+commands.2"),
-        (PreOrigin, crate::PRE_ORIGIN_VERSION, "0.11.1-scale-p1"),
-        (PreScale, crate::PRE_SCALE_VERSION, "0.11.0+commands.2"),
+    for version in [
+        "0.15.0",
+        "0.14.0",
+        "0.13.0",
+        "0.12.0+pathpark.4",
+        "0.12.0",
+        "0.11.1",
+        "0.11.1-scale-p1",
+        "0.11.0",
     ] {
-        let mut old = Bincode::decode::<SimulationDeser>(&bytes).unwrap();
+        let mut old: SimulationDeser = Bincode::decode(&bytes).unwrap();
         old._header.version = version.into();
-        for name in ["mode_costs", "removed_props"] {
-            assert!(old.res.remove(name).is_some());
-        }
-        let fingerprint = schema.registry().unwrap();
-        old.res.insert(
-            "prototype_registry".into(),
-            Bincode::encode(&fingerprint).unwrap(),
-        );
-        assert!(SnapshotSchema::for_registry(version, Some(fingerprint)).unwrap() == schema);
-        assert!(!schema.has_tram_overlay());
-        // INT-C2: the household resources are v0.16; every legacy schema in
-        // this loop loads them as absent (households-off cities).
-        for name in crate::HOUSEHOLD_RESOURCES {
-            old.res.remove(name);
-        }
-
-        if !schema.has_current_layout() {
-            old.res.remove("fire_fleet");
-            if schema != P9Wave1 {
-                old.res.remove("service_incidents");
-                old.res.remove("site_remnants");
-            }
-        }
-        // INT-C1: every schema in this list is legacy; the new service
-        // resources postdate v0.15.0 and a legacy save cannot carry them.
-        for name in crate::NEW_SERVICE_RESOURCES {
-            old.res.remove(name);
-        }
-        if schema != PreTram {
-            for name in [
-                "passenger_journey_stats",
-                "passenger_rail",
-                "passenger_rail_refresh",
-            ] {
-                old.res.remove(name);
-            }
-        }
-        if matches!(schema, PreOrigin | PreScale) {
-            old.res.remove("map_origin");
-        }
-        let mut replay = Replay::default();
-        replay.version = replay_version.into();
-        old.res
-            .insert("replay".into(), JSON::encode(&replay).unwrap());
-
-        let with_overlay = Bincode::encode(&crate::SimulationSer {
-            header: old._header,
-            world: &old.world,
-            res: old.res,
-        })
-        .unwrap();
-        let mut old: SimulationDeser = Bincode::decode(&with_overlay).unwrap();
-        assert!(old.res.remove("passenger_tram").is_some());
-        assert!(
-            matches!(
-                Bincode::decode::<SimulationDeser>(&with_overlay).unwrap().into_sim(),
-                Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains("passenger_tram")
-            ),
-            "{version}"
-        );
-        let migrated = old
-            .into_sim()
-            .unwrap_or_else(|error| panic!("{version}: {error}"));
-        assert!(migrated
-            .read::<crate::map_dynamic::transit::TramTransit>()
-            .is_empty());
-        assert_migrated(&migrated, false);
+        old.res.remove("passenger_tram").unwrap();
+        assert!(matches!(old.into_sim(),
+            Err(SaveLoadError::Incompatible { version: actual }) if actual == version));
     }
 }

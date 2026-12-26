@@ -566,7 +566,7 @@ impl Bincode {
         Ok(result)
     }
 
-    /// The fire fleet has a legacy resource prefix followed by an optional route trailer.
+    /// Decode a single field while leaving the remaining fields for their own bounded readers.
     pub fn decode_bounded_prefix<T: DeserializeOwned>(bytes: &mut &[u8]) -> Result<T> {
         let remaining = std::cell::Cell::new(*bytes);
         let budget = bounded::Budget {

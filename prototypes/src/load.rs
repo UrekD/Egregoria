@@ -1,8 +1,5 @@
 use crate::validation::ValidationError;
-use crate::{
-    validation, FireServiceSpec, GoodsCompanyID, GrowableCompanyID, GrowableParking, Prototypes,
-    ResidencePrototypeID, ServiceID, ServicePrototype, PROTOTYPES,
-};
+use crate::{validation, Prototypes, PROTOTYPES};
 use common::error::MultiError;
 use mlua::{Lua, Table};
 use std::io;
@@ -92,9 +89,6 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
     p.fingerprint = p
         .compute_fingerprint()
         .map_err(PrototypeLoadError::Fingerprint)?;
-    p.compute_legacy_fingerprints()
-        .map_err(PrototypeLoadError::Fingerprint)?;
-
     p.compute_orderings();
     p.print_stats();
     PROTOTYPES.store(Box::into_raw(p), Ordering::Release);
@@ -103,146 +97,12 @@ unsafe fn load_prototypes_str(l: Lua, main: &str) -> Result<(), PrototypeLoadErr
 }
 
 impl Prototypes {
-    /// The v0.16 stock fire station eligible for the legacy staffing conversion.
-    pub fn expanded_stock_fire_station(&self) -> Option<(&ServicePrototype, FireServiceSpec)> {
-        let station = self.service.get(&ServiceID::new("fire-station"))?;
-        let fleet = station.fire.filter(|fleet| {
-            station.n_workers == 14 && fleet.bays == 2 && fleet.crews_per_shift == 2 && !fleet.patrol
-        })?;
-        Some((station, fleet))
-    }
-
-    fn compute_legacy_fingerprints(&mut self) -> io::Result<()> {
-        // Other differences in the old fields remain visible in the legacy digest.
-        let Some((stock, fleet)) = self.expanded_stock_fire_station() else {
-            return self.project_legacy_fingerprints();
-        };
-        let station = stock.id;
-        let workers = stock.n_workers;
-        let company = GoodsCompanyID::from(station);
-        let service = self.service.get_mut(&station).unwrap();
-        service.base.n_workers = 8;
-        service.fire.as_mut().unwrap().bays = 1;
-        self.goods_company.get_mut(&company).unwrap().n_workers = 8;
-
-        let projected = self.project_legacy_fingerprints();
-
-        let service = self.service.get_mut(&station).unwrap();
-        service.base.n_workers = workers;
-        service.fire.as_mut().unwrap().bays = fleet.bays;
-        self.goods_company.get_mut(&company).unwrap().n_workers = workers;
-        projected
-    }
-
-    fn project_legacy_fingerprints(&mut self) -> io::Result<()> {
-        (_, _, self.pre_tram_fingerprint) = self.legacy_fingerprints()?;
-        (self.pathpark_fingerprint, self.pre_passenger_fingerprint) =
-            self.parking_migration_fingerprints()?;
-        // The v0.14.x registry gate (P9): after the registry bump that moved the stock
-        // parking declarations into base_mod, that encoding is the parking projection
-        // with the fire services folded in — the registry the released v0.14.0 build
-        // recorded. Keep the field identifying that state, not the live registry.
-        self.fire_fingerprint = self.pre_passenger_fingerprint;
-        // Match the layout used before parking was authored, for snapshot imports.
-        let residences: Vec<_> = self
-            .residence
-            .values_mut()
-            .map(|p| (p.id, p.parking.take()))
-            .collect();
-        let companies: Vec<_> = self
-            .growable_company
-            .values_mut()
-            .map(|p| (p.id, p.parking.take(), p.parking_by_level.take()))
-            .collect();
-        let fingerprints = self.legacy_fingerprints();
-        for (id, parking) in residences {
-            self.residence.get_mut(&id).unwrap().parking = parking;
-        }
-        for (id, parking, by_level) in companies {
-            let company = self.growable_company.get_mut(&id).unwrap();
-            company.parking = parking;
-            company.parking_by_level = by_level;
-        }
-        (self.pre_fire_fingerprint, self.pre_parking_fingerprint, _) = fingerprints?;
-        Ok(())
-    }
-
-    /// These stock declarations used to be supplied by code at runtime. Project
-    /// them out of the historical registry encoding for snapshot imports.
-    fn parking_migration_fingerprints(&mut self) -> io::Result<(u64, u64)> {
-        let garage = Some(GrowableParking::Garage {
-            spaces: 4,
-            fallback_surface_spaces: 0,
-        });
-        let mut residences = Vec::new();
-        for name in [
-            "residence-medium-l2",
-            "residence-medium-l3",
-            "residence-mixed-medium-l2",
-            "residence-mixed-medium-l3",
-        ] {
-            let id = ResidencePrototypeID::new(name);
-            if let Some(home) = self.residence.get_mut(&id) {
-                if home.parking == garage {
-                    residences.push((id, home.parking.take()));
-                }
-            }
-        }
-        let mut companies = Vec::new();
-        for name in [
-            "commercial-medium-l1",
-            "industrial-medium-l1",
-            "office-medium-l1",
-        ] {
-            let id = GrowableCompanyID::new(name);
-            if let Some(levels) = self
-                .growable_company
-                .get_mut(&id)
-                .and_then(|company| company.parking_by_level.as_mut())
-            {
-                companies.push((id, *levels));
-                for level in &mut levels[..2] {
-                    if *level == garage {
-                        *level = None;
-                    }
-                }
-            }
-        }
-        let projected = self
-            .legacy_fingerprints()
-            .map(|(pathpark, passenger, _)| (pathpark, passenger));
-        for (id, parking) in residences {
-            self.residence.get_mut(&id).unwrap().parking = parking;
-        }
-        for (id, levels) in companies {
-            self.growable_company.get_mut(&id).unwrap().parking_by_level = Some(levels);
-        }
-        projected
-    }
-
     /// Identifies the effective prototype data in this registry.
-    pub fn pre_parking_fingerprint(&self) -> u64 {
-        self.pre_parking_fingerprint
-    }
-
-    /// Identifies the registry used by v0.14.x before waste, care and patrol fleets.
-    pub fn fire_fingerprint(&self) -> u64 {
-        self.fire_fingerprint
-    }
-
     pub fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
 
-    /// Registry encoding used by snapshots before passenger stock policy was added.
-    pub fn pre_passenger_fingerprint(&self) -> u64 {
-        self.pre_passenger_fingerprint
-    }
 
-    /// Registry encoding used by v0.15 saves before the v0.16 service changes.
-    pub fn pre_tram_fingerprint(&self) -> u64 {
-        self.pre_tram_fingerprint
-    }
 }
 
 #[cfg(test)]

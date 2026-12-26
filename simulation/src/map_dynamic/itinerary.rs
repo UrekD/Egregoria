@@ -108,32 +108,6 @@ impl PendingPassengerDepartures {
         (!transit.runs.is_empty() || !rail.runs.is_empty()).then_some(Self { buses, trains })
     }
 
-    pub(crate) fn restore_legacy(sim: &mut crate::Simulation) {
-        let transit = sim.resources.read::<crate::map_dynamic::Transit>();
-        let rail = sim
-            .resources
-            .read::<crate::map_dynamic::transit::RailTransit>();
-        let map = sim.resources.read::<Map>();
-        for (&id, run) in &transit.runs {
-            if run.dwell_until.is_none() {
-                if let Some(vehicle) = sim.world.vehicles.get_mut(id) {
-                    if transit.at_saved_bus_departure(&map, id, vehicle) {
-                        vehicle.it.accepted_motion = false;
-                    }
-                }
-            }
-        }
-        for (&id, run) in &rail.runs {
-            if run.dwell_until().is_none() {
-                if let Some(train) = sim.world.trains.get_mut(id) {
-                    if rail.at_saved_rail_departure(&transit, run, train) {
-                        train.it.accepted_motion = false;
-                    }
-                }
-            }
-        }
-    }
-
     pub(crate) fn restore(self, sim: &mut crate::Simulation) -> Result<(), &'static str> {
         let transit = sim.resources.read::<crate::map_dynamic::Transit>();
         let rail = sim

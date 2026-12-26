@@ -4595,7 +4595,7 @@ fn roundabout_pair_sunk_into_each_other_in_an_old_save_drives_free_after_load() 
             sunk > -1.0,
             "the cars are not pinched: {sunk:.2} m sunk at {separation} m apart"
         );
-        let mut loaded = load_legacy_roundabout(&ctx);
+        let mut loaded = load_roundabout(&mut ctx);
         let mut schedule = roundabout_hotfix_movement_only();
         for _ in 0..3000 {
             loaded.tick(&mut schedule, &[]);
@@ -4800,7 +4800,7 @@ fn roadtools_roundabout_resumes_a_full_legacy_snapshot_mid_turn() {
         .turn_policy
         .roundabout = Some(crate::map::RoundaboutPolicy { radius: 18.0 });
 
-    let mut loaded = load_legacy_roundabout(&ctx);
+    let mut loaded = load_roundabout(&mut ctx);
     let resumed = &loaded.world.vehicles[id].it;
     assert_eq!(
         resumed.get_travers().unwrap().kind,
@@ -4837,18 +4837,13 @@ fn roadtools_roundabout_resumes_a_full_legacy_snapshot_mid_turn() {
     panic!("resumed vehicle did not clear the junction");
 }
 
-fn load_legacy_roundabout(ctx: &TestCtx) -> Simulation {
-    let legacy = crate::tests::p9_fire::pre_fire_snapshot(
-        ctx,
-        r#"{"version":"0.12.0+commands.2","enabled":false,"commands":[]}"#,
-    );
-    let snapshot = Bincode::encode(&crate::SimulationSer {
-        header: legacy._header,
-        world: &legacy.world,
-        res: legacy.res,
-    })
-    .unwrap();
-    Simulation::decode_snapshot(&snapshot).unwrap()
+fn load_roundabout(ctx: &mut TestCtx) -> Simulation {
+    // Import and reconcile the staged geometry before saving, so the current
+    // loader validates claims against the actual turns and vehicle positions.
+    let map: crate::map::Map = Bincode::decode(&Bincode::encode(&*ctx.g.map()).unwrap()).unwrap();
+    ctx.g.insert(map);
+    crate::map_dynamic::reconcile_roundabout_snapshot(&mut ctx.g);
+    Simulation::decode_snapshot(&Bincode::encode(&ctx.g).unwrap()).unwrap()
 }
 
 #[test]
@@ -4903,7 +4898,7 @@ fn roadtools_roundabout_preserves_a_saved_claim_at_the_exit_mouth() {
         .turn_policy
         .roundabout = Some(crate::map::RoundaboutPolicy { radius: 18.0 });
 
-    let mut loaded = load_legacy_roundabout(&ctx);
+    let mut loaded = load_roundabout(&mut ctx);
     assert!(loaded.read::<JunctionAdmission>().crossing_turn(turn));
     assert!(!loaded
         .read::<JunctionAdmission>()

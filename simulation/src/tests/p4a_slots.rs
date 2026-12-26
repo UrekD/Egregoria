@@ -68,7 +68,7 @@ fn l8_golden_city() -> Simulation {
 }
 
 #[test]
-fn p4a_integrated_loader_preserves_p6_golden_city() {
+fn p4a_integrated_loader_refuses_p6_golden_city_untouched() {
     // Produced by the synchronous slot encoder at 4ad53c84 with revision 0x12345678.
     const ZIP_HEX: &str = concat!(
         "7801eddd6f6c1be51d07f0e712254dd2867551a846b755e586f6af21c4699ab651cbdab43414216d2b644344e174393f",
@@ -178,26 +178,19 @@ fn p4a_integrated_loader_preserves_p6_golden_city() {
     fs::write(&paths.zip, &zip).unwrap();
     fs::write(&paths.replay, REPLAY).unwrap();
     let city = l8_golden_city();
-    // This serialization fixture deliberately has no terrain. Exercise the
-    // same header and resource decoders used by the slot loader.
     let raw = CompressedBincode::decompress(&zip).unwrap();
     let (header, payload) = crate::snapshot_header(&raw).unwrap();
-    header.check_load_compatibility().unwrap();
-    assert!(Bincode::decode::<Simulation>(payload).is_err());
-    let loaded = Bincode::decode::<crate::SimulationDeser>(payload)
-        .unwrap()
-        .into_sim()
-        .unwrap();
-    let mut expected = city.hashes();
-    let mut actual = loaded.hashes();
-    expected.remove("replay");
-    actual.remove("replay");
-    assert_eq!(actual, expected);
-    assert!(loaded.read::<Replay>().obsolete_recording_discarded());
     assert!(matches!(
-        Simulation::load_replay_from_slot(&root.0, &id),
-        Err(SaveLoadError::IncompatibleReplay { version }) if version == "0.11.1"
+        header.check_load_compatibility(),
+        Err(SaveLoadError::Incompatible { .. })
     ));
+    assert!(Bincode::decode::<Simulation>(payload).is_err());
+    assert!(matches!(Simulation::load_replay_from_slot(&root.0, &id),
+        Err(SaveLoadError::Incompatible { version }) if version == header.version));
+    assert_eq!(fs::read(paths.zip).unwrap(), zip);
+    assert_eq!(fs::read(paths.replay).unwrap(), REPLAY);
+    let loaded: Simulation = Bincode::decode(&Bincode::encode(&city).unwrap()).unwrap();
+    assert_eq!(loaded.hashes(), city.hashes());
     let saved = loaded
         .encode_slot(SnapshotRevision::new(0x12345679))
         .unwrap();
@@ -392,160 +385,75 @@ fn p4a_detached_capture_matches_legacy_bytes_after_the_city_advances() {
 }
 
 #[test]
-fn p7_snapshot_loads_p6_slot_with_disabled_replay() {
-    if !crate::tests::in_prototype_fixture_process(
-        module_path!(),
-        "p7_snapshot_loads_p6_slot_with_disabled_replay",
-    ) {
-        return;
-    }
-    crate::tests::load_unprofiled_prototypes();
+fn p4a_archived_slots_are_refused_and_current_recording_modes_resume() {
     let root = TestRoot::new();
     let id = SlotId::new("floor").unwrap();
     let paths = slot_paths(&root.0, &id).unwrap();
-    // Published by P6 (c0041a8d) from new_authored_flat(2, 6042), revision 1.
-    fs::write(
-        &paths.zip,
-        include_bytes!("fixtures/p6-disabled-replay.zip"),
-    )
-    .unwrap();
-
-    let city = Simulation::load_from_slot(&root.0, &id).unwrap();
-    assert_eq!(city.get_tick(), 1);
-    let replay = city.read::<crate::Replay>();
-    assert!(!replay.enabled);
-    assert!(!replay.obsolete_recording_discarded());
-    assert_eq!(replay.command_count(), 0);
-    assert_eq!(replay.version, crate::utils::replay::replay_version());
-    assert!(!paths.replay.exists());
-}
-
-/// A slot written by v0.14.0 itself: a four-arm ring of 12 m with a car halfway round it.
-/// v0.14.1 loads such a ring, below the least radius for four arms, as an ordinary junction
-/// and moves the car onto the junction's rebuilt turn.
-#[test]
-fn v0_14_0_slot_with_an_undersized_ring_and_a_car_on_it_loads_as_an_ordinary_junction() {
-    // The prototypes of the test world: v0.14.1 ships the registry v0.14.0 did.
-    crate::tests::init_test_simulation();
-    let root = TestRoot::new();
-    let id = SlotId::new("ring12").unwrap();
-    let paths = slot_paths(&root.0, &id).unwrap();
-    // Saved by v0.14.0 (65b92468) from a flat test map: four 155 m arms of 1 to 3 lanes,
-    // a ring policy of 12 m, and one car staged on the turn from the first to the second
-    // arm, 21.4 m along its 42.8 m.
-    fs::write(&paths.zip, include_bytes!("fixtures/v0140-ring12-slot.zip")).unwrap();
-
-    let mut city = Simulation::load_from_slot(&root.0, &id).unwrap();
-    assert_eq!(city.get_tick(), 1);
-    let (junction, turn) = {
-        let map = city.map();
-        let rings: Vec<_> = map
-            .intersections()
-            .values()
-            .filter(|junction| junction.roads.len() == 4)
-            .collect();
-        assert_eq!(rings.len(), 1);
-        let junction = rings[0];
-        assert!(
-            junction.roundabout_geometry().is_none(),
-            "the undersized ring kept its geometry"
-        );
-        assert!(!junction.is_roundabout());
-        assert!(junction.turn_policy.roundabout.is_none());
-        assert!(!map.is_yield_roundabout(junction.id));
-        let (_, car) = city.world.vehicles.iter().next().expect("the saved car");
-        let crate::map::TraverseKind::Turn(turn) = car.it.get_travers().unwrap().kind else {
-            panic!("the car left its turn");
-        };
-        assert_eq!(turn.parent, junction.id);
-        let points = &junction.raw_turn(turn).expect("the turn exists").points;
-        // The cached waypoints and the position are on the turn the load built.
-        let off = |point: geom::Vec3| points.project(point).distance(point);
-        assert!(
-            off(car.trans.pos) < 0.1,
-            "the car is {} m off its turn",
-            off(car.trans.pos)
-        );
-        for &point in car.it.local_path() {
-            assert!(
-                off(point) < 0.1,
-                "a waypoint is {} m off its turn",
-                off(point)
-            );
+    let options = options();
+    for (zip, replay) in [
+        (
+            include_bytes!("fixtures/p6-disabled-replay.zip").as_slice(),
+            None,
+        ),
+        (
+            include_bytes!("fixtures/v0140-ring12-slot.zip").as_slice(),
+            None,
+        ),
+        (
+            include_bytes!("fixtures/p6-recorded-replay.zip").as_slice(),
+            Some(include_bytes!("fixtures/p6-recorded-replay.json").as_slice()),
+        ),
+    ] {
+        fs::write(&paths.zip, zip).unwrap();
+        if let Some(bytes) = replay {
+            fs::write(&paths.replay, bytes).unwrap();
+            assert!(matches!(
+                Simulation::load_replay_from_slot(&root.0, &id),
+                Err(SaveLoadError::Incompatible { .. })
+            ));
+            assert_eq!(fs::read(&paths.replay).unwrap(), bytes);
         }
-        (junction.id, turn)
-    };
-    // And it drives on: off the junction within a minute, nothing left on its turns.
-    let mut schedule = Simulation::schedule();
-    for _ in 0..1_200 {
-        city.tick(&mut schedule, &[]);
+        assert!(matches!(
+            Simulation::load_from_slot(&root.0, &id),
+            Err(SaveLoadError::Incompatible { .. })
+        ));
+        assert_eq!(fs::read(&paths.zip).unwrap(), zip);
     }
-    let (_, car) = city.world.vehicles.iter().next().expect("the car");
-    assert!(car.trans.pos.is_finite());
-    let still = car
-        .it
-        .get_travers()
-        .is_some_and(|step| matches!(step.kind, crate::map::TraverseKind::Turn(t) if t == turn));
-    assert!(!still, "the car never left the turn at {junction:?}");
-}
-
-#[test]
-fn p7_snapshot_loads_p6_slot_with_recorded_replay() {
-    if !crate::tests::in_prototype_fixture_process(
-        module_path!(),
-        "p7_snapshot_loads_p6_slot_with_recorded_replay",
-    ) {
-        return;
-    }
-    crate::tests::load_unprofiled_prototypes();
-    let root = TestRoot::new();
-    let id = SlotId::new("floor").unwrap();
-    let paths = slot_paths(&root.0, &id).unwrap();
-    // Published by P6 (c0041a8d) with recording enabled, Flat seed 6042,
-    // 16 terrain chunks, and snapshot revision 1.
-    fs::write(
-        &paths.zip,
-        include_bytes!("fixtures/p6-recorded-replay.zip"),
-    )
-    .unwrap();
-    fs::write(
-        &paths.replay,
-        include_bytes!("fixtures/p6-recorded-replay.json"),
-    )
-    .unwrap();
-
-    assert!(matches!(
-        Simulation::load_replay_from_slot(&root.0, &id),
-        Err(crate::SaveLoadError::IncompatibleReplay { version }) if version == "0.11.0"
-    ));
-    let city = Simulation::load_from_slot(&root.0, &id).unwrap();
-    assert_eq!(city.get_tick(), 1);
-    let replay = city.read::<crate::Replay>();
-    assert!(!replay.enabled);
-    assert!(replay.obsolete_recording_discarded());
-    assert_eq!(replay.command_count(), 0);
-    drop(replay);
-    let original_snapshot = fs::read(&paths.zip).unwrap();
-    let original_replay = fs::read(&paths.replay).unwrap();
-    assert!(city
-        .save_to_slot(&root.0, &id, SnapshotRevision::new(2))
-        .is_err());
-    let migrated = SlotId::new("migrated").unwrap();
-    let cancelled = city
-        .encode_slot(SnapshotRevision::new(2))
-        .unwrap()
-        .publish_with_gate(&root.0, &migrated, || None::<()>);
-    assert!(cancelled.is_none());
-    assert_eq!(fs::read(&paths.zip).unwrap(), original_snapshot);
-    assert_eq!(fs::read(&paths.replay).unwrap(), original_replay);
-    city.save_to_slot(&root.0, &migrated, SnapshotRevision::new(3))
+    let fresh = SlotId::new("fresh").unwrap();
+    for recording in [true, false] {
+        let mut city = if recording {
+            Simulation::new_game_with_replay(&options)
+        } else {
+            Simulation::new_game(&options)
+        }
         .unwrap();
-    let reopened = Simulation::load_from_slot(&root.0, &migrated).unwrap();
-    assert!(reopened.read::<Replay>().migrated_city());
-    assert_eq!(reopened.hashes(), city.hashes());
-    assert!(!reopened
-        .read::<crate::Replay>()
-        .obsolete_recording_discarded());
+        let revision = SnapshotRevision::new(3);
+        assert!(city.save_to_slot(&root.0, &id, revision).is_err());
+        assert!(city
+            .encode_slot(revision)
+            .unwrap()
+            .publish_with_gate(&root.0, &fresh, || None::<()>)
+            .is_none());
+        city.save_to_slot(&root.0, &fresh, revision).unwrap();
+        let mut reopened = Simulation::load_from_slot(&root.0, &fresh).unwrap();
+        assert_eq!(reopened.read::<Replay>().enabled, recording);
+        assert_eq!(
+            Simulation::load_replay_from_slot(&root.0, &fresh).is_ok(),
+            recording
+        );
+        assert_eq!(reopened.hashes(), city.hashes());
+        city.tick(&mut Simulation::schedule(), []);
+        reopened.tick(&mut Simulation::schedule(), []);
+        assert_eq!(reopened.hashes(), city.hashes());
+    }
+    assert_eq!(
+        fs::read(paths.zip).unwrap(),
+        include_bytes!("fixtures/p6-recorded-replay.zip").as_slice()
+    );
+    assert_eq!(
+        fs::read(paths.replay).unwrap(),
+        include_bytes!("fixtures/p6-recorded-replay.json").as_slice()
+    );
 }
 
 #[test]
@@ -558,8 +466,7 @@ fn p01_ordinary_publish_refuses_existing_legacy_snapshot() {
     fs::write(&paths.zip, original).unwrap();
     let city = Simulation::new_game_with_replay(&options).unwrap();
 
-    // Ordinary cities get the same source-preservation check as migrated
-    // cities: a load-compatible old snapshot is not an eligible overwrite.
+    // The source is protected even when the new city has recording enabled.
     assert!(matches!(
         city.save_to_slot(&root.0, &id, SnapshotRevision::new(2)),
         Err(SaveLoadError::SnapshotWrite(AtomicWriteError::PreCommit(_)))
@@ -587,7 +494,14 @@ fn p01_ordinary_publish_rechecks_target_after_selection() {
         encoded.publish(&root.0, &id),
         Err(SaveLoadError::SnapshotWrite(AtomicWriteError::PreCommit(_)))
     ));
-    assert!(Simulation::load_from_slot(&root.0, &id).is_ok());
+    assert!(matches!(
+        Simulation::load_from_slot(&root.0, &id),
+        Err(SaveLoadError::Incompatible { version }) if version == "0.15.1"
+    ));
+    assert_eq!(
+        fs::read(&paths.zip).unwrap(),
+        include_bytes!("fixtures/v0151-recorded-slot.zip").as_slice()
+    );
 }
 
 #[test]

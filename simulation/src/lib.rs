@@ -139,29 +139,6 @@ pub struct Simulation {
 
 const RNG_SEED: u64 = 123;
 const INITIAL_TICK: u64 = 1;
-const PRE_SCALE_VERSION: &str = "0.11.0";
-const PRE_ORIGIN_VERSION: &str = "0.11.1-scale-p1";
-const PRE_P7_VERSION: &str = "0.11.1";
-#[cfg(test)]
-const PRE_FIRE_VERSION: &str = "0.12.0";
-const PRE_FLEET_VERSION: &str = "0.13.0";
-/// The stock v0.14 releases, before passenger journeys and rail: v0.14.0 and its patch releases
-/// share one snapshot layout and prototype registry, and their replays are obsolete.
-const PRE_PASSENGER_VERSION: &str = "0.14.0";
-/// The releases before the tram introduction: v0.15.0 (incl. its pre-roof dev builds) and the
-/// v0.15.1 patch share a snapshot layout that predates the tram, new service and
-/// household resources. Their recordings are discarded and the cities load with
-/// households disabled.
-const PRE_TRAM_VERSION: &str = "0.15.0";
-const PRE_TRAM_IDENTITIES: &[&str] = &[
-    "0.15.0+commands.9",
-    "0.15.0+commands.8",
-    "0.15.1+commands.9",
-];
-const STOCK_PRE_FIRE_REGISTRY: u64 = 0x3043_cb34_6553_1b7d;
-const STOCK_PRE_SCALE_REGISTRY: u64 = 0x72b8_f131_c320_71d4;
-/// The effective prototype registry of the released v0.14.0 build (tag v0.14.0, 65b92468).
-const STOCK_PRE_PASSENGER_REGISTRY: u64 = 0x4eae_9d92_7f82_4d13;
 const VERSION: &str = common::saveload::GAME_VERSION;
 /// Saved P10 resources: required by the current layout, absent from every older one.
 const HOUSEHOLD_RESOURCES: [&str; 7] = [
@@ -173,157 +150,8 @@ const HOUSEHOLD_RESOURCES: [&str; 7] = [
     "citystats_p10",
     "income_snapshot",
 ];
-const PRE_PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.1";
-const PROPERTY_PARKING_VERSION: &str = "0.12.0+pathpark.2";
-const SURFACE_LOT_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.3";
-const PATHPARK_SNAPSHOT_VERSION: &str = "0.12.0+pathpark.4";
-
-fn pre_passenger_release(version: &str) -> bool {
-    matches!(version, PRE_PASSENGER_VERSION | "0.14.1" | "0.14.2")
-}
-
-fn pathpark_preview_snapshot(version: &str) -> bool {
-    matches!(
-        version,
-        PRE_PROPERTY_PARKING_VERSION
-            | PROPERTY_PARKING_VERSION
-            | SURFACE_LOT_SNAPSHOT_VERSION
-            | PATHPARK_SNAPSHOT_VERSION
-    )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SnapshotSchema {
-    Current,
-    /// Current layout before passenger journeys, rail and their saved search work.
-    PrePassenger,
-    P9Wave1,
-    PathPark,
-    P7P8,
-    P6,
-    PreOrigin,
-    PreScale,
-    /// v0.15.0/v0.15.1 snapshots use the passenger layout and legacy recordings.
-    PreTram,
-}
-
-impl SnapshotSchema {
-    fn for_version(version: &str) -> Option<Self> {
-        if version == VERSION {
-            return Some(Self::Current);
-        }
-        Some(match version {
-            VERSION => Self::Current,
-            PRE_TRAM_VERSION | "0.15.1" => Self::PreTram,
-            version if pre_passenger_release(version) => Self::PrePassenger,
-            PRE_P7_VERSION => Self::P6,
-            PRE_ORIGIN_VERSION => Self::PreOrigin,
-            PRE_SCALE_VERSION => Self::PreScale,
-            version if pathpark_preview_snapshot(version) => Self::PathPark,
-            version if ["0.12.", "0.13."].iter().any(|prefix| {
-                version.strip_prefix(prefix).is_some_and(|patch| {
-                    !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit())
-                })
-            }) => Self::P7P8,
-            _ => return None,
-        })
-    }
-
-    fn for_registry(version: &str, fingerprint: Option<u64>) -> Result<Self, SaveLoadError> {
-        let schema = Self::for_version(version).ok_or_else(|| SaveLoadError::Incompatible {
-            version: version.to_owned(),
-        })?;
-        // The unreleased P9 Wave 1 build shared the v0.13.0 version string.
-        let schema = if version == PRE_FLEET_VERSION
-            && Self::P9Wave1.check_registry(fingerprint).is_ok()
-        {
-            Self::P9Wave1
-        } else {
-            schema
-        };
-        schema.check_registry(fingerprint)?;
-        Ok(schema)
-    }
-
-    /// Snapshots written with the current map, parking and incident layout.
-    fn has_current_layout(self) -> bool {
-        matches!(self, Self::Current | Self::PreTram | Self::PrePassenger)
-    }
-
-    fn has_tram_overlay(self) -> bool {
-        matches!(self, Self::Current)
-    }
-
-    /// The 0.14 map layout: the current layout minus the passenger and tram overlays.
-    fn map_layout_014(self) -> bool {
-        self.has_current_layout()
-    }
-
-    fn has_fire_resources(self) -> bool {
-        self.has_current_layout()
-    }
-
-    fn has_incidents(self) -> bool {
-        self.has_current_layout() || self == Self::P9Wave1
-    }
-
-    fn registry(self) -> Result<u64, SaveLoadError> {
-        let installed = prototypes::try_prototypes().ok_or(SaveLoadError::PrototypeRegistry)?;
-        let projection = installed.pre_fire_fingerprint();
-        match self {
-            Self::Current => Ok(installed.fingerprint()),
-            Self::PreTram => Ok(installed.pre_tram_fingerprint()),
-            Self::PrePassenger => Ok(installed.pre_passenger_fingerprint()),
-            Self::P9Wave1 => Ok(installed.pre_parking_fingerprint()),
-            Self::PathPark => Ok(installed.pathpark_fingerprint()),
-            Self::PreScale if matches!(projection, STOCK_PRE_FIRE_REGISTRY | STOCK_PRE_SCALE_REGISTRY) => {
-                Ok(STOCK_PRE_SCALE_REGISTRY)
-            }
-            Self::P7P8 | Self::P6 | Self::PreOrigin if projection == STOCK_PRE_FIRE_REGISTRY => {
-                Ok(STOCK_PRE_FIRE_REGISTRY)
-            }
-            _ => Err(SaveLoadError::PrototypeRegistry),
-        }
-    }
-
-    fn check_registry(self, fingerprint: Option<u64>) -> Result<(), SaveLoadError> {
-        if fingerprint == Some(self.registry()?)
-            || (self == Self::PathPark
-                && prototypes::try_prototypes().is_some_and(|installed| {
-                    fingerprint == Some(installed.pre_fire_fingerprint())
-                }))
-        {
-            Ok(())
-        } else {
-            Err(SaveLoadError::PrototypeRegistry)
-        }
-    }
-
-    fn accepts_legacy_replay(self, version: &str, snapshot_version: &str) -> bool {
-        match self {
-            Self::Current => false,
-            Self::PreTram => PRE_TRAM_IDENTITIES.contains(&version),
-            Self::PrePassenger => matches!(
-                version.split_once('+'),
-                Some((release, "commands.7")) if pre_passenger_release(release)
-            ),
-            Self::P9Wave1 => version == "0.13.0+commands.3",
-            Self::PathPark => version == match snapshot_version {
-                PRE_PROPERTY_PARKING_VERSION => "0.12.0+commands.3",
-                PROPERTY_PARKING_VERSION => "0.12.0+commands.4",
-                SURFACE_LOT_SNAPSHOT_VERSION => "0.12.0+commands.5",
-                _ => "0.12.0+commands.6",
-            },
-            Self::P7P8 => version.split_once('+') == Some((snapshot_version, "commands.2")),
-            Self::P6 => matches!(version, "0.11.1" | "0.11.1+commands.2"),
-            Self::PreOrigin => matches!(version, "0.11.1" | "0.11.1-scale-p1"),
-            Self::PreScale => matches!(version, "0.11.0" | "0.11.0+commands.1" | "0.11.0+commands.2"),
-        }
-    }
-}
-
 fn compatible_save_version(version: &str) -> bool {
-    SnapshotSchema::for_version(version).is_some()
+    version == VERSION
 }
 
 #[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -619,41 +447,6 @@ impl MapOrigin {
             return Err("Invalid options for the snapshot map constructor".into());
         }
         Ok(scale)
-    }
-
-    fn from_legacy(options: SimulationOptions, map: &Map) -> Result<Self, String> {
-        // The importer already persisted a dedicated marker for its lane geometry.
-        if map.has_imported_lane_reserves() {
-            return Ok(Self {
-                constructor: MapConstructor::Imported,
-                initial_lot_layout: None,
-            });
-        }
-
-        // Compare constructor contracts against the saved creation options. In
-        // particular, neither a later layout change nor the ratio under validation
-        // can resolve an overlap between constructors.
-        let mut candidates = [
-            Self {
-                constructor: MapConstructor::NewGame,
-                initial_lot_layout: options.recipe_lot_layout(),
-            },
-            Self::new(MapConstructor::AuthoredFlat, LotLayout::default()),
-            Self::new(MapConstructor::AuthoredTown, LotLayout::Uniform),
-            Self {
-                constructor: MapConstructor::AuthoredTiled,
-                initial_lot_layout: options.recipe_lot_layout(),
-            },
-        ]
-        .into_iter()
-        .filter(|origin| origin.matches_options(options));
-        let origin = candidates
-            .next()
-            .ok_or("Invalid legacy snapshot map origin")?;
-        if candidates.next().is_some() {
-            return Err("Ambiguous legacy snapshot map origin".into());
-        }
-        Ok(origin)
     }
 }
 
@@ -1313,10 +1106,7 @@ impl Simulation {
         let driving_generation = self.map().driving_policy_generation;
         let recording_start = self.read::<Replay>().command_count();
         let parent = self.write::<CommandOutcomes>().begin_batch();
-        let record = parent.is_none() && {
-            let replay = self.read::<Replay>();
-            replay.enabled && !replay.migrated_city()
-        };
+        let record = parent.is_none() && self.read::<Replay>().enabled;
         let mut apron_revision = topology_generation;
         let history_marker = checkpoint.filter(|_| parent.is_none());
         water.track_district_strokes = history_marker.is_some();
@@ -1719,23 +1509,22 @@ impl Simulation {
         let (header, payload) = snapshot_header(bytes)?;
         header.check_load_compatibility()?;
         let version = header.version;
-        let enveloped = header.revision.is_some();
+        // Check the inner version independently before deserializing World.
+        if header.revision.is_some() {
+            let mut prefix = payload;
+            let inner: SaveHeader =
+                Bincode::decode_bounded_prefix(&mut prefix).map_err(corrupt_header)?;
+            if inner.version != version {
+                return Err(SaveLoadError::Incompatible {
+                    version: inner.version,
+                });
+            }
+        }
         let data: SimulationDeser =
             Bincode::decode_bounded(payload).map_err(|error| SaveLoadError::Corrupt {
                 version: Some(version.clone()),
                 reason: error.to_string(),
             })?;
-        let payload_release = if pathpark_preview_snapshot(&data._header.version) {
-            "0.12.0"
-        } else {
-            &data._header.version
-        };
-        if enveloped && payload_release != version {
-            return Err(SaveLoadError::Corrupt {
-                version: Some(version),
-                reason: "snapshot payload version does not match the slot header".into(),
-            });
-        }
         data.check_header_registry(header.registry)?;
         let sim = data.into_sim()?;
         if sim
@@ -1752,57 +1541,22 @@ impl Simulation {
         Ok(sim)
     }
 
-    /// Load the world, or back up a refused save before creating its replacement.
-    /// The optional message describes the recovery for the caller to display.
-    /// A snapshot whose embedded recording cannot drive this build is refused
-    /// with an explicit untouched-file error: it is never backed up and never
-    /// replaced by a fresh world.
+    /// Only an absent world may start a new session at this name.
     pub fn load_or_new(save_name: &str) -> Result<(Self, Option<String>), String> {
-        let error = match Self::load_from_disk(save_name) {
-            Ok(sim) => return Ok((sim, None)),
+        match Self::load_from_disk(save_name) {
+            Ok(sim) => Ok((sim, None)),
             Err(SaveLoadError::NotFound) => {
                 require_vacant_world(save_name)?;
-                return Ok((Self::new(true), None));
+                Ok((Self::new(true), None))
             }
-            Err(SaveLoadError::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                return Err(format!(
-                    "Cannot start a new world. Please move the obstruction and retry. {error}"
-                ));
+            Err(error) => {
+                let paths = raw_save_paths(save_name);
+                Err(format!(
+                    "{error}. The save was left untouched. Move {} and its companions aside or choose another city.",
+                    if paths.zip.exists() { paths.zip.display() } else { paths.bc.display() }
+                ))
             }
-            Err(error @ SaveLoadError::Io(_)) => return Err(error.to_string()),
-            Err(error) => error,
-        };
-        let version = match &error {
-            SaveLoadError::Incompatible { version } => Some(version.as_str()),
-            SaveLoadError::Corrupt { version, .. } => version.as_deref(),
-            SaveLoadError::SnapshotTooLarge { .. } | SaveLoadError::PrototypeRegistry => None,
-            // The snapshot is readable but its recording cannot drive this
-            // build: surface the diagnostic and keep the city untouched,
-            // rather than backing it up and starting a new world.
-            SaveLoadError::IncompatibleReplay { .. } => {
-                return Err(format!("{error}. The save was left untouched."));
-            }
-            // Load-side errors that carry no version and are not refused
-            // above: back them up like any other unreadable save. NotFound
-            // and Io are returned by the load above before this match runs;
-            // the arm keeps the pattern exhaustive.
-            SaveLoadError::SnapshotChanged
-            | SaveLoadError::Encode(_)
-            | SaveLoadError::SnapshotWrite(_)
-            | SaveLoadError::NotFound
-            | SaveLoadError::Io(_) => None,
-        };
-        let backups = saveload::backup_save_files(save_name, version).map_err(|backup_error| {
-            format!("{error}. Could not back up the save: {backup_error}")
-        })?;
-        require_vacant_world(save_name)?;
-        let message = format!(
-            "{error}. Moved {} save file(s) to .bak files in {} and started a new world.",
-            backups.len(),
-            saveload::save_dir().display()
-        );
-        log::error!("{message}");
-        Ok((Self::new(true), Some(message)))
+        }
     }
 
     pub fn save_to_slot(
@@ -2149,14 +1903,8 @@ impl SnapshotHeader {
     }
 
     pub fn check_compatibility(&self) -> Result<(), SaveLoadError> {
-        SnapshotSchema::for_registry(&self.version, self.registry).map(|_| ())
-            .or_else(|error| {
-                if self.version == "0.12.0" {
-                    SnapshotSchema::PathPark.check_registry(self.registry)
-                } else {
-                    Err(error)
-                }
-            })
+        self.check_version()?;
+        check_prototype_registry(self.registry)
     }
 
     fn check_load_compatibility(&self) -> Result<(), SaveLoadError> {
@@ -2692,7 +2440,7 @@ fn raw_save_paths(name: &str) -> saveload::SlotPaths {
     }
 }
 
-// Backups skip directories, and a missing snapshot may still have companions.
+// A missing snapshot may still have companions.
 // Never accept play in a replacement world that the raw writer cannot publish.
 fn require_vacant_world(name: &str) -> Result<(), String> {
     let paths = raw_save_paths(name);
@@ -2766,12 +2514,20 @@ fn preflight_pair(paths: &saveload::SlotPaths) -> io::Result<()> {
         Err(SaveLoadError::NotFound) => false,
         Err(error) => return Err(io::Error::other(error)),
     };
-    // Read through EOF without allocating another copy of a large recording.
-    // Missing is allowed, but never consume an orphan or follow a symlink.
-    if verify_readable(&paths.replay)? && !present {
-        return Err(io::Error::other(
-            "A standalone recording occupies this slot",
-        ));
+    // Check the prior recording even when this save would delete it. Stream
+    // the header so the command log need not be held in memory twice.
+    if let Some(file) = open_slot_member(&paths.replay)? {
+        if !present {
+            return Err(io::Error::other(
+                "A standalone recording occupies this slot",
+            ));
+        }
+        ReplayJson::check_existing_sidecar(io::BufReader::new(file)).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                ProtectedSnapshot(error.to_string()),
+            )
+        })?;
     }
     if !present && open_slot_member(&paths.meta)?.is_some() {
         return Err(io::Error::other("Orphan metadata occupies this slot"));
@@ -2846,38 +2602,20 @@ const MAX_SNAPSHOT_FILE_BYTES: usize = MAX_SNAPSHOT_BYTES + 4 * 1024 * 1024;
 
 fn current_snapshot_file(mut file: fs::File, kind: SnapshotKind) -> Result<bool, SaveLoadError> {
     let header = read_snapshot_header(&mut file, kind)?;
-    if header.version != VERSION {
-        return Ok(false);
-    }
-    if header.registry.is_some() && check_prototype_registry(header.registry).is_err() {
+    if header.check_load_compatibility().is_err() {
         return Ok(false);
     }
     file.rewind().map_err(SaveLoadError::Io)?;
     let bytes = read_snapshot(file, kind)?;
-    let (_, payload) = snapshot_header(&bytes)?;
-    let snapshot: SimulationDeser = Bincode::decode_bounded(payload).map_err(corrupt_header)?;
-    snapshot.check_header_registry(header.registry)?;
-    if snapshot.schema()? != SnapshotSchema::Current {
-        return Ok(false);
-    }
-    // A readable header cannot establish that the resources and embedded
-    // recording can be loaded. Refuse to overwrite a rejected payload.
-    let sim = snapshot.into_sim()?;
-    let has_terrain = sim
-        .resources
-        .try_read::<Map>()
-        .is_ok_and(|map| map.environment().size().0 != 0);
-    Ok(has_terrain)
+    Simulation::decode_snapshot(&bytes)?;
+    Ok(true)
 }
 
 /// Fast catalog filter. The writer validates the whole selected snapshot
 /// under the publication permit before replacing any files.
 pub fn slot_snapshot_is_current_format(path: &Path, kind: SnapshotKind) -> io::Result<bool> {
     let header = Simulation::read_slot_snapshot_header(path, kind).map_err(io::Error::other)?;
-    Ok(match header.registry {
-        Some(registry) if check_prototype_registry(Some(registry)).is_err() => false,
-        _ => header.version == VERSION,
-    })
+    Ok(header.check_load_compatibility().is_ok())
 }
 
 fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, SaveLoadError> {
@@ -2923,18 +2661,17 @@ fn decompress_snapshot(bytes: &[u8], limit: usize) -> Result<Vec<u8>, SaveLoadEr
 }
 
 fn decode_snapshot_replay(bytes: &[u8], zip: &Path, bc: &Path) -> Result<Replay, SaveLoadError> {
-    let header = match Simulation::read_slot_snapshot_header(zip, SnapshotKind::Zip) {
-        Err(SaveLoadError::NotFound) => Simulation::read_slot_snapshot_header(bc, SnapshotKind::Bc),
-        result => result,
+    let revision = match open_snapshot(zip, bc) {
+        Err(SaveLoadError::NotFound) => None,
+        Err(error) => return Err(error),
+        Ok((mut file, kind, _)) => {
+            let header = read_snapshot_header(&mut file, kind)?;
+            header.check_load_compatibility()?;
+            file.rewind().map_err(SaveLoadError::Io)?;
+            Simulation::decode_snapshot(&read_snapshot(file, kind)?)?;
+            header.revision
+        }
     };
-    // An unrevisioned debug replay can stand alone when its snapshot cannot be used.
-    let revision = header
-        .and_then(|header| {
-            header.check_compatibility()?;
-            Ok(header.revision)
-        })
-        .ok()
-        .flatten();
     ReplayJson::decode_sidecar(bytes, revision)
 }
 
@@ -3059,9 +2796,6 @@ impl<'de> Deserialize<'de> for Simulation {
         D: Deserializer<'de>,
     {
         let snapshot = SimulationDeser::deserialize(deserializer)?;
-        if snapshot.schema().map_err(serde::de::Error::custom)? != SnapshotSchema::Current {
-            return Err(serde::de::Error::custom("current simulation schema required"));
-        }
         snapshot.into_sim().map_err(serde::de::Error::custom)
     }
 }
@@ -3089,81 +2823,25 @@ impl SimulationDeser {
         Ok(())
     }
 
-    fn schema(&self) -> Result<SnapshotSchema, SaveLoadError> {
-        SnapshotSchema::for_registry(&self._header.version, self.registry()?)
-    }
-
     fn into_sim(self) -> Result<Simulation, SaveLoadError> {
         let t = Instant::now();
         let corrupt = |reason| SaveLoadError::Corrupt {
             version: Some(self._header.version.clone()),
             reason,
         };
-        let version = self._header.version.as_str();
-        let registry = self
-            .res
-            .get("prototype_registry")
-            .map(|bytes| Bincode::decode(bytes))
-            .transpose()
-            .map_err(|error| corrupt(error.to_string()))?;
-        let schema = SnapshotSchema::for_registry(version, registry)?;
-        let has_incidents = schema.has_incidents();
-        // Passenger journeys and rail are present starting with PreTram. The P10
-        // household resources exist only in the current layout, which requires all
-        // of them; every older layout (PreTram included) loads as a city without
-        // households, matched by the earlier job matcher.
-        let has_passengers = matches!(schema, SnapshotSchema::Current | SnapshotSchema::PreTram);
-        // Waste, care and patrol fleets belong to the current layout only: a legacy
-        // profile must not carry them, and the current layout must not miss them.
-        for resource in NEW_SERVICE_RESOURCES {
-            let present = self.res.contains_key(resource);
-            let invalid = match schema {
-                SnapshotSchema::Current => !present,
-                _ => present,
-            };
-            if invalid {
-                return Err(corrupt(format!(
-                    "Unexpected presence or absence of resource {resource}"
-                )));
-            }
+        if !compatible_save_version(&self._header.version) {
+            return Err(SaveLoadError::Incompatible {
+                version: self._header.version,
+            });
         }
-        let has_households = schema == SnapshotSchema::Current;
-        for (resource, required) in [
-            ("service_incidents", has_incidents),
-            ("site_remnants", has_incidents),
-            ("fire_fleet", schema.has_current_layout()),
-            ("passenger_journey_stats", has_passengers),
-            ("passenger_rail", has_passengers),
-            ("passenger_rail_refresh", has_passengers),
-            ("passenger_tram", schema.has_tram_overlay()),
-        ]
-        .into_iter()
-        .chain(HOUSEHOLD_RESOURCES.map(|resource| (resource, has_households)))
-        {
-            if self.res.contains_key(resource) != required {
-                return Err(corrupt(format!("Unexpected presence or absence of resource {resource}")));
-            }
-        }
-        // Resource initializers can rebuild derived indexes from the loaded world.
+        check_prototype_registry(self.registry()?)?;
         let mut sim = Simulation::with_world(self.world);
-        if !has_households {
-            // The initializers above activate the P10 life course for new games
-            // and imports; a legacy city loads without those resources and the
-            // load loop skips them, so restore the legacy households-off state.
-            *sim.write::<souls::demography::Demography>() = Default::default();
-            *sim.write::<JobTiers>() = Default::default();
-        }
-
         let map_bytes = self
             .res
             .get("map")
             .ok_or_else(|| corrupt("Missing resource map".into()))?;
-        let map = if schema.map_layout_014() {
-            Map::decode_snapshot(map_bytes, false)
-        } else {
-            Map::decode_snapshot(map_bytes, true)
-        }
-        .map_err(|error| corrupt(format!("Could not decode resource map: {error}")))?;
+        let map = Map::decode_snapshot(map_bytes)
+            .map_err(|error| corrupt(format!("Could not decode resource map: {error}")))?;
         let limits = DecodeLimits {
             buildings: map.buildings().len(),
             humans: sim.world.humans.len(),
@@ -3175,79 +2853,49 @@ impl SimulationDeser {
         sim.insert(map);
 
         limits.scope(|| -> Result<(), SaveLoadError> {
-            let requires_driveways =
-                schema.has_current_layout() || pathpark_preview_snapshot(version);
-            let requires_surface_lots = schema.has_current_layout()
-                || matches!(version, SURFACE_LOT_SNAPSHOT_VERSION | PATHPARK_SNAPSHOT_VERSION);
-            let requires_property_parking =
-                requires_surface_lots || version == PROPERTY_PARKING_VERSION;
             unsafe {
                 for l in &*addr_of!(SAVELOAD_FUNCS) {
                     if l.name == "map" {
                         continue;
                     }
-                    if schema != SnapshotSchema::Current {
-                        match l.name {
-                            "service_incidents" | "site_remnants" if !has_incidents => continue,
-                            "fire_fleet" if !schema.has_current_layout() => continue,
-                            name if HOUSEHOLD_RESOURCES.contains(&name) => continue,
-                            "site_remnants" if schema == SnapshotSchema::P9Wave1 => {
-                                let remnants =
-                                    crate::souls::demolition::decode_wave1(&self.res[l.name])
-                                        .map_err(|error| {
-                                            corrupt(format!(
-                                                "Could not decode Wave 1 clearance jobs: {error}"
-                                            ))
-                                        })?;
-                                sim.insert(remnants);
-                                continue;
-                            }
-                            ReplayJson::RESOURCE_NAME => {
-                                let data = self
-                                    .res
-                                    .get(l.name)
-                                    .ok_or_else(|| corrupt("Missing resource replay".into()))?;
-                                let replay =
-                                    ReplayJson::decode_legacy_snapshot(data, schema, version)?;
-                                sim.insert(replay);
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
                     let Some(data) = self.res.get(l.name) else {
-                        let required = (requires_driveways && l.name == "driveway_traffic")
-                            || (requires_property_parking && l.name == "property_parking")
-                            || (requires_surface_lots && l.name == "surface_lots");
-                        if l.optional && !required {
+                        let required = HOUSEHOLD_RESOURCES.contains(&l.name)
+                            || NEW_SERVICE_RESOURCES.contains(&l.name)
+                            || matches!(
+                                l.name,
+                                "passenger_journey_stats"
+                                    | "passenger_rail"
+                                    | "passenger_rail_refresh"
+                                    | "passenger_tram"
+                            );
+                        if required {
+                            return Err(corrupt(format!(
+                                "Unexpected presence or absence of resource {}",
+                                l.name
+                            )));
+                        }
+                        if l.optional {
                             continue;
                         }
                         return Err(corrupt(format!("Missing resource {}", l.name)));
                     };
-                    if l.name == "property_parking" && !requires_property_parking {
-                        use crate::map::building_parking::BuildingParking;
-                        let empty = Bincode::encode(&BuildingParking::default())
-                            .map_err(|error| corrupt(error.to_string()))?;
-                        if data != &empty {
-                            return Err(corrupt("unexpected property parking resource".into()));
-                        }
-                        continue;
-                    }
-                    if l.name == "driveway_traffic" && !requires_driveways {
-                        // Pre-PathPark snapshots omit this entry. The experimental
-                        // proof also wrote an empty u64/count pair on stock maps.
-                        use crate::transportation::DrivewayTraffic;
-                        let empty_legacy = Bincode::decode::<(u64, usize)>(data)
-                            .is_ok_and(|(_, count)| count == 0);
-                        let empty_current =
-                            Bincode::decode::<(DrivewayTraffic, Option<(u64, u64)>)>(data)
-                                .is_ok_and(|(traffic, _)| traffic.is_empty());
-                        if !empty_legacy && !empty_current {
-                            return Err(corrupt("unsupported legacy driveway records".into()));
-                        }
-                        continue;
-                    }
                     (l.load)(&mut sim, data).map_err(|error| {
+                        if let Some(reason) = error
+                            .get_ref()
+                            .and_then(|e| e.downcast_ref::<SaveLoadError>())
+                        {
+                            match reason {
+                                SaveLoadError::IncompatibleReplay { version } => {
+                                    return SaveLoadError::IncompatibleReplay {
+                                        version: version.clone(),
+                                    };
+                                }
+                                SaveLoadError::PrototypeRegistry => {
+                                    return SaveLoadError::PrototypeRegistry
+                                }
+                                _ => {}
+                            }
+                        }
                         corrupt(format!("Could not decode resource {}: {error}", l.name))
                     })?;
                 }
@@ -3256,24 +2904,14 @@ impl SimulationDeser {
             Ok(())
         })?;
 
-        if !self.res.contains_key("surface_lots") {
-            sim.map_mut().restore_legacy_parking_lot_ids();
-        }
         let options = *sim.read::<SimulationOptions>();
-        let origin: MapOrigin = match self.res.get("map_origin") {
-            Some(bytes) => Bincode::decode(bytes)
-                .map_err(|error| corrupt(format!("Could not decode snapshot map origin: {error}")))?,
-            None if !matches!(schema, SnapshotSchema::PreOrigin | SnapshotSchema::PreScale) => {
-                return Err(corrupt("Missing snapshot map origin".into()));
-            }
-            None => MapOrigin::from_legacy(options, &sim.map()).map_err(&corrupt)?,
-        };
+        let origin: MapOrigin = Bincode::decode(
+            self.res
+                .get("map_origin")
+                .ok_or_else(|| corrupt("Missing snapshot map origin".into()))?,
+        )
+        .map_err(|error| corrupt(format!("Could not decode snapshot map origin: {error}")))?;
         let scale = origin.validate_options(options).map_err(&corrupt)?;
-        if self._header.version == PRE_SCALE_VERSION && scale != PopulationScale::REALISTIC {
-            return Err(corrupt(
-                "pre-SCALE snapshot must use Realistic population".into(),
-            ));
-        }
         if matches!(origin.constructor, MapConstructor::AuthoredFlat | MapConstructor::AuthoredTown)
             && sim.map().environment().size() != (options.terrain_size, options.terrain_size)
         {
@@ -3326,9 +2964,7 @@ impl SimulationDeser {
         sim.read::<service_demand::ServiceDemand>()
             .observe_map(&sim);
         sim.map_mut().restore_prototype_indexes();
-        if has_households {
-            souls::demography::validate_households(&sim).map_err(&corrupt)?;
-        }
+        souls::demography::validate_households(&sim).map_err(&corrupt)?;
         sim.write::<JobTiers>()
             .restore_staged(&sim)
             .map_err(|error| corrupt(format!("Could not decode resource job_tiers: {error}")))?;
@@ -3338,12 +2974,8 @@ impl SimulationDeser {
         }
         crate::souls::demolition::restore_remnants(&mut sim)
             .map_err(|reason| corrupt(reason.into()))?;
-        crate::souls::events::restore_incidents(&sim, !has_incidents)
+        crate::souls::events::restore_incidents(&sim)
             .map_err(|reason| corrupt(reason.into()))?;
-        if matches!(schema, SnapshotSchema::PreTram | SnapshotSchema::PrePassenger) {
-            services::fire::migrate_legacy_staffing(&mut sim)
-                .map_err(|reason| corrupt(reason.into()))?;
-        }
         services::restore_services(&sim)
             .map_err(|reason| corrupt(reason.into()))?;
         sim.read::<economy::cargo::FreightTrace>()
@@ -3420,8 +3052,10 @@ impl SimulationDeser {
             departures
                 .restore(&mut sim)
                 .map_err(|reason| corrupt(reason.into()))?;
-        } else if has_passengers {
-            map_dynamic::PendingPassengerDepartures::restore_legacy(&mut sim);
+        } else if !sim.read::<transit::Transit>().runs.is_empty()
+            || !sim.read::<transit::RailTransit>().runs.is_empty()
+        {
+            return Err(corrupt("Missing pending passenger departures".into()));
         }
 
         sim.write::<ParkingManagement>()
@@ -3665,7 +3299,7 @@ mod p4_fix_ac_tests {
                 version: VERSION.to_owned(),
                 revision: SnapshotRevision::new(1),
             },
-            registry: registry.fire_fingerprint(),
+            registry: registry.fingerprint() ^ 1,
         })
         .unwrap();
         Bincode::encode_writer(&city.g, &mut bytes).unwrap();
@@ -3788,50 +3422,83 @@ mod p4_fix_ac_tests {
     }
 
     #[test]
-    fn p9b_1a_legacy_registry_projections_are_frozen() {
-        crate::tests::init_test_simulation();
-        let registry = prototypes::prototypes();
-        assert_eq!(registry.pre_fire_fingerprint(), STOCK_PRE_FIRE_REGISTRY);
-        assert_eq!(registry.pre_parking_fingerprint(), 0x7011_07b2_01b7_7429);
-        assert_eq!(registry.pathpark_fingerprint(), 0xf8f8_19b2_cb99_cf48);
-        assert_eq!(registry.fire_fingerprint(), 0x4eae_9d92_7f82_4d13);
-        assert_ne!(registry.fingerprint(), registry.fire_fingerprint());
+    fn identity_checks_inner_header_before_world_and_each_registry_copy() {
+        let city = crate::tests::TestCtx::new_fast().g;
+        let slot = city.encode_slot(SnapshotRevision::new(9)).unwrap();
+        let plain = CompressedBincode::decompress(&slot.snapshot).unwrap();
+        let (header, bytes) = snapshot_header(&plain).unwrap();
+        let envelope = &plain[..plain.len() - bytes.len()];
+        let mut old = envelope.to_vec();
+        old.extend(Bincode::encode(&"0.16.0").unwrap());
+        assert!(matches!(Simulation::decode_snapshot(&old),
+            Err(SaveLoadError::Incompatible { version }) if version == "0.16.0"));
+
+        let different = header.registry.unwrap() ^ 1;
+        for resource in ["prototype_registry", "replay"] {
+            let mut snapshot: SimulationDeser = Bincode::decode(bytes).unwrap();
+            let value = snapshot.res.get_mut(resource).unwrap();
+            if resource == "prototype_registry" {
+                *value = Bincode::encode(&different).unwrap();
+            } else {
+                let mut replay = ReplayJson::decode_snapshot(value).unwrap();
+                replay.registry = Some(different);
+                *value = ReplayJson::encode(&replay).unwrap();
+            }
+            let mut changed = envelope.to_vec();
+            changed.extend(
+                Bincode::encode(&SimulationSer {
+                    header: snapshot._header,
+                    world: &snapshot.world,
+                    res: snapshot.res,
+                })
+                .unwrap(),
+            );
+            assert!(
+                matches!(
+                    Simulation::decode_snapshot(&changed),
+                    Err(SaveLoadError::PrototypeRegistry)
+                ),
+                "{resource}"
+            );
+        }
     }
 
     #[test]
-    fn p9b_1a_legacy_profiles_reject_new_resources() {
-        crate::tests::init_test_simulation();
-        let frozen = include_bytes!("tests/fixtures/p9b-v0141-moving.bc");
-        // INT-C1 D1: the released ladder wins — every 0.14.x profile routes to
-        // PrePassenger exactly as v0.15.1 does; the dev-era V0141/PrePatch splits
-        // are gone. A legacy profile still refuses the new service resources.
-        for version in ["0.14.1", "0.14.0"] {
-            let legacy_snapshot = || {
-                let mut snapshot: SimulationDeser = Bincode::decode(frozen).unwrap();
-                snapshot._header.version = version.into();
-                for name in NEW_SERVICE_RESOURCES {
-                    snapshot.res.remove(name);
-                }
-                snapshot.res.insert("replay".into(), format!(
-                    r#"{{"version":"{version}+commands.7","enabled":false,"commands":[]}}"#
-                ).into_bytes());
-                snapshot
-            };
-            let snapshot = legacy_snapshot();
-            assert!(
-                snapshot.schema().is_ok_and(|actual| actual == SnapshotSchema::PrePassenger),
-                "{version} routes to PrePassenger"
-            );
-            snapshot.into_sim().unwrap_or_else(|error| panic!("{version}: {error}"));
-            for name in NEW_SERVICE_RESOURCES {
-                let mut snapshot = legacy_snapshot();
-                snapshot.res.insert(name.into(), vec![0]);
-                assert!(matches!(
-                    snapshot.into_sim(),
-                    Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(name)
-                ), "{version} {name}");
-            }
+    fn identity_live_registry_matches_header_payload_and_replay() {
+        let city = crate::tests::TestCtx::new_fast().g;
+        let registry = prototypes::prototypes().fingerprint();
+        // Archived stock registry evidence. None is a substitute for the live digest.
+        for historical in [
+            0x72b8_f131_c320_71d4, // pre-scale
+            0x3043_cb34_6553_1b7d, // pre-fire
+            0x7011_07b2_01b7_7429, // pre-parking
+            0xf8f8_19b2_cb99_cf48, // PathPark
+            0x4eae_9d92_7f82_4d13, // v0.14
+        ] {
+            assert!(matches!(
+                check_prototype_registry(Some(historical)),
+                Err(SaveLoadError::PrototypeRegistry)
+            ));
         }
+        city.write::<Replay>().enabled = true;
+        let revision = SnapshotRevision::new(8);
+        let slot = city.encode_slot(revision).unwrap();
+        let plain = CompressedBincode::decompress(&slot.snapshot).unwrap();
+        let (header, bytes) = snapshot_header(&plain).unwrap();
+        let snapshot: SimulationDeser = Bincode::decode(bytes).unwrap();
+        assert_eq!(header.registry, Some(registry));
+        assert_eq!(snapshot.registry().unwrap(), header.registry);
+        assert_eq!(snapshot._header.version, header.version);
+        let replay = ReplayJson::decode_snapshot(&snapshot.res["replay"]).unwrap();
+        assert_eq!(replay.registry, header.registry);
+        let sidecar = ReplayJson::encode_sidecar(&replay, revision).unwrap();
+        assert_eq!(
+            ReplayJson::decode_sidecar(&sidecar, Some(revision))
+                .unwrap()
+                .registry,
+            header.registry
+        );
+        println!("{} live registry {registry:#018x}", replay.version);
     }
 
     #[test]
@@ -3875,10 +3542,9 @@ mod p4_fix_ac_tests {
     #[test]
     fn p9b_1a_preserves_the_plain_snapshot_path_above_256_mib() {
         crate::tests::init_test_simulation();
-        let frozen = include_bytes!("tests/fixtures/p9b-v0141-moving.bc");
-        let (version, world, mut resources): (String, World, BTreeMap<String, Vec<u8>>) =
-            Bincode::decode(frozen).unwrap();
-        resources.remove("closure_sweeps");
+        let city = crate::tests::TestCtx::new_fast().g;
+        let (version, world, resources): (String, World, BTreeMap<String, Vec<u8>>) =
+            Bincode::decode(&Bincode::encode(&city).unwrap()).unwrap();
         // Valid unknown resources survive the outer decoder. Make a sparse file
         // so the test spends its time on the load path and allocates no padding.
         const PAYLOAD: u64 = 257 * 1024 * 1024;
@@ -3910,17 +3576,14 @@ mod p4_fix_ac_tests {
     }
 
     #[test]
-    fn p9b_1a_v0141_embedded_recording_is_discarded() {
-        crate::tests::init_test_simulation();
-        let frozen = include_bytes!("tests/fixtures/p9b-v0141-moving.bc");
-        let mut snapshot: SimulationDeser = Bincode::decode(frozen).unwrap();
-        let registry: u64 = Bincode::decode(&snapshot.res["prototype_registry"]).unwrap();
-        snapshot.res.remove("closure_sweeps");
-        snapshot.res.insert("replay".into(), format!(
-            r#"{{"version":"0.14.1+commands.7","registry":{registry},"enabled":true,"commands":[[1,{{"ObsoleteCommand":[]}}]]}}"#
-        ).into_bytes());
-        let city = snapshot.into_sim().unwrap();
-        assert!(city.read::<Replay>().obsolete_recording_discarded());
+    fn identity_rejects_obsolete_recording_before_its_commands() {
+        let city = crate::tests::TestCtx::new_fast().g;
+        let mut snapshot: SimulationDeser =
+            Bincode::decode(&Bincode::encode(&city).unwrap()).unwrap();
+        snapshot.res.insert("replay".into(),
+            br#"{"version":"0.14.1+commands.7","enabled":true,"commands":[[1,{"ObsoleteCommand":[]}]]}"#.to_vec());
+        assert!(matches!(snapshot.into_sim(),
+            Err(SaveLoadError::IncompatibleReplay { version }) if version == "0.14.1+commands.7"));
     }
 
     #[test]
@@ -3957,7 +3620,7 @@ mod p4_fix_ac_tests {
     }
 
     #[test]
-    fn p4_fix_ac_debug_replay_recovers_without_a_usable_snapshot() {
+    fn identity_debug_replay_stands_alone_only_without_a_snapshot() {
         let root = save_root();
         let slot = SlotId::legacy();
         let paths = saveload::slot_paths(&root, &slot).unwrap();
@@ -3965,7 +3628,6 @@ mod p4_fix_ac_tests {
         let mut replay = Replay::default();
         replay.registry = Some(prototypes::prototypes().fingerprint());
         fs::write(&paths.replay, ReplayJson::encode(&replay).unwrap()).unwrap();
-        fs::write(&paths.zip, b"corrupt snapshot").unwrap();
         let recovered = Simulation::load_replay_from_slot(&root, &slot);
         assert!(recovered.is_ok(), "{:?}", recovered.err());
         let path_name = root.join(slot.as_str());
@@ -3983,8 +3645,14 @@ mod p4_fix_ac_tests {
             };
             fs::write(&paths.zip, CompressedBincode::encode(&header).unwrap()).unwrap();
         };
+        fs::write(&paths.zip, b"corrupt snapshot").unwrap();
+        assert!(Simulation::load_replay_from_slot(&root, &slot).is_err());
+        assert!(Simulation::load_replay_from_disk(path_name.to_str().unwrap()).is_none());
         write_snapshot("0.0.0");
-        assert!(Simulation::load_replay_from_slot(&root, &slot).is_ok());
+        assert!(matches!(
+            Simulation::load_replay_from_slot(&root, &slot),
+            Err(SaveLoadError::Incompatible { .. })
+        ));
         fs::write(
             &paths.replay,
             ReplayJson::encode_sidecar(&replay, revision).unwrap(),
@@ -3993,6 +3661,13 @@ mod p4_fix_ac_tests {
         assert!(Simulation::load_replay_from_slot(&root, &slot).is_err());
 
         write_snapshot(VERSION);
+        assert!(Simulation::load_replay_from_slot(&root, &slot).is_err());
+        let city = crate::tests::TestCtx::new_fast().g;
+        fs::write(
+            &paths.zip,
+            city.encode_slot(revision).unwrap().into_snapshot_bytes(),
+        )
+        .unwrap();
         assert!(Simulation::load_replay_from_slot(&root, &slot).is_ok());
         fs::remove_dir_all(root).unwrap();
     }

@@ -49,7 +49,11 @@ fn compat_p02_incompatible_embedded_replay_is_refused_untouched() {
     let dir = claim_save_dir("incompat");
     let test = TestCtx::new_fast();
     let replay = r#"{"version":"0.12.0+commands.1","enabled":false,"commands":[]}"#;
-    let snapshot = super::p9_fire::pre_fire_snapshot(&test, replay);
+    let mut snapshot: crate::SimulationDeser =
+        Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+    snapshot
+        .res
+        .insert("replay".into(), replay.as_bytes().to_vec());
     let bytes = Bincode::encode(&SimulationSer {
         header: snapshot._header,
         world: &snapshot.world,
@@ -614,7 +618,7 @@ fn disk_and_slot_never_replace_or_remove_a_linked_recording() {
 }
 
 #[test]
-fn fix_recovery_backs_up_family_and_can_resume_after_save() {
+fn identity_refuses_corrupt_family_and_can_resume_at_a_fresh_name() {
     let dir = claim_save_dir("recover");
     let _test = TestCtx::new_fast();
     let save = "p02recover";
@@ -623,8 +627,13 @@ fn fix_recovery_backs_up_family_and_can_resume_after_save() {
     for (n, path) in files.iter().enumerate() {
         fs::write(path, [n as u8; 8]).unwrap();
     }
+    assert!(Simulation::load_or_new(save)
+        .err()
+        .unwrap()
+        .contains("untouched"));
+    let save = "p02fresh";
     let (mut city, recovery) = Simulation::load_or_new(save).unwrap();
-    assert!(recovery.is_some());
+    assert!(recovery.is_none());
     city.tick(&mut Simulation::schedule(), &[]);
     assert_eq!(city.save_snapshot_and_replay(save), SaveOutcome::Saved);
     let (reopened, message) = Simulation::load_or_new(save).unwrap();
@@ -632,7 +641,7 @@ fn fix_recovery_backs_up_family_and_can_resume_after_save() {
     assert_eq!(reopened.hashes(), city.hashes());
     for (n, path) in files.iter().enumerate() {
         assert_eq!(
-            fs::read(format!("{}.unknown.bak", path.display())).unwrap(),
+            fs::read(path).unwrap(),
             [n as u8; 8]
         );
     }
@@ -661,11 +670,8 @@ fn fix_recovery_refuses_orphans_and_remaining_obstructions() {
     let error = Simulation::load_or_new(save)
         .err()
         .expect("directory still blocks saving");
-    assert!(error.contains(&p.meta.display().to_string()), "{error}");
-    assert_eq!(
-        fs::read(format!("{}.unknown.bak", p.zip.display())).unwrap(),
-        b"broken"
-    );
+    assert!(error.contains(&p.zip.display().to_string()), "{error}");
+    assert_eq!(fs::read(&p.zip).unwrap(), b"broken");
     assert!(p.meta.is_dir());
 }
 
@@ -738,4 +744,145 @@ fn fix_first_slot_save_must_restart_before_permit() {
     assert!(matches!(result, Some(Err(_))));
     assert!(!acquired);
     assert!(!paths.zip.exists() && !paths.replay.exists() && !paths.meta.exists());
+}
+
+#[test]
+fn identity_refuses_archived_city_without_touching_any_member() {
+    let dir = claim_save_dir("archived");
+    let city = TestCtx::new_fast().g;
+    let save = "archived";
+    let slot = SlotId::new(save).unwrap();
+    let paths = slot_paths(&dir, &slot).unwrap();
+    let zip = include_bytes!("fixtures/v0151-recorded-slot.zip");
+    let files = [
+        (&paths.zip, zip.as_slice()),
+        (&paths.bc, b"preserve raw"),
+        (&paths.replay, b"preserve recording"),
+        (&paths.meta, b"preserve metadata"),
+    ];
+    for (path, contents) in files {
+        fs::write(path, contents).unwrap();
+    }
+    let error = Simulation::load_or_new(save)
+        .err()
+        .expect("old city loaded");
+    assert!(
+        error.contains("0.15.1") && error.contains("untouched"),
+        "{error}"
+    );
+    assert!(matches!(
+        Simulation::load_from_slot(&dir, &slot),
+        Err(SaveLoadError::Incompatible { version }) if version == "0.15.1"
+    ));
+    for enabled in [true, false] {
+        city.write::<Replay>().enabled = enabled;
+        assert_eq!(city.save_snapshot_and_replay(save), SaveOutcome::Refused);
+        assert!(city
+            .save_to_slot(&dir, &slot, SnapshotRevision::new(2))
+            .is_err());
+    }
+    for (path, contents) in files {
+        assert_eq!(fs::read(path).unwrap(), contents);
+    }
+}
+
+#[test]
+fn identity_refuses_obsolete_sidecar_before_replacement_or_removal() {
+    let save = "oldrecording";
+    let (test, paths) = recorded(save);
+    let mut replay = test.g.read::<Replay>().clone();
+    replay.version = "0.16.0+commands.10".into();
+    fs::write(&paths.replay, ReplayJson::encode(&replay).unwrap()).unwrap();
+    let before = pair(&paths);
+    for enabled in [false, true] {
+        test.g.write::<Replay>().enabled = enabled;
+        assert_eq!(test.g.save_snapshot_and_replay(save), SaveOutcome::Refused);
+        assert_eq!(pair(&paths), before);
+    }
+}
+
+#[test]
+fn identity_requires_fire_trailers_and_registered_fire_resources() {
+    let (test, site) = super::p9_fire::fire_station_on_parking_loop();
+    let encoded = Bincode::encode(&test.g).unwrap();
+    let snapshot: crate::SimulationDeser = Bincode::decode(&encoded).unwrap();
+    let fleet = test.g.read::<crate::souls::service_dispatch::FireFleet>();
+    let base = Bincode::encoded_size(&*fleet).unwrap();
+    assert!(base < snapshot.res["fire_fleet"].len());
+    assert!(test.g.map().get(site).is_some());
+    for name in ["fire_maintenance", "fire_scenario_rules"] {
+        let mut damaged: crate::SimulationDeser = Bincode::decode(&encoded).unwrap();
+        damaged.res.remove(name).unwrap();
+        assert!(
+            matches!(damaged.into_sim(), Err(SaveLoadError::Corrupt { reason, .. }) if reason.contains(name))
+        );
+    }
+    let mut damaged = snapshot;
+    damaged.res.get_mut("fire_fleet").unwrap().truncate(base);
+    assert!(damaged.into_sim().is_err());
+}
+
+#[test]
+fn identity_rejects_old_headers_before_world_and_never_detaches_a_pair() {
+    let dir = claim_save_dir("early");
+    let test = TestCtx::new_fast();
+    let slot = SlotId::new("early").unwrap();
+    let paths = slot_paths(&dir, &slot).unwrap();
+    let mut replay = test.g.read::<Replay>().clone();
+    replay.registry = Some(prototypes::prototypes().fingerprint());
+    fs::write(&paths.replay, ReplayJson::encode(&replay).unwrap()).unwrap();
+    assert!(Simulation::load_replay_from_slot(&dir, &slot).is_ok());
+    for old in [
+        "0.15.1",
+        "0.16.0",
+        "0.12.0+pathpark.4",
+        "0.11.1-scale-p1",
+        if common::saveload::DEV_TRAMS {
+            "0.17.0"
+        } else {
+            "0.17.0-dev-trams"
+        },
+    ] {
+        let header = Bincode::encode(&old).unwrap();
+        fs::write(&paths.bc, &header).unwrap();
+        assert!(matches!(Simulation::load_from_slot(&dir, &slot),
+            Err(SaveLoadError::Incompatible { version }) if version == old));
+        assert!(Bincode::decode::<Simulation>(&header)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains(old));
+        assert!(matches!(Simulation::load_replay_from_slot(&dir, &slot),
+            Err(SaveLoadError::Incompatible { version }) if version == old));
+        assert_eq!(fs::read(&paths.bc).unwrap(), header);
+    }
+}
+
+#[test]
+fn identity_rejects_earlier_recordings_even_when_disabled() {
+    let city = TestCtx::new_fast().g;
+    let registry = prototypes::prototypes().fingerprint();
+    let encoded = Bincode::encode(&city).unwrap();
+    for version in [
+        "0.15.0+commands.8",
+        "0.16.0+commands.10",
+        "0.17.0+commands.10",
+        if common::saveload::DEV_TRAMS {
+            "0.17.0+commands.11"
+        } else {
+            "0.17.0-dev-trams+commands.11"
+        },
+    ] {
+        for enabled in [true, false] {
+            let bytes = format!(
+                r#"{{"version":"{version}","enabled":{enabled},"registry":{registry},"commands":[],"last_tick_recorded":1}}"#
+            ).into_bytes();
+            let mut snapshot: crate::SimulationDeser = Bincode::decode(&encoded).unwrap();
+            snapshot.res.insert("replay".into(), bytes.clone());
+            assert!(matches!(snapshot.into_sim(),
+                Err(SaveLoadError::IncompatibleReplay { version: actual }) if actual == version));
+            assert!(matches!(ReplayJson::decode_sidecar(&bytes, None),
+                Err(SaveLoadError::IncompatibleReplay { version: actual }) if actual == version));
+        }
+    }
 }

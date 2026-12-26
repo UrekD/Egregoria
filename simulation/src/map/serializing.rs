@@ -109,24 +109,18 @@ impl<'de> Deserialize<'de> for Map {
     }
 }
 
-struct SnapshotMap<const MIGRATE_ROUNDABOUT_CLIPS: bool>(Map);
+struct SnapshotMap(Map);
 
-impl<'de, const MIGRATE_ROUNDABOUT_CLIPS: bool> Deserialize<'de>
-    for SnapshotMap<MIGRATE_ROUNDABOUT_CLIPS>
-{
+impl<'de> Deserialize<'de> for SnapshotMap {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserialize_map(deserializer, MIGRATE_ROUNDABOUT_CLIPS).map(Self)
+        deserialize_map(deserializer, false).map(Self)
     }
 }
 
 impl Map {
     /// Decode geometry now and let the simulation restore prototype indexes after validation.
-    pub(crate) fn decode_snapshot(data: &[u8], migrate_roundabout_clips: bool) -> io::Result<Self> {
-        if migrate_roundabout_clips {
-            Bincode::decode_bounded::<SnapshotMap<true>>(data).map(|snapshot| snapshot.0)
-        } else {
-            Bincode::decode_bounded::<SnapshotMap<false>>(data).map(|snapshot| snapshot.0)
-        }
+    pub(crate) fn decode_snapshot(data: &[u8]) -> io::Result<Self> {
+        Bincode::decode_bounded::<SnapshotMap>(data).map(|snapshot| snapshot.0)
     }
 
     pub(crate) fn restore_prototype_indexes(&mut self) {

@@ -144,45 +144,6 @@ fn deserialize_sites<'de, D: serde::Deserializer<'de>>(
     deserialize_map::<_, _, 262_144>(d)
 }
 
-pub(crate) fn decode_wave1(bytes: &[u8]) -> std::io::Result<SiteRemnants> {
-    #[derive(Deserialize)]
-    struct Wave1Job {
-        quote: DemolitionQuote,
-        accepted_at: Tick,
-        work_started: Option<Tick>,
-        next_update: Tick,
-        blocked: Option<LandDenial>,
-    }
-    #[derive(Deserialize)]
-    struct Wave1Remnant {
-        original_kind: BuildingKind,
-        cause: SiteRemnantCause,
-        job: Option<Wave1Job>,
-    }
-    #[derive(Deserialize)]
-    struct Wave1Remnants {
-        #[serde(deserialize_with = "deserialize_map::<_, _, 262_144>")]
-        sites: BTreeMap<BuildingID, Wave1Remnant>,
-    }
-    let legacy: Wave1Remnants = Bincode::decode(bytes)?;
-    Ok(SiteRemnants {
-        sites: legacy.sites.into_iter().map(|(site, remnant)| {
-            (site, SiteRemnant {
-                original_kind: remnant.original_kind,
-                cause: remnant.cause,
-                job: remnant.job.map(|job| DemolitionJob {
-                    quote: job.quote,
-                    accepted_at: job.accepted_at,
-                    work_started: job.work_started,
-                    next_update: job.next_update,
-                    blocked: job.blocked.map(ClearanceBlocker::Land),
-                }),
-            })
-        }).collect(),
-        due: BTreeSet::new(),
-    })
-}
-
 pub type DemolitionError = Rejection;
 
 pub fn demolition_quote(

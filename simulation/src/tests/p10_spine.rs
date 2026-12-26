@@ -949,11 +949,9 @@ fn p10_accepts_district_variants_in_versioned_replays() {
         let bytes = envelope(&current, &command);
         let replay = ReplayJson::decode_sidecar(bytes.as_bytes(), Some(revision))
             .unwrap_or_else(|error| panic!("{}: {error}", command.kind()));
-        assert!(!replay.obsolete_recording_discarded());
         assert_eq!(replay.command_count(), 1);
         let replay = ReplayJson::decode_snapshot(bytes.as_bytes())
             .unwrap_or_else(|error| panic!("{}: {error}", command.kind()));
-        assert!(!replay.obsolete_recording_discarded());
         assert_eq!(replay.command_count(), 1);
     }
 }
@@ -1160,7 +1158,6 @@ fn p10_saves_slot_with_district_commands_in_its_replay() {
     let reopened = Simulation::load_from_slot(&root.0, &slot).unwrap();
     assert_eq!(reopened.hashes(), city.hashes());
     let replay = Simulation::load_replay_from_slot(&root.0, &slot).unwrap();
-    assert!(!replay.obsolete_recording_discarded());
     let count = replay.command_count();
     assert_eq!(count, before + commands.len());
     let last = replay
@@ -1878,103 +1875,25 @@ fn an_indexed_city_without_assignments_reloads_tiered() {
 }
 
 #[test]
-fn the_v0_15_line_loads_as_a_legacy_city_and_older_unknown_versions_are_refused() {
+fn identity_rejects_old_versions_with_or_without_households() {
     init_test_simulation();
-    // Keep the household resources until the test exercises the legacy guard.
-    let released = |version: &str, protocol: &str| {
-        let bytes = Bincode::encode(&Simulation::new(false)).unwrap();
-        let mut snapshot: SimulationDeser = Bincode::decode(&bytes).unwrap();
-        snapshot._header.version = version.to_owned();
-        for name in ["passenger_tram", "mode_costs", "removed_props"]
-            .into_iter()
-            .chain(crate::NEW_SERVICE_RESOURCES)
-        {
-            snapshot.res.remove(name).unwrap();
+    let bytes = Bincode::encode(&Simulation::new(false)).unwrap();
+    for version in ["0.9.0", "0.14.0", "0.15.", "0.15.0", "0.15.1", "0.16.0"] {
+        for households in [true, false] {
+            let mut snapshot: SimulationDeser = Bincode::decode(&bytes).unwrap();
+            snapshot._header.version = version.into();
+            if !households {
+                for name in RESOURCES {
+                    snapshot.res.remove(name).unwrap();
+                }
+            }
+            let error = snapshot.into_sim().err().expect("old city loaded");
+            assert!(
+                matches!(&error, crate::SaveLoadError::Incompatible { version: v } if v == version)
+            );
+            assert!(error.to_string().contains("older"), "{error}");
         }
-        snapshot.res.insert(
-            "prototype_registry".to_owned(),
-            Bincode::encode(&crate::SnapshotSchema::PreTram.registry().unwrap()).unwrap(),
-        );
-        let mut replay = crate::Replay::default();
-        replay.version = format!("{version}+{protocol}");
-        snapshot
-            .res
-            .insert("replay".to_owned(), JSON::encode(&replay).unwrap());
-        snapshot
-    };
-    for version in ["0.15.0", "0.15.1"] {
-        let error = released(version, "commands.9")
-            .into_sim()
-            .err()
-            .expect("household resources")
-            .to_string();
-        assert!(error.contains("demography"), "{error}");
-
-        let mut snapshot = released(version, "commands.9");
-        for name in RESOURCES {
-            snapshot.res.remove(name).unwrap();
-        }
-        let legacy = snapshot.into_sim().unwrap();
-        assert!(!legacy.read::<Demography>().is_active(), "{version}");
-        assert!(!legacy.read::<JobTiers>().indexed, "{version}");
     }
-    // The command protocol of the release must match its version.
-    let mut snapshot = released("0.15.0", "commands.3");
-    for name in RESOURCES {
-        snapshot.res.remove(name).unwrap();
-    }
-    assert!(snapshot.into_sim().is_err());
-
-    assert!(crate::compatible_save_version("0.15.1"));
-    assert!(crate::compatible_save_version(crate::VERSION));
-    assert!(!crate::compatible_save_version("0.15."));
-    assert!(!crate::compatible_save_version("0.9.0"));
-    let error = crate::SaveLoadError::Incompatible {
-        version: "0.9.0".into(),
-    };
-    assert!(error.to_string().contains("older"), "{error}");
-}
-
-#[test]
-fn older_layouts_load_without_households_and_reject_them() {
-    init_test_simulation();
-    let older = || {
-        let bytes = Bincode::encode(&Simulation::new(false)).unwrap();
-        let mut snapshot: SimulationDeser = Bincode::decode(&bytes).unwrap();
-        for name in [
-            "passenger_journey_stats",
-            "passenger_rail",
-            "passenger_rail_refresh",
-            "passenger_tram",
-            "mode_costs",
-            "removed_props",
-        ]
-        .into_iter()
-        .chain(crate::NEW_SERVICE_RESOURCES) {
-            snapshot.res.remove(name).unwrap();
-        }
-        snapshot._header.version = crate::PRE_PASSENGER_VERSION.to_owned();
-        snapshot.res.insert(
-            "prototype_registry".to_owned(),
-            Bincode::encode(&crate::STOCK_PRE_PASSENGER_REGISTRY).unwrap(),
-        );
-        let mut replay = crate::Replay::default();
-        replay.version = format!("{}+commands.7", crate::PRE_PASSENGER_VERSION);
-        snapshot
-            .res
-            .insert("replay".to_owned(), JSON::encode(&replay).unwrap());
-        snapshot
-    };
-    let error = older().into_sim().err().expect("household resources").to_string();
-    assert!(error.contains("demography"), "{error}");
-
-    let mut snapshot = older();
-    for name in RESOURCES {
-        snapshot.res.remove(name).unwrap();
-    }
-    let legacy = snapshot.into_sim().unwrap();
-    assert!(!legacy.read::<Demography>().is_active());
-    assert!(!legacy.read::<JobTiers>().indexed);
 }
 
 #[test]

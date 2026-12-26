@@ -1492,12 +1492,11 @@ fn p9b_1c_fix_garbage_accrues_without_commissioning() {
 }
 
 #[test]
-fn p9b_1c_fix_frozen_city_starts_waste_at_load() {
-    crate::tests::init_test_simulation();
-    let mut city = Simulation::decode_snapshot(include_bytes!(
-        "../../../tests/fixtures/p9b-v0141-pathpark-moving.bc"
-    ))
-    .unwrap();
+fn p9b_1c_fix_current_city_accrues_waste_after_load() {
+    let mut town = town(&[]);
+    crate::souls::residence::on_house_built(&town.city.g, town.pickup);
+    spawn_human(&mut town.city.g, town.pickup).unwrap();
+    let mut city = reopen(&town.city.g);
     let loaded_at = elapsed_ticks(&city);
     assert!(city.read::<WasteBook>().sites().next().is_none());
     let mut schedule = Simulation::schedule();

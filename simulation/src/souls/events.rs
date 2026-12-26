@@ -14,7 +14,6 @@ use crate::{Simulation, SimulationOptions};
 
 const FIRE_IGNITION: u64 = 0x4649_5245_5f49_474e;
 const LOSS_MINUTES: u64 = 85;
-const MIGRATION_GRACE_MINUTES: u64 = 15;
 const LEGACY_LIMIT: usize = 4096;
 const MIN_PENDING_CAPACITY: usize = 512;
 
@@ -547,41 +546,12 @@ pub(crate) fn force_ignite(sim: &mut Simulation, building: BuildingID) {
     events_update(sim);
 }
 
-pub(crate) fn restore_incidents(sim: &Simulation, legacy: bool) -> Result<(), &'static str> {
+pub(crate) fn restore_incidents(sim: &Simulation) -> Result<(), &'static str> {
     let now = elapsed_tick(sim);
     let map = sim.map();
-    let mut history = sim.write::<Fires>();
+    let history = sim.read::<Fires>();
     let mut incidents = sim.write::<ServiceIncidents>();
-    if legacy {
-        let mut fires: Vec<_> = std::mem::take(&mut history.by_building)
-            .into_iter()
-            .collect();
-        fires.sort_unstable_by_key(|&(site, ignition)| (ignition, site));
-        for (index, (site, ignition)) in fires.into_iter().enumerate() {
-            let Some(building) = map.get(site).filter(|b| can_burn(b.kind)) else {
-                incidents.counters.ineligible += 1;
-                continue;
-            };
-            if ignition > now {
-                return Err("legacy fire starts after the snapshot clock");
-            }
-            incidents.start(
-                Offer {
-                    due: ignition,
-                    site,
-                },
-                ignition,
-                building.obb.center().z(building.height),
-            );
-            let active = incidents.active.get_mut(&site).unwrap();
-            active.damage = ((now.0 - ignition.0) / TICKS_PER_MINUTE)
-                .min(LOSS_MINUTES - MIGRATION_GRACE_MINUTES) as u8;
-            active.intensity = (1 + active.damage / 10).min(9);
-            active.last_update = now;
-            active.next_update = Tick(now.0.saturating_add(1 + index as u64 / EVENT_BUDGET as u64));
-        }
-        incidents.next_risk_minute = (now.0 / TICKS_PER_MINUTE + 1).max(60);
-    } else if !history.by_building.is_empty() {
+    if !history.by_building.is_empty() {
         return Err("current snapshot has conflicting legacy fire authority");
     }
     if !(60..=(now.0 / TICKS_PER_MINUTE + 1).max(60)).contains(&incidents.next_risk_minute)
