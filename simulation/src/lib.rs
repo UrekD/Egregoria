@@ -2902,6 +2902,14 @@ fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, Save
         }
         file.rewind().map_err(SaveLoadError::Io)?;
     }
+    let bytes = read_snapshot_bytes(file, len, limit)?;
+    if kind == SnapshotKind::Bc {
+        return Ok(bytes);
+    }
+    decompress_snapshot(&bytes, MAX_SNAPSHOT_BYTES)
+}
+
+fn read_snapshot_bytes(file: impl Read, len: u64, limit: usize) -> Result<Vec<u8>, SaveLoadError> {
     if len > limit as u64 {
         return Err(SaveLoadError::SnapshotTooLarge { limit });
     }
@@ -2910,16 +2918,12 @@ fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, Save
     file.take(len + 1)
         .read_to_end(&mut bytes)
         .map_err(SaveLoadError::Io)?;
-    if bytes.len() > limit {
-        return Err(SaveLoadError::SnapshotTooLarge { limit });
-    }
+    // The metadata length already fits. Even at the limit, the extra
+    // byte indicates a concurrent change and startup must retry.
     if bytes.len() as u64 != len {
         return Err(SaveLoadError::SnapshotChanged);
     }
-    if kind == SnapshotKind::Bc {
-        return Ok(bytes);
-    }
-    decompress_snapshot(&bytes, MAX_SNAPSHOT_BYTES)
+    Ok(bytes)
 }
 
 fn decompress_snapshot(bytes: &[u8], limit: usize) -> Result<Vec<u8>, SaveLoadError> {

@@ -614,6 +614,25 @@ fn disk_and_slot_never_replace_or_remove_a_linked_recording() {
 }
 
 #[test]
+fn polish_append_at_snapshot_limit_is_retryable() {
+    let limit = 8;
+    let appended = [0; 9];
+    let result = crate::read_snapshot_bytes(&appended[..], limit as u64, limit);
+    assert!(
+        matches!(result, Err(SaveLoadError::SnapshotChanged)),
+        "{result:?}"
+    );
+    assert!(matches!(
+        crate::read_snapshot_bytes(&appended[..], appended.len() as u64, limit),
+        Err(SaveLoadError::SnapshotTooLarge { limit: 8 })
+    ));
+    assert_eq!(
+        crate::read_snapshot_bytes(&appended[..limit], limit as u64, limit).unwrap(),
+        appended[..limit]
+    );
+}
+
+#[test]
 fn polish_changed_snapshot_refuses_startup_backup() {
     let save = "p02changing";
     let (test, paths) = recorded(save);
