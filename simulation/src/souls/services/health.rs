@@ -794,52 +794,50 @@ pub(crate) fn occupy_fixture_bed(sim: &mut Simulation, person: HumanID, bed: Bed
     cases.admit(person, case, bed, spec, elapsed_tick(sim));
 }
 
-/// All care clinics on the map, ascending BuildingID, as (id, door, radius).
-pub(crate) fn clinic_candidates(sim: &Simulation) -> Vec<(BuildingID, geom::Vec3, f32)> {
-    let mut candidates: Vec<_> = sim
-        .map()
-        .buildings()
-        .values()
-        .filter_map(|building| {
-            let (door, radius, _) = clinic_at(sim, building.id)?;
-            Some((building.id, door, radius))
-        })
-        .collect();
-    candidates.sort_unstable_by_key(|(id, _, _)| *id);
-    candidates
+pub(crate) struct ClinicCandidate {
+    pub id: BuildingID,
+    door: Vec3,
+    radius: f32,
+    pub care: CareServiceSpec,
 }
 
-/// ONE receiving rule (round-3 item 1): the clinic that actually takes a
-/// walk-in from `origin` — the nearest candidate whose catchment covers it
-/// and that `admits` right now (vacant bed, not stalled), ties ascending
-/// BuildingID. The sim's walk-in fallback and the S0 clinic telemetry share
-/// it, so telemetry charges exactly the clinic the sim would send the
-/// patient to — never merely the nearest clinic when it is full.
+fn clinic_candidate(sim: &Simulation, id: BuildingID) -> Option<ClinicCandidate> {
+    let (door, radius, care) = clinic_at(sim, id)?;
+    Some(ClinicCandidate {
+        id,
+        door,
+        radius,
+        care,
+    })
+}
+
+/// The same order as the walk-in cursor in ServiceDemand.
+pub(crate) fn clinic_candidates(sim: &Simulation) -> Vec<ClinicCandidate> {
+    let mut clinics: Vec<_> = sim
+        .map()
+        .buildings()
+        .keys()
+        .filter_map(|id| clinic_candidate(sim, id))
+        .collect();
+    clinics.sort_unstable_by_key(|clinic| clinic.id);
+    clinics
+}
+
+/// First vacancy in cursor order. A live callback supplies the indexed
+/// candidate it may examine this tick. A household estimate can run through
+/// the whole sequence with the same door positions and bed occupancy.
 pub(crate) fn receiving_clinic(
-    origin: geom::Vec3,
-    clinics: &[(BuildingID, geom::Vec3, f32)],
-    admits: impl Fn(BuildingID) -> bool,
+    origin: Vec3,
+    clinics: &[ClinicCandidate],
+    cases: &Conditions,
 ) -> Option<BuildingID> {
-    let mut best: Option<(f32, BuildingID)> = None;
-    for &(clinic, door, radius) in clinics {
-        let distance = origin.distance2(door);
-        if distance > radius * radius || !admits(clinic) {
-            continue;
-        }
-        let better = match best {
-            Some((best_distance, best_clinic)) => {
-                distance
-                    .total_cmp(&best_distance)
-                    .then_with(|| clinic.cmp(&best_clinic))
-                    .is_lt()
-            }
-            None => true,
-        };
-        if better {
-            best = Some((distance, clinic));
-        }
-    }
-    best.map(|(_, clinic)| clinic)
+    clinics
+        .iter()
+        .find(|clinic| {
+            origin.distance2(clinic.door) <= clinic.radius * clinic.radius
+                && cases.available_bed(clinic.id, clinic.care).is_some()
+        })
+        .map(|clinic| clinic.id)
 }
 
 fn valid_bed(sim: &Simulation, bed: BedRef) -> bool {
@@ -1180,21 +1178,19 @@ fn step_waiting(
                 let next = sim
                     .read::<ServiceDemand>()
                     .next_clinic(origin.xy(), case.clinic_after);
-                if let Some(clinic) = next {
+                let vacant = if let Some(clinic) = next {
                     case.clinic_after = Some(clinic);
-                }
-                // Round-3 item 1: the destination always comes from the ONE
-                // receiving rule shared with the S0 clinic telemetry; the
-                // cursor above only records forward-scan progress. A bed
-                // freed anywhere in reach is found (the old behind-the-cursor
-                // retry is subsumed by scanning every clinic).
-                let clinics = clinic_candidates(sim);
-                let stalled = cases.progress.stalled_clinics.get(&person);
-                let vacant = receiving_clinic(origin, &clinics, &|clinic| {
-                    !stalled.is_some_and(|stalled| stalled.contains(&clinic))
-                        && in_catchment(sim, clinic, origin)
-                            .is_some_and(|spec| cases.available_bed(clinic, spec).is_some())
-                });
+                    receiving_clinic(origin, clinic_candidate(sim, clinic).as_slice(), cases)
+                } else {
+                    retry_vacant_clinic(
+                        sim,
+                        cases,
+                        person,
+                        origin,
+                        case.clinic_after,
+                        Some(walk.clinic),
+                    )
+                };
                 if next.is_some() || vacant.is_some() {
                     case.walk_in =
                         Some(vacant.map_or(walk, |clinic| start_walk(clinic, origin, now)));
@@ -1327,8 +1323,8 @@ fn retry_vacant_clinic(
         .retry_clinic(origin.xy(), through?, |clinic| {
             Some(clinic) != exclude
                 && !stalled.is_some_and(|stalled| stalled.contains(&clinic))
-                && in_catchment(sim, clinic, origin)
-                    .is_some_and(|spec| cases.available_bed(clinic, spec).is_some())
+                && receiving_clinic(origin, clinic_candidate(sim, clinic).as_slice(), cases)
+                    .is_some()
         })
 }
 
@@ -3017,12 +3013,11 @@ fn unload_patient(
         return false;
     }
     kernel::enter_building(sim, bed.clinic, patient);
-    let mut cases = sim.write::<Conditions>();
-    // Round-3 item 1: the ambulance delivered a boarded patient into the
-    // receiving clinic bed — a completed transport, counted separately from
-    // severe requests raised.
-    cases.streams.transports_completed += 1;
-    cases.admit(patient, case, bed, spec, now);
+    {
+        let mut cases = sim.write::<Conditions>();
+        cases.admit(patient, case, bed, spec, now);
+        cases.streams.transports_completed += 1;
+    }
     release_keys(sim, vec![patient_key(owner, patient)]);
     trip.patient = None;
     true
@@ -5066,6 +5061,13 @@ mod tests {
             assert_eq!(trip_phase(&city.g, depot), Some(phase));
             cuts.push((phase, reopen(&city.g)));
             if phase == Returning {
+                let streams = city.g.read::<Conditions>().health_streams();
+                assert_eq!(streams.severe_requests, 1);
+                assert_eq!(streams.transports_completed, 1);
+                assert_eq!(
+                    cuts.last().unwrap().1.read::<Conditions>().health_streams(),
+                    HealthStreams::default()
+                );
                 let status = city.g.read::<Conditions>().case(patient).unwrap().status;
                 let CaseStatus::InCare { clinic, bed, until } = status else {
                     panic!("expected treatment after handover: {status:?}");
@@ -6625,6 +6627,69 @@ mod tests {
                 .walk_in_clinic(),
             Some(vacant)
         );
+    }
+
+    #[test]
+    fn s0_clinic_estimate_follows_the_walk_in_cursor_even_when_a_later_clinic_is_closer() {
+        let (mut city, home, patient) = city();
+        let (first, _) = company(&mut city.g, 285., "clinic");
+        let (nearer, _) = company(&mut city.g, 195., "clinic");
+        assert!(first < nearer);
+        let origin = route_position(&city.g, patient);
+        assert!(
+            origin.distance2(clinic_at(&city.g, nearer).unwrap().0)
+                < origin.distance2(clinic_at(&city.g, first).unwrap().0)
+        );
+        assert!(Conditions::register_case(
+            &city.g,
+            patient,
+            Severity::Mild,
+            CaseOrigin::Illness { site: home }
+        ));
+        update(&mut city.g);
+        let target = city
+            .g
+            .read::<Conditions>()
+            .case(patient)
+            .unwrap()
+            .walk_in_clinic();
+        assert_eq!(target, Some(first));
+        let estimates = crate::map_dynamic::coverage_telemetry::clinic_estimates(&city.g, 10);
+        assert_eq!(estimates[&first].catchment_pop, 1);
+        assert_eq!(estimates[&nearer].catchment_pop, 0);
+    }
+
+    #[test]
+    fn s0_full_clinic_advances_only_one_candidate_per_callback() {
+        let (mut city, home, patient) = city();
+        let (first, _) = company(&mut city.g, 195., "clinic");
+        let (second, _) = company(&mut city.g, 245., "clinic");
+        let (last, _) = company(&mut city.g, 295., "clinic");
+        assert!(first < second && second < last);
+        // Only the vacancy index is consulted by the walk-in search.
+        for clinic in [first, second] {
+            let spec = clinic_at(&city.g, clinic).unwrap().2;
+            for slot in 0..spec.beds as u16 {
+                city.g
+                    .write::<Conditions>()
+                    .index_bed(BedRef { clinic, slot }, patient);
+            }
+        }
+        assert!(Conditions::register_case(
+            &city.g,
+            patient,
+            Severity::Mild,
+            CaseOrigin::Illness { site: home }
+        ));
+        for (tick, cursor, target) in [(0, first, first), (1, second, first), (2, last, last)] {
+            set_elapsed(&city.g, Tick(tick));
+            update(&mut city.g);
+            let case = *city.g.read::<Conditions>().case(patient).unwrap();
+            assert_eq!(case.clinic_after, Some(cursor));
+            assert_eq!(case.walk_in_clinic(), Some(target), "callback {tick}");
+        }
+        let estimates = crate::map_dynamic::coverage_telemetry::clinic_estimates(&city.g, 10);
+        assert_eq!(estimates[&last].catchment_pop, 1);
     }
 
     #[test]

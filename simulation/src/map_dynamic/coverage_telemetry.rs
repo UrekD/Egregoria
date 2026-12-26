@@ -18,8 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use geom::Vec2;
-use prototypes::{try_prototype, CareServiceSpec, ServiceID};
+use prototypes::{try_prototype, ServiceID};
 
 use crate::map::{Building, BuildingID};
 use crate::Simulation;
@@ -493,45 +492,15 @@ pub fn clinic_estimates(
     let environment = sim.read::<crate::map_dynamic::EnvGrid>();
     let waste = sim.read::<crate::services::garbage::WasteBook>();
     let infos = sim.read::<crate::map_dynamic::BuildingInfos>();
-    // Clinics with a care spec, ascending BuildingID.
-    let mut clinics: Vec<(BuildingID, Vec2, f32, CareServiceSpec)> = Vec::new();
-    let mut buildings: Vec<&Building> = map.buildings().values().collect();
-    buildings.sort_unstable_by_key(|building| building.id);
-    for building in &buildings {
-        let Some(found) = building
-            .kind
-            .as_goods_company()
-            .and_then(|kind| try_prototype(ServiceID::from(kind)))
-            .filter(|proto| proto.service_kind == prototypes::ServiceKind::Health)
-        else {
-            continue;
-        };
-        let Some(care) = found.care else {
-            continue;
-        };
-        clinics.push((building.id, building.door_pos.xy(), found.radius_m, care));
-    }
+    let clinics = crate::services::health::clinic_candidates(sim);
     if clinics.is_empty() {
         return BTreeMap::new();
     }
-    // One allocation pass: every household's onset stream is charged once, to
-    // the clinic that would actually receive it (the shared receiving rule:
-    // nearest catchment clinic with a vacant bed, ties ascending BuildingID),
-    // so overlapping catchments conserve the served population and a full
-    // clinic is never charged admissions it cannot honour (round-3 item 1).
     let cases = sim.read::<crate::health::Conditions>();
-    let cares: BTreeMap<BuildingID, CareServiceSpec> = clinics
-        .iter()
-        .map(|(clinic, _, _, care)| (*clinic, *care))
-        .collect();
-    let points: Vec<(BuildingID, geom::Vec3, f32)> = clinics
-        .iter()
-        .map(|(clinic, door, radius, _)| (*clinic, geom::Vec3::new(door.x, door.y, 0.0), *radius))
-        .collect();
     let mut pop: BTreeMap<BuildingID, u32> = BTreeMap::new();
     let mut overflowed: BTreeMap<BuildingID, u32> = BTreeMap::new();
     let mut lambda_bed: BTreeMap<BuildingID, u64> = BTreeMap::new();
-    for building in &buildings {
+    for building in map.buildings().values() {
         if !building.has_residential_use() {
             continue;
         }
@@ -547,13 +516,8 @@ pub fn clinic_estimates(
             continue;
         }
         let center = building.obb.center();
-        let origin = geom::Vec3::new(center.x, center.y, 0.0);
-        let admits = |clinic: BuildingID| {
-            cares
-                .get(&clinic)
-                .is_some_and(|spec| cases.available_bed(clinic, *spec).is_some())
-        };
-        let Some(clinic) = crate::services::health::receiving_clinic(origin, &points, &admits)
+        let Some(clinic) =
+            crate::services::health::receiving_clinic(building.door_pos, &clinics, &cases)
         else {
             continue;
         };
@@ -581,7 +545,9 @@ pub fn clinic_estimates(
     // of ambulance staffing.
     let transport_minutes = transport_minutes.max(1);
     let mut out = BTreeMap::new();
-    for (clinic, _, _, care) in &clinics {
+    for candidate in &clinics {
+        let clinic = &candidate.id;
+        let care = &candidate.care;
         let catchment_pop = pop.get(clinic).copied().unwrap_or(0);
         let lambda_bed_micro = lambda_bed.get(clinic).copied().unwrap_or(0);
         let lambda_amb_micro =
@@ -627,9 +593,7 @@ pub fn clinic_estimate(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ClinicEstimate {
     pub clinic: BuildingID,
-    /// Residents whose home is allocated to this clinic as the receiving
-    /// clinic (nearest catchment clinic with a vacant bed; ties ascending
-    /// BuildingID).
+    /// Residents assigned to this clinic by the walk-in vacancy search.
     pub catchment_pop: u32,
     /// Of those residents, how many live in a home reporting waste overflow.
     pub overflowed_pop: u32,
