@@ -1664,7 +1664,7 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             })
                         });
                     }
-                    if h.household.on_errand() || transit_walk {
+                    if (h.router.walk_only_pickup && h.household.on_errand()) || transit_walk {
                         route = route.or_else(|| {
                             Itinerary::route(
                                 elapsed_ticks(resources),
@@ -2740,7 +2740,9 @@ impl Router {
         self.target_dest = Some(dest);
         self.trip_purpose = purpose;
         self.trip_employer = None;
-        self.last_error = None;
+        if matches!(self.last_error, Some(RouterError::NoWalkingRoute)) {
+            self.last_error = None;
+        }
         crate::diagnostics::record_trip_offer(purpose);
         on_start(self);
         false
