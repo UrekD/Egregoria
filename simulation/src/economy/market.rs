@@ -4697,6 +4697,19 @@ mod routing_fix {
     }
 
     #[test]
+    fn retail_credit_requires_a_walkable_initial_basket() {
+        for access in [595., 605.] {
+            let (mut ctx, worker, house, shop) = bus_city(access, access);
+            labor::withdraw_application(&ctx.g.resources, worker);
+            ctx.g.world.companies[shop].workers.0.push(worker);
+            compare(&mut ctx.g, |sim| {
+                let d = crate::diagnostics::building_diagnostics(sim, house).unwrap();
+                assert_eq!(d.retail_access, Some(false));
+            });
+        }
+    }
+
+    #[test]
     #[ignore = "manual 100k hiring and routing measurement"]
     fn cost_100k() {
         use crate::map_dynamic::{routing_changed_system, Destination};
