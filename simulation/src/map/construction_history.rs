@@ -748,8 +748,13 @@ impl MapPatch {
                 map.no_frontage.remove(&id);
             }
         }
-        for (&id, sides) in &self.lane_spots.0 {
+        // A split can reuse a lane slot. SecondaryMap rejects an older
+        // generation while the new one still occupies that slot, so retire
+        // all affected keys before restoring either side of the edit.
+        for &id in self.lane_spots.0.keys() {
             map.parking.lane_spots.remove(id);
+        }
+        for (&id, sides) in &self.lane_spots.0 {
             if let Some(spots) = &sides[to] {
                 map.parking.lane_spots.insert(id, spots.clone());
             }

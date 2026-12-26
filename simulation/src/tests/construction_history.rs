@@ -1204,3 +1204,33 @@ fn replacement_auto_abandonment_quote_undo_replay() {
     assert!(sim.map().get(house).unwrap().is_abandoned_growable());
     assert!(demolition_status(&sim, house).is_none());
 }
+
+#[test]
+fn construction_history_undo_road_split_restores_curb_bays() {
+    let mut city = flat_city();
+    apply(&mut city, &[road(100., 700.)]);
+    let road = city.map().roads().keys().next().unwrap();
+    let curb_bays = |sim: &Simulation| {
+        let map = sim.map();
+        map.roads()[road]
+            .lanes_iter()
+            .flat_map(|(lane, _)| map.apron_spots(lane))
+            .collect::<Vec<_>>()
+    };
+    let before = curb_bays(&city);
+    assert!(!before.is_empty());
+    let branch = WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(350., 170., 0.)),
+        to: MapProject {
+            pos: vec3(350., 100., 0.),
+            kind: ProjectKind::Road(road),
+        },
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+    };
+    apply(&mut city, &[branch]);
+    assert_eq!(city.map().roads().len(), 3);
+    apply(&mut city, &[WorldCommand::UndoConstruction]);
+    assert_eq!(city.map().roads().len(), 1);
+    assert_eq!(before, curb_bays(&city));
+}
