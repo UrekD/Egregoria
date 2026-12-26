@@ -872,13 +872,6 @@ fn routing_changed(
             return;
         }
         let dest = unwrap_ret!(router.target_dest);
-        // The curb pose is still changing during the parking spline. Wait
-        // until planning and GetOutVehicle can use the same exit.
-        if matches!(h.location, Location::Vehicle(car) if Some(car) == router.personal_car
-            && world.vehicles.get(car).is_some_and(|v| matches!(v.vehicle.state, VehicleState::RoadToPark(..))))
-        {
-            return;
-        }
         let mut checked_property = false;
         let mut prefers_public = false;
         if has_properties || has_searches {
@@ -1254,12 +1247,19 @@ fn routing_changed(
             }
         }
 
-        // A parked owner stays in the car until the whole exit walk is
-        // proved. Curb failures share the property request cap. A suspended
-        // search holds neither a destination bay nor a second copy of the path.
-        if let Some(car) = parked_owner.filter(|_| route.as_ref().is_ok_and(|steps| {
+        let exit_walk = route.as_ref().is_ok_and(|steps| {
             matches!(steps.as_slice(), [RoutingStep::GetOutVehicle(_), RoutingStep::WalkTo(_)])
-        })) {
+        });
+        // A drive can queue Unpark during the spline. Only a fallback walk
+        // needs to wait for the exit pose that GetOutVehicle will use.
+        if exit_walk && matches!(h.location, Location::Vehicle(car) if Some(car) == router.personal_car
+            && world.vehicles.get(car).is_some_and(|v| matches!(v.vehicle.state, VehicleState::RoadToPark(..))))
+        {
+            return;
+        }
+        // Curb failures share the property request cap. A suspended search
+        // holds neither a destination bay nor a second copy of the path.
+        if let Some(car) = parked_owner.filter(|_| exit_walk) {
             if parking_budget.is_none() {
                 if property_requests + pending_requests >= PROPERTY_REQUESTS_PER_TICK {
                     return;
