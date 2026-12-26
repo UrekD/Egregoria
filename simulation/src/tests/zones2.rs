@@ -88,18 +88,29 @@ fn zones2_block_index_incremental_matches_rebuild() {
     use std::collections::BTreeSet;
 
     let mut sim = flat_city();
-    // A street grid plus a zoned parcel beside it, so the fixture carries zones2 state like the
-    // acceptance tests do.
-    sim.apply_commands([
-        &road(vec3(100.0, 180.0, 0.0), vec3(820.0, 180.0, 0.0)),
-        &road(vec3(300.0, 100.0, 0.0), vec3(300.0, 620.0, 0.0)),
-        &road(vec3(600.0, 100.0, 0.0), vec3(600.0, 620.0, 0.0)),
-        &WorldCommand::ZonePaint {
-            area: OBB::new(vec2(250.0, 230.0), Vec2::X, 40.0, 40.0),
-            kind: Some(ZoneKind::Residential),
-            density: Density::Low,
-        },
-    ]);
+    // Project each endpoint onto the preceding junction. Crossing two unrelated
+    // streets does not make the deleted street part of a closed face.
+    let corners = [
+        vec3(100., 180., 0.),
+        vec3(820., 180., 0.),
+        vec3(820., 380., 0.),
+        vec3(100., 380., 0.),
+    ];
+    for i in 0..4 {
+        let project = |p| sim.map().project(p, 0., crate::map::ProjectFilter::INTER);
+        let command = WorldCommand::MapMakeConnection {
+            from: project(corners[i]),
+            to: project(corners[(i + 1) % 4]),
+            inter: None,
+            pat: LanePatternBuilder::default().build(),
+        };
+        sim.apply_commands([&command]);
+    }
+    sim.apply_commands([&WorldCommand::ZonePaint {
+        area: OBB::new(vec2(250.0, 230.0), Vec2::X, 40.0, 40.0),
+        kind: Some(ZoneKind::Residential),
+        density: Density::Low,
+    }]);
     assert!(
         !sim.read::<ZoneGrid>().cells().is_empty(),
         "the fixture carries zoned cells"
@@ -122,8 +133,10 @@ fn zones2_block_index_incremental_matches_rebuild() {
             .expect("the fixture's east-west street")
     };
     let touched: BTreeSet<RoadID> = [victim].into_iter().collect();
-    sim.map_mut().remove_road(victim);
+    let faces = index.len();
+    sim.map_mut().remove_road(victim).expect("street removed");
     index.refresh(&sim.map(), &touched);
+    assert!(index.len() < faces, "the victim really bounds a block");
     assert_eq!(index, BlockIndex::rebuild(&sim.map()));
 }
 
