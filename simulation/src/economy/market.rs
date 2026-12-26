@@ -1410,6 +1410,12 @@ impl TieredMatcher<'_> {
             return;
         }
         self.run_ordinary();
+        // Keep completed priority prefixes while a later search is still
+        // consuming slices. There is only one saved applicant frontier.
+        let progress = self.tiers.continuation.as_mut().unwrap();
+        if progress.applicant.is_none() {
+            progress.priority.fill(None);
+        }
     }
 
     fn run_ordinary(&mut self) {
@@ -1419,8 +1425,28 @@ impl TieredMatcher<'_> {
         self.work.hire_budget = (self.work.hires + self.employer_budget).min(MATCH_HIRES);
         // Visit higher-tier openings first across the city, so a lower ID
         // Basic opening cannot take the only graduate from a Skilled opening.
-        let mut employers_left = self.employer_budget;
+        let resume = self.tiers.continuation.as_ref().unwrap().applicant;
+        if let Some(search) = resume {
+            // The common employer cursor may have moved on another tier.
+            // Resume the exact vacancy, even if the old window changed.
+            if self.match_company(search.company, search.minimum).is_err() {
+                return;
+            }
+            self.tiers.continuation.as_mut().unwrap().applicant = None;
+            self.tiers.match_cursor = Some(search.company);
+        }
         for tier in JobTier::DESCENDING {
+            // An unfillable graduate vacancy must not spend every Basic
+            // window. Bound employer visits per tier, sharing the scan and
+            // hire caps. Finish an interrupted window before starting over.
+            if resume.is_some_and(|search| {
+                search.minimum < tier
+                    && self.tiers.openings_by_tier[search.minimum as usize].contains(&search.company)
+            }) {
+                continue;
+            }
+            let mut employers_left = self.employer_budget
+                - usize::from(resume.is_some_and(|search| search.minimum == tier));
             while !self.out_of_hires() && employers_left > 0 && self.has_applicants(tier) {
                 let companies = Self::employer_window(
                     &self.tiers.openings_by_tier[tier as usize],
@@ -1493,18 +1519,23 @@ impl TieredMatcher<'_> {
                 .next()
                 .is_some();
             self.work.inspections += usize::from(more);
-            if !more {
-                self.tiers.continuation.as_mut().unwrap().priority[index] = None;
-            }
-            if self.has_applicants(JobTier::Basic) {
+            if !self.has_applicants(JobTier::Basic) {
+                if !more {
+                    self.tiers.continuation.as_mut().unwrap().priority[index] = None;
+                }
+            } else {
                 // Every utility minimum offers Basic seats, which every eligible
                 // applicant can take, including applicants qualified for higher tiers.
                 let reserves_applicants = if priority <= HiringPriority::Sewage {
-                    self.utility_minimum_unresolved(priority)
+                    self.utility_minimum_unresolved(priority, cursor)
                 } else {
-                    self.first_worker_unresolved(index)
+                    more && self.first_worker_unresolved(index, cursor)
                 };
                 if reserves_applicants {
+                    if !more {
+                        // A pipe sample is still pending. Revisit the grid.
+                        self.tiers.continuation.as_mut().unwrap().priority[index] = None;
+                    }
                     return false;
                 }
             }
@@ -1512,8 +1543,12 @@ impl TieredMatcher<'_> {
         true
     }
 
-    fn first_worker_unresolved(&mut self, index: usize) -> bool {
-        for &company in &self.tiers.priority_openings[index] {
+    // The cursor advances only after the applicant scan completes. A still
+    // vacant site in that prefix found nobody it could hire this round.
+    fn first_worker_unresolved(&mut self, index: usize, after: Option<CompanyID>) -> bool {
+        for &company in self.tiers.priority_openings[index]
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+        {
             self.work.inspections += 1;
             if self.openings(company).is_some() {
                 return true;
@@ -1522,7 +1557,11 @@ impl TieredMatcher<'_> {
         false
     }
 
-    fn utility_minimum_unresolved(&mut self, priority: HiringPriority) -> bool {
+    fn utility_minimum_unresolved(
+        &mut self,
+        priority: HiringPriority,
+        after: Option<CompanyID>,
+    ) -> bool {
         for (&first, companies) in &self.tiers.utility_vacancies.grids[priority as usize] {
             self.work.inspections += 1;
             let network = self.map.electricity.net_id(first).unwrap();
@@ -1558,7 +1597,9 @@ impl TieredMatcher<'_> {
             }
 
             let mut unresolved = false;
-            for &company in companies {
+            // An unfinished pipe sample cannot certify a completed scan.
+            let scanned = after.filter(|_| partial.is_none());
+            for &company in companies.range((scanned.map_or(Unbounded, Excluded), Unbounded)) {
                 self.work.inspections += 1;
                 let Some((_, workplace, offered)) = self.openings(company) else {
                     continue;
@@ -1771,7 +1812,9 @@ impl TieredMatcher<'_> {
         }
         if applicant.is_ok() && same_opening {
             *pending = None;
-        } else if applicant.is_err() && (resume.is_some() || start == self.applicant_start) {
+        } else if applicant.is_err()
+            && (resume.is_some() || start == self.applicant_start || pending.is_none())
+        {
             let mut search = resume.unwrap_or(query);
             search.book = self.market.applicants.as_ref().unwrap().book(tier);
             *pending = Some(search);
@@ -4317,5 +4360,118 @@ mod tests {
         assert_eq!(prices[&ItemID::new("a")], WORKER_CONSUMPTION_PER_MINUTE);
         assert_eq!(prices[&ItemID::new("b")], WORKER_CONSUMPTION_PER_MINUTE * 2);
         assert_eq!(prices[&ItemID::new("closed")], prototypes::Money::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod routing_fix {
+    use super::*;
+    use crate::map::{ProjectFilter, ProjectKind};
+    use crate::map_dynamic::Router;
+    use crate::souls::goods_company::GoodsCompanyState;
+    use crate::souls::human::spawn_human;
+    use crate::tests::TestCtx;
+    use crate::Simulation;
+    use common::saveload::{Bincode, Encoder};
+    use geom::{vec2, vec3, Transform, OBB};
+
+    fn streets(capacity: u32) -> (TestCtx, BuildingID) {
+        let ctx = TestCtx::new();
+        for y in [100., 300.] {
+            ctx.build_roads(&[vec3(100., y, 0.), vec3(980., y, 0.)]);
+        }
+        let house = ctx.build_house_near(vec2(155., 125.));
+        ctx.g
+            .write::<Residences>()
+            .by_building
+            .get_mut(&house)
+            .unwrap()
+            .capacity = capacity;
+        (ctx, house)
+    }
+
+    fn resident(sim: &mut Simulation, house: BuildingID) -> HumanID {
+        let id = spawn_human(sim, house).unwrap();
+        sim.world.edit_human(id, |h| h.router = Router::new(None));
+        sim.write::<Demography>().lives.get_mut(&id).unwrap().edu = EduLevel::Primary;
+        labor::on_education_changed(&sim.resources, id, EduLevel::Primary);
+        id
+    }
+
+    fn firm(sim: &mut Simulation, name: &str, y: f32, max_workers: u32) -> CompanyID {
+        let proto = GoodsCompanyID::new(name).prototype();
+        let ProjectKind::Road(road) = sim
+            .map()
+            .project(vec3(230., y, 0.), 2., ProjectFilter::ROAD)
+            .kind
+        else {
+            panic!()
+        };
+        let building = sim
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(230., y - 40.), Vec2::X, 20., 20.),
+                BuildingKind::GoodsCompany(proto.id),
+                proto.bgen,
+                None,
+                Some(road),
+            )
+            .unwrap();
+        let company = sim.world.insert(CompanyEnt {
+            trans: Transform::new(Vec3::ZERO),
+            comp: GoodsCompanyState {
+                proto: proto.id,
+                building,
+                max_workers,
+                progress: 0.,
+                driver: None,
+                trucks: vec![],
+            },
+            workers: Default::default(),
+            sold: Default::default(),
+            bought: Default::default(),
+        });
+        let mut infos = sim.write::<BuildingInfos>();
+        infos.insert(building);
+        infos.set_owner(building, SoulID::GoodsCompany(company));
+        company
+    }
+
+    fn update(sim: &mut Simulation) {
+        assert!(sim.read::<JobTiers>().indexed);
+        let (world, res) = sim.world_res();
+        crate::economy::market_update(world, res);
+    }
+
+    fn compare_pending(sim: &mut Simulation, run: impl Fn(&mut Simulation)) {
+        let mut copy: Simulation = Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap();
+        run(sim);
+        run(&mut copy);
+        assert_eq!(sim.hashes(), copy.hashes());
+    }
+
+    #[test]
+    fn isolated_clinic_leaves_applicants_for_other_employers() {
+        for count in [1, 25] {
+            let (mut ctx, house) = streets(count);
+            let sim = &mut ctx.g;
+            for _ in 0..count {
+                resident(sim, house);
+            }
+            let clinic = firm(sim, "clinic", 300., 1);
+            let shop = firm(sim, "commercial-l1", 100., 1);
+            crate::tests::reseat(sim);
+            update(sim);
+            compare_pending(sim, |sim| {
+                for _ in 0..32 {
+                    if !sim.world.companies[shop].workers.0.is_empty() {
+                        break;
+                    }
+                    update(sim);
+                }
+                assert!(sim.world.companies[clinic].workers.0.is_empty());
+                assert_eq!(sim.world.companies[shop].workers.0.len(), 1);
+            });
+        }
     }
 }
