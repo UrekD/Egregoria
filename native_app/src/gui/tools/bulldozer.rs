@@ -1663,6 +1663,18 @@ mod tests {
     }
 
     #[test]
+    fn auto_bulldoze_keeps_manual_undo_separate() {
+        let mut city = city();
+        abandon_a_house(&mut city);
+        crate::init::init();
+        let ui = UiWorld::with_defaults();
+        ui.write::<Settings>().auto_bulldoze_abandoned = true;
+        ui.commands().push(WorldCommand::UndoConstruction);
+        auto_bulldoze_sweep(&city.sim, &ui);
+        assert!(matches!(ui.commands().as_ref(), [WorldCommand::UndoConstruction]));
+    }
+
+    #[test]
     fn auto_bulldoze_off_stages_no_demolitions() {
         let mut city = city();
         let house = abandon_a_house(&mut city);

@@ -1765,6 +1765,25 @@ mod tests {
         house
     }
 
+    #[test]
+    fn roadtools_replace_does_not_demolish_if_the_road_is_unaffordable() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let (mut sim, house, across) = replacement_fixture();
+        let WorldCommand::MapMakeConnection { from, to, .. } = across else { unreachable!() };
+        let uiw = ui(Tool::RoadbuildStraight);
+        click_through(&sim, &uiw, &[from.pos.xy(), to.pos.xy()]);
+        confirm_pending_replacement(&sim, &uiw).unwrap();
+        let money = demolition_quote(&sim, house).unwrap().quote.price;
+        sim.write::<simulation::economy::Government>().money = money;
+        let mut batch = std::mem::take(&mut *uiw.commands());
+        batch.track_construction(&sim);
+        sim.apply_commands(batch.iter());
+        assert_eq!(sim.map().get(house).unwrap().kind, BuildingKind::House);
+        assert_eq!(sim.read::<simulation::economy::Government>().money, money);
+        assert_eq!(sim.map().roads().len(), 1);
+    }
+
     /// Item 1: a zoned growable building in a new road's path is cleared by the road
     /// batch and restored by a single undo.
     #[test]

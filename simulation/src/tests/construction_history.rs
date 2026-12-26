@@ -400,6 +400,23 @@ fn construction_history_restores_roundabout_geometry() {
     };
     let quote = convert(None).preview(&sim).unwrap().roundabout_quote;
     assert!(quote.is_some());
+    // Even an earlier paid command must not authorize an unquoted conversion.
+    let site = sim.map_mut().build_special_building(
+        &geom::OBB::new(geom::vec2(210.0, 210.0), geom::Vec2::X, 4.0, 4.0),
+        crate::map::BuildingKind::House,
+        prototypes::BuildingGen::NoWalkway { door_pos: geom::Vec2::ZERO },
+        None, None,
+    ).unwrap();
+    sim.write::<crate::map_dynamic::BuildingInfos>().insert(site);
+    let demolition = WorldCommand::MapStartDemolition {
+        site, quote: crate::souls::demolition::demolition_quote(&sim, site).unwrap().quote,
+    };
+    apply(&mut sim, &[demolition, convert(None)]);
+    assert!(sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
+    assert_eq!(sim.read::<CommandOutcomes>().rejections_for(1)[0].1, Rejection::StaleRoadQuote);
+    assert!(!sim.map().get(junction).unwrap().is_roundabout());
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(sim.map().get(site).unwrap().kind, crate::map::BuildingKind::House);
     apply(&mut sim, &[convert(quote)]);
     let roundabout = |sim: &Simulation| sim.map().get(junction).unwrap().turn_policy.roundabout;
     assert_eq!(roundabout(&sim), Some(policy));

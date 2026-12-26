@@ -787,6 +787,7 @@ mod tests {
         *uiw.write::<Tool>() = tool;
         MapRenderer::discard_zoning_preview();
         zoning_frame(&uiw, &ctx.sim, false, false, Vec2::splat(1500.0));
+        MapRenderer::discard_stale_zoning_request(&uiw);
         MapRenderer::zoning_overlay_queued()
     }
 
