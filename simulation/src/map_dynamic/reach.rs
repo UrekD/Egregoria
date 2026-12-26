@@ -8,6 +8,7 @@ use crate::map_dynamic::{
 use crate::utils::resources::Resources;
 use crate::{HumanID, World};
 use geom::Vec3;
+#[cfg(test)]
 use prototypes::Tick;
 
 use crate::economy::WalkingComponents;
@@ -18,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Whether a resident standing at `origin` can reach `target` by any mode the
 /// household has: on foot, by its own car standing at `car`, or by a transit
 /// line connecting the two sides.
+#[cfg(test)]
 pub(crate) fn any_mode_reaches(
     map: &Map,
     walking: &mut WalkingComponents,
@@ -35,6 +37,7 @@ pub(crate) fn any_mode_reaches(
 
 /// Check the walk to the car, the drive to a free curb and the walk from
 /// that curb. Peeking neither reserves a bay nor changes parking statistics.
+#[cfg(test)]
 fn car_reaches(
     map: &Map,
     walking: &mut WalkingComponents,
@@ -185,6 +188,7 @@ pub(crate) fn walk_reaches(
 /// (not suspended, at least one vehicle) and at least one bus actually runs
 /// it: an unsuspended line nobody drives carries nobody (PI-HOTFIX-0161-H
 /// review).
+#[cfg(test)]
 pub(crate) fn transit_connects(
     transit: &Transit,
     walking: &mut WalkingComponents,

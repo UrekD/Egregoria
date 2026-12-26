@@ -27,7 +27,7 @@ use crate::map::{
     MAX_ZONE_AREA,
 };
 use crate::map_dynamic::{
-    active_business, BuildingInfos, HiringAccess, Destination, ElectricityFlow, UtilityTotals,
+    active_business, BuildingInfos, Destination, ElectricityFlow, HiringAccess, UtilityTotals,
 };
 use crate::souls::demography::{Demography, EduLevel};
 use crate::souls::desire::WorkKind;
@@ -1416,16 +1416,10 @@ impl TieredMatcher<'_> {
         if carried {
             reverse_blocked = self.run_reverse();
         }
-        let priority_complete = self.run_priority(hourly);
-        // Remember which lists ended before a transfer can reopen a
-        // vacancy. A window of stale entries may have an unvisited tail.
-        let finished = self.tiers.continuation.as_ref().unwrap().priority;
-        let finished: [_; 5] = std::array::from_fn(|i| {
-            self.tiers.priority_openings[i]
-                .range((finished[i].map_or(Unbounded, Excluded), Unbounded))
-                .next()
-                .is_none()
-        });
+        // A window of stale entries may have an unvisited tail. Remember
+        // which lists ended before a transfer can reopen a vacancy.
+        let mut finished = [false; 5];
+        let priority_complete = self.run_priority(hourly, &mut finished);
         if !carried && self.tiers.reverse_due && self.trades.is_empty() {
             reverse_blocked = self.run_reverse();
         }
@@ -1521,7 +1515,7 @@ impl TieredMatcher<'_> {
         matches!(result, Err(MatchLimit::Work))
     }
 
-    fn run_priority(&mut self, hourly: bool) -> bool {
+    fn run_priority(&mut self, hourly: bool, finished: &mut [bool; 5]) -> bool {
         let mut donors = None;
         for (index, priority) in HiringPriority::UTILITY
             .into_iter()
@@ -1565,6 +1559,7 @@ impl TieredMatcher<'_> {
                 .next()
                 .is_some();
             self.work.inspections += usize::from(more);
+            finished[index] = !more;
             if !self.has_applicants(JobTier::Basic) {
                 if !more {
                     self.tiers.continuation.as_mut().unwrap().priority[index] = None;
