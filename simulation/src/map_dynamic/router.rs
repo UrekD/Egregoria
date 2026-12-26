@@ -2999,12 +2999,15 @@ impl Router {
             return fallback(budget);
         };
 
+        // A car already standing at the destination's own site has nowhere to be driven to.
+        let at_destination = source.is_some()
+            && matches!(self.target_dest, Some(Destination::Building(site)) if Some(site) == source);
         let pickup = (*location != Location::Vehicle(car))
             .then(|| properties.pedestrian_gate(car).unwrap_or(actor.trans.pos));
         if let Some(point) = pickup {
             // An expired selection can still enter the one curb rescue.
             // Charge pickup to that search if it hasn't been paid for yet.
-            if budget.exhausted && allow_shared && !budget.rescuing() {
+            if budget.exhausted && allow_shared && !at_destination && !budget.rescuing() {
                 budget.start_rescue();
             }
             if budget.prepare_pickup(map, pedestrian, point).is_none() {
@@ -3096,9 +3099,6 @@ impl Router {
             _ => None,
         };
         budget.previous = None;
-        // A car already standing at the destination's own site has nowhere to be driven to.
-        let at_destination = source.is_some()
-            && matches!(self.target_dest, Some(Destination::Building(site)) if Some(site) == source);
         loop {
             while selected.is_none() && budget.deferred.is_none() && !budget.exhausted {
                 if budget.work == 0 {
