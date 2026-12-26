@@ -8,7 +8,7 @@ use crate::map::{
 use crate::map_dynamic::{BuildingInfos, Itinerary, ItineraryTarget, ParkingManagement, Transit};
 use crate::services::fire::{check_construction_aprons, restore_station_aprons};
 use crate::souls::demolition::{demolition_quote, SiteRemnant, SiteRemnants};
-use crate::souls::residence::{self, Residence, Residences};
+use crate::souls::residence::{self, ResidenceState, Residences};
 use crate::souls::service_access::FireApronPreview;
 use crate::souls::service_dispatch::{self, FireFleet};
 use crate::transportation::DrivewayTraffic;
@@ -101,7 +101,7 @@ impl ConstructionHistory {
 struct SiteFrame {
     removed: Option<BuildingID>,
     remnant: Option<SiteRemnant>,
-    residence: Option<Residence>,
+    residence: Option<ResidenceState>,
     busy: Option<Rejection>,
 }
 
@@ -116,7 +116,7 @@ impl SiteFrame {
                     .copied()
             }),
             residence: removed
-                .and_then(|id| sim.read::<Residences>().by_building.get(&id).copied()),
+                .and_then(|id| sim.read::<Residences>().construction_state(id)),
             busy: removed.and_then(|id| check_vacant_site(sim, id).err()),
         }
     }
@@ -125,7 +125,8 @@ impl SiteFrame {
 pub(crate) struct Frame {
     geometry: Option<SiteFrame>,
     /// The removed props before a prop edit or a building removal.
-    props: Option<(BuildingID, Option<RemovedSet>)>,
+    props: BTreeMap<BuildingID, Option<RemovedSet>>,
+    cleared_homes: BTreeMap<BuildingID, ResidenceState>,
     zones: Vec<(ZoneCellCoord, Option<ZoneCell>)>,
     money: Money,
 }
@@ -156,7 +157,8 @@ impl Frame {
         };
         let props = prop_site.map(|id| (id, sim.read::<RemovedProps>().set_of(id).cloned()));
         Self {
-            props,
+            props: props.into_iter().collect(),
+            cleared_homes: BTreeMap::new(),
             geometry: (!matches!(
                 command,
                 WorldCommand::ZonePaint { .. }
@@ -173,6 +175,22 @@ impl Frame {
             }),
             zones,
             money: sim.read::<Government>().money,
+        }
+    }
+
+    /// Capture only the sites selected by the authoritative prepared edit.
+    /// The map journal already tracks their structures and lot origins.
+    pub(crate) fn capture_clearance(&mut self, sim: &Simulation, sites: &BTreeSet<BuildingID>) {
+        if sites.is_empty() {
+            return;
+        }
+        let homes = sim.read::<Residences>();
+        let props = sim.read::<RemovedProps>();
+        for &site in sites {
+            if let Some(home) = homes.construction_state(site) {
+                self.cleared_homes.insert(site, home);
+            }
+            self.props.insert(site, props.set_of(site).cloned());
         }
     }
 
@@ -229,14 +247,15 @@ impl Frame {
                 let old = sites
                     .removed
                     .filter(|&removed| removed == id)
-                    .and(sites.residence);
-                let new = homes.by_building.get(&id).copied();
+                    .and(sites.residence)
+                    .or_else(|| self.cleared_homes.get(&id).copied());
+                let new = homes.construction_state(id);
                 if old != new {
                     next.residences.0.insert(id, [old, new]);
                 }
             }
         }
-        if let Some((building, before)) = self.props {
+        for (building, before) in self.props {
             let props = sim.read::<RemovedProps>();
             let after = props.set_of(building);
             if !same_record(before.as_ref(), after) {
@@ -400,7 +419,7 @@ pub(crate) struct Entry {
     parking: RecordPatch<BuildingID, (ParkingLayout, bool)>,
     aprons: RecordPatch<BuildingID, Vec<FireApronPreview>>,
     remnants: RecordPatch<BuildingID, SiteRemnant>,
-    residences: RecordPatch<BuildingID, Residence>,
+    residences: RecordPatch<BuildingID, ResidenceState>,
     props: RecordPatch<BuildingID, RemovedSet>,
     moved_sites: BTreeSet<BuildingID>,
     spent: i128,
@@ -643,18 +662,25 @@ impl Entry {
             .restore_construction(self.zones.0.iter().map(|(&cell, sides)| (cell, sides[to])));
         for &id in &lifecycle_sites {
             sim.write::<BuildingInfos>().remove(id);
-            if sim
-                .map()
+            let map = sim.map();
+            if let Some(site) = map
                 .get(id)
-                .is_some_and(|site| site.kind != BuildingKind::SiteRemnant)
+                .filter(|site| site.kind != BuildingKind::SiteRemnant)
             {
-                sim.write::<BuildingInfos>().insert(id);
+                let mut infos = sim.write::<BuildingInfos>();
+                infos.insert(id);
+                if site.has_residential_use() {
+                    infos.register_home(id, site.door_pos.xy());
+                }
+                if site.is_mixed_use() {
+                    infos.mark_business_address(id);
+                }
             }
         }
         for (&id, sides) in &self.residences.0 {
             residence::on_building_removed(sim, id);
             if let Some(home) = sides[to] {
-                sim.write::<Residences>().insert(id, home);
+                sim.write::<Residences>().restore_construction(id, home);
             }
         }
 
@@ -736,9 +762,10 @@ impl Entry {
         }) || !self
                 .remnants
                 .matches(from, |id| remnants.construction_sites().get(&id))
-            || !self
-                .residences
-                .matches(from, |id| residences.by_building.get(&id))
+            // Hourly checks can advance independently of the structure.
+            || self.residences.0.iter().any(|(&id, sides)| {
+                sides[from].and_then(|state| state.home) != residences.by_building.get(&id).copied()
+            })
         {
             return Err(Rejection::ConstructionChanged);
         }

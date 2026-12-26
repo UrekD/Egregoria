@@ -1678,14 +1678,25 @@ impl BuildingParking {
     }
 
     /// Some entrance on `road` lies within `radius_cm` of `station_cm`.
+    #[cfg(test)]
     pub(crate) fn entrance_within(&self, road: RoadID, station_cm: u32, radius_cm: u32) -> bool {
+        self.entrance_within_except(road, station_cm, radius_cm, &BTreeSet::new())
+    }
+
+    pub(crate) fn entrance_within_except(
+        &self,
+        road: RoadID,
+        station_cm: u32,
+        radius_cm: u32,
+        cleared: &BTreeSet<BuildingID>,
+    ) -> bool {
         let first = station_cm.saturating_sub(radius_cm);
         let last = station_cm.saturating_add(radius_cm);
         self.mouths.get(&road).is_some_and(|mouths| {
             mouths
                 .range((first, BuildingID::default())..)
-                .next()
-                .is_some_and(|&(station, _)| station <= last)
+                .take_while(|&&(station, _)| station <= last)
+                .any(|(_, id)| !cleared.contains(id))
         })
     }
 
@@ -2397,24 +2408,34 @@ impl BuildingParking {
         bounds: &AABB,
         include_surface: bool,
     ) -> Option<RoadID> {
+        self.overlapping_road_except(bounds, include_surface, &BTreeSet::new())
+    }
+
+    pub(crate) fn overlapping_road_except(
+        &self,
+        bounds: &AABB,
+        include_surface: bool,
+        cleared: &BTreeSet<BuildingID>,
+    ) -> Option<RoadID> {
         let (left, bottom) = garage_cell(bounds.ll.z(0.0));
         let (right, top) = garage_cell(bounds.ur.z(0.0));
         let cells =
             (left.abs_diff(right) as usize + 1).saturating_mul(bottom.abs_diff(top) as usize + 1);
-        let overlaps = |site: &Site| {
-            (include_surface || site.layout.surface.is_none())
+        let overlaps = |id: &BuildingID, site: &Site| {
+            !cleared.contains(id)
+                && (include_surface || site.layout.surface.is_none())
                 && site.layout.bounds().intersects(bounds)
         };
         if cells >= self.sites.len() {
             return self
                 .sites
-                .values()
-                .find(|site| overlaps(site))
-                .map(|site| site.layout.anchor.road);
+                .iter()
+                .find(|(id, site)| overlaps(id, site))
+                .map(|(_, site)| site.layout.anchor.road);
         }
         let site = parking_bounds_cells(bounds)
             .filter_map(|cell| self.swept_bounds.get(&cell))
-            .filter_map(|ids| ids.iter().find(|id| overlaps(&self.sites[id])))
+            .filter_map(|ids| ids.iter().find(|id| overlaps(id, &self.sites[id])))
             .min()?;
         Some(self.sites[site].layout.anchor.road)
     }

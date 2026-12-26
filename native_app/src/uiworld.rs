@@ -89,7 +89,7 @@ impl UiWorld {
     /// is drawable, and the zoning tool is active. The display must not depend
     /// on permission to issue the next command; input stays deferred.
     pub(crate) fn zoning_display_reuse(&self, world_draw: bool) -> bool {
-        world_draw && !self.can_author() && *self.read::<Tool>() == Tool::Zoning
+        world_draw && !self.can_author() && self.read::<Tool>().shows_zoning()
     }
 
     pub fn commands(&self) -> RefMutSingle<WorldCommands> {

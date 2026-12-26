@@ -1147,8 +1147,14 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         ("MapRemoveBuilding", BusyConflict) => {
             "Close parking and wait for the remaining cars to leave"
         }
-        ("MapPlaceParkingLot" | "MapUpdateIntersectionPolicy", BuildingOverlap) => {
+        ("MapPlaceParkingLot", BuildingOverlap) => {
             "A building overlaps this site. Hold Shift to clear eligible buildings."
+        }
+        ("MapConvertRoundabout" | "MapUpdateIntersectionPolicy", BuildingOverlap | ProtectedPlacementBuilding) => {
+            "A protected building blocks the ring. Move it or choose a smaller radius."
+        }
+        ("MapMakeConnection", ProtectedPlacementBuilding) => {
+            "A protected building blocks this road. Move the road or clear the building first."
         }
         (_, ProtectedPlacementBuilding) => "A protected building occupies this site",
         (_, Rejection::BuildingOverlap) => "Another building already occupies this site.",
@@ -1206,6 +1212,7 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         (_, StaleDemolitionQuote) => "The demolition quote changed. Review the site again.",
         (_, FireAccess(_)) => "The fire station needs a clear truck bay and a legal return loop",
         (_, StaleFireApronQuote) => "The apron quote changed. Review the frontage again.",
+        (_, DemolitionInProgress) => "Wait for demolition to finish before building here",
         (_, DemolitionWorkLimit) => "The clearance queue or the batch reached its work limit",
         (_, InvalidJunctionRules(JunctionRuleError::Signalized)) => {
             "Approach priorities require an unsignalized junction"

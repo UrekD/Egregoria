@@ -659,7 +659,7 @@ impl ZoningMeshes {
             );
             let cached = match action {
                 ZoningChunkAction::Skip => continue,
-                ZoningChunkAction::DrawCached => {
+                ZoningChunkAction::DrawCached | ZoningChunkAction::DrawFillOnly => {
                     self.chunks.get_mut(&key).expect("a drawn cached mesh")
                 }
                 ZoningChunkAction::Rebuild => {
@@ -679,7 +679,9 @@ impl ZoningMeshes {
             if let Some(fill) = &cached.fill {
                 ctx.draw(fill.clone());
             }
-            lots.extend(cached.visible_lots(&frame.replaced_lots));
+            if action != ZoningChunkAction::DrawFillOnly {
+                lots.extend(cached.visible_lots(&frame.replaced_lots));
+            }
         }
         // A lot outline can extend into its neighbors' fills. Draw all marks last.
         if !lots.is_empty() {
@@ -778,6 +780,7 @@ fn update_zone_chunks(
             let owner = ZoningChunk::new(lot.shape.center());
             if owner != chunk && cells.iter().any(|&cell| lot.shape.contains(cell)) {
                 chunks.entry(owner).or_default().lot_revision = grid.generation();
+                stroke.insert(owner);
             }
         }
     }
@@ -801,6 +804,8 @@ enum ZoningChunkAction {
     /// latest diff and its cells still match the grid, so its fill stays on
     /// screen without spending the budget.
     DrawCached,
+    /// The cells still match, but a neighboring edit changed the lot vote.
+    DrawFillOnly,
     /// Skip until the budget returns: the cached mesh is behind the grid in a
     /// way that may show stale content, and the chunk is not in the latest
     /// diff. Never promoted — a cold viewport must not rebuild at zero budget.
@@ -826,6 +831,9 @@ fn zoning_chunk_action(
         // Untouched: keep the fill only while the cached mesh still matches
         // the chunk's cells; a mesh from before an unrebuilt diff could show
         // stale content, and the budget stays spent.
+        Some(cached) if cached.grid == state_grid_revision && cached.lots != revision.lots => {
+            ZoningChunkAction::DrawFillOnly
+        }
         Some(cached) if cached.grid == state_grid_revision => ZoningChunkAction::DrawCached,
         _ => ZoningChunkAction::Skip,
     }
@@ -943,11 +951,17 @@ impl super::MapRenderer {
     /// left zoning or the interaction ended — so the departed tool cannot draw
     /// the retained frame for one extra frame.
     pub(crate) fn discard_stale_zoning_request(uiw: &crate::uiworld::UiWorld) {
-        if *uiw.read::<crate::gui::Tool>() != crate::gui::Tool::Zoning
-            || !crate::session::world_interaction(uiw)
+        if !uiw.read::<crate::gui::Tool>().shows_zoning() || !crate::session::world_interaction(uiw)
         {
             ZONING_FRAME.take();
         }
+    }
+
+    #[cfg(test)]
+    /// PI-UX-ROADS-ZONES-3 test hook (render-only): whether a zoning overlay frame is
+    /// queued for the renderer this frame.
+    pub(crate) fn zoning_overlay_queued() -> bool {
+        ZONING_FRAME.with(|frame| frame.borrow().is_some())
     }
 
     pub(crate) fn queue_zoning_overlay(
@@ -2018,7 +2032,9 @@ mod zoning_tests {
             // cached draw only what its mesh was built with.
             let covered = match action {
                 ZoningChunkAction::Rebuild => states[&chunk].grid_revision,
-                ZoningChunkAction::DrawCached => built.expect("a cached mesh").grid,
+                ZoningChunkAction::DrawCached | ZoningChunkAction::DrawFillOnly => {
+                    built.expect("a cached mesh").grid
+                }
                 ZoningChunkAction::Skip => unreachable!("asserted above"),
             };
             assert_eq!(
@@ -2403,6 +2419,23 @@ mod zoning_tests {
         assert_eq!(preview.outlines.len(), 1);
         assert_eq!(preview.outlines[0].width, 0.3);
 
+        // Leave the lot one vote away from losing its outline. Keep the
+        // cross-boundary cell for the last erase and leave other fill visible.
+        let cells = grid.cells().keys().copied().collect::<Vec<_>>();
+        for (x, y) in cells {
+            let center = zone_cell_center(x, y);
+            if area.contains(center) {
+                continue;
+            }
+            let mut next = grid.clone();
+            next.paint_on_map(&map, &OBB::new(center, Vec2::X, 8., 8.), None, Density::Low)
+                .unwrap();
+            if next.lot_zone(&lot.shape).is_none() {
+                break;
+            }
+            grid = next;
+        }
+        assert!(grid.lot_zone(&lot.shape).is_some());
         let mut chunks = FastMap::default();
         let mut stroke = FastSet::default();
         update_zone_chunks(
@@ -2424,6 +2457,17 @@ mod zoning_tests {
         assert_eq!(chunks[&painted].grid_revision, grid.generation());
         assert_eq!(chunks[&owner].lot_revision, grid.generation());
         assert_eq!(chunks[&owner].grid_revision, 0);
+        assert!(grid.lot_zone(&lot.shape).is_none());
+        assert!(!grid.cells().is_empty());
+        let cached = ZoningChunkRevision::default();
+        let current = ZoningChunkRevision {
+            lots: chunks[&owner].lot_revision,
+            ..cached
+        };
+        let draw = |dirty| zoning_chunk_action(false, current, Some(&cached), 0, dirty, owner);
+        assert_eq!(draw(&stroke), ZoningChunkAction::Rebuild);
+        // After another stroke the owner may no longer be dirty.
+        assert_eq!(draw(&FastSet::default()), ZoningChunkAction::DrawFillOnly);
     }
 
     #[test]

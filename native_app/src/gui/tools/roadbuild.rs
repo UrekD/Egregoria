@@ -7,14 +7,16 @@ use simulation::map::road_edit::{
     preview_road_upgrade, road_edit_stamp, RoadUpgrade, RoadUpgradePreview,
 };
 use simulation::map::{
-    LaneKind, LanePattern, LanePatternBuilder, Map, MapProject, ProjectFilter, ProjectKind,
-    PylonPosition, RoadDrawnSpan, RoadID, SmallRoadPreset, MAX_WATER_BATCH_WORK, ROAD_Z_OFFSET,
-    ZONE_CELL_SIZE,
+    BuildingID, LaneKind, LanePattern, LanePatternBuilder, Map, MapProject, ProjectFilter,
+    ProjectKind, PylonPosition, RoadDrawnSpan, RoadID, SmallRoadPreset, MAX_WATER_BATCH_WORK,
+    ROAD_Z_OFFSET, ZONE_CELL_SIZE,
 };
+
 use simulation::world_command::{
     ActionPreview, PrepareBudget, Rejection, WorldCommand, WorldCommands,
 };
 use simulation::Simulation;
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 use BuildState::{Curved, CurvedConnection, Hover, Start, StartCurved};
 use ProjectKind::{Building, Ground, Intersection, Road};
@@ -64,7 +66,19 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
         state.preview.clear();
         state.clear_tram_preview();
         state.tram_readout = None;
+        state.pending_replacement = None;
         return;
+    }
+
+    if let Some(pending) = &state.pending_replacement {
+        if pending.tool == tool {
+            draw_replacement_preview(map, immdraw, &pending.sites);
+            immdraw
+                .polyline(pending.deck.clone(), 1.0, false)
+                .color(simulation::colors().gui_primary);
+            return;
+        }
+        state.pending_replacement = None;
     }
 
     // Switching between straight and curved mode keeps the selected start point.
@@ -175,7 +189,9 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     // If a road was placed recently (as it is async with networking) prepare the next road.
     if !state.suppress_chaining {
         for command in uiworld.received_commands().iter() {
-            if let WorldCommand::MapMakeConnection { to, pat, .. } = command {
+            if let WorldCommand::MapMakeConnection { to, pat, .. }
+            | WorldCommand::MapReplaceConnection { to, pat, .. } = command
+            {
                 if pat.has_tram() != tram.is_some()
                     || tram_pattern.as_ref().is_some_and(|pattern| pattern != pat)
                 {
@@ -329,9 +345,11 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
     let mut drawn_span = None;
     let mut placement = None;
     let mut detail = None;
+    let mut replacement = None;
 
     if let Some((src, dst, inter, ref pat)) = build_args {
-        let command = WorldCommand::MapMakeConnection {
+        let mut command = WorldCommand::MapReplaceConnection {
+            quote: None,
             from: src,
             to: dst,
             inter,
@@ -375,12 +393,34 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
                 }
                 if is_valid {
                     draw_topology_preview(map, immdraw, &preview.topology);
+                    let sites = &quote.clearance.buildings;
+                    draw_replacement_preview(map, immdraw, sites);
                     let mut readout = connection_readout(quote);
                     if pending {
                         readout.push_str("\nUpdating preview…");
                     }
                     detail = Some(readout);
                     if selecting {
+                        let WorldCommand::MapReplaceConnection {
+                            quote: submitted, ..
+                        } = &mut command
+                        else {
+                            unreachable!()
+                        };
+                        *submitted = quote.replacement_quote;
+                        if !sites.is_empty()
+                            && uiworld
+                                .read::<crate::gui::windows::settings::Settings>()
+                                .confirm_before_bulldozing
+                        {
+                            replacement = Some(PendingRoadReplacement {
+                                tool,
+                                connection: command.clone(),
+                                sites: sites.clone(),
+                                total: quote.cost,
+                                deck: preview.deck.as_slice().to_vec(),
+                            });
+                        }
                         placement = Some(command);
                     }
                 }
@@ -494,8 +534,12 @@ pub fn roadbuild(sim: &Simulation, uiworld: &UiWorld) {
 
             (Start(_) | CurvedConnection(_, _) | Curved(_, _), _) => {
                 if let Some(command) = placement {
-                    immsound.play("road_lay", AudioKind::Ui);
-                    commands.push(command);
+                    if let Some(pending) = replacement {
+                        state.pending_replacement = Some(pending);
+                    } else {
+                        immsound.play("road_lay", AudioKind::Ui);
+                        commands.push(command);
+                    }
                     state.build_state = Hover;
                     state.preview.clear();
                 }
@@ -582,6 +626,86 @@ pub(super) fn draw_topology_preview(
     }
 }
 
+/// Highlight the zoned buildings the batch will clear (red fill, like removed lots).
+fn draw_replacement_preview(map: &Map, draw: &mut ImmediateDraw, sites: &BTreeSet<BuildingID>) {
+    let danger = LinearColor::new(1.0, 0.15, 0.12, 0.34);
+    let edge = LinearColor::new(1.0, 0.17, 0.14, 1.0);
+    for &id in sites {
+        let Some(building) = map.get(id) else {
+            continue;
+        };
+        let shape = map.lot_origin(id).map_or(building.obb, |lot| lot.shape);
+        let z = building.height + 0.38;
+        draw.obb(shape, z).color(danger);
+        draw.polyline(shape.corners.map(|p| p.z(z + 0.08)).to_vec(), 0.65, true)
+            .color(edge);
+    }
+}
+
+/// Preserve the approved quote and footprint until the player decides.
+#[derive(Clone)]
+pub(crate) struct PendingRoadReplacement {
+    tool: Tool,
+    connection: WorldCommand,
+    sites: BTreeSet<BuildingID>,
+    total: prototypes::Money,
+    deck: Vec<Vec3>,
+}
+
+pub(crate) fn confirm_pending_replacement(
+    sim: &Simulation,
+    uiworld: &UiWorld,
+) -> Result<(), std::borrow::Cow<'static, str>> {
+    let Some(pending) = uiworld
+        .write::<RoadBuildResource>()
+        .pending_replacement
+        .take()
+    else {
+        return Ok(());
+    };
+    if pending.tool != *uiworld.read::<Tool>() {
+        return Ok(());
+    }
+    pending.connection.preview(sim).map_err(|reason| {
+        crate::gui::notifications::command_message("MapMakeConnection", reason)
+    })?;
+    uiworld.commands().push(pending.connection);
+    Ok(())
+}
+
+/// The confirm/cancel bar for a pending road replacement (item 1), beside the
+/// bulldozer's staged-demolition bar in the tool properties.
+pub(crate) fn road_replacement_controls(sim: &Simulation, uiworld: &UiWorld) {
+    let Some(pending) = uiworld
+        .read::<RoadBuildResource>()
+        .pending_replacement
+        .clone()
+    else {
+        return;
+    };
+    if pending.tool != *uiworld.read::<Tool>() {
+        uiworld.write::<RoadBuildResource>().pending_replacement = None;
+        return;
+    }
+    let count = pending.sites.len();
+    let summary = format!(
+        "Clear {count} zoned {} · {} total",
+        if count == 1 { "building" } else { "buildings" },
+        pending.total
+    );
+    goryak::minrow(8.0, || {
+        goryak::textc(goryak::on_secondary_container(), summary);
+        if goryak::button_secondary("Confirm").show().clicked {
+            if let Err(message) = confirm_pending_replacement(sim, uiworld) {
+                *uiworld.write::<ErrorTooltip>() = ErrorTooltip::new(message);
+            }
+        }
+        if goryak::button_secondary("Cancel").show().clicked {
+            uiworld.write::<RoadBuildResource>().pending_replacement = None;
+        }
+    });
+}
+
 fn connection_readout(quote: &ActionPreview) -> String {
     let road = quote.road.as_ref().expect("connection preview has a deck");
     let topology = &road.topology;
@@ -590,6 +714,13 @@ fn connection_readout(quote: &ActionPreview) -> String {
         "{} total  ·  {} setup + {} lanes",
         quote.cost, cost.setup, cost.lanes
     )];
+    if !quote.clearance.buildings.is_empty() {
+        lines.push(format!(
+            "{} for demolition · {} zoned buildings",
+            quote.clearance.cost,
+            quote.clearance.buildings.len()
+        ));
+    }
     let added_junctions = topology
         .junctions
         .iter()
@@ -801,6 +932,9 @@ pub struct RoadBuildResource {
     pub height_reference: HeightReference,
     pub(crate) tram_track: Option<TramTrack>,
     pub(crate) tram_readout: Option<(bool, String)>,
+    /// A road placement that must clear zoned buildings first, waiting for the
+    /// "Confirm before bulldozing" bar (item 1).
+    pub pending_replacement: Option<PendingRoadReplacement>,
     tram_click: TramClick<(Tool, TramTrack)>,
     tram_scope: Option<(TramRevision, Tool)>,
     tram_target: Option<((TramRevision, Tool), MapProject)>,
@@ -1079,11 +1213,12 @@ impl RoadBuildResource {
         command: &WorldCommand,
         selecting: bool,
     ) -> (Option<&Result<ActionPreview, Rejection>>, bool) {
-        let WorldCommand::MapMakeConnection {
+        let WorldCommand::MapReplaceConnection {
             from,
             to,
             inter,
             pat,
+            ..
         } = command
         else {
             unreachable!("road tool previews a connection");
@@ -1134,8 +1269,9 @@ impl RoadBuildResource {
 
     pub(crate) fn cancel_placement(&mut self) -> bool {
         self.clear_tram_preview();
+        let had_pending = self.pending_replacement.take().is_some();
         if matches!(self.build_state, Hover) {
-            return false;
+            return had_pending;
         }
         self.build_state = Hover;
         self.preview.clear();
@@ -1484,7 +1620,310 @@ impl RoadBuildResource {
 mod tests {
     use super::*;
     use geom::{vec2, vec3};
-    use simulation::map::Environment;
+    use simulation::map::{BuildingKind, Environment};
+    use simulation::souls::demolition::demolition_quote;
+
+    /// Item 1 fixture: a flat city with one road and a developed growable house on its
+    /// first lot; the crossing connection runs through that lot's centre line.
+    fn replacement_fixture() -> (Simulation, BuildingID, WorldCommand) {
+        let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+        let ground = |x| MapProject {
+            pos: vec3(x, 100.0, 0.0),
+            kind: ProjectKind::Ground,
+        };
+        let mut batch = WorldCommands::from(vec![WorldCommand::MapMakeConnection {
+            from: ground(100.0),
+            to: ground(340.0),
+            inter: None,
+            pat: LanePatternBuilder::default().build(),
+        }]);
+        batch.track_construction(&sim);
+        sim.apply_commands(batch.iter());
+        let lot = sim.map().lots().keys().next().unwrap();
+        let shape = sim
+            .map()
+            .lots()
+            .values()
+            .find(|candidate| candidate.id == lot)
+            .unwrap()
+            .shape;
+        let house = place_developed_house(&mut sim, lot);
+        let min_y = shape
+            .corners
+            .iter()
+            .map(|c| c.y)
+            .fold(f32::INFINITY, f32::min);
+        let across = WorldCommand::MapReplaceConnection {
+            quote: None,
+            from: MapProject {
+                pos: vec3(shape.center().x, min_y - 2.0, 0.0),
+                kind: ProjectKind::Ground,
+            },
+            // Stops 19 m short of the road centre line: outside junctions, decks keep
+            // their half-widths apart.
+            to: MapProject {
+                pos: vec3(shape.center().x, 100.0 - 19.0, 0.0),
+                kind: ProjectKind::Ground,
+            },
+            inter: None,
+            pat: LanePatternBuilder::default().build(),
+        };
+        (sim, house, across)
+    }
+
+    fn place_developed_house(sim: &mut Simulation, lot: simulation::map::LotID) -> BuildingID {
+        use simulation::map::{Density, ZoneCell, ZoneKind};
+        sim.place_zoned_growable(
+            lot,
+            ZoneCell {
+                kind: ZoneKind::Residential,
+                density: Density::Medium,
+            },
+        )
+        .unwrap()
+        .building
+    }
+
+    #[test]
+    fn roadtools_replace_rejects_an_expired_confirmation_without_staging_a_prefix() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let (mut sim, house, across) = replacement_fixture();
+        let WorldCommand::MapReplaceConnection { from, to, .. } = across else {
+            unreachable!()
+        };
+        let uiw = ui(Tool::RoadbuildStraight);
+        click_through(&sim, &uiw, &[from.pos.xy(), to.pos.xy()]);
+        assert!(uiw
+            .read::<RoadBuildResource>()
+            .pending_replacement
+            .is_some());
+        // A separate action has already claimed this site.
+        let quote = demolition_quote(&sim, house).unwrap().quote;
+        sim.apply_commands([&WorldCommand::MapStartDemolition { site: house, quote }]);
+        assert!(confirm_pending_replacement(&sim, &uiw).is_err());
+        assert!(uiw.commands().is_empty());
+        assert!(uiw
+            .read::<RoadBuildResource>()
+            .pending_replacement
+            .is_none());
+    }
+
+    #[test]
+    fn roadtools_replace_does_not_demolish_if_the_road_is_unaffordable() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let (mut sim, house, across) = replacement_fixture();
+        let WorldCommand::MapReplaceConnection { from, to, .. } = across else {
+            unreachable!()
+        };
+        let uiw = ui(Tool::RoadbuildStraight);
+        click_through(&sim, &uiw, &[from.pos.xy(), to.pos.xy()]);
+        confirm_pending_replacement(&sim, &uiw).unwrap();
+        let money = demolition_quote(&sim, house).unwrap().quote.price;
+        sim.write::<simulation::economy::Government>().money = money;
+        let mut batch = std::mem::take(&mut *uiw.commands());
+        batch.track_construction(&sim);
+        sim.apply_commands(batch.iter());
+        assert_eq!(sim.map().get(house).unwrap().kind, BuildingKind::House);
+        assert_eq!(sim.read::<simulation::economy::Government>().money, money);
+        assert_eq!(sim.map().roads().len(), 1);
+    }
+
+    /// Item 1: a zoned growable building in a new road's path is cleared by the road
+    /// batch and restored by a single undo.
+    #[test]
+    fn roadtools_replace_clears_zoned_buildings_in_one_undoable_step() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let (mut sim, house, across) = replacement_fixture();
+        assert!(sim.map().get(house).unwrap().development().is_some());
+
+        // The new connection crosses the house's lot: the preview must offer replacement.
+        let preview = across.preview(&sim).expect("preview prepares");
+        assert_eq!(preview.clearance.buildings, BTreeSet::from([house]));
+        let price = demolition_quote(&sim, house).unwrap().quote.price;
+        assert_eq!(preview.clearance.cost, price);
+        assert_eq!(preview.cost, preview.road_cost.unwrap().total() + price);
+        let mut edit = across;
+        let WorldCommand::MapReplaceConnection { quote, .. } = &mut edit else {
+            unreachable!()
+        };
+        *quote = preview.replacement_quote;
+        let mut batch = WorldCommands::from(vec![edit]);
+        batch.track_construction(&sim);
+        sim.apply_commands(batch.iter());
+        assert!(sim.map().get(house).is_none());
+        let roads_before = sim.map().roads().len();
+
+        sim.apply_commands([&WorldCommand::UndoConstruction]);
+        assert!(
+            sim.map().get(house).is_some(),
+            "one undo restores the cleared house"
+        );
+        assert_eq!(
+            sim.map().roads().len(),
+            roads_before - 1,
+            "and the road laid over it"
+        );
+    }
+
+    /// Item 1: a special (service) building keeps blocking the deck with the existing
+    /// command message; it is never auto-demolished.
+    #[test]
+    fn roadtools_replace_blocks_special_buildings_with_a_message() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let mut sim = Simulation::new_authored_flat(2, 6042).unwrap();
+        let ground = |x| MapProject {
+            pos: vec3(x, 100.0, 0.0),
+            kind: ProjectKind::Ground,
+        };
+        let mut batch = WorldCommands::from(vec![WorldCommand::MapMakeConnection {
+            from: ground(100.0),
+            to: ground(340.0),
+            inter: None,
+            pat: LanePatternBuilder::default().build(),
+        }]);
+        batch.track_construction(&sim);
+        sim.apply_commands(batch.iter());
+        let road = sim.map().roads().keys().next().unwrap();
+        sim.write::<simulation::economy::progression::ProgressionState>()
+            .mode = simulation::economy::progression::ProgressionMode::FreeBuild;
+        let park_proto = prototypes::GoodsCompanyID::new("park");
+        sim.apply_commands([&WorldCommand::MapBuildSpecialBuilding {
+            pos: geom::OBB::new(geom::vec2(220.0, 130.0), Vec2::Y, 15.0, 15.0),
+            kind: BuildingKind::GoodsCompany(park_proto),
+            gen: park_proto.prototype().bgen,
+            zone: None,
+            connected_road: Some(road),
+        }]);
+        let map = sim.map();
+        let park = map
+            .buildings()
+            .keys()
+            .find(|id| matches!(map.get(*id).unwrap().kind, BuildingKind::GoodsCompany(_)))
+            .expect("the service building is on the map");
+        assert!(
+            map.get(park).unwrap().development().is_none(),
+            "a service building is not a zoned growable"
+        );
+
+        // The crossing passes through the service building, north of the deck.
+        let across = WorldCommand::MapReplaceConnection {
+            quote: None,
+            from: MapProject {
+                pos: vec3(220.0, 120.0, 0.0),
+                kind: ProjectKind::Ground,
+            },
+            to: MapProject {
+                pos: vec3(220.0, 140.0, 0.0),
+                kind: ProjectKind::Ground,
+            },
+            inter: None,
+            pat: LanePatternBuilder::default().build(),
+        };
+        assert_eq!(
+            across.preview(&sim).unwrap_err(),
+            Rejection::ProtectedPlacementBuilding
+        );
+        // The tool refuses the placement client-side with the existing message.
+        let ui = ui(Tool::RoadbuildStraight);
+        click_through(&sim, &ui, &[vec2(220.0, 120.0), vec2(220.0, 140.0)]);
+        assert!(
+            ui.commands().as_ref().is_empty(),
+            "the special building blocks the deck"
+        );
+        assert_eq!(
+            ui.read::<ErrorTooltip>().msg.as_deref(),
+            Some(
+                "A protected building blocks this road. Move the road or clear the building first."
+            )
+        );
+    }
+
+    /// Item 1: with "Confirm before bulldozing" the demolish+build batch waits for the
+    /// confirmation bar; confirming stages it as one batch, cancel drops it, and with
+    /// confirmation disabled the same batch is staged at once.
+    #[test]
+    fn roadtools_replace_waits_for_the_confirm_bar_then_stages_one_batch() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let (sim, house, across) = replacement_fixture();
+        let WorldCommand::MapReplaceConnection { from, to, .. } = across else {
+            unreachable!()
+        };
+        let points = [vec2(from.pos.x, from.pos.y), vec2(to.pos.x, to.pos.y)];
+
+        let ui_a = ui(Tool::RoadbuildStraight);
+        assert!(
+            ui_a.read::<crate::gui::windows::settings::Settings>()
+                .confirm_before_bulldozing
+        );
+        click_through(&sim, &ui_a, &points);
+        assert!(
+            ui_a.commands().as_ref().is_empty(),
+            "the batch waits for the confirm bar"
+        );
+        let pending = ui_a
+            .read::<RoadBuildResource>()
+            .pending_replacement
+            .clone()
+            .expect("the plan waits in the confirm bar");
+        assert!(pending.sites.contains(&house));
+        assert!(matches!(
+            pending.connection,
+            WorldCommand::MapReplaceConnection { quote: Some(_), .. }
+        ));
+
+        confirm_pending_replacement(&sim, &ui_a).expect("the quotes hold");
+        assert!(ui_a
+            .read::<RoadBuildResource>()
+            .pending_replacement
+            .is_none());
+        let staged = ui_a.commands();
+        let [edit @ WorldCommand::MapReplaceConnection { quote: Some(_), .. }] = staged.as_ref()
+        else {
+            panic!("expected exactly one quoted replacement")
+        };
+        assert_eq!(
+            edit.preview(&sim).unwrap().clearance.buildings,
+            BTreeSet::from([house])
+        );
+        // Cancel drops the plan without staging anything.
+        let ui_cancel = ui(Tool::RoadbuildStraight);
+        click_through(&sim, &ui_cancel, &points);
+        assert!(ui_cancel
+            .read::<RoadBuildResource>()
+            .pending_replacement
+            .is_some());
+        ui_cancel.write::<RoadBuildResource>().cancel_placement();
+        assert!(ui_cancel
+            .read::<RoadBuildResource>()
+            .pending_replacement
+            .is_none());
+        assert!(ui_cancel.commands().as_ref().is_empty());
+
+        // With confirmation disabled the same batch is staged at once.
+        let ui_direct = ui(Tool::RoadbuildStraight);
+        ui_direct
+            .write::<crate::gui::windows::settings::Settings>()
+            .confirm_before_bulldozing = false;
+        click_through(&sim, &ui_direct, &points);
+        let staged = ui_direct.commands();
+        let [edit @ WorldCommand::MapReplaceConnection { quote: Some(_), .. }] = staged.as_ref()
+        else {
+            panic!("expected exactly one quoted replacement")
+        };
+        assert_eq!(
+            edit.preview(&sim).unwrap().clearance.buildings,
+            BTreeSet::from([house])
+        );
+        assert!(ui_direct
+            .read::<RoadBuildResource>()
+            .pending_replacement
+            .is_none());
+    }
 
     #[test]
     fn roadtools_p11_uses_the_wide_preset_in_straight_and_curved_placement() {
@@ -1514,7 +1953,12 @@ mod tests {
             roadbuild(&sim, &ui);
 
             let commands = ui.commands();
-            let [command @ WorldCommand::MapMakeConnection { inter, pat, .. }] = commands.as_ref()
+            let [command @ WorldCommand::MapReplaceConnection {
+                quote: Some(_),
+                inter,
+                pat,
+                ..
+            }] = commands.as_ref()
             else {
                 panic!("expected one pedestrian street placement");
             };
@@ -1534,7 +1978,8 @@ mod tests {
         simulation::init::init();
         let sim = Simulation::new_authored_flat(1, 0).unwrap();
         let mut state = RoadBuildResource::default();
-        let command = |y| WorldCommand::MapMakeConnection {
+        let command = |y| WorldCommand::MapReplaceConnection {
+            quote: None,
             from: MapProject::ground(vec3(70.0, 100.0, 0.0)),
             to: MapProject::ground(vec3(190.0, 170.0, 0.0)),
             inter: Some(vec2(145.0, y)),
@@ -1754,7 +2199,10 @@ mod tests {
             match tool {
                 Tool::RoadbuildStraight => {
                     let queued = ui.commands();
-                    let [WorldCommand::MapMakeConnection { to, .. }] = queued.as_ref() else {
+                    let [WorldCommand::MapReplaceConnection {
+                        quote: Some(_), to, ..
+                    }] = queued.as_ref()
+                    else {
                         panic!("expected one road command");
                     };
                     assert!(to.pos.xy().is_close(snapped, 0.001));
@@ -2146,7 +2594,12 @@ mod tests {
         click_through(&city.sim, &ui, &[start, control, end]);
 
         let commands = std::mem::take(&mut *ui.commands());
-        let [WorldCommand::MapMakeConnection { inter, .. }] = commands.as_ref() else {
+        let [WorldCommand::MapReplaceConnection {
+            quote: Some(_),
+            inter,
+            ..
+        }] = commands.as_ref()
+        else {
             panic!(
                 "curved placement queued {:?} (state {:?})",
                 commands.as_ref(),
@@ -2197,7 +2650,7 @@ mod tests {
         assert!(
             matches!(
                 commands.as_ref(),
-                [WorldCommand::MapMakeConnection { inter: Some(p), .. }] if *p == control
+                [WorldCommand::MapReplaceConnection { quote: Some(_), inter: Some(p), .. }] if *p == control
             ),
             "{:?}",
             commands.as_ref()

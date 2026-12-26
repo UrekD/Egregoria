@@ -400,6 +400,39 @@ fn construction_history_restores_roundabout_geometry() {
     };
     let quote = convert(None).preview(&sim).unwrap().roundabout_quote;
     assert!(quote.is_some());
+    // Even an earlier paid command must not authorize an unquoted conversion.
+    let site = sim
+        .map_mut()
+        .build_special_building(
+            &geom::OBB::new(geom::vec2(210.0, 210.0), geom::Vec2::X, 4.0, 4.0),
+            crate::map::BuildingKind::House,
+            prototypes::BuildingGen::NoWalkway {
+                door_pos: geom::Vec2::ZERO,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    sim.write::<crate::map_dynamic::BuildingInfos>()
+        .insert(site);
+    let demolition = WorldCommand::MapStartDemolition {
+        site,
+        quote: crate::souls::demolition::demolition_quote(&sim, site)
+            .unwrap()
+            .quote,
+    };
+    apply(&mut sim, &[demolition, convert(None)]);
+    assert!(sim.read::<CommandOutcomes>().rejections_for(0).is_empty());
+    assert_eq!(
+        sim.read::<CommandOutcomes>().rejections_for(1)[0].1,
+        Rejection::StaleRoadQuote
+    );
+    assert!(!sim.map().get(junction).unwrap().is_roundabout());
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(
+        sim.map().get(site).unwrap().kind,
+        crate::map::BuildingKind::House
+    );
     apply(&mut sim, &[convert(quote)]);
     let roundabout = |sim: &Simulation| sim.map().get(junction).unwrap().turn_policy.roundabout;
     assert_eq!(roundabout(&sim), Some(policy));
@@ -937,4 +970,763 @@ fn construction_history_move_uses_shared_work_before_authorizing_source() {
         Err(Rejection::LandDenied(LandDenial::ProtectedGateway))
     ));
     assert!(sim.map().get(site).is_some());
+}
+
+fn ring_house_fixture() -> (Simulation, crate::map::BuildingID, WorldCommand) {
+    use crate::map::RoundaboutPolicy;
+    super::init_test_simulation();
+    let mut city = Simulation::new_with_options(SimulationOptions {
+        terrain_size: 1,
+        save_replay: false,
+        ..SimulationOptions::LEGACY
+    });
+    let center = vec3(250., 300., 0.);
+    {
+        let mut map = city.map_mut();
+        let pattern = LanePatternBuilder::default().build();
+        let (id, _) = map
+            .make_connection(
+                MapProject::ground(vec3(400., 300., 0.)),
+                MapProject::ground(center),
+                None,
+                &pattern,
+            )
+            .unwrap();
+        let joint = MapProject {
+            pos: map.get(id).unwrap().pos,
+            kind: ProjectKind::Intersection(id),
+        };
+        for end in [
+            vec3(250., 450., 0.),
+            vec3(100., 300., 0.),
+            vec3(250., 150., 0.),
+        ] {
+            map.make_connection(joint, MapProject::ground(end), None, &pattern)
+                .unwrap();
+        }
+    }
+    let (inter, mut turn, light, lot) = {
+        let map = city.map();
+        let joint = map
+            .intersections()
+            .values()
+            .find(|j| j.roads.len() == 4)
+            .unwrap();
+        let lot = map
+            .lots()
+            .values()
+            .min_by_key(|lot| lot.shape.center().distance2(center.xy()) as i32)
+            .unwrap();
+        (joint.id, joint.turn_policy, joint.light_policy, lot.id)
+    };
+    let house = grow_house(&mut city, lot);
+    turn.roundabout = Some(RoundaboutPolicy {
+        radius: RoundaboutPolicy::MAX_RADIUS,
+    });
+    let convert = WorldCommand::MapConvertRoundabout {
+        inter,
+        turn,
+        light,
+        force: false,
+        quote: None,
+    };
+    (city, house, convert)
+}
+
+#[test]
+fn replacement_roundabout_quotes_clearance_undo_replay() {
+    use crate::map::BuildingKind;
+    let (mut sim, house, mut convert) = ring_house_fixture();
+    let (playback, _, _) = ring_house_fixture();
+    let preview = convert.preview(&sim).unwrap();
+    assert!(preview.clearance.buildings.contains(&house));
+    assert!(preview.cost > prototypes::Money::ZERO);
+    let WorldCommand::MapConvertRoundabout { inter, quote, .. } = &mut convert else {
+        unreachable!()
+    };
+    let junction = *inter;
+    *quote = preview.roundabout_quote;
+    assert!(quote.is_some());
+    let balance = sim.read::<Government>().money;
+    sim.write::<Government>().money = prototypes::Money::ZERO;
+    apply(&mut sim, std::slice::from_ref(&convert));
+    assert_eq!(
+        sim.read::<CommandOutcomes>().rejections_for(0)[0].1,
+        Rejection::InsufficientFunds
+    );
+    assert!(!sim.map().get(junction).unwrap().is_roundabout());
+    assert_eq!(sim.map().get(house).unwrap().kind, BuildingKind::House);
+    sim.write::<Government>().money = balance;
+    replay_edits(&mut sim, playback, convert);
+    assert!(sim.map().get(junction).unwrap().is_roundabout());
+    assert!(sim.map().get(house).is_none());
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(sim.map().get(house).unwrap().kind, BuildingKind::House);
+    assert!(!sim.map().get(junction).unwrap().is_roundabout());
+    reopen_and_continue(&mut sim);
+}
+
+/// Item 4: a service building inside the ring keeps blocking the conversion
+/// with a clear reason, even when force is offered; the tool must never stage
+/// its demolition.
+#[test]
+fn roundabout_refuses_a_service_building_inside_the_ring() {
+    use super::TestCtx;
+    use crate::map::{BuildingKind, RoundaboutPolicy};
+    use geom::{vec2, Vec2, OBB};
+    use prototypes::BuildingGen;
+
+    let ctx = TestCtx::new();
+    let center = vec3(250.0, 300.0, 0.0);
+    for end in [
+        vec3(410.0, 300.0, 0.0),
+        vec3(250.0, 470.0, 0.0),
+        vec3(100.0, 300.0, 0.0),
+        vec3(250.0, 150.0, 0.0),
+    ] {
+        ctx.build_roads(&[center, end]);
+    }
+    let (junction, mut turn, light) = {
+        let map = ctx.g.map();
+        let joint = map
+            .intersections()
+            .values()
+            .find(|joint| joint.pos.xy() == center.xy())
+            .expect("the new four-arm junction sits at the authored center");
+        assert_eq!(joint.roads.len(), 4);
+        (joint.id, joint.turn_policy, joint.light_policy)
+    };
+    let site = ctx
+        .g
+        .map_mut()
+        .build_special_building(
+            &OBB::new(vec2(262.0, 312.0), Vec2::X, 4.0, 4.0),
+            BuildingKind::ExternalTrading,
+            BuildingGen::NoWalkway {
+                door_pos: Vec2::ZERO,
+            },
+            None,
+            None,
+        )
+        .expect("a service building goes up beside the junction");
+    ctx.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .insert(site);
+
+    turn.roundabout = Some(RoundaboutPolicy {
+        radius: RoundaboutPolicy::min_radius(4).unwrap(),
+    });
+    let convert = |force, quote| WorldCommand::MapConvertRoundabout {
+        inter: junction,
+        turn,
+        light,
+        force,
+        quote,
+    };
+    let plain = convert(false, None).preview(&ctx.g);
+    assert!(
+        matches!(plain, Err(Rejection::BuildingOverlap)),
+        "the service building blocks the plain conversion: {plain:?}"
+    );
+    let forced = convert(true, None).preview(&ctx.g);
+    assert!(
+        matches!(forced, Err(Rejection::ProtectedPlacementBuilding)),
+        "the service building keeps blocking even under force: {forced:?}"
+    );
+    assert!(ctx.g.map().get(site).is_some());
+    assert!(!ctx.g.map().get(junction).unwrap().is_roundabout());
+}
+
+fn grow_house(sim: &mut Simulation, lot: crate::map::LotID) -> crate::map::BuildingID {
+    use crate::map::{Density, ZoneCell, ZoneKind};
+    let zone = ZoneCell {
+        kind: ZoneKind::Residential,
+        density: Density::Medium,
+    };
+    let id = sim.place_zoned_growable(lot, zone).unwrap().building;
+    assert!(sim.map().get(id).unwrap().development().is_some());
+    id
+}
+
+// Replay the recorded batches on the same authored fixture. Growth in these small
+// fixtures is seeded directly, outside the command stream.
+fn replay_edits(sim: &mut Simulation, mut playback: Simulation, edit: WorldCommand) {
+    use common::saveload::{Bincode, Encoder};
+    let original = sim.read::<Replay>().clone();
+    sim.write::<Replay>().enabled = true;
+    playback.write::<Replay>().enabled = true;
+    let start = sim.read::<Replay>().command_count();
+    for command in [
+        edit,
+        WorldCommand::UndoConstruction,
+        WorldCommand::RedoConstruction,
+    ] {
+        let before = sim.read::<Replay>().command_count();
+        apply(sim, &[command]);
+        let replay: Replay =
+            Bincode::decode(&Bincode::encode(&*sim.read::<Replay>()).unwrap()).unwrap();
+        assert_eq!(replay.command_count(), before + 2);
+        playback.apply_commands(replay.commands(before..replay.command_count()));
+        for city in [&*sim, &playback] {
+            let outcomes = city.read::<CommandOutcomes>();
+            assert!(
+                outcomes.rejections_for(0).is_empty(),
+                "{:?}",
+                outcomes.rejections_for(0)
+            );
+        }
+        compare_cities(sim, &playback);
+    }
+    assert_eq!(sim.read::<Replay>().command_count(), start + 6);
+    *sim.write::<Replay>() = original;
+}
+
+fn road_house_fixture() -> (Simulation, crate::map::BuildingID) {
+    let mut city = flat_city();
+    apply(&mut city, &[road(100.0, 340.0)]);
+    let lot = city.map().lots().keys().next().unwrap();
+    let house = grow_house(&mut city, lot);
+    (city, house)
+}
+
+#[test]
+fn replacement_auto_abandonment_quote_undo_replay() {
+    use crate::souls::demolition::{demolition_quote, demolition_status};
+    let (mut active, house) = road_house_fixture();
+    let (mut sim, _) = road_house_fixture();
+    let (playback, _) = road_house_fixture();
+    for city in [&sim, &playback] {
+        crate::service_demand::ServiceDemand::enable(city);
+        assert!(city.map_mut().mark_growable_abandoned(house, 0));
+    }
+    let quote = demolition_quote(&sim, house).unwrap().quote;
+    let edit = WorldCommand::MapStartDemolition { site: house, quote };
+    apply(&mut active, std::slice::from_ref(&edit));
+    assert_eq!(
+        active.read::<CommandOutcomes>().rejections_for(0),
+        &[("MapStartDemolition", Rejection::StaleDemolitionQuote)]
+    );
+    assert!(demolition_status(&active, house).is_none());
+    replay_edits(&mut sim, playback, edit);
+    assert!(demolition_status(&sim, house).unwrap().phase.is_some());
+    reopen(&sim);
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert!(sim.map().get(house).unwrap().is_abandoned_growable());
+    assert!(demolition_status(&sim, house).is_none());
+}
+
+fn compare_cities(sim: &Simulation, other: &Simulation) {
+    let a = sim.hashes();
+    let b = other.hashes();
+    for (name, value) in &a {
+        assert_eq!(b.get(name), Some(value), "{name:?} differs");
+    }
+    assert_eq!(a, b);
+}
+
+fn reopen(sim: &Simulation) -> Simulation {
+    let snapshot = sim
+        .encode_slot(crate::SnapshotRevision::new(1))
+        .unwrap()
+        .into_snapshot_bytes();
+    let restored = Simulation::load_compressed_snapshot(&snapshot, 64 * 1024 * 1024).unwrap();
+    compare_cities(sim, &restored);
+    restored
+}
+
+fn reopen_and_continue(sim: &mut Simulation) {
+    let mut restored = reopen(sim);
+    restored.tick(&mut Simulation::schedule(), []);
+    sim.tick(&mut Simulation::schedule(), []);
+    compare_cities(sim, &restored);
+}
+
+fn road_over(sim: &Simulation, house: crate::map::BuildingID) -> WorldCommand {
+    let shape = sim.map().lot_origin(house).unwrap().shape;
+    let center = shape.center();
+    let side = (center.y - 100.).signum();
+    let project = |distance| MapProject::ground(vec3(center.x, 100. + side * distance, 0.));
+    WorldCommand::MapReplaceConnection {
+        from: project(65.),
+        to: project(19.),
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+        quote: None,
+    }
+}
+
+#[test]
+fn replacement_prices_match_government_estimates() {
+    let (sim, house) = road_house_fixture();
+    let road = road_over(&sim, house);
+    let (junction, _, ring) = ring_house_fixture();
+    for (city, action) in [(&sim, road), (&junction, ring)] {
+        let quoted = action.preview(city).unwrap().cost;
+        assert!(quoted > prototypes::Money::ZERO);
+        assert_eq!(Government::action_cost(&action, city), quoted);
+    }
+}
+
+#[test]
+fn replacement_road_combined_price_undo_replay_and_reopen() {
+    let (mut sim, house) = road_house_fixture();
+    let (playback, _) = road_house_fixture();
+    for city in [&sim, &playback] {
+        crate::service_demand::ServiceDemand::enable(city);
+    }
+    let mut edit = road_over(&sim, house);
+    let preview = edit.preview(&sim).unwrap();
+    let price = crate::souls::demolition::demolition_quote(&sim, house)
+        .unwrap()
+        .quote
+        .price;
+    assert!(preview.clearance.buildings.contains(&house));
+    assert_eq!(preview.cost, preview.road_cost.unwrap().total() + price);
+    let WorldCommand::MapReplaceConnection { quote, .. } = &mut edit else {
+        unreachable!()
+    };
+    *quote = preview.replacement_quote;
+    assert!(quote.is_some());
+    let funds = sim.read::<Government>().money;
+    replay_edits(&mut sim, playback, edit);
+    assert_eq!(
+        sim.read::<Government>().money,
+        funds - preview.cost - preview.cost
+    );
+    assert!(sim.map().get(house).is_none());
+    assert_eq!(sim.map().roads().len(), 2);
+    reopen_and_continue(&mut sim);
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(sim.map().roads().len(), 1);
+    assert!(sim.map().get(house).unwrap().development().is_some());
+    assert!(sim
+        .read::<crate::souls::residence::Residences>()
+        .by_building
+        .contains_key(&house));
+    reopen_and_continue(&mut sim);
+}
+
+#[test]
+fn replacement_rejected_segment_keeps_its_house_and_prior_segment_is_undoable() {
+    let (mut sim, house) = road_house_fixture();
+    let mut edit = road_over(&sim, house);
+    let terms = edit.preview(&sim).unwrap().replacement_quote.unwrap();
+    let WorldCommand::MapReplaceConnection { quote, .. } = &mut edit else {
+        unreachable!()
+    };
+    *quote = Some(terms ^ 1);
+    let mut first = road(500., 700.);
+    if let WorldCommand::MapMakeConnection { from, to, pat, .. } = first {
+        first = WorldCommand::MapReplaceConnection {
+            from,
+            to,
+            pat,
+            inter: None,
+            quote: None,
+        };
+        let terms = first.preview(&sim).unwrap().replacement_quote;
+        if let WorldCommand::MapReplaceConnection { quote, .. } = &mut first {
+            *quote = terms;
+        }
+    }
+    let balance = sim.read::<Government>().money;
+    let cost = first.preview(&sim).unwrap().cost;
+    apply(&mut sim, &[first, edit]);
+    assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+    assert_eq!(
+        sim.read::<CommandOutcomes>().rejections_for(1)[0].1,
+        Rejection::StaleRoadQuote
+    );
+    assert_eq!(sim.read::<Government>().money, balance - cost);
+    assert_eq!(sim.map().roads().len(), 2);
+    assert!(sim.map().get(house).unwrap().development().is_some());
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(sim.map().roads().len(), 1);
+    assert!(sim.map().get(house).unwrap().development().is_some());
+}
+
+#[test]
+fn replacement_unoccupied_private_driveway_clears_with_its_house() {
+    use crate::map::{Density, ZoneCell, ZoneKind};
+    let mut city = flat_city();
+    apply(&mut city, &[road(100., 700.)]);
+    let lots = city
+        .map()
+        .lots()
+        .values()
+        .filter(|lot| (200.0..600.0).contains(&lot.shape.center().x))
+        .map(|lot| lot.id)
+        .collect::<Vec<_>>();
+    let (house, parking) = lots
+        .into_iter()
+        .find_map(|lot| {
+            let home = city
+                .place_zoned_growable(
+                    lot,
+                    ZoneCell {
+                        kind: ZoneKind::Residential,
+                        density: Density::Low,
+                    },
+                )
+                .ok()?
+                .building;
+            Some((home, city.building_parking(home)?))
+        })
+        .expect("one low-density house has a driveway");
+    let entrance = parking.entrance_pos;
+    let side = (city.map().lot_origin(house).unwrap().shape.center().y - 100.).signum();
+    let mut edit = WorldCommand::MapReplaceConnection {
+        from: MapProject::ground(vec3(entrance.x, 100. + side * 70., 0.)),
+        to: MapProject {
+            pos: vec3(entrance.x, 100., 0.),
+            kind: ProjectKind::Road(parking.entrance.road),
+        },
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+        quote: None,
+    };
+    let preview = edit
+        .preview(&city)
+        .expect("a driveway inside the approved parcel clears too");
+    assert!(preview.clearance.buildings.contains(&house));
+    let WorldCommand::MapReplaceConnection { quote, .. } = &mut edit else {
+        unreachable!()
+    };
+    *quote = preview.replacement_quote;
+    apply(&mut city, &[edit]);
+    assert!(city.map().get(house).is_none());
+    assert!(city.building_parking(house).is_none());
+    apply(&mut city, &[WorldCommand::UndoConstruction]);
+    assert_eq!(city.map().roads().len(), 1);
+    assert_eq!(
+        city.building_parking(house).unwrap().entrance,
+        parking.entrance
+    );
+    reopen_and_continue(&mut city);
+    apply(&mut city, &[WorldCommand::RedoConstruction]);
+    assert!(city.map().get(house).is_none());
+    reopen_and_continue(&mut city);
+    apply(&mut city, &[WorldCommand::UndoConstruction]);
+    assert_eq!(
+        city.building_parking(house).unwrap().entrance,
+        parking.entrance
+    );
+    reopen_and_continue(&mut city);
+}
+
+#[test]
+fn replacement_changed_footprint_and_manual_house_fail_closed() {
+    let (mut city, house) = road_house_fixture();
+    let mut approved = road_over(&city, house);
+    let price = approved.preview(&city).unwrap().replacement_quote.unwrap();
+    let WorldCommand::MapReplaceConnection { quote, .. } = &mut approved else {
+        unreachable!()
+    };
+    *quote = Some(price);
+    // A changed site state invalidates the displayed terms without changing the road.
+    assert!(city.map_mut().mark_growable_abandoned(house, 0));
+    let before = city.hashes();
+    apply(&mut city, std::slice::from_ref(&approved));
+    assert_eq!(
+        city.read::<CommandOutcomes>().rejections_for(0)[0].1,
+        Rejection::StaleRoadQuote
+    );
+    assert_eq!(city.hashes(), before);
+
+    let mut manual = flat_city();
+    apply(&mut manual, &[road(100., 340.)]);
+    let lot = manual.map().lots().keys().next().unwrap();
+    apply(&mut manual, &[WorldCommand::MapBuildHouse(lot)]);
+    let site = manual.map().buildings().keys().next().unwrap();
+    assert!(manual.map().lot_origin(site).is_none());
+    assert_eq!(
+        approved.preview(&manual).unwrap_err(),
+        Rejection::ProtectedPlacementBuilding
+    );
+    let before = manual.hashes();
+    apply(&mut manual, &[approved]);
+    assert_eq!(manual.hashes(), before);
+}
+
+#[test]
+fn replacement_many_houses_and_empty_zoned_lots_restore_as_one_edit() {
+    use crate::map::{Density, ZoneGrid, ZoneKind};
+    let mut city = flat_city();
+    apply(&mut city, &[road(100., 700.)]);
+    let lots = city
+        .map()
+        .lots()
+        .values()
+        .filter(|lot| lot.shape.center().y < 100.)
+        .map(|lot| lot.id)
+        .collect::<Vec<_>>();
+    assert!(lots.len() >= 3);
+    let houses = [
+        grow_house(&mut city, lots[0]),
+        grow_house(&mut city, lots[1]),
+    ];
+    let shape = city.map().get(lots[2]).unwrap().shape;
+    apply(
+        &mut city,
+        &[WorldCommand::ZonePaint {
+            area: shape,
+            kind: Some(ZoneKind::Residential),
+            density: Density::Medium,
+        }],
+    );
+    let painted = city.read::<ZoneGrid>().cells().clone();
+    assert!(!painted.is_empty());
+    let mut edit = WorldCommand::MapReplaceConnection {
+        from: MapProject::ground(vec3(100., 75., 0.)),
+        to: MapProject::ground(vec3(700., 75., 0.)),
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+        quote: None,
+    };
+    let preview = edit.preview(&city).unwrap();
+    assert_eq!(preview.clearance.buildings, houses.into_iter().collect());
+    assert!(preview.road.unwrap().topology.zoned_lots.contains(&lots[2]));
+    let WorldCommand::MapReplaceConnection { quote, .. } = &mut edit else {
+        unreachable!()
+    };
+    *quote = preview.replacement_quote;
+    apply(&mut city, &[edit]);
+    assert!(houses.iter().all(|&id| city.map().get(id).is_none()));
+    assert!(city.map().get(lots[2]).is_none());
+    apply(&mut city, &[WorldCommand::UndoConstruction]);
+    assert_eq!(city.map().roads().len(), 1);
+    assert!(houses
+        .iter()
+        .all(|&id| city.map().get(id).unwrap().development().is_some()));
+    assert!(city.map().get(lots[2]).is_some());
+    assert_eq!(city.read::<ZoneGrid>().cells(), &painted);
+    reopen_and_continue(&mut city);
+}
+
+#[test]
+fn construction_history_undo_road_split_restores_curb_bays() {
+    let mut city = flat_city();
+    apply(&mut city, &[road(100., 700.)]);
+    let road = city.map().roads().keys().next().unwrap();
+    let curb_bays = |sim: &Simulation| {
+        let map = sim.map();
+        map.roads()[road]
+            .lanes_iter()
+            .flat_map(|(lane, _)| map.apron_spots(lane))
+            .collect::<Vec<_>>()
+    };
+    let before = curb_bays(&city);
+    assert!(!before.is_empty());
+    let branch = WorldCommand::MapMakeConnection {
+        from: MapProject::ground(vec3(350., 170., 0.)),
+        to: MapProject {
+            pos: vec3(350., 100., 0.),
+            kind: ProjectKind::Road(road),
+        },
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+    };
+    apply(&mut city, &[branch]);
+    assert_eq!(city.map().roads().len(), 3);
+    apply(&mut city, &[WorldCommand::UndoConstruction]);
+    assert_eq!(city.map().roads().len(), 1);
+    assert_eq!(before, curb_bays(&city));
+}
+
+#[test]
+fn replacement_paused_undo_restores_upgrade_progress() {
+    let (mut city, house) = road_house_fixture();
+    city.write::<crate::souls::residence::Residences>()
+        .set_upgrade_streak_for_test(house, 4);
+    let hours = |sim: &Simulation| {
+        crate::souls::development::requirements(sim, house)
+            .unwrap()
+            .eligible_hours
+    };
+    assert_eq!(hours(&city), 4);
+    let mut edit = road_over(&city, house);
+    let terms = edit.preview(&city).unwrap().replacement_quote.unwrap();
+    let WorldCommand::MapReplaceConnection { quote, .. } = &mut edit else {
+        unreachable!()
+    };
+    *quote = Some(terms);
+    apply(&mut city, &[edit]);
+    assert!(city.map().get(house).is_none());
+    apply(&mut city, &[WorldCommand::UndoConstruction]);
+    assert_eq!(hours(&city), 4);
+    assert_eq!(hours(&reopen(&city)), 4);
+}
+
+#[test]
+fn replacement_waits_for_active_demolition() {
+    let (mut city, house) = road_house_fixture();
+    let road = road_over(&city, house);
+    let quote = crate::souls::demolition::demolition_quote(&city, house)
+        .unwrap()
+        .quote;
+    apply(
+        &mut city,
+        &[WorldCommand::MapStartDemolition { site: house, quote }],
+    );
+    assert!(crate::souls::demolition::demolition_status(&city, house)
+        .unwrap()
+        .phase
+        .is_some());
+    assert_eq!(
+        road.preview(&city).unwrap_err(),
+        Rejection::DemolitionInProgress
+    );
+}
+
+#[test]
+fn replacement_diagonal_corner_clearance_uses_strip_distance() {
+    use geom::vec2;
+    for (offset, clears) in [(1.8, false), (1.2, true)] {
+        let mut city = flat_city();
+        city.map_mut()
+            .set_lot_layout(crate::map::LotLayout::Uniform);
+        apply(&mut city, &[road(100., 500.)]);
+        let lot = city
+            .map()
+            .lots()
+            .values()
+            .find(|lot| lot.shape.center().y > 100. && lot.shape.center().x > 200.)
+            .unwrap()
+            .id;
+        let house = grow_house(&mut city, lot);
+        assert!(city.building_parking(house).is_none());
+        let shape = city.map().lot_origin(house).unwrap().shape;
+        let corner = *shape
+            .corners
+            .iter()
+            .max_by(|a, b| (a.x + a.y).total_cmp(&(b.x + b.y)))
+            .unwrap();
+        let pat = LanePatternBuilder::default().build();
+        // Relative to the rear corner the centerline is x + y = offset * radius.
+        let midpoint = corner + geom::Vec2::splat(offset * pat.width() * 0.25);
+        let point = |d| MapProject::ground((midpoint + vec2(d, -d)).z(0.));
+        let mut edit = WorldCommand::MapReplaceConnection {
+            from: point(-19.),
+            to: point(19.),
+            inter: None,
+            pat,
+            quote: None,
+        };
+        let preview = edit.preview(&city).unwrap();
+        assert_eq!(preview.clearance.buildings.contains(&house), clears);
+        let WorldCommand::MapReplaceConnection { quote, .. } = &mut edit else {
+            unreachable!()
+        };
+        *quote = preview.replacement_quote;
+        apply(&mut city, &[edit]);
+        assert_eq!(city.map().roads().len(), 2);
+        assert_eq!(city.map().get(house).is_none(), clears);
+    }
+}
+
+fn occupied_replacement(background: usize, with_vacancies: bool) {
+    use crate::souls::{human::spawn_human, residence::Residences};
+    let mut city = flat_city();
+    city.map_mut()
+        .set_lot_layout(crate::map::LotLayout::Uniform);
+    apply(&mut city, &[road(100., 900.)]);
+    let row = |above: bool| {
+        let map = city.map();
+        let mut lots = map
+            .lots()
+            .values()
+            .filter(|lot| (lot.shape.center().y > 100.) == above)
+            .collect::<Vec<_>>();
+        lots.sort_by(|a, b| a.shape.center().x.total_cmp(&b.shape.center().x));
+        lots.into_iter().map(|lot| lot.id).collect::<Vec<_>>()
+    };
+    let (doomed, safe) = (row(false), row(true));
+    assert!(doomed.len() >= 20);
+    assert_eq!(safe.len(), doomed.len());
+    let mut residents = Vec::new();
+    for &lot in &doomed {
+        let house = grow_house(&mut city, lot);
+        residents.push(spawn_human(&mut city, house).unwrap());
+    }
+    let mut destinations = Vec::new();
+    for (i, &lot) in safe.iter().enumerate() {
+        if !with_vacancies {
+            break;
+        }
+        let home = grow_house(&mut city, lot);
+        destinations.push(home);
+        // Concentrate the background population across the street, leaving
+        // space in every survivor for the displaced residents.
+        let count = background / safe.len() + usize::from(i < background % safe.len());
+        city.write::<Residences>()
+            .by_building
+            .get_mut(&home)
+            .unwrap()
+            .capacity += count as u32;
+        for _ in 0..count {
+            spawn_human(&mut city, home).unwrap();
+        }
+    }
+    let mut edit = WorldCommand::MapReplaceConnection {
+        from: MapProject::ground(vec3(100., 75., 0.)),
+        to: MapProject::ground(vec3(900., 75., 0.)),
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+        quote: None,
+    };
+    let preview = edit.preview(&city).unwrap();
+    assert_eq!(preview.clearance.buildings.len(), doomed.len());
+    let WorldCommand::MapReplaceConnection { quote, .. } = &mut edit else {
+        unreachable!()
+    };
+    *quote = preview.replacement_quote;
+    let start = std::time::Instant::now();
+    apply(&mut city, &[edit]);
+    eprintln!(
+        "Replacement across {} homes with {} residents took {:?}",
+        doomed.len(),
+        background + doomed.len(),
+        start.elapsed()
+    );
+    assert_eq!(city.map().roads().len(), 2);
+    if with_vacancies {
+        assert_eq!(city.world.humans.len(), background + doomed.len());
+        for (resident, destination) in residents.into_iter().zip(destinations) {
+            assert_eq!(city.world.humans[resident].home.house, destination);
+            assert!(city
+                .read::<crate::map_dynamic::BuildingInfos>()
+                .get(destination)
+                .unwrap()
+                .residents
+                .contains(&crate::SoulID::Human(resident)));
+        }
+    } else {
+        assert_eq!(city.world.humans.len(), 0);
+    }
+    if background == 0 {
+        apply(&mut city, &[WorldCommand::UndoConstruction]);
+        assert_eq!(city.map().roads().len(), 1);
+        assert!(preview
+            .clearance
+            .buildings
+            .iter()
+            .all(|&id| city.map().get(id).is_some()));
+        reopen_and_continue(&mut city);
+    }
+}
+
+#[test]
+fn replacement_relocates_directly_to_surviving_homes() {
+    occupied_replacement(0, true);
+}
+
+#[test]
+fn replacement_settles_departures_without_vacancies() {
+    occupied_replacement(0, false);
+}
+
+#[test]
+#[ignore = "large city clearance timing"]
+fn replacement_large_city_clearance() {
+    occupied_replacement(100_000, true);
 }

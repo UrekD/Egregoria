@@ -315,13 +315,51 @@ pub fn properties(uiworld: &UiWorld, width: f32) {
     .hovered;
 }
 
+impl ZoningState {
+    fn overlay_grid(&mut self, world: u64, sim: &Simulation) -> Arc<ZoneGrid> {
+        let zones = sim.read::<ZoneGrid>();
+        let grid = self
+            .overlay_grid
+            .get_or_insert_with(|| (world, Arc::new((*zones).clone())));
+        if grid.0 != world || grid.1.generation() != zones.generation() {
+            *grid = (world, Arc::new((*zones).clone()));
+        }
+        grid.1.clone()
+    }
+}
+
+/// Show the committed zones without a brush or pointer interaction.
+fn road_tool_zone_overlay(sim: &Simulation, uiworld: &UiWorld, state: &mut ZoningState) {
+    let map = sim.map();
+    let world = uiworld.read::<SessionState>().generation;
+    let grid = state.overlay_grid(world, sim);
+    let camera = uiworld.camera();
+    let empty = EligiblePaintCells::default();
+    MapRenderer::queue_zoning_overlay(
+        &map,
+        grid,
+        world,
+        camera.camera.pos.xy(),
+        camera.camera.dist,
+        ZoningPreview {
+            stamp: &empty,
+            pointer: None,
+            hover_radius: 0.0,
+            pitch: state.pitch(),
+            held: false,
+        },
+    );
+}
+
 pub fn zoning(sim: &Simulation, uiworld: &UiWorld) {
     let tool = *uiworld.read::<Tool>();
     let mut state = uiworld.write::<ZoningState>();
     if tool != Tool::Zoning {
         state.cancel_gesture();
         uiworld.write::<InputMap>().rotate_claimed = false;
-        if tool.show_lots() {
+        if tool.is_roadbuild() {
+            road_tool_zone_overlay(sim, uiworld, &mut state);
+        } else if tool.show_lots() {
             let camera = uiworld.camera();
             MapRenderer::draw_zoned_lots(
                 &sim.map(),
@@ -446,14 +484,7 @@ pub fn zoning(sim: &Simulation, uiworld: &UiWorld) {
     }
 
     let world = uiworld.read::<SessionState>().generation;
-    let zones = sim.read::<ZoneGrid>();
-    let grid = state
-        .overlay_grid
-        .get_or_insert_with(|| (world, Arc::new((*zones).clone())));
-    if grid.0 != world || grid.1.generation() != zones.generation() {
-        *grid = (world, Arc::new((*zones).clone()));
-    }
-    let grid = grid.1.clone();
+    let grid = state.overlay_grid(world, sim);
     let (stamp, denied) = ZoneGrid::preview_paint_stroke(&map, &areas, kind, state.density)
         .unwrap_or_else(|denied| (EligiblePaintCells::default(), Some(denied)));
     let warning = MapRenderer::queue_zoning_overlay(
@@ -733,6 +764,59 @@ mod tests {
             *uiw.read::<Tool>() == Tool::Hand,
             "a click with no unzone stroke still closes"
         );
+    }
+
+    /// Owner 12-12 (PI-UX-ROADS-ZONES-3 item 3): while a road tool places roads, the zone
+    /// overlay must be drawn so the player sees which zones the road will cut/create.
+    fn overlay_frame(tool: Tool) -> bool {
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let ctx = scenarios::ScenarioCtx::new(simulation::SimulationOptions {
+            terrain_size: 4,
+            save_replay: false,
+            ..simulation::SimulationOptions::LEGACY
+        });
+        let mut uiw = UiWorld::with_defaults();
+        uiw.insert(crate::rendering::OrbitCamera::from_camera(
+            geom::Camera::new(geom::Vec3::ZERO, 1280.0, 720.0),
+        ));
+        *uiw.write::<Tool>() = tool;
+        MapRenderer::discard_zoning_preview();
+        zoning_frame(&uiw, &ctx.sim, false, false, Vec2::splat(1500.0));
+        assert!(uiw.commands().is_empty());
+        MapRenderer::discard_stale_zoning_request(&uiw);
+        MapRenderer::zoning_overlay_queued()
+    }
+
+    #[test]
+    fn uxr3_road_tools_request_the_zone_overlay_while_placing() {
+        for (tool, name) in [
+            (Tool::RoadbuildStraight, "RoadbuildStraight"),
+            (Tool::RoadbuildCurved, "RoadbuildCurved"),
+            (Tool::LocalOneWay, "LocalOneWay"),
+        ] {
+            assert!(
+                overlay_frame(tool),
+                "{name} must show the zone overlay while placing roads"
+            );
+        }
+    }
+
+    #[test]
+    fn uxr3_tools_that_are_not_road_tools_do_not_request_the_zone_overlay() {
+        // Tool::Zoning queues its own overlay (pre-existing) and is not covered here.
+        for (tool, name) in [
+            (Tool::Hand, "Hand"),
+            (Tool::RoadEditor, "RoadEditor"),
+            (Tool::Bulldozer, "Bulldozer"),
+            (Tool::LotBrush, "LotBrush"),
+            (Tool::Terraforming, "Terraforming"),
+        ] {
+            assert!(
+                !overlay_frame(tool),
+                "{name} must not request the zone overlay"
+            );
+        }
     }
 
     #[test]

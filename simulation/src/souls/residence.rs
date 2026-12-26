@@ -55,7 +55,7 @@ impl From<&ResidencePrototype> for Residence {
     }
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ResidenceChecks {
     pub(super) upgrade_streak: u8,
     pub(super) outage_streak: u8,
@@ -64,6 +64,14 @@ pub(super) struct ResidenceChecks {
     pub(super) staffing_company: Option<crate::CompanyID>,
     pub(super) was_staffed: bool,
     pub(super) low_staffing_hours: u8,
+}
+
+/// History owns the site's development counters, including those for a
+/// growable without housing. Staffing belongs to the departed company.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct ResidenceState {
+    pub(crate) home: Option<Residence>,
+    checks: Option<ResidenceChecks>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -113,6 +121,26 @@ fn next_residence_generation() -> u64 {
 }
 
 impl Residences {
+    pub(crate) fn construction_state(&self, id: BuildingID) -> Option<ResidenceState> {
+        let home = self.by_building.get(&id).copied();
+        let checks = self.checks.get(&id).map(|&checks| ResidenceChecks {
+            staffing_company: None,
+            was_staffed: false,
+            low_staffing_hours: 0,
+            ..checks
+        });
+        (home.is_some() || checks.is_some()).then_some(ResidenceState { home, checks })
+    }
+
+    pub(crate) fn restore_construction(&mut self, id: BuildingID, state: ResidenceState) {
+        if let Some(home) = state.home {
+            self.insert(id, home);
+        }
+        if let Some(checks) = state.checks {
+            self.checks.insert(id, checks);
+        }
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.residence_generation
     }
@@ -175,6 +203,11 @@ impl Residences {
         let changed = residence.water_demand() != next.water_demand();
         *residence = next;
         self.residence_changed(building, changed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_upgrade_streak_for_test(&mut self, building: BuildingID, hours: u8) {
+        self.checks.entry(building).or_default().upgrade_streak = hours;
     }
 
     #[cfg(test)]
@@ -338,7 +371,8 @@ pub(super) fn settle_abandonment(
     }
 }
 
-fn evict_from_homes(
+/// Homes must be sorted by building ID so every source is excluded from relocation.
+pub(super) fn evict_from_homes(
     sim: &mut Simulation,
     homes: &[(BuildingID, Vec3)],
     use_vacancy_index: bool,

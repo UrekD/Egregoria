@@ -900,6 +900,13 @@ fn command_variant_discriminants_pinned() {
             color: 3,
         },
         DistrictRemove { id },
+        MapReplaceConnection {
+            from: ground,
+            to: ground,
+            inter: None,
+            pat: LanePatternBuilder::default().build(),
+            quote: Some(0),
+        },
     ];
     for (tag, command) in cases.into_iter().enumerate() {
         let bytes = Bincode::encode(&command).unwrap();

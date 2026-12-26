@@ -748,8 +748,13 @@ impl MapPatch {
                 map.no_frontage.remove(&id);
             }
         }
-        for (&id, sides) in &self.lane_spots.0 {
+        // A split can reuse a lane slot. SecondaryMap rejects an older
+        // generation while the new one still occupies that slot, so retire
+        // all affected keys before restoring either side of the edit.
+        for &id in self.lane_spots.0.keys() {
             map.parking.lane_spots.remove(id);
+        }
+        for (&id, sides) in &self.lane_spots.0 {
             if let Some(spots) = &sides[to] {
                 map.parking.lane_spots.insert(id, spots.clone());
             }
@@ -838,11 +843,16 @@ impl MapPatch {
             publish_geometry(map, id.into(), sides, from, to, UpdateType::Building);
             map.fire_cohorts
                 .remove(&crate::souls::events::cohort_key(id));
-            if let Some(site) = &sides[to] {
+            if let Some(site) = sides[to]
+                .as_ref()
+                .filter(|site| site.kind != BuildingKind::SiteRemnant)
+            {
                 map.index_fire_candidate(id);
                 map.water_services
                     .building_changed(&map.environment, &map.roads, site);
             } else {
+                // Both clearance and closure retire the live service address.
+                map.service_site_observer.removed(id);
                 map.water_services.building_removed(&map.environment, id);
             }
         }

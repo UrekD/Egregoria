@@ -208,6 +208,10 @@ impl Tool {
         )
     }
 
+    pub(crate) fn shows_zoning(&self) -> bool {
+        *self == Tool::Zoning || self.is_roadbuild()
+    }
+
     pub fn show_arrows(&self) -> bool {
         matches!(
             self,
