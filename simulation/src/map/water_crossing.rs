@@ -2187,10 +2187,18 @@ impl<'map, 'work, 'budget> LocalTopology<'map, 'work, 'budget> {
                 footprint.intersects(shape) && previous.is_none_or(|old| !old.intersects(shape))
             };
             self.work.charge(16)?;
-            if !preview.building_frontages.contains(&id)
-                && newly_touched(&geom::ShapeEnum::OBB(parcel))
-            {
-                preview.building_frontages.insert(id);
+            if !preview.building_frontages.contains(&id) {
+                // A strip against an expanded box overestimates clearance at
+                // corners. Use the same edge distances as vacant road lots.
+                let touched = match footprint {
+                    geom::ShapeEnum::BoldLine(strip) => {
+                        strip.intersects(&geom::Polygon::from(parcel.corners.as_slice()))
+                    }
+                    _ => newly_touched(&geom::ShapeEnum::OBB(parcel)),
+                };
+                if touched {
+                    preview.building_frontages.insert(id);
+                }
             }
             if let Some(zone) = &building.zone {
                 if !preview.building_zones.contains(&id) {

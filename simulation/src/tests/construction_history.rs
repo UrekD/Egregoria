@@ -1577,3 +1577,49 @@ fn replacement_waits_for_active_demolition() {
         Rejection::DemolitionInProgress
     );
 }
+
+#[test]
+fn replacement_diagonal_corner_clearance_uses_strip_distance() {
+    use geom::vec2;
+    for (offset, clears) in [(1.8, false), (1.2, true)] {
+        let mut city = flat_city();
+        city.map_mut()
+            .set_lot_layout(crate::map::LotLayout::Uniform);
+        apply(&mut city, &[road(100., 500.)]);
+        let lot = city
+            .map()
+            .lots()
+            .values()
+            .find(|lot| lot.shape.center().y > 100. && lot.shape.center().x > 200.)
+            .unwrap()
+            .id;
+        let house = grow_house(&mut city, lot);
+        assert!(city.building_parking(house).is_none());
+        let shape = city.map().lot_origin(house).unwrap().shape;
+        let corner = *shape
+            .corners
+            .iter()
+            .max_by(|a, b| (a.x + a.y).total_cmp(&(b.x + b.y)))
+            .unwrap();
+        let pat = LanePatternBuilder::default().build();
+        // Relative to the rear corner the centerline is x + y = offset * radius.
+        let midpoint = corner + geom::Vec2::splat(offset * pat.width() * 0.25);
+        let point = |d| MapProject::ground((midpoint + vec2(d, -d)).z(0.));
+        let mut edit = WorldCommand::MapReplaceConnection {
+            from: point(-19.),
+            to: point(19.),
+            inter: None,
+            pat,
+            quote: None,
+        };
+        let preview = edit.preview(&city).unwrap();
+        assert_eq!(preview.clearance.buildings.contains(&house), clears);
+        let WorldCommand::MapReplaceConnection { quote, .. } = &mut edit else {
+            unreachable!()
+        };
+        *quote = preview.replacement_quote;
+        apply(&mut city, &[edit]);
+        assert_eq!(city.map().roads().len(), 2);
+        assert_eq!(city.map().get(house).is_none(), clears);
+    }
+}
