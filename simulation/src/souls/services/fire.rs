@@ -2629,6 +2629,9 @@ pub(crate) fn recover_edited_truck(sim: &mut Simulation, truck: VehicleID) -> bo
     fleet.routes.recoveries.remove(&truck);
     if fleet.assignments.get(&trip.incident) == Some(&(site, bay)) {
         fleet.assignments.remove(&trip.incident);
+        if let Some(fire) = fire_incident(sim, trip.site).filter(|fire| fire.id == trip.incident) {
+            fleet.incident_started(&fire, elapsed_tick(sim));
+        }
     }
     let station = fleet.stations.get_mut(&site).unwrap();
     station.units[bay as usize].trip = Some(trip);
@@ -6138,7 +6141,7 @@ mod tests {
 
     #[test]
     fn int_c5_edit_recovery_releases_the_active_sweep_before_reload() {
-        let (mut test, station, _, _) = staffed_fire_at_alarm();
+        let (mut test, station, target, _) = staffed_fire_at_alarm();
         for _ in 0..10_000 {
             if service_station(&test.g, station).unwrap().phase == Some(ServiceTripPhase::Merging) {
                 break;
@@ -6151,14 +6154,36 @@ mod tests {
         );
         let truck = test.g.read::<FireFleet>().stations[&station].units[0].truck;
         let claimed = |sim: &Simulation| {
-            sim.read::<ClaimRegistry>().read().unwrap().sweeps().any(|(id, _)| id == truck)
+            sim.read::<ClaimRegistry>()
+                .read()
+                .unwrap()
+                .sweeps()
+                .any(|(id, _)| id == truck)
         };
         assert!(claimed(&test.g));
         assert!(recover_edited_truck(&mut test.g, truck));
         let snapshot = Bincode::encode(&test.g).unwrap();
-        let reloaded = Simulation::decode_snapshot(&snapshot).unwrap();
+        let mut reloaded = Simulation::decode_snapshot(&snapshot).unwrap();
         assert!(!claimed(&reloaded));
         assert_eq!(claimed(&test.g), claimed(&reloaded));
+
+        let fire = fire_incident(&test.g, target).unwrap();
+        let mut schedule = Simulation::schedule();
+        for _ in 0..2_000 {
+            test.tick_fast();
+            reloaded.tick(&mut schedule, []);
+            if reloaded
+                .read::<FireFleet>()
+                .assignments
+                .contains_key(&fire.id)
+            {
+                break;
+            }
+        }
+        for sim in [&test.g, &reloaded] {
+            assert!(sim.read::<FireFleet>().assignments.contains_key(&fire.id));
+        }
+        assert_eq!(test.g.hashes(), reloaded.hashes());
     }
 
     #[test]
