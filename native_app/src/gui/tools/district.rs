@@ -1,9 +1,9 @@
 use crate::gui::notifications::command_message;
 use crate::gui::{ErrorTooltip, GuiState, Tool};
 use crate::inputmap::{InputAction, InputMap, UnitInput};
-use crate::rendering::immediate::ImmediateDraw;
+use crate::rendering::immediate::{ImmediateDraw, SurfaceBatch};
 use crate::uiworld::UiWorld;
-use geom::{vec2, LinearColor, Vec2, OBB};
+use geom::{vec2, LinearColor, Vec2, Vec3, OBB};
 use goryak::{
     button_secondary, minrow, on_secondary_container, padxy, selectable_label_primary, textc,
 };
@@ -15,6 +15,7 @@ use simulation::map::districts::{
 use simulation::map::Environment;
 use simulation::world_command::{Rejection, WorldCommand};
 use simulation::Simulation;
+use std::sync::Arc;
 use yakui::Color;
 
 pub(crate) const PALETTE: [(&str, Color); PALETTE_LEN as usize] = [
@@ -81,6 +82,7 @@ struct OverlayKey {
 struct DistrictOverlay {
     key: OverlayKey,
     fills: Vec<(OBB, f32, LinearColor)>,
+    surfaces: Vec<Arc<SurfaceBatch>>,
 }
 
 impl DistrictTool {
@@ -247,10 +249,15 @@ impl DistrictOverlay {
         for &(area, z, color) in &self.fills {
             draw.obb(area, z).color(color);
         }
+        for batch in &self.surfaces {
+            draw.surface(batch.clone());
+        }
     }
 
     fn build(key: OverlayKey, districts: &Districts, env: &Environment) -> Self {
         let mut fills = Vec::new();
+        let mut slopes = std::collections::BTreeMap::<u8, Vec<[Vec3; 4]>>::new();
+        let mut surfaces = Vec::new();
         let m = DISTRICT_CELL_M;
         for x in key.low.0..=key.high.0 {
             let column = (x, key.low.1)..=(x, key.high.1);
@@ -263,12 +270,19 @@ impl DistrictOverlay {
                         return None;
                     }
                     let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * m;
-                    let area = OBB::new(center, Vec2::X, m, m);
-                    let z = env
-                        .true_height(center)
-                        .unwrap_or_default()
-                        .max(water_floor(env, &area));
-                    Some((y, id, z))
+                    let tiles = cell_tiles(env, center, 0.4);
+                    if let Some(z) = level(&tiles) {
+                        Some((y, id, z))
+                    } else {
+                        let quads = slopes.entry(district.color).or_default();
+                        quads.extend(tiles);
+                        // Limit each vertex buffer to 65,536 vertices.
+                        if quads.len() == 16_384 {
+                            let color = linear_color(swatch(district.color)).a(0.35);
+                            surfaces.push(SurfaceBatch::new(std::mem::take(quads), color));
+                        }
+                        None
+                    }
                 })
                 .peekable();
 
@@ -281,10 +295,20 @@ impl DistrictOverlay {
                 let center = vec2(x as f32 + 0.5, (start + end) as f32 * 0.5) * m;
                 let area = OBB::new(center, Vec2::X, m, (end - start) as f32 * m);
                 let color = linear_color(swatch(districts.defs[&id].color)).a(0.35);
-                fills.push((area, z + 0.4, color));
+                fills.push((area, z, color));
             }
         }
-        Self { key, fills }
+        for (index, quads) in slopes {
+            if !quads.is_empty() {
+                let color = linear_color(swatch(index)).a(0.35);
+                surfaces.push(SurfaceBatch::new(quads, color));
+            }
+        }
+        Self {
+            key,
+            fills,
+            surfaces,
+        }
     }
 }
 
@@ -452,21 +476,58 @@ fn refused_color() -> LinearColor {
     linear_color(Color::rgb(255, 104, 100))
 }
 
+// A district cell covers four 16 m terrain tiles. Sample the nine
+// shared terrain nodes, but take water from inside each half-open tile.
+fn cell_tiles(env: &Environment, center: Vec2, lift: f32) -> [[Vec3; 4]; 4] {
+    let pitch = DISTRICT_CELL_M * 0.5;
+    let origin = center - Vec2::splat(pitch);
+    let upper = env.bounds().ur - Vec2::splat(0.01);
+    let nodes: [Vec3; 9] = std::array::from_fn(|i| {
+        let p = origin + vec2((i % 3) as f32, (i / 3) as f32) * pitch;
+        p.z(env.true_height(p.min(upper)).unwrap_or_default())
+    });
+    std::array::from_fn(|i| {
+        let k = i + i / 2;
+        let inside = nodes[k].xy() + Vec2::splat(pitch * 0.5);
+        let water = env
+            .water_surface_elevation(inside)
+            .unwrap_or(f32::NEG_INFINITY);
+        let mut quad = [k, k + 1, k + 4, k + 3].map(|n| {
+            let p = nodes[n];
+            p.xy().z(p.z.max(water) + lift)
+        });
+        // Match the alternating diagonal of the heightmap at native resolution.
+        let tile = nodes[k].xy() / pitch;
+        let (x, y) = (tile.x as u32, tile.y as u32);
+        if (x + y + x / 2 + y / 2) % 2 != 0 {
+            quad.rotate_left(1);
+        }
+        quad
+    })
+}
+
+fn level(tiles: &[[Vec3; 4]; 4]) -> Option<f32> {
+    let z = tiles[0][0].z;
+    tiles.iter().flatten().all(|p| p.z == z).then_some(z)
+}
+
 fn draw_cell(draw: &mut ImmediateDraw, env: &Environment, (x, y): DCell, color: LinearColor) {
     let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * DISTRICT_CELL_M;
     let side = DISTRICT_CELL_M - 1.0;
     let area = OBB::new(center, Vec2::X, side, side);
-    let water = water_floor(env, &area);
-    let height = env.true_height(center).unwrap_or_default().max(water);
-    draw.obb(area, height + 0.55).color(color.a(0.38));
-    draw_outline(draw, env, &area, water, color);
+    let tiles = cell_tiles(env, center, 0.55);
+    if let Some(height) = level(&tiles) {
+        draw.obb(area, height).color(color.a(0.38));
+    } else {
+        draw.surface(SurfaceBatch::new(tiles.to_vec(), color.a(0.38)));
+    }
+    draw_outline(draw, env, &area, water_floor(env, &area), color);
 }
 
 fn water_floor(env: &Environment, area: &OBB) -> f32 {
-    // The inset corners of a district cell sample its four water tiles.
     area.corners
         .iter()
-        .filter_map(|&p| env.water_surface_elevation(p))
+        .filter_map(|&p| env.water_surface_elevation(p + (area.center() - p).normalize() * 0.5))
         .fold(f32::NEG_INFINITY, f32::max)
 }
 
@@ -739,6 +800,91 @@ mod tests {
             assert!(uiw.read::<GuiState>().windows.districts.tool.drag.is_none());
             assert!(uiw.commands().is_empty());
         }
+    }
+
+    #[test]
+    fn district_water_height_uses_the_four_interior_tiles() {
+        let mut env = Environment::new(1, 1);
+        env.terrain_apply(env.bounds(), |_| 0.);
+        env.fill_lake(&Polygon::centered_rect(vec2(128., 80.), 64., 64.), 60, 4.)
+            .unwrap();
+        assert!(env.is_water(vec2(96., 80.)));
+        assert!(!env.is_water(vec2(88., 80.)));
+        for center in [vec2(80., 80.), vec2(112., 80.)] {
+            for tile in cell_tiles(&env, center, 0.4) {
+                let inside = (tile[0].xy() + tile[2].xy()) * 0.5;
+                let water = env
+                    .water_surface_elevation(inside)
+                    .unwrap_or(f32::NEG_INFINITY);
+                for p in tile {
+                    let z = env.true_height(p.xy()).unwrap().max(water) + 0.4;
+                    assert_eq!(p.z, z);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn district_fill_and_preview_follow_four_metre_slope() {
+        let mut env = Environment::new(1, 1);
+        env.terrain_apply(env.bounds(), |p| 10. + p.x / 8.);
+        let mut districts = Districts::default();
+        let id = DistrictID(0);
+        districts.defs.insert(id, district(DistrictState::Active));
+        districts.cells.insert((2, 2), id);
+        let key = OverlayKey {
+            map: 0,
+            terrain: (0, 0),
+            revision: 0,
+            low: (2, 2),
+            high: (2, 2),
+        };
+        let overlay = DistrictOverlay::build(key, &districts, &env);
+        let mut draw = ImmediateDraw::default();
+        overlay.draw(&mut draw);
+        draw_cell(&mut draw, &env, (2, 2), LinearColor::WHITE);
+        let mut fills = 0;
+        for order in draw.orders {
+            let lift = if fills == 0 { 0.4 } else { 0.55 };
+            let check = |p: Vec3| {
+                assert!(
+                    (p.z - env.true_height(p.xy()).unwrap() - lift).abs() < 0.01,
+                    "fill at {p:?}"
+                );
+            };
+            match order.kind {
+                OrderKind::OBB { obb, z } => {
+                    for p in obb.corners {
+                        check(p.z(z));
+                    }
+                }
+                OrderKind::Surface(batch) => {
+                    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+                    batch.tessellate(&mut engine::Tesselator::new(
+                        &mut vertices,
+                        &mut indices,
+                        None,
+                        1.,
+                    ));
+                    assert_eq!(indices.len(), 24);
+                    let mut area = 0.;
+                    for tri in indices.chunks_exact(3) {
+                        let [a, b, c] =
+                            [0, 1, 2].map(|i| Vec3::from(vertices[tri[i] as usize].position));
+                        for p in [a, b, c] {
+                            check(p);
+                        }
+                        let twice_area = (b - a).cross(c - a).z;
+                        assert!(twice_area > 0.);
+                        area += twice_area / 2.;
+                    }
+                    assert_eq!(area, 32. * 32.);
+                }
+                _ => continue,
+            }
+            fills += 1;
+        }
+        assert_eq!(fills, 2);
     }
 
     #[test]

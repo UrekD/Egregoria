@@ -7,6 +7,7 @@ use engine::{
 use geom::{LinearColor, Polygon, Vec2, Vec3, AABB, OBB};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Default)]
 pub struct ImmediateSound {
@@ -19,9 +20,65 @@ impl ImmediateSound {
     }
 }
 
+/// A batch of counterclockwise terrain quads with a fixed color. Large
+/// batches share one upload across all frames using the cached overlay.
+pub struct SurfaceBatch {
+    quads: Vec<[Vec3; 4]>,
+    color: LinearColor,
+    mesh: OnceLock<engine::Mesh>,
+}
+
+impl SurfaceBatch {
+    pub fn new(quads: Vec<[Vec3; 4]>, color: LinearColor) -> Arc<Self> {
+        Arc::new(Self {
+            quads,
+            color,
+            mesh: OnceLock::new(),
+        })
+    }
+
+    pub fn tessellate(&self, tess: &mut Tesselator<'_>) {
+        let color = self.color.into();
+        tess.extend_with(|vertices, index| {
+            vertices.reserve(self.quads.len() * 4);
+            for (i, quad) in self.quads.iter().enumerate() {
+                vertices.extend(quad.iter().map(|&point| engine::MeshVertex {
+                    position: point.into(),
+                    color,
+                    ..Default::default()
+                }));
+                for corner in [0, 1, 3, 1, 2, 3] {
+                    index(i as u32 * 4 + corner);
+                }
+            }
+        });
+    }
+
+    fn draw(&self, tess: &mut Tesselator<'_>, ctx: &mut FrameContext<'_>) {
+        // A single cell (including the moving preview) belongs in the
+        // immediate mesh. Avoid a buffer pair for each preview cell.
+        if self.quads.len() <= 4 {
+            self.tessellate(tess);
+            return;
+        }
+        if self.mesh.get().is_none() {
+            let mut builder = engine::MeshBuilder::<false>::new(ctx.gfx.tess_material);
+            self.tessellate(&mut builder.mk_tess());
+            if let Some(mut mesh) = builder.build(ctx.gfx) {
+                mesh.skip_depth = true;
+                let _ = self.mesh.set(mesh);
+            }
+        }
+        if let Some(mesh) = self.mesh.get() {
+            ctx.draw(mesh.clone());
+        }
+    }
+}
+
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Clone)]
 pub enum OrderKind {
+    Surface(Arc<SurfaceBatch>),
     Circle {
         pos: Vec3,
         radius: f32,
@@ -165,6 +222,10 @@ impl ImmediateDraw {
         })
     }
 
+    pub fn surface(&mut self, batch: Arc<SurfaceBatch>) {
+        self.builder(OrderKind::Surface(batch));
+    }
+
     pub fn obb(&mut self, obb: OBB, z: f32) -> ImmediateBuilder<'_> {
         self.builder(OrderKind::OBB { obb, z })
     }
@@ -208,6 +269,7 @@ impl ImmediateDraw {
         {
             tess.set_color(*color);
             match *kind {
+                OrderKind::Surface(ref batch) => batch.draw(tess, ctx),
                 OrderKind::Circle { pos, radius } => {
                     tess.draw_circle(pos, radius);
                 }
