@@ -777,19 +777,7 @@ fn run_layout(
     scale: PopulationScale,
     config: &TramArm,
 ) -> Result<BenchmarkReport, String> {
-    let workers = validate_case(case)?;
-    if case.agents > MAX_LAYOUT_AGENTS {
-        return Err(format!("--agents must be at most {MAX_LAYOUT_AGENTS}"));
-    }
-    let fixture = GridFixture::new(layout, case);
-    let mut ctx = ScenarioCtx::new(SimulationOptions {
-        terrain_size: if case.agents <= 64 { 16 } else { 36 },
-        preset: MapPreset::Flat,
-        persons_per_agent: scale.persons_per_agent(),
-        ..perf::OPTIONS
-    });
-    ctx.set_sim_threads(workers)?;
-    setup_grid(&mut ctx, fixture.grid_side, case.agents)?;
+    let (mut ctx, fixture) = grid_fixture(case, layout, scale)?;
     let arm = configure_tram_arm(&mut ctx.sim, config)?;
     let window = measure_windows(
         &mut ctx,
@@ -805,6 +793,39 @@ fn run_layout(
         validate_activity(&ctx.samples, &fixture, window.peak_active_vehicles.unwrap())?;
     }
     report(ctx, Workload::Grid { case, fixture }, window)
+}
+
+fn grid_fixture(
+    case: PerfCase,
+    layout: PerfLayout,
+    scale: PopulationScale,
+) -> Result<(ScenarioCtx, GridFixture), String> {
+    let workers = validate_case(case)?;
+    if case.agents > MAX_LAYOUT_AGENTS {
+        return Err(format!("--agents must be at most {MAX_LAYOUT_AGENTS}"));
+    }
+    let fixture = GridFixture::new(layout, case);
+    let mut ctx = ScenarioCtx::new(SimulationOptions {
+        terrain_size: if case.agents <= 64 { 16 } else { 36 },
+        preset: MapPreset::Flat,
+        persons_per_agent: scale.persons_per_agent(),
+        ..perf::OPTIONS
+    });
+    ctx.set_sim_threads(workers)?;
+    setup_grid(&mut ctx, fixture.grid_side, case.agents)?;
+    Ok((ctx, fixture))
+}
+
+/// Build the same populated grid for renderer measurements, without running a timing window.
+pub fn render_grid_fixture(agents: usize, scale: PopulationScale) -> Result<Simulation, String> {
+    let case = PerfCase {
+        agents,
+        warmup_ticks: 0,
+        measured_ticks: 1,
+        workers: 1,
+    };
+    let (ctx, _) = grid_fixture(case, PerfLayout::Growing, scale)?;
+    Ok(ctx.sim)
 }
 
 /// Stock compact pilot for the P12 slot and receipt seams.

@@ -888,6 +888,87 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "large populated city rendering measurement"]
+    fn district_zoomed_out_100k_render_cost() {
+        use std::time::Instant;
+        let (uiw, _) = fixture();
+        let scale = simulation::PopulationScale::try_new(16).unwrap();
+        let mut sim = scenarios::perf_scale::render_grid_fixture(6250, scale).unwrap();
+        assert_eq!(
+            sim.population_scale().persons(sim.world().humans.len()),
+            100_000
+        );
+        sim.write::<Government>().money = Money::new_bucks(100_000_000);
+        for x in [0, 1, 2] {
+            for y in [0, 1, 2] {
+                WorldCommand::Terraform {
+                    kind: simulation::map::TerraformKind::Elevation,
+                    center: vec2(x as f32 + 0.5, y as f32 + 0.5) * 2560.,
+                    radius: 2000.,
+                    amount: 1900.,
+                    level: 0.,
+                    slope: None,
+                }
+                .apply(&mut sim);
+                assert!(sim
+                    .read::<simulation::world_command::CommandOutcomes>()
+                    .last
+                    .is_empty());
+            }
+        }
+        WorldCommand::DistrictCreate {
+            name: "Hill".into(),
+            color: 2,
+        }
+        .apply(&mut sim);
+        for x in (0..240).step_by(10) {
+            for y in (0..240).step_by(10) {
+                let start = vec2(x as f32, y as f32);
+                WorldCommand::DistrictPaint {
+                    area: paint_area(start, start + Vec2::splat(9.)),
+                    district: Some(DistrictID(0)),
+                }
+                .apply(&mut sim);
+            }
+        }
+        assert_eq!(sim.read::<Districts>().cells.len(), 57_600);
+        // No camera in the test UI means the entire painted map is visible.
+        uiw.write::<GuiState>().windows.districts.open = true;
+        let start = Instant::now();
+        update(&sim, &uiw);
+        let cold = start.elapsed();
+        let mut quads = 0;
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let start = Instant::now();
+        let orders = uiw.read::<ImmediateDraw>().orders.len();
+        for order in &uiw.read::<ImmediateDraw>().orders {
+            if let OrderKind::Surface(batch) = &order.kind {
+                vertices.clear();
+                indices.clear();
+                batch.tessellate(&mut engine::Tesselator::new(
+                    &mut vertices,
+                    &mut indices,
+                    None,
+                    1.,
+                ));
+                quads += indices.len() / 6;
+            }
+        }
+        let build = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..100 {
+            uiw.write::<ImmediateDraw>().orders.clear();
+            update(&sim, &uiw);
+            assert_eq!(uiw.read::<ImmediateDraw>().orders.len(), orders);
+        }
+        let warm = start.elapsed() / 100;
+        eprintln!("100k residents, 57600 cells, {orders} orders, {quads} uneven quads, cold {cold:?}, mesh CPU {build:?}, cached {warm:?}/frame");
+        assert!(quads > 4 * 50_000);
+        assert!(orders < 1000);
+    }
+
+    #[test]
     fn district_overlay_batches_level_cells_and_refreshes_after_erase() {
         let (uiw, sim) = fixture();
         let id = DistrictID(0);
