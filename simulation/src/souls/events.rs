@@ -164,7 +164,7 @@ pub struct ServiceIncidents {
     #[serde(skip)]
     offers: BTreeSet<Offer>,
     next_id: u64,
-    next_risk_minute: u64,
+    pub(crate) next_risk_minute: u64,
     cohort_after: Option<BuildingID>,
     pub counters: FireCounters,
 }

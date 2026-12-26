@@ -1093,12 +1093,9 @@ pub(crate) fn regional_address_changed(resources: &Resources, building: Building
 }
 
 fn record_address_change(resources: &Resources, building: BuildingID, position: Option<Vec2>) {
-    if !resources
-        .try_read::<super::Observation>()
-        .is_ok_and(|observation| observation.enabled)
-    {
-        return;
-    }
+    // Address tracking runs with or without observation: cached coverage
+    // geometry invalidates on `address_seq`, so the stamp must advance even
+    // while no regional view is being recorded (S0 fix round COVERAGE-S0-f).
     let modes = resources.read::<RegionalModes>().0;
     let mut state = resources.write::<RegionalState>();
     if modes & (1 << RegionalMode::Utilities as u8) != 0 {
@@ -2023,7 +2020,27 @@ mod tests {
     use crate::tests::TestCtx;
     use geom::{vec2, vec3, OBB};
     use prototypes::{GameTime, TICKS_PER_MINUTE};
+    use slotmapd::KeyData;
     use std::task::Poll;
+
+    /// S0 fix round (COVERAGE-S0-f): cached coverage geometry invalidates on
+    /// `address_seq`, so the stamp must advance even with observation off.
+    #[test]
+    fn s0_address_seq_advances_with_observation_off() {
+        crate::tests::init_test_simulation();
+        let mut sim = Simulation::new_authored_flat(1, 41).unwrap();
+        assert!(
+            !sim.info_observation_enabled(),
+            "the fixture keeps observation off"
+        );
+        let site = BuildingID::from(KeyData::from_ffi(999));
+        let before = regional_address_seq(&sim);
+        regional_site_removed(&mut sim, site, vec2(0.0, 0.0));
+        assert_eq!(
+            regional_address_seq(&sim), before + 1,
+            "an address change must advance the stamp with observation off"
+        );
+    }
 
     #[test]
     fn p12_e1_pollution_pages_clear_removed_cells() {

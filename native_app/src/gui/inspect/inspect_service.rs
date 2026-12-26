@@ -488,6 +488,16 @@ pub(super) fn render(
                 } else {
                     textc(on_secondary_container(), "Coverage awaiting the next pass");
                 }
+                if let Some(summary) = sim.read::<CoverageGrid>().telemetry_summary(kind) {
+                    let proxy = if summary.proxy { " · proxy" } else { "" };
+                    label(format!(
+                        "Coverage telemetry · {} crew-complete{} · {} providers · {:.1} calls/h",
+                        summary.crews_complete,
+                        proxy,
+                        summary.providers,
+                        summary.calls_per_hour as f32 / 1000.0
+                    ));
+                }
             }
         }
 
