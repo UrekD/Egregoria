@@ -4642,6 +4642,19 @@ fn step_trip(
                 walk_back(sim, trip, now);
             }
         }
+        WalkingToTruck if trip.failed && !trip.scene_reserved => {
+            let pose = vehicle.trans;
+            if crew
+                .into_iter()
+                .flatten()
+                .all(|id| at(sim, id, recovery_pickup(pose)))
+            {
+                for id in crew.into_iter().flatten() {
+                    board(sim, truck, id);
+                }
+                resume_from_road(sim, truck, trip, apron.arrival, now);
+            }
+        }
         WalkingToTruck => {
             if crew
                 .iter()
@@ -4698,6 +4711,103 @@ fn step_trip(
         Servicing | Unloading | Handover | Staging => unreachable!("fire trip phase"),
     }
     false
+}
+
+fn recovery_pickup(pose: geom::Transform) -> Vec3 {
+    pose.pos + pose.dir.cross(Vec3::Z) * (VehicleKind::Truck.width() * 0.5 + 1.0)
+}
+
+fn resume_from_road(
+    sim: &mut Simulation,
+    truck: VehicleID,
+    trip: &mut Trip,
+    home: DirectedLaneAnchor,
+    now: Tick,
+) {
+    let vehicle = &mut sim.world.vehicles[truck];
+    vehicle.vehicle.state = VehicleState::Driving;
+    vehicle.speed.0 = 0.0;
+    vehicle.it = Itinerary::wait_for_reroute_to_lane(home.lane, home.offset_cm as f32 / 100.0);
+    transition(trip, now, ServiceTripPhase::Returning);
+}
+
+// ClaimSet checked the original occupants and curb tags. No scene frontage
+// or sweep was published for these units. Retire the tags once and replace
+// every reference to the unusable stop before another save can be taken.
+pub(super) fn recover_scenes(sim: &mut Simulation, dropped: BTreeSet<UnitKey>) {
+    use ServiceTripPhase::*;
+
+    let now = elapsed_tick(sim);
+    for key @ (site, bay) in dropped {
+        let (truck, apron, mut trip) = {
+            let mut fleet = sim.write::<FireFleet>();
+            let unit = fleet.unit_mut(key).unwrap();
+            (unit.truck, unit.apron.clone(), unit.trip.take().unwrap())
+        };
+        if trip.scene_reserved {
+            let owner = response_owner(site, bay, trip.incident);
+            sim.read::<ClaimRegistry>()
+                .write()
+                .unwrap()
+                .release_all(ClaimTicket::keys(curb_claims(&trip.scene, owner)));
+            sim.write::<ParkingManagement>().release_service_curb(
+                ServiceCurbOwner::Scene(trip.site),
+                &trip.scene.parking_displacements,
+            );
+        }
+        trip.scene_reserved = false;
+        trip.failed = true;
+        // The wire always carries an apron. Use the validated home bay
+        // as the only remaining destination, never the rejected geometry.
+        let home = apron.arrival;
+        trip.scene = apron;
+        trip.inbound = None;
+        trip.outbound = None;
+        trip.graph = None;
+        trip.retry_at = now;
+
+        let mut stranded = false;
+        if matches!(
+            trip.phase,
+            Parking | WalkingToSite | Working | WalkingToTruck | LeavingScene
+        ) {
+            let pose = sim.world.vehicles[truck].trans;
+            let anchor = {
+                let map = sim.map();
+                map.nearest_lane(pose.pos, crate::map::LaneKind::Driving, Some(2.0))
+                    .and_then(|lane| current_anchor(&map, lane, pose.pos))
+            };
+            if anchor.is_none() {
+                // There is no safe road under the engine. Use the same
+                // recovery as a live edit that removes the truck's lane.
+                stranded = true;
+                for id in trip.crew.into_iter().flatten() {
+                    board(sim, truck, id);
+                }
+            } else if matches!(trip.phase, Parking | LeavingScene) {
+                resume_from_road(sim, truck, &mut trip, home, now);
+            } else {
+                for id in trip.crew.into_iter().flatten() {
+                    sim.world.edit_human(id, |h| {
+                        h.it = Itinerary::simple(vec![recovery_pickup(pose)])
+                    });
+                }
+                transition(&mut trip, now, WalkingToTruck);
+            }
+        }
+        let mut fleet = sim.write::<FireFleet>();
+        fleet.routes.recoveries.remove(&truck);
+        if let Some(fire) = fire_incident(sim, trip.site).filter(|f| f.id == trip.incident) {
+            fleet.due_alarms[1].remove(&(fire.alarm_tick, (fire.alarm_tick, fire.site, fire.id)));
+            fleet.incident_started(&fire, now);
+        }
+        fleet.unit_mut(key).unwrap().trip = Some(trip);
+        fleet.wake_trip(key, now);
+        drop(fleet);
+        if stranded {
+            recover_edited_truck(sim, truck);
+        }
+    }
 }
 
 fn walk_back(sim: &mut Simulation, trip: &mut Trip, now: Tick) {
@@ -5052,32 +5162,19 @@ impl FireFleet {
                     return Err("invalid persisted fire station");
                 }
                 let idle_owner = bay_owner(site, bay);
-                let apron_error = validate_apron(&map, &unit.apron, pending_edit, false).err();
-                if let Some(error) = apron_error {
-                    // Invalid persisted geometry never blocks the save: drop the
-                    // invalid frontage with one log line and keep the curb tags.
-                    log::warn!(
-                        "dropped invalid persisted fire apron: station={site:?} bay={bay} reason={error:?}"
-                    );
-                    for spot in &unit.apron.parking_displacements {
-                        claims
-                            .curb(*spot, idle_owner, curb_owner(site, bay))
-                            .map_err(|error| error.reason())?;
-                    }
-                } else {
-                    collect_apron(
-                        &map,
-                        claims,
-                        site,
-                        idle_owner,
-                        curb_owner(site, bay),
-                        &unit.apron,
-                        unit.trip.is_some(),
-                        pending_edit,
-                        false,
-                    )?;
-                }
-                if apron_error.is_none() && bay == 0 && building.door_pos != unit.apron.door {
+                collect_apron(
+                    &map,
+                    claims,
+                    site,
+                    idle_owner,
+                    curb_owner(site, bay),
+                    &unit.apron,
+                    unit.trip.is_some(),
+                    pending_edit,
+                    false,
+                )?;
+                // Extra bays use their own boarding point along the frontage.
+                if bay == 0 && building.door_pos != unit.apron.door {
                     return Err("fire apron does not reach the station door");
                 }
                 let Some(trip) = &unit.trip else {
@@ -5100,6 +5197,7 @@ impl FireFleet {
                 let needs_scene = matches!(
                     trip.phase,
                     ServiceTripPhase::Boarding
+                        | ServiceTripPhase::Merging
                         | ServiceTripPhase::Outbound
                         | ServiceTripPhase::Parking
                         | ServiceTripPhase::WalkingToSite
@@ -5115,11 +5213,18 @@ impl FireFleet {
                     || trip.retry_at.0 > now.0.saturating_add(HOLD_DEADLINE)
                     || !trip.position.is_finite()
                     || trip.last_positions.iter().any(|pos| !pos.is_finite())
-                    || needs_scene && !trip.scene_reserved && !is_patrol(trip)
-                    || (!trip.failed && trip.crew.contains(&None))
-                    || !trip.failed
+                    || needs_scene
+                        && !trip.scene_reserved
                         && !is_patrol(trip)
-                        && assignments.insert(trip.incident, unit_key).is_some()
+                        && !(trip.failed
+                            && matches!(
+                                trip.phase,
+                                ServiceTripPhase::Boarding
+                                    | ServiceTripPhase::Merging
+                                    | ServiceTripPhase::Outbound
+                                    | ServiceTripPhase::WalkingToTruck
+                            ))
+                    || (!trip.failed && trip.crew.contains(&None))
                 {
                     return Err("invalid persisted fire response");
                 }
@@ -5146,6 +5251,13 @@ impl FireFleet {
                             || scene.connected_road != Some(trip.scene.road)
                     }))
                 .then_some("invalid persisted fire scene"));
+                if scene_error.is_none()
+                    && !trip.failed
+                    && !is_patrol(trip)
+                    && assignments.insert(trip.incident, unit_key).is_some()
+                {
+                    return Err("duplicate fire response assignment");
+                }
                 if let Some(error) = scene_error {
                     log::warn!(
                         "dropped invalid persisted fire scene: station={site:?} incident={} reason={error:?}",
@@ -5153,9 +5265,8 @@ impl FireFleet {
                     );
                     dropped.insert(unit_key);
                     if trip.scene_reserved {
-                        // An active scene's curb is tagged in the world: keep the
-                        // curb claims so ownership round-trips; a released scene
-                        // already gave its curb back.
+                        // Verify the saved curb tags against parking before
+                        // recover_scenes releases them.
                         for spot in &trip.scene.parking_displacements {
                             claims
                                 .curb(*spot, owner, ServiceCurbOwner::Scene(trip.site))
@@ -5196,7 +5307,19 @@ impl FireFleet {
                     }
                     ServiceTripPhase::WalkingToSite
                     | ServiceTripPhase::Working
-                    | ServiceTripPhase::WalkingToTruck => Some(trip.scene.bay),
+                    | ServiceTripPhase::WalkingToTruck => {
+                        // A rejected scene cannot tell us where the engine is.
+                        Some(if scene_error.is_some() || !trip.scene_reserved {
+                            if !vehicle.trans.pos.is_finite()
+                                || !(0.99..=1.01).contains(&vehicle.trans.dir.mag2())
+                            {
+                                return Err("invalid stranded fire truck position");
+                            }
+                            vehicle.trans
+                        } else {
+                            trip.scene.bay
+                        })
+                    }
                     _ => None,
                 };
                 if let Some(parking) = parked {
@@ -5261,7 +5384,11 @@ impl FireFleet {
                         is_roadside_stop(&trip.scene),
                     )?;
                 }
-                if trip.phase == ServiceTripPhase::Outbound && !trip.failed {
+                if trip.phase == ServiceTripPhase::Outbound
+                    && !trip.failed
+                    && scene_error.is_none()
+                    && !is_patrol(trip)
+                {
                     let [Some(first), Some(second)] = trip.crew else {
                         return Err("an outbound response is missing a crew member");
                     };
@@ -5381,7 +5508,11 @@ impl FireFleet {
         })
     }
 
-    pub(super) fn restore_indexes(&mut self, sim: &Simulation, indexes: FireRestore) {
+    pub(super) fn restore_indexes(
+        &mut self,
+        sim: &Simulation,
+        indexes: FireRestore,
+    ) -> BTreeSet<UnitKey> {
         let FireRestore {
             active,
             outbound,
@@ -5403,14 +5534,6 @@ impl FireFleet {
         for (&site, station) in &mut self.stations {
             for (bay, unit) in station.units.iter_mut().enumerate() {
                 if let Some(trip) = &mut unit.trip {
-                    // A scene whose persisted geometry failed validation is
-                    // dropped (HOTFIX-J fallback): fail its trip and clear its
-                    // cached routes so the truck returns to station normally.
-                    if dropped.contains(&(site, bay as u8)) {
-                        trip.failed = true;
-                        trip.outbound = None;
-                        trip.inbound = None;
-                    }
                     let current = if bay == 0 {
                         current.contains(&site)
                     } else {
@@ -5529,6 +5652,7 @@ impl FireFleet {
                 self.due_alarms[1].insert((fire.alarm_tick, key));
             }
         }
+        dropped
     }
 }
 
@@ -5743,10 +5867,6 @@ mod tests {
         );
     }
 
-    /// HOTFIX-J fallback: an idle apron whose lane endpoint is broken is
-    /// dropped with one log line on restore — the save loads, the station
-    /// survives, and the invalid apron's frontage is skipped (never accepted
-    /// through the roadside corridor).
     #[test]
     fn p9b_fix_idle_apron_checks_lane_endpoints_on_restore() {
         let (test, station) = fire_station_on_parking_loop();
@@ -5760,19 +5880,68 @@ mod tests {
             .departure_sweep[16]
             .x += 12.0;
         let bytes = Bincode::encode(&test.g).unwrap();
-        let restored: Simulation = Simulation::decode_snapshot(&bytes)
-            .expect("the invalid apron is dropped, not refused");
-        assert!(
-            restored.read::<FireFleet>().stations.contains_key(&station),
-            "the station must survive the load"
-        );
-        assert!(
-            !restored
-                .map()
-                .service_frontage_keys()
-                .any(|key| key.1 == station && key.2 == 0),
-            "the invalid apron's frontage must be skipped"
-        );
+        assert!(Simulation::decode_snapshot(&bytes).is_err());
+    }
+
+    #[test]
+    fn fire2_invalid_scene_recovery_survives_immediate_resave() {
+        use ServiceTripPhase::*;
+        for phase in [
+            Boarding,
+            Merging,
+            Outbound,
+            Parking,
+            WalkingToSite,
+            Working,
+            WalkingToTruck,
+            LeavingScene,
+        ] {
+            let (mut test, station, target, _) = dense_street_fire();
+            reach_phase(&mut test, station, phase);
+            let (truck, incident) = {
+                let mut fleet = test.g.write::<FireFleet>();
+                let unit = &mut fleet.stations.get_mut(&station).unwrap().units[0];
+                let trip = unit.trip.as_mut().unwrap();
+                trip.scene.departure.lane = crate::map::LaneID::default();
+                (unit.truck, trip.incident)
+            };
+            let reload = |sim: &Simulation| {
+                Simulation::decode_snapshot(&Bincode::encode(sim).unwrap())
+                    .unwrap_or_else(|e| panic!("{phase:?}: {e:?}"))
+            };
+            let mut live = reload(&test.g);
+            {
+                let fleet = live.read::<FireFleet>();
+                let trip = fleet.stations[&station].units[0].trip.as_ref().unwrap();
+                assert!(trip.failed && !trip.scene_reserved, "{phase:?}");
+                assert!(!fleet.assignments.contains_key(&incident));
+                assert!(!fleet.outbound.contains_key(&truck));
+                assert!(!live
+                    .map()
+                    .service_frontage_keys()
+                    .any(|key| key.1 == target));
+            }
+            let mut resumed = reload(&live);
+            assert_eq!(live.hashes(), resumed.hashes(), "{phase:?}");
+            for sim in [&live, &resumed] {
+                crate::souls::events::remove_incident(sim, target);
+            }
+            let mut left = Simulation::schedule();
+            let mut right = Simulation::schedule();
+            for _ in 0..28_000 {
+                live.tick(&mut left, []);
+                resumed.tick(&mut right, []);
+                if service_station(&live, station).unwrap().phase.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                service_station(&live, station).unwrap().recovered,
+                1,
+                "{phase:?}"
+            );
+            assert_eq!(live.hashes(), resumed.hashes(), "{phase:?}");
+        }
     }
 
     #[test]
@@ -9128,10 +9297,6 @@ mod tests {
         assert_eq!(test.g.hashes(), resumed.hashes());
     }
 
-    /// HOTFIX-J fallback: a station bay's sweep outside its envelope fails
-    /// validation without the roadside lane-corridor exception — the save
-    /// still loads and the bad apron is skipped (logged), never accepted via
-    /// the corridor that only roadside stops qualify for.
     #[test]
     fn p9_hotfix_0161j_fallback_station_bay_sweep_outside_envelope_is_not_corridored() {
         let (mut test, station) = fire_station_on_parking_loop();
@@ -9160,9 +9325,6 @@ mod tests {
                 .any(|key| key.1 == station),
             "control: the healthy apron claims its frontage"
         );
-        // Corrupt and reload: the save must still load, with the bad apron
-        // skipped rather than accepted through the corridor. Every bay is
-        // corrupted with its own apron so the curb claims stay distinct.
         {
             let mut fleet = test.g.write::<FireFleet>();
             let station = fleet.stations.get_mut(&station).unwrap();
@@ -9172,19 +9334,7 @@ mod tests {
                 unit.apron = bad;
             }
         }
-        let restored: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap())
-            .expect("a bad station apron must not refuse the save");
-        assert!(
-            restored.read::<FireFleet>().stations.contains_key(&station),
-            "the station must survive the load"
-        );
-        assert!(
-            !restored
-                .map()
-                .service_frontage_keys()
-                .any(|key| key.1 == station),
-            "the invalid apron's frontage must be skipped"
-        );
+        assert!(Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).is_err());
     }
 
     #[test]
@@ -9702,13 +9852,13 @@ mod tests {
                 .trip
                 .as_ref()
                 .expect("the dropped trip survives the load");
-            assert_eq!(trip.phase, ServiceTripPhase::Parking);
+            assert_eq!(trip.phase, ServiceTripPhase::Returning);
+            assert!(!trip.scene_reserved);
             assert!(trip.failed, "the dropped scene flags the trip failed");
         }
         remove_incident(&test.g, target);
 
-        // The parking arm must clear the target and walk home instead of
-        // waiting on the rejected bay.
+        // Continue from the actual lane without using the rejected bay.
         let mut home = false;
         for _ in 0..28_000 {
             test.tick_fast();

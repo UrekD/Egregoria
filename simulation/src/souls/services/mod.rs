@@ -18,7 +18,7 @@ pub(crate) fn init(sim: &mut Simulation) {
     sim.resources.insert(registry);
 }
 
-pub(crate) fn restore_services(sim: &Simulation) -> Result<(), &'static str> {
+pub(crate) fn restore_services(sim: &mut Simulation) -> Result<(), &'static str> {
     let mut claims = ClaimSet::default();
     let indexes = sim.read::<FireFleet>().collect_claims(sim, &mut claims)?;
     sim.read::<garbage::GarbageFleet>()
@@ -32,6 +32,8 @@ pub(crate) fn restore_services(sim: &Simulation) -> Result<(), &'static str> {
     sim.write::<garbage::GarbageFleet>().restore_indexes(sim);
     let mut fire = sim.write::<FireFleet>();
     fire.set_claim_registry(sim.read::<ClaimRegistry>().clone());
-    fire.restore_indexes(sim, indexes);
+    let dropped = fire.restore_indexes(sim, indexes);
+    drop(fire);
+    fire::recover_scenes(sim, dropped);
     Ok(())
 }
