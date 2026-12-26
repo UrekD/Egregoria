@@ -115,7 +115,9 @@ pub(crate) fn requirements_with_retail(
             services,
             retail_access.unwrap_or_else(|| {
                 ActiveRetailIndex::build(&map, &infos, sim.world())
-                    .has_access(building.door_pos.xy())
+                    .reachable_stores(sim, building)
+                    .next()
+                    .is_some()
             }),
         );
         if requirements.iter().all(|requirement| requirement.met) {
@@ -728,7 +730,7 @@ fn update_with_limits(
                     business,
                     next,
                     services,
-                    retail.has_access(building.door_pos.xy()),
+                    retail.reachable_stores(sim, building).next().is_some(),
                 )
                 .iter()
                 .all(|requirement| requirement.met);

@@ -168,7 +168,7 @@ pub fn happiness_update(sim: &mut Simulation) {
             + (1.0 - pollution / 100.0).max(0.0) * HAPPINESS_CLEAN_AIR
             + f32::from(land_value) / 100.0 * land_weight
             + tax_score * HAPPINESS_TAX
-            + f32::from(stores.has_access(door)) * HAPPINESS_RETAIL
+            + f32::from(stores.reachable_stores(sim, home).next().is_some()) * HAPPINESS_RETAIL
             + employed as f32 / occupied.max(1) as f32 * employment_weight
             + commute_score / employed.max(1) as f32 * commute_weight
             + affordability;
