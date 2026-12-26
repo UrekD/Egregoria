@@ -938,3 +938,193 @@ fn construction_history_move_uses_shared_work_before_authorizing_source() {
     ));
     assert!(sim.map().get(site).is_some());
 }
+
+/// Item 4 (PI-UX-ROADS-ZONES-4): a zoned house near a corner of an ordinary
+/// four-arm junction blocks the plain conversion, but a staged batch that
+/// demolishes it with MapStartDemolition and converts in the same batch
+/// applies and undoes as one step.
+#[test]
+fn roundabout_staged_demolition_and_convert_undo_as_one_step() {
+    use crate::map::{BuildingKind, RoundaboutPolicy};
+    use crate::souls::demolition;
+    use geom::{vec2, OBB, Vec2};
+    use prototypes::BuildingGen;
+    use super::TestCtx;
+
+    let ctx = TestCtx::new();
+    let center = vec3(250.0, 300.0, 0.0);
+    for end in [
+        vec3(410.0, 300.0, 0.0),
+        vec3(250.0, 470.0, 0.0),
+        vec3(100.0, 300.0, 0.0),
+        vec3(250.0, 150.0, 0.0),
+    ] {
+        ctx.build_roads(&[center, end]);
+    }
+    let (junction, mut turn, light) = {
+        let map = ctx.g.map();
+        let joint = map
+            .intersections()
+            .values()
+            .find(|joint| joint.pos.xy() == center.xy())
+            .expect("the new four-arm junction sits at the authored center");
+        assert_eq!(joint.roads.len(), 4);
+        (joint.id, joint.turn_policy, joint.light_policy)
+    };
+    // A house inside the ring, at the exact geometry the item-3 force-clear
+    // test proves the clearance scan sees.
+    let house = {
+        let mut map = ctx.g.map_mut();
+        map.build_special_building(
+            &OBB::new(vec2(262.0, 312.0), Vec2::X, 4.0, 4.0),
+            BuildingKind::House,
+            BuildingGen::NoWalkway {
+                door_pos: Vec2::ZERO,
+            },
+            None,
+            None,
+        )
+        .expect("a house goes up inside the ring")
+    };
+    ctx.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .insert(house);
+    turn.roundabout = Some(RoundaboutPolicy {
+        radius: RoundaboutPolicy::min_radius(4).unwrap(),
+    });
+    let convert = |force, quote| WorldCommand::MapConvertRoundabout {
+        inter: junction,
+        turn,
+        light,
+        force,
+        quote,
+    };
+    // The zoned house blocks the plain conversion...
+    let plain = convert(false, None).preview(&ctx.g);
+    assert!(
+        matches!(plain, Err(Rejection::BuildingOverlap)),
+        "the ring-zoned house blocks the plain conversion: {plain:?}"
+    );
+    // ...yet a force preview lists it as clearable, which is what lets the
+    // road tool stage its demolition alongside the conversion.
+    let preview = convert(true, None).preview(&ctx.g).unwrap();
+    assert!(preview.clearance.buildings.contains(&house));
+
+    // Demolish + convert in one batch: both accepted, the house starts its
+    // demolition and the junction becomes a roundabout.
+    let quote = demolition::demolition_quote(&ctx.g, house)
+        .expect("the ring house quotes for demolition")
+        .quote;
+    let mut sim = ctx.g;
+    apply(
+        &mut sim,
+        &[
+            WorldCommand::MapStartDemolition {
+                site: house,
+                quote,
+            },
+            convert(false, None),
+        ],
+    );
+    let (apply_ok, rejections_msg, accepted) = {
+        let outcomes = sim.read::<CommandOutcomes>();
+        (
+            outcomes.rejections_for(0).is_empty(),
+            format!("{:?}", outcomes.rejections_for(0)),
+            outcomes.accepted.clone(),
+        )
+    };
+    assert!(
+        apply_ok,
+        "staged demolition + conversion must apply: {rejections_msg}"
+    );
+    assert_eq!(accepted, [0, 1]);
+    assert!(sim.map().get(junction).unwrap().is_roundabout());
+    assert!(demolition::demolition_status(&sim, house)
+        .is_some_and(|view| view.phase.is_some()));
+
+    // One undo step restores the house and the ordinary junction; redo
+    // stages the batch again.
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert!(matches!(
+        sim.map().get(house).unwrap().kind,
+        BuildingKind::House
+    ));
+    assert!(demolition::demolition_status(&sim, house).is_none());
+    assert!(!sim.map().get(junction).unwrap().is_roundabout());
+    apply(&mut sim, &[WorldCommand::RedoConstruction]);
+    assert!(sim.map().get(junction).unwrap().is_roundabout());
+    assert!(demolition::demolition_status(&sim, house)
+        .is_some_and(|view| view.phase.is_some()));
+}
+
+/// Item 4: a service building inside the ring keeps blocking the conversion
+/// with a clear reason, even when force is offered; the tool must never stage
+/// its demolition.
+#[test]
+fn roundabout_refuses_a_service_building_inside_the_ring() {
+    use crate::map::{BuildingKind, RoundaboutPolicy};
+    use geom::{vec2, OBB, Vec2};
+    use prototypes::BuildingGen;
+    use super::TestCtx;
+
+    let ctx = TestCtx::new();
+    let center = vec3(250.0, 300.0, 0.0);
+    for end in [
+        vec3(410.0, 300.0, 0.0),
+        vec3(250.0, 470.0, 0.0),
+        vec3(100.0, 300.0, 0.0),
+        vec3(250.0, 150.0, 0.0),
+    ] {
+        ctx.build_roads(&[center, end]);
+    }
+    let (junction, mut turn, light) = {
+        let map = ctx.g.map();
+        let joint = map
+            .intersections()
+            .values()
+            .find(|joint| joint.pos.xy() == center.xy())
+            .expect("the new four-arm junction sits at the authored center");
+        assert_eq!(joint.roads.len(), 4);
+        (joint.id, joint.turn_policy, joint.light_policy)
+    };
+    let site = ctx
+        .g
+        .map_mut()
+        .build_special_building(
+            &OBB::new(vec2(262.0, 312.0), Vec2::X, 4.0, 4.0),
+            BuildingKind::ExternalTrading,
+            BuildingGen::NoWalkway {
+                door_pos: Vec2::ZERO,
+            },
+            None,
+            None,
+        )
+        .expect("a service building goes up beside the junction");
+    ctx.g
+        .write::<crate::map_dynamic::BuildingInfos>()
+        .insert(site);
+
+    turn.roundabout = Some(RoundaboutPolicy {
+        radius: RoundaboutPolicy::min_radius(4).unwrap(),
+    });
+    let convert = |force, quote| WorldCommand::MapConvertRoundabout {
+        inter: junction,
+        turn,
+        light,
+        force,
+        quote,
+    };
+    let plain = convert(false, None).preview(&ctx.g);
+    assert!(
+        matches!(plain, Err(Rejection::BuildingOverlap)),
+        "the service building blocks the plain conversion: {plain:?}"
+    );
+    let forced = convert(true, None).preview(&ctx.g);
+    assert!(
+        matches!(forced, Err(Rejection::ProtectedPlacementBuilding)),
+        "the service building keeps blocking even under force: {forced:?}"
+    );
+    assert!(ctx.g.map().get(site).is_some());
+    assert!(!ctx.g.map().get(junction).unwrap().is_roundabout());
+}

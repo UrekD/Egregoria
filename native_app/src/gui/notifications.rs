@@ -1150,6 +1150,12 @@ pub(crate) fn command_message(command: &str, reason: Rejection) -> std::borrow::
         ("MapPlaceParkingLot" | "MapUpdateIntersectionPolicy", BuildingOverlap) => {
             "A building overlaps this site. Hold Shift to clear eligible buildings."
         }
+        ("MapConvertRoundabout", BuildingOverlap) => {
+            "A building inside the ring blocks the roundabout. Bulldoze it first, or hold Shift to clear eligible buildings."
+        }
+        ("MapConvertRoundabout", ProtectedPlacementBuilding) => {
+            "A building inside the ring cannot be cleared automatically. Bulldoze it first."
+        }
         (_, ProtectedPlacementBuilding) => "A protected building occupies this site",
         (_, Rejection::BuildingOverlap) => "Another building already occupies this site.",
         (_, Rejection::RoadOverlap) => "Another road is in the way of the wider road.",

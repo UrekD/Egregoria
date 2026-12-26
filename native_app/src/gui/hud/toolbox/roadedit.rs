@@ -172,7 +172,11 @@ pub fn roadedit_properties(uiw: &UiWorld, sim: &Simulation) {
                         }
                     }
                     Err(reason) => crate::gui::notifications::command_message(
-                        "MapUpdateIntersectionPolicy",
+                        if v.turn_policy.roundabout.is_some() {
+                            "MapConvertRoundabout"
+                        } else {
+                            "MapUpdateIntersectionPolicy"
+                        },
                         *reason,
                     )
                     .into_owned(),

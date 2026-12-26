@@ -5,9 +5,10 @@ use crate::uiworld::UiWorld;
 use geom::Color;
 use prototypes::Money;
 use simulation::economy::Government;
-use simulation::map::{IntersectionID, LightPolicy, TurnPolicy};
+use simulation::map::{BuildingID, BuildingKind, IntersectionID, LightPolicy, TurnPolicy};
 use simulation::map::{ProjectFilter, ProjectKind, TurnKind};
-use simulation::world_command::{ActionPreview, Rejection, WorldCommand};
+use simulation::souls::demolition::{demolition_quote, demolition_status};
+use simulation::world_command::{ActionPreview, PlacementClearance, Rejection, WorldCommand};
 use simulation::Simulation;
 use std::time::Instant;
 
@@ -31,6 +32,9 @@ pub struct RoadEditorResource {
     pub force_placement: bool,
     pub confirm_placement: bool,
     pub cancel_placement: bool,
+    /// Ring sites the staged flow clears with MapStartDemolition alongside
+    /// the conversion, so both undo as one step.
+    pub pending_demolitions: Vec<BuildingID>,
     placement_revision: Option<(u64, u64, u64, u64, usize)>,
     placement_balance: Money,
     placement_checked_at: Option<Instant>,
@@ -67,6 +71,36 @@ fn roundabout_request(
         }
         _ => None,
     }
+}
+
+/// Ring sites a staged demolish+convert batch can clear. Every site of a
+/// successful force preview is clearable by construction, but parking cannot
+/// go through MapStartDemolition, so such a ring falls back to the plain
+/// refusal. Sites whose demolition is already under way keep clearing by
+/// their own quoted command and are skipped.
+fn staged_demolition_sites(
+    sim: &Simulation,
+    clearance: &PlacementClearance,
+) -> Option<Vec<BuildingID>> {
+    let mut sites = Vec::with_capacity(clearance.buildings.len());
+    for &site in &clearance.buildings {
+        let map = sim.map();
+        let building = map.get(site)?;
+        if matches!(
+            building.kind,
+            BuildingKind::ParkingGarage(_) | BuildingKind::ParkingLot { .. }
+        ) {
+            return None;
+        }
+        if demolition_status(sim, site).is_some_and(|view| view.phase.is_some()) {
+            continue;
+        }
+        if demolition_quote(sim, site).is_err() {
+            return None;
+        }
+        sites.push(site);
+    }
+    Some(sites)
 }
 
 /// RoadEditor tool
@@ -143,6 +177,7 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
     let Some(mut interc) = state.inspect.clone() else {
         state.placement = None;
         state.awaiting_ring = None;
+        state.pending_demolitions.clear();
         return;
     };
     let Some(inter) = map.get(interc.id) else {
@@ -165,6 +200,7 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
         state.inspect = Some(interc.clone());
         state.placement = None;
         state.awaiting_ring = None;
+        state.pending_demolitions.clear();
         state.dirty = false;
     }
     if state
@@ -212,18 +248,76 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
         } else {
             None
         };
+        // The staged flow re-quotes its pending demolitions at commit; a site
+        // whose quote went stale drops back to a fresh preview instead.
+        let approved = approved.filter(|_| {
+            state.pending_demolitions.iter().all(|&site| {
+                demolition_quote(sim, site).is_ok()
+            })
+        });
         if let Some(approved) = approved {
-            if let WorldCommand::MapConvertRoundabout { quote, .. } = &mut command {
-                *quote = approved.roundabout_quote;
+            if !state.pending_demolitions.is_empty() {
+                for &site in &state.pending_demolitions {
+                    let quote = demolition_quote(sim, site)
+                        .expect("commit re-quoted the pending demolitions");
+                    commands.push(WorldCommand::MapStartDemolition {
+                        site,
+                        quote: quote.quote,
+                    });
+                }
+                // The conversion rides along without a quote: the batch
+                // already staged the demolitions the ring clearance quotes.
+                if let WorldCommand::MapConvertRoundabout { quote, .. } = &mut command {
+                    *quote = None;
+                }
+                state.awaiting_ring =
+                    Some((commands.as_ref().len(), command.clone(), Instant::now()));
+                commands.push(command);
+            } else {
+                if let WorldCommand::MapConvertRoundabout { quote, .. } = &mut command {
+                    *quote = approved.roundabout_quote;
+                }
+                state.awaiting_ring =
+                    Some((commands.as_ref().len(), command.clone(), Instant::now()));
+                commands.push(command);
             }
-            state.awaiting_ring = Some((commands.as_ref().len(), command.clone(), Instant::now()));
-            commands.push(command);
+            state.pending_demolitions.clear();
             state.placement = None;
         } else {
-            state.placement = Some(if confirm {
+            state.pending_demolitions.clear();
+            let previewed = if confirm {
                 command.preview(sim)
             } else {
                 command.preview_with_work_limit(sim, ROAD_PREVIEW_WORK)
+            };
+            // A ring that hits buildings refuses with BuildingOverlap; re-
+            // preview with force to learn exactly which sites it clears, and
+            // stage their demolitions alongside the conversion.
+            state.placement = Some(match previewed {
+                Err(Rejection::BuildingOverlap)
+                    if !force && matches!(command, WorldCommand::MapConvertRoundabout { .. }) =>
+                {
+                    let forced = WorldCommand::MapConvertRoundabout {
+                        inter: interc.id,
+                        turn: interc.turn_policy,
+                        light: interc.light_policy,
+                        force: true,
+                        quote: None,
+                    };
+                    match forced.preview(sim) {
+                        Ok(preview) => {
+                            match staged_demolition_sites(sim, &preview.clearance) {
+                                Some(sites) if !sites.is_empty() => {
+                                    state.pending_demolitions = sites;
+                                    Ok(preview)
+                                }
+                                _ => Err(Rejection::BuildingOverlap),
+                            }
+                        }
+                        Err(reason) => Err(reason),
+                    }
+                }
+                result => result,
             });
         }
         state.placement_revision = Some(revision);
@@ -233,6 +327,7 @@ pub fn roadeditor(sim: &Simulation, uiworld: &UiWorld) {
         state.dirty = false;
     } else if !changing_ring {
         state.placement = None;
+        state.pending_demolitions.clear();
         if !state.dirty {
             return;
         }
@@ -448,6 +543,194 @@ mod tests {
             Some(Ok(_))
         ));
         assert_eq!(sim.map().road_preview_revision(), revision);
+    }
+
+    /// Item 4 fixture: an ordinary four-arm junction on flat ground with the
+    /// ring radius the tool offers for four roads.
+    fn ring_fixture() -> (Simulation, IntersectionComponent) {
+        use geom::{vec2, vec3, Vec2};
+        use simulation::map::RoundaboutPolicy;
+
+        scenarios::ensure_repo_root_cwd();
+        crate::init::init();
+        let sim = Simulation::new_with_options(simulation::SimulationOptions {
+            terrain_size: 1,
+            save_replay: false,
+            ..simulation::SimulationOptions::LEGACY
+        });
+        let selection = {
+            let mut map = sim.write::<simulation::map::Map>();
+            let ground = |point: Vec2| MapProject::ground(vec3(point.x, point.y, 0.0));
+            let center = vec2(250.0, 300.0);
+            let pattern = LanePatternBuilder::default().build();
+            let (id, _) = map
+                .make_connection(
+                    ground(center + Vec2::X * 150.0),
+                    ground(center),
+                    None,
+                    &pattern,
+                )
+                .unwrap();
+            let center_project = MapProject {
+                pos: map.get(id).unwrap().pos,
+                kind: ProjectKind::Intersection(id),
+            };
+            for dir in [Vec2::Y, -Vec2::X, -Vec2::Y] {
+                map.make_connection(
+                    center_project,
+                    ground(center + dir * 150.0),
+                    None,
+                    &pattern,
+                )
+                .unwrap();
+            }
+            let joint = map.get(id).unwrap();
+            let mut turn_policy = joint.turn_policy;
+            turn_policy.roundabout = Some(RoundaboutPolicy {
+                radius: RoundaboutPolicy::min_radius(4).unwrap(),
+            });
+            IntersectionComponent {
+                id,
+                turn_policy,
+                light_policy: joint.light_policy,
+            }
+        };
+        (sim, selection)
+    }
+
+    /// Item 4: a zoned house near a corner of the ring no longer blocks the
+    /// conversion. Without force the tool classifies the ring, offers the
+    /// staged batch, and Apply stages demolish + convert together.
+    #[test]
+    fn roundabout_stages_the_ring_zoned_house_demolition_with_the_conversion() {
+        use geom::{vec2, OBB, Vec2};
+        use prototypes::BuildingGen;
+        use simulation::map::BuildingKind;
+        use simulation::world_command::CommandOutcomes;
+
+        let (mut sim, selection) = ring_fixture();
+        let junction_id = selection.id;
+        // Exact geometry the item-3 force-clear test proves the clearance scan sees.
+        let house = {
+            let mut map = sim.write::<simulation::map::Map>();
+            map.build_special_building(
+                &OBB::new(vec2(262.0, 312.0), Vec2::X, 4.0, 4.0),
+                BuildingKind::House,
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                None,
+            )
+            .expect("a house goes up inside the ring")
+        };
+        sim.write::<simulation::map_dynamic::BuildingInfos>()
+            .insert(house);
+        assert!(matches!(
+            sim.map().get(house).unwrap().kind,
+            BuildingKind::House
+        ));
+
+        let uiw = UiWorld::with_defaults();
+        *uiw.write::<Tool>() = Tool::RoadEditor;
+        {
+            let mut state = uiw.write::<RoadEditorResource>();
+            state.inspect = Some(selection);
+            state.dirty = true;
+        }
+        // No PrecisionRoad held: the tool must offer the staged replacement
+        // instead of a bare refusal.
+        roadeditor(&sim, &uiw);
+        assert!(
+            matches!(
+                uiw.read::<RoadEditorResource>().placement,
+                Some(Ok(_))
+            ),
+            "the zoned house in the ring is cleared by the staged batch: {:?}",
+            uiw.read::<RoadEditorResource>().placement
+        );
+        uiw.write::<RoadEditorResource>().confirm_placement = true;
+        roadeditor(&sim, &uiw);
+        let commands = std::mem::take(&mut *uiw.commands());
+        let [
+            WorldCommand::MapStartDemolition { site, .. },
+            WorldCommand::MapConvertRoundabout {
+                inter, force, quote, ..
+            },
+        ] = commands.as_ref()
+        else {
+            panic!(
+                "confirm stages demolish + convert as one batch, got {:?}",
+                commands.as_ref()
+            )
+        };
+        assert_eq!(*site, house);
+        assert_eq!(*inter, junction_id);
+        assert!(!force);
+        assert!(quote.is_none());
+
+        sim.apply_commands(commands.iter());
+        let outcomes = sim.read::<CommandOutcomes>();
+        assert!(
+            outcomes.rejections_for(0).is_empty(),
+            "{:?}",
+            outcomes.rejections_for(0)
+        );
+        assert!(sim.map().get(junction_id).unwrap().is_roundabout());
+        assert!(matches!(
+            sim.map().get(house).unwrap().kind,
+            BuildingKind::SiteRemnant
+        ));
+    }
+
+    /// Item 4: a service building inside the ring keeps blocking the
+    /// conversion, surfaces its specific reason, and is never auto-demolished.
+    #[test]
+    fn roundabout_refuses_a_service_building_in_the_ring_with_its_specific_reason() {
+        use geom::{vec2, Vec2, OBB};
+        use prototypes::BuildingGen;
+        use simulation::map::BuildingKind;
+
+        let (sim, selection) = ring_fixture();
+        let site = {
+            let mut map = sim.write::<simulation::map::Map>();
+            map.build_special_building(
+                &OBB::new(vec2(262.0, 312.0), Vec2::X, 4.0, 4.0),
+                BuildingKind::ExternalTrading,
+                BuildingGen::NoWalkway {
+                    door_pos: Vec2::ZERO,
+                },
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        sim.write::<simulation::map_dynamic::BuildingInfos>()
+            .insert(site);
+
+        let uiw = UiWorld::with_defaults();
+        *uiw.write::<Tool>() = Tool::RoadEditor;
+        {
+            let mut state = uiw.write::<RoadEditorResource>();
+            state.inspect = Some(selection);
+            state.dirty = true;
+        }
+        roadeditor(&sim, &uiw);
+        assert!(
+            matches!(
+                uiw.read::<RoadEditorResource>().placement,
+                Some(Err(Rejection::ProtectedPlacementBuilding))
+            ),
+            "the service building blocks the ring with its specific reason: {:?}",
+            uiw.read::<RoadEditorResource>().placement
+        );
+        uiw.write::<RoadEditorResource>().confirm_placement = true;
+        roadeditor(&sim, &uiw);
+        assert!(
+            uiw.commands().as_ref().is_empty(),
+            "the service building is never staged for demolition"
+        );
+        assert!(sim.map().get(site).is_some());
     }
 
     #[test]
