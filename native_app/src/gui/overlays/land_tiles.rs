@@ -235,10 +235,12 @@ pub(crate) fn reset(uiw: &UiWorld, generation: u64) {
 }
 
 pub(crate) fn toggle(uiw: &UiWorld) {
-    let mut gui = uiw.write::<GuiState>();
-    let opened = &mut gui.windows.land_tiles_open;
-    *opened = !*opened;
-    if *opened {
+    let opened = {
+        let mut gui = uiw.write::<GuiState>();
+        gui.windows.land_tiles_open ^= true;
+        gui.windows.land_tiles_open
+    };
+    if opened {
         open(uiw);
     } else {
         uiw.write::<LandTilesUi>().confirmation = None;
