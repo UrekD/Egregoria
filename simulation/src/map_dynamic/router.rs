@@ -1762,6 +1762,8 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
         }
 
         let h: &mut HumanEnt = h;
+        let leaving_car = matches!(h.router.cur_step, Some(RoutingStep::GetOutVehicle(car))
+            if h.router.personal_car == Some(car));
         h.router.cur_step = h.router.steps.pop();
 
         let transit_walk = matches!(h.router.steps.last(), Some(RoutingStep::WaitAtStop { .. }))
@@ -1785,7 +1787,10 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             })
                         });
                     }
-                    if (h.router.walk_only_pickup && h.household.on_errand()) || transit_walk {
+                    // A driver parking in place has no known exit until the
+                    // manoeuvre and GetOutVehicle have both completed. Route
+                    // from the settled pedestrian pose or reopen mode choice.
+                    if leaving_car || (h.router.walk_only_pickup && h.household.on_errand()) || transit_walk {
                         route = route.or_else(|| {
                             Itinerary::route(
                                 elapsed_ticks(resources),
@@ -5614,6 +5619,41 @@ mod tests {
             assert!(!r.has_reserved_spot(|_| true));
         }
         assert_eq!(ctx.g.hashes(), copy.hashes());
+    }
+
+    #[test]
+    fn routing_fix_stranded_driver_finishes_after_parking_checkpoint() {
+        let (mut ctx, human, car, destination) = traffic1_stranded_driver();
+        ctx.g.world.humans[human]
+            .router
+            .go_to(Destination::Outside(destination));
+        assert!((0..100).any(|_| {
+            parkfix_tick(&mut ctx, human);
+            matches!(
+                ctx.g.world.vehicles[car].vehicle.state,
+                VehicleState::RoadToPark(..)
+            )
+        }));
+        let mut copy: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        let mut schedule = crate::Simulation::schedule();
+        for _ in 0..500 {
+            parkfix_tick(&mut ctx, human);
+            copy.world.humans[human].decision.wait = u8::MAX;
+            copy.tick(&mut schedule, []);
+            if ctx.g.world.humans[human].router.last_error.is_some() {
+                break;
+            }
+        }
+        assert_eq!(ctx.g.hashes(), copy.hashes());
+        let h = &ctx.g.world.humans[human];
+        assert!(ctx.g.world.vehicles[car].vehicle.state.is_parked());
+        assert!(matches!(
+            h.router.last_error,
+            Some(RouterError::NoWalkingRoute)
+        ));
+        assert!(h.router.target_dest.is_none() && !h.router.has_route_step());
+        assert!(!h.router.has_reserved_spot(|_| true));
     }
 
     #[test]
