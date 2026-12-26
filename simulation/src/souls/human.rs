@@ -504,6 +504,16 @@ impl HumanEnt {
                         || self.router.last_error.is_some()
                         || self.router.target_dest != Some(dest)
                     {
+                        // A long walk can use the entire budget while still
+                        // making progress. Retry from here before a new shift
+                        // can send the shopper back across town with the food.
+                        // Failed routes and stranded vehicles still back off.
+                        let retry_walk = !closed_home
+                            && !waiting_for_route
+                            && self.router.last_error.is_none()
+                            && self.location == Location::Outside
+                            && self.speed.0 > 0.0
+                            && self.router.parked_at(home);
                         if self.location.is_transit() {
                             self.router.cancel_at_alight();
                         } else {
@@ -514,8 +524,11 @@ impl HumanEnt {
                         }
                         self.router.walk_only_pickup = false;
                         self.household.homebound_until = None;
-                        self.household.next_deposit =
-                            now + HOMEBOUND_RETRY + common::hash_u64(id) % (20 * TICKS_PER_MINUTE);
+                        self.household.next_deposit = if retry_walk {
+                            now
+                        } else {
+                            now + HOMEBOUND_RETRY + common::hash_u64(id) % (20 * TICKS_PER_MINUTE)
+                        };
                         return true;
                     }
                     return false;

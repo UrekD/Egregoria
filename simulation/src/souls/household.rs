@@ -813,6 +813,46 @@ mod tests {
     }
 
     #[test]
+    fn e1_moving_shopper_finishes_the_walk_home_when_the_travel_budget_expires() {
+        use crate::souls::human::HumanDecisionKind;
+
+        let (mut test, id, home) = street();
+        let (_, seller) = business(&mut test, 233.0, "commercial-l1");
+        let groceries = ItemID::new("groceries");
+        shelf(&test, seller, groceries, 3);
+        due(&mut test, id);
+        // Exercise the real pickup and walking route, advancing the deadline
+        // instead of building a kilometre-long fixture street.
+        let walking = (0..3 * TICKS_PER_HOUR).any(|_| {
+            test.tick_fast();
+            let h = test.g.get(id).unwrap();
+            h.location == Location::Outside
+                && h.speed.0 > 0.0
+                && h.router.parked_at(home)
+                && matches!(h.decision.kind, HumanDecisionKind::DepositAtHome)
+        });
+        assert!(walking);
+        let h = &mut test.g.world_mut_unchecked().humans[id];
+        h.household.homebound_until = Some(0);
+        h.decision.wait = 0;
+        test.tick_fast();
+        let h = test.g.get(id).unwrap();
+        assert_eq!(h.household.carried.get(&groceries), Some(&3));
+        assert!(h.household.on_hand.is_empty());
+        assert!(matches!(h.decision.kind, HumanDecisionKind::DepositAtHome));
+
+        for _ in 0..super::HOMEBOUND_RETRY {
+            test.tick_fast();
+            if test.g.get(id).unwrap().household.carried.is_empty() {
+                break;
+            }
+        }
+        let h = test.g.get(id).unwrap();
+        assert_eq!(h.location, Location::Building(home));
+        assert_eq!(h.household.on_hand.get(&groceries), Some(&3));
+    }
+
+    #[test]
     fn e1_fix_disconnected_home_deposit_yields_with_stock_still_carried() {
         use crate::map_dynamic::{Destination, Router};
         use crate::souls::human::HumanDecisionKind;
