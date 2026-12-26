@@ -425,6 +425,104 @@ fn fare_ticks(fare: Money) -> f64 {
     fare.inner() as f64 / VALUE_OF_TIME_PER_GAME_HOUR.inner() as f64 * TICKS_PER_HOUR as f64
 }
 
+/// A single market pass can compare thousands of applicants to the same
+/// vacancy. Build the running-service index only on the first walking gap.
+#[derive(Default)]
+pub(in crate::map_dynamic) struct ServedStops {
+    cells: BTreeMap<(crate::map::LaneID, i32, i32), Vec<StopID>>,
+    lines: BTreeMap<StopID, Vec<LineID>>,
+    limit: usize,
+}
+
+impl ServedStops {
+    pub(in crate::map_dynamic) fn new(
+        transit: &Transit,
+        now: Tick,
+        walking: &mut crate::economy::WalkingComponents,
+        map: &Map,
+    ) -> Self {
+        if transit.runs.is_empty() {
+            return Self::default();
+        }
+        // Group runs once. Use the planner's timetable, including its
+        // rejection of suspended, missing and overdue departures.
+        let mut counts = BTreeMap::new();
+        for run in transit.runs.values() {
+            *counts.entry(run.line).or_insert(0_u64) += 1;
+        }
+        let paths = TransitPaths::with_rail(transit, None, now, |network, id| {
+            let count = (*counts.get(&id)?).min(u64::from(network.lines[id].target_vehicles));
+            let (times, dwell) = network.directed_leg_times(id)?;
+            (count > 0)
+                .then(|| (times.iter().sum::<u64>() + times.len() as u64 * dwell).div_ceil(count))
+        });
+        let mut index = Self {
+            limit: if paths.has_interchanges() {
+                TRANSFER_STOPS
+            } else {
+                NEAREST_STOPS
+            },
+            ..Self::default()
+        };
+        for (&id, stop) in &paths.stops_by_id {
+            let Some(component) = walking.component_at(map, stop.walk_pos) else {
+                continue;
+            };
+            let (x, y) = TransitPaths::cell(stop.walk_pos.xy());
+            index.cells.entry((component, x, y)).or_default().push(id);
+            index.lines.insert(
+                id,
+                paths.stop_lines[&id]
+                    .iter()
+                    .map(|&(line, _)| line)
+                    .collect(),
+            );
+        }
+        index
+    }
+
+    pub(in crate::map_dynamic) fn at(
+        &self,
+        transit: &Transit,
+        component: crate::map::LaneID,
+        pos: Vec3,
+        work: &mut usize,
+    ) -> BTreeSet<LineID> {
+        if self.limit == 0 {
+            return BTreeSet::new();
+        }
+        let bound = Vec2::splat(STOP_ACCESS_RADIUS);
+        let (left, bottom) = TransitPaths::cell(pos.xy() - bound);
+        let (right, top) = TransitPaths::cell(pos.xy() + bound);
+        let mut nearest = Vec::with_capacity(self.limit);
+        for x in left..=right {
+            for y in bottom..=top {
+                for &id in self.cells.get(&(component, x, y)).into_iter().flatten() {
+                    *work += 1;
+                    let distance = pos.distance2(transit.stops[id].walk_pos);
+                    if distance > STOP_ACCESS_RADIUS.powi(2) {
+                        continue;
+                    }
+                    let key = (OrderedFloat(distance), id);
+                    let at = nearest.partition_point(|entry| *entry < key);
+                    if at < self.limit {
+                        if nearest.len() == self.limit {
+                            nearest.pop();
+                        }
+                        nearest.insert(at, key);
+                    }
+                }
+            }
+        }
+        let mut lines = BTreeSet::new();
+        for (_, stop) in nearest {
+            *work += self.lines[&stop].len();
+            lines.extend(self.lines[&stop].iter().copied());
+        }
+        lines
+    }
+}
+
 pub(super) struct TransitPaths<'a> {
     transit: &'a Transit,
     lines: BTreeMap<LineID, ServiceLine<'a>>,

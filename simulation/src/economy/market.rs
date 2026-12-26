@@ -27,7 +27,7 @@ use crate::map::{
     MAX_ZONE_AREA,
 };
 use crate::map_dynamic::{
-    active_business, applicant_reaches, BuildingInfos, Destination, ElectricityFlow, UtilityTotals,
+    active_business, BuildingInfos, HiringAccess, Destination, ElectricityFlow, UtilityTotals,
 };
 use crate::souls::demography::{Demography, EduLevel};
 use crate::souls::desire::WorkKind;
@@ -1243,7 +1243,7 @@ impl ApplicantPools {
         minimum: JobTier,
         pos: Vec2,
         work: &mut JobMatchWork,
-        mut eligible_position: impl FnMut(HumanID) -> Option<Vec2>,
+        mut eligible_position: impl FnMut(HumanID, &mut JobMatchWork) -> Option<Vec2>,
     ) -> Result<Option<HumanID>, ()> {
         for tier in JobTier::ASCENDING.into_iter().skip(minimum as usize) {
             let mut best = None::<(OrderedFloat<f32>, HumanID)>;
@@ -1258,7 +1258,7 @@ impl ApplicantPools {
                     }
                     for &human in point {
                         work.inspect_applicant()?;
-                        if let Some(home) = eligible_position(human) {
+                        if let Some(home) = eligible_position(human, work) {
                             let score = (OrderedFloat(pos.distance2(home)), human);
                             best = Some(best.map_or(score, |best| best.min(score)));
                             // Other eligible IDs at this exact position rank after this one.
@@ -1279,7 +1279,7 @@ impl ApplicantPools {
         search: &mut ApplicantSearch,
         pos: Vec2,
         work: &mut JobMatchWork,
-        mut eligible_position: impl FnMut(HumanID) -> Option<Vec2>,
+        mut eligible_position: impl FnMut(HumanID, &mut JobMatchWork) -> Option<Vec2>,
     ) -> Result<Option<HumanID>, ()> {
         let score = |human, home| {
             (
@@ -1291,7 +1291,7 @@ impl ApplicantPools {
         let mut best = search.best.and_then(|human| {
             work.inspect_applicant()
                 .expect("resumed scans start with a budget");
-            eligible_position(human).map(|home| score(human, home))
+            eligible_position(human, work).map(|home| score(human, home))
         });
         // A worker who became unavailable could have displaced an earlier candidate.
         if search.best.is_some() && best.is_none() {
@@ -1311,7 +1311,7 @@ impl ApplicantPools {
         for &human in basic.merge(skilled).merge(professional.range(range)) {
             work.inspect_applicant()?;
             search.last = Some(human);
-            if let Some(home) = eligible_position(human) {
+            if let Some(home) = eligible_position(human, work) {
                 let candidate = score(human, home);
                 best = Some(best.map_or(candidate, |best| best.min(candidate)));
                 search.best = best.map(|(_, _, human)| human);
@@ -1371,6 +1371,7 @@ struct TieredMatcher<'a> {
     applicant_budget: usize,
     applicant_start: usize,
     max_pipe_demand: OnceCell<f64>,
+    access: HiringAccess,
 }
 
 #[derive(Clone, Copy)]
@@ -1738,7 +1739,7 @@ impl TieredMatcher<'_> {
                     .iter()
                     .enumerate()
                     .filter(|(_, donor)| {
-                        applicant_reaches(self.map, self.world, self.resources, donor.worker, target)
+                        self.access.reaches(self.map, self.world, self.resources, donor.worker, target)
                     })
                     .min_by_key(|(_, donor)| {
                         (
@@ -1806,7 +1807,7 @@ impl TieredMatcher<'_> {
             .companies
             .get(company)
             .and_then(|company| self.map.get(company.comp.building));
-        let eligible_position = |human| {
+        let eligible_position = |human, work: &mut JobMatchWork| {
             let life = self.demo.lives.get(&human);
             let available = labor::is_workforce(life)
                 && !self.tiers.assign.contains_key(&human)
@@ -1821,7 +1822,20 @@ impl TieredMatcher<'_> {
             // An unreachable applicant stays in the pool for other sites.
             (life.map_or(EduLevel::None, |life| life.edu) >= jobtiers::MIN_EDU[tier as usize]
                 && workplace.is_some_and(|site| {
-                    applicant_reaches(self.map, self.world, self.resources, human, site)
+                    let before = self.access.work;
+                    let eligible = self.access.reaches(
+                        self.map, self.world, self.resources, human, site,
+                    );
+                    work.inspections += self.access.work - before;
+                    // Yield between applicants, never halfway through a
+                    // decision. Allow a saved best and one new candidate
+                    // even when a single dense stop cell fills the window.
+                    if self.access.work >= MATCH_SCAN
+                        && work.applicant_inspections >= self.applicant_start + 2
+                    {
+                        work.scan_budget = work.applicant_inspections;
+                    }
+                    eligible
                 }))
             .then(|| self.market.buy_orders[&SoulID::Human(human)].pos)
         };
@@ -2166,7 +2180,7 @@ impl TieredMatcher<'_> {
                     if offered[tier as usize] > 0
                         && self.tiers.standard_companies.contains(&company)
                     {
-                        if !applicant_reaches(
+                        if !self.access.reaches(
                             self.map,
                             self.world,
                             self.resources,
@@ -2886,6 +2900,7 @@ impl Market {
             applicant_budget,
             applicant_start: 0,
             max_pipe_demand: OnceCell::new(),
+            access: HiringAccess::default(),
         };
         matcher.run(hourly, daily);
         matcher.trades
@@ -3021,6 +3036,7 @@ impl Market {
             Self::network_staffing(&map, world, &infos, &electricity, &residences, network)
         };
         let mut donors = None;
+        let mut access = HiringAccess::default();
         let mut trades = Vec::new();
         for (priority, id) in vacancies {
             let seller = SoulID::GoodsCompany(id);
@@ -3067,7 +3083,7 @@ impl Market {
                     .iter()
                     .filter(|&(&buyer, _)| match buyer {
                         SoulID::Human(id) => {
-                            applicant_reaches(&map, world, resources, id, building)
+                            access.reaches(&map, world, resources, id, building)
                         }
                         _ => true,
                     })
@@ -3131,7 +3147,7 @@ impl Market {
                                     &world.companies[id],
                                     target,
                                     &demo,
-                                    |worker| applicant_reaches(&map, world, resources, worker, building),
+                                    |worker| access.reaches(&map, world, resources, worker, building),
                                 )?;
                                 let key =
                                     (commute, staffing, OrderedFloat(pos.distance2(door)), id);
@@ -3207,7 +3223,7 @@ impl Market {
                     }
                     let (_, worker) = Self::transferable_worker(
                         world, &map, company, None, &demo,
-                        |worker| applicant_reaches(&map, world, resources, worker, target),
+                        |worker| access.reaches(&map, world, resources, worker, target),
                     )?;
                     Some((seller, workplace, id, worker))
                 })
@@ -4127,7 +4143,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            pools.nearest(JobTier::Professional, Vec2::ZERO, &mut work, |_| {
+            pools.nearest(JobTier::Professional, Vec2::ZERO, &mut work, |_, _| {
                 panic!("incompatible pool was inspected")
             }),
             Ok(None)
@@ -4153,14 +4169,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            pools.nearest(JobTier::Skilled, Vec2::ZERO, &mut work, |_| Some(
+            pools.nearest(JobTier::Skilled, Vec2::ZERO, &mut work, |_, _| Some(
                 Vec2::ZERO
             )),
             Ok(Some(worker))
         );
         pools.remove(worker);
         assert_eq!(
-            pools.nearest(JobTier::Skilled, Vec2::ZERO, &mut work, |_| Some(
+            pools.nearest(JobTier::Skilled, Vec2::ZERO, &mut work, |_, _| Some(
                 Vec2::ZERO
             )),
             Ok(Some(crate::HumanID::from(slotmapd::KeyData::from_ffi(2))))
@@ -4414,7 +4430,7 @@ mod tests {
 mod routing_fix {
     use super::*;
     use crate::map::{ProjectFilter, ProjectKind};
-    use crate::map_dynamic::Router;
+    use crate::map_dynamic::{Router, Transit};
     use crate::souls::desire::Work;
     use crate::souls::goods_company::GoodsCompanyState;
     use crate::souls::human::spawn_human;
@@ -4568,5 +4584,148 @@ mod routing_fix {
     #[test]
     fn reverse_keeps_worker_when_destination_is_isolated() {
         transfer_check(true);
+    }
+
+    fn bus(ctx: &mut TestCtx, endpoints: [Vec3; 2]) {
+        use crate::map_dynamic::BusRun;
+        use crate::transportation::{spawn_driving_vehicle, VehicleKind};
+        use crate::world_command::WorldCommand;
+        let mut stops = vec![];
+        for point in endpoints {
+            let (pos, _, dir) = {
+                let map = ctx.g.map();
+                let lane = map.nearest_lane(point, LaneKind::Driving, None).unwrap();
+                map.lanes()[lane].points.project_segment_dir(point)
+            };
+            ctx.apply(&[WorldCommand::TransitAddStop { pos, dir: dir.xy() }]);
+            let transit = ctx.g.read::<Transit>();
+            stops.push(transit.stops.keys().find(|id| !stops.contains(id)).unwrap());
+        }
+        let first = ctx.g.read::<Transit>().stops[stops[0]].clone();
+        ctx.apply(&[WorldCommand::TransitCreateLine { stops }]);
+        let id = spawn_driving_vehicle(
+            &mut ctx.g,
+            VehicleKind::Bus,
+            Transform {
+                pos: first.berth,
+                dir: first.dir.z0(),
+            },
+        )
+        .unwrap();
+        let mut transit = ctx.g.write::<Transit>();
+        let line = transit.lines.keys().next().unwrap();
+        transit.lines[line].target_vehicles = 1;
+        transit.runs.insert(
+            id,
+            BusRun {
+                line,
+                next_stop_idx: 0,
+                dwell_until: None,
+                leg_started: Tick(0),
+                failures: 0,
+            },
+        );
+        assert!(transit.headway(line).is_some());
+    }
+
+    fn bus_city(board: f32, alight: f32) -> (TestCtx, HumanID, BuildingID, CompanyID) {
+        let (mut ctx, house) = streets(2);
+        {
+            let mut m = ctx.g.map_mut();
+            let a = m.project(vec3(500., 100., 0.), 0., ProjectFilter::ALL);
+            let b = m.project(vec3(500., 300., 0.), 0., ProjectFilter::ALL);
+            m.make_connection(
+                a,
+                b,
+                None,
+                &crate::map::LanePatternBuilder::new()
+                    .sidewalks(false)
+                    .build(),
+            );
+        }
+        let worker = resident(&mut ctx.g, house);
+        let shop = firm(&mut ctx.g, "commercial-l1", 300., 2);
+        let origin = ctx.g.map().get(house).unwrap().door_pos;
+        let dest = ctx
+            .g
+            .map()
+            .get(ctx.g.world.companies[shop].comp.building)
+            .unwrap()
+            .door_pos;
+        bus(
+            &mut ctx,
+            [origin + Vec3::X * board, dest + Vec3::X * alight],
+        );
+        {
+            let t = ctx.g.read::<Transit>();
+            let stops = &t.lines.values().next().unwrap().stops;
+            for (stop, p, d) in [(stops[0], origin, board), (stops[1], dest, alight)] {
+                assert_eq!(t.stops[stop].walk_pos.distance(p) <= 600., d <= 600.);
+            }
+        }
+        (ctx, worker, house, shop)
+    }
+
+    #[test]
+    fn both_commute_stops_must_be_in_range() {
+        for (board, alight, expected) in
+            [(595., 595., true), (605., 595., false), (595., 605., false)]
+        {
+            let (mut ctx, worker, _, shop) = bus_city(board, alight);
+            compare(&mut ctx.g, |sim| {
+                update(sim);
+                assert_eq!(
+                    sim.world.companies[shop].workers.0.contains(&worker),
+                    expected,
+                    "{board} {alight}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "manual 100k hiring and routing measurement"]
+    fn cost_100k() {
+        use crate::map_dynamic::{routing_changed_system, Destination};
+        use std::time::Instant;
+
+        let (mut ctx, house) = streets(100_000);
+        let sim = &mut ctx.g;
+        let clinic = firm(sim, "clinic", 300., 1);
+        let site = sim.world.companies[clinic].comp.building;
+        let mut active = Vec::new();
+        for i in 0..100_000 {
+            let id = spawn_human(sim, house).unwrap();
+            if i < 1024 {
+                active.push(id);
+            }
+        }
+        crate::tests::reseat(sim);
+        assert_eq!(sim.world.humans.len(), 100_000);
+        assert_eq!(
+            sim.read::<Market>().inner()[&ItemID::new("job-opening")]
+                .buy_orders
+                .len(),
+            100_000
+        );
+        for pass in 0..6 {
+            let start = Instant::now();
+            update(sim);
+            let hire = start.elapsed();
+            let n = sim.read::<JobMatchWork>().applicant_inspections;
+            for &id in &active {
+                sim.world.edit_human(id, |h| {
+                    h.router.reset_dest();
+                    h.router.go_to(Destination::Building(site));
+                });
+            }
+            let (world, res) = sim.world_res();
+            let start = Instant::now();
+            routing_changed_system(world, res);
+            eprintln!(
+                "100k pass={pass} market={hire:?} scans={n} plan1024={:?}",
+                start.elapsed()
+            );
+        }
     }
 }

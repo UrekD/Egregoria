@@ -1,20 +1,19 @@
-//! The one reachability rule every destination choice shares (PI-HOTFIX-0161-H).
-//!
-//! A resident cut off by a road must not be shown "path not found" while some
-//! mode still reaches the destination: walking, the household's own car (a
-//! driving route from where it stands), or a transit line connecting the two
-//! sides. Destination choice, retail credit and hiring all ask this one rule.
+//! Walking access and direct commutes by personal car or running transit.
 
+use super::router::ServedStops;
+use super::LineID;
 use crate::map_dynamic::{
     curb_exit, ParkingManagement, NEAR_PARKING_RADIUS, PERSONAL_CAR_ACCESS_RADIUS,
 };
 use crate::utils::resources::Resources;
 use crate::{HumanID, World};
 use geom::Vec3;
+use prototypes::Tick;
 
 use crate::economy::WalkingComponents;
-use crate::map::{Building, Map};
+use crate::map::{Building, BuildingID, Map};
 use crate::map_dynamic::{can_drive, Transit};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether a resident standing at `origin` can reach `target` by any mode the
 /// household has: on foot, by its own car standing at `car`, or by a transit
@@ -51,6 +50,109 @@ fn car_reaches(
     {
         return false;
     }
+    destination_curb(map, walking, target, resources, &mut 0)
+        .is_some_and(|pos| can_drive(map, car, pos))
+}
+
+/// Scratch for one market update. No moves, parking changes or service edits
+/// occur inside the matcher. Rebuild on every pass, including after reload.
+#[derive(Default)]
+pub(crate) struct HiringAccess {
+    pub(crate) work: usize,
+    shared: BTreeMap<(BuildingID, BuildingID), bool>,
+    curbs: BTreeMap<BuildingID, Option<Vec3>>,
+    stops: Option<ServedStops>,
+    lines: BTreeMap<BuildingID, BTreeSet<LineID>>,
+}
+
+impl HiringAccess {
+    pub(crate) fn reaches(
+        &mut self,
+        map: &Map,
+        world: &World,
+        resources: &Resources,
+        id: HumanID,
+        target: &Building,
+    ) -> bool {
+        let Some(human) = world.humans.get(id) else {
+            return false;
+        };
+        let Some(home) = map.get(human.home.house) else {
+            return false;
+        };
+        let origin = home.door_pos;
+        let shared = *self.shared.entry((home.id, target.id)).or_insert_with(|| {
+            let mut walking = resources.write::<WalkingComponents>();
+            let Some(from) = walking.door_component(map, home) else {
+                return false;
+            };
+            if walking.reaches_building(map, from, target) {
+                return true;
+            }
+            let Some(to) = walking.door_component(map, target) else {
+                return false;
+            };
+            if from == to {
+                return false;
+            }
+            let transit = resources.read::<Transit>();
+            if transit.runs.is_empty() {
+                return false;
+            }
+            let stops = self.stops.get_or_insert_with(|| {
+                ServedStops::new(
+                    &transit,
+                    super::transit::elapsed_ticks(resources),
+                    &mut walking,
+                    map,
+                )
+            });
+            for (building, component, pos) in
+                [(target.id, to, target.door_pos), (home.id, from, origin)]
+            {
+                let lines = self
+                    .lines
+                    .entry(building)
+                    .or_insert_with(|| stops.at(&transit, component, pos, &mut self.work));
+                if lines.is_empty() {
+                    return false;
+                }
+            }
+            !self.lines[&home.id].is_disjoint(&self.lines[&target.id])
+        });
+        if shared {
+            return true;
+        }
+        let Some(car) = human
+            .router
+            .personal_car
+            .and_then(|id| world.vehicles.get(id))
+        else {
+            return false;
+        };
+        let mut walking = resources.write::<WalkingComponents>();
+        let drive = *self.curbs.entry(target.id).or_insert_with(|| {
+            destination_curb(map, &mut walking, target, resources, &mut self.work)
+        });
+        drive.is_some_and(|to| {
+            let from = car.trans.pos;
+            walking
+                .door_component(map, home)
+                .is_some_and(|lane| walking.component_at(map, from) == Some(lane))
+                && can_drive(map, from, to)
+        })
+    }
+}
+
+/// A peek leaves the bay free. The same curb and last walk apply to all
+/// applicants for this vacancy, even if the lookup finds no space.
+fn destination_curb(
+    map: &Map,
+    walking: &mut WalkingComponents,
+    target: &Building,
+    resources: &Resources,
+    spent: &mut usize,
+) -> Option<Vec3> {
     let mut parking = resources.write::<ParkingManagement>();
     let mut work = 128;
     let spot = [NEAR_PARKING_RADIUS, PERSONAL_CAR_ACCESS_RADIUS]
@@ -58,41 +160,12 @@ fn car_reaches(
         .find_map(|radius| {
             parking.peek_near_radius(target.door_pos, map, radius, &mut work, |_| false)
         });
-    spot.is_some_and(|id| {
-        map.parking_to_drive_pos(id)
-            .is_some_and(|pos| can_drive(map, car, pos))
-            && map
-                .parking
-                .get(id)
-                .is_some_and(|spot| walk_reaches(map, walking, curb_exit(spot.trans), target))
-    })
-}
-
-pub(crate) fn applicant_reaches(
-    map: &Map,
-    world: &World,
-    resources: &Resources,
-    id: HumanID,
-    target: &Building,
-) -> bool {
-    let Some(human) = world.humans.get(id) else {
-        return false;
-    };
-    let Some(home) = map.get(human.home.house) else {
-        return false;
-    };
-    let car = human
-        .router
-        .personal_car
-        .and_then(|id| world.vehicles.get(id));
-    any_mode_reaches(
-        map,
-        &mut resources.write::<WalkingComponents>(),
-        home.door_pos,
-        target,
-        car.map(|car| (car.trans.pos, resources)),
-        Some(&resources.read::<Transit>()),
-    )
+    *spent += 128 - work;
+    let id = spot?;
+    let exit = curb_exit(map.parking.get(id)?.trans);
+    walk_reaches(map, walking, exit, target)
+        .then(|| map.parking_to_drive_pos(id))
+        .flatten()
 }
 
 /// Whether the resident can walk to the target's door: same walking component
@@ -129,26 +202,9 @@ pub(crate) fn transit_connects(
         // Walking already covers it; transit adds nothing.
         return false;
     }
-    let served = |line: &crate::map_dynamic::transit::TransitLine| {
-        line.target_vehicles > 0
-            && transit.runs.values().any(|run| run.line == line.id)
-    };
-    transit.lines.values().any(|line| {
-        if line.suspended || !served(line) {
-            return false;
-        }
-        let mut has_from = false;
-        let mut has_to = false;
-        for &stop in &line.stops {
-            let Some(stop) = transit.stops.get(stop) else {
-                continue;
-            };
-            has_from |= walking.component_at(map, stop.walk_pos) == Some(from);
-            has_to |= walking.component_at(map, stop.walk_pos) == Some(to);
-            if has_from && has_to {
-                return true;
-            }
-        }
-        false
-    })
+    let index = ServedStops::new(transit, Tick(0), walking, map);
+    let mut work = 0;
+    !index
+        .at(transit, from, origin, &mut work)
+        .is_disjoint(&index.at(transit, to, target.door_pos, &mut work))
 }

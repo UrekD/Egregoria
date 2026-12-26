@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 
 #[path = "transit_path.rs"]
 mod transit_path;
-pub(super) use transit_path::PendingSearch;
+pub(super) use transit_path::{PendingSearch, ServedStops};
 use transit_path::{SearchSlice, TransitPaths, ValidatedWalk};
 
 pub(crate) const PERSONAL_CAR_ACCESS_RADIUS: f32 = 4.0 * NEAR_PARKING_RADIUS;
