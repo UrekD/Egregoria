@@ -1145,3 +1145,62 @@ fn roundabout_refuses_a_service_building_inside_the_ring() {
     assert!(ctx.g.map().get(site).is_some());
     assert!(!ctx.g.map().get(junction).unwrap().is_roundabout());
 }
+
+fn grow_house(sim: &mut Simulation, lot: crate::map::LotID) -> crate::map::BuildingID {
+    use crate::map::{Density, ZoneCell, ZoneKind};
+    let zone = ZoneCell { kind: ZoneKind::Residential, density: Density::Medium };
+    let id = sim.place_zoned_growable(lot, zone).unwrap().building;
+    assert!(sim.map().get(id).unwrap().development().is_some());
+    id
+}
+
+// Replay the recorded batches on the same authored fixture. Growth in these small
+// fixtures is seeded directly, outside the command stream.
+fn replay_edits(sim: &mut Simulation, mut playback: Simulation, edit: WorldCommand) {
+    use common::saveload::{Bincode, Encoder};
+    sim.write::<Replay>().enabled = true;
+    let start = sim.read::<Replay>().command_count();
+    for command in [edit, WorldCommand::UndoConstruction, WorldCommand::RedoConstruction] {
+        let before = sim.read::<Replay>().command_count();
+        apply(sim, &[command]);
+        let replay: Replay = Bincode::decode(&Bincode::encode(&*sim.read::<Replay>()).unwrap()).unwrap();
+        assert_eq!(replay.command_count(), before + 2);
+        playback.apply_commands(replay.commands(before..replay.command_count()));
+        for city in [&*sim, &playback] {
+            let outcomes = city.read::<CommandOutcomes>();
+            assert!(outcomes.rejections_for(0).is_empty(), "{:?}", outcomes.rejections_for(0));
+        }
+        assert_eq!(sim.hashes(), playback.hashes());
+    }
+    assert_eq!(sim.read::<Replay>().command_count(), start + 6);
+}
+
+fn road_house_fixture() -> (Simulation, crate::map::BuildingID) {
+    let mut city = flat_city();
+    apply(&mut city, &[road(100.0, 340.0)]);
+    let lot = city.map().lots().keys().next().unwrap();
+    let house = grow_house(&mut city, lot);
+    (city, house)
+}
+
+#[test]
+fn replacement_auto_abandonment_quote_undo_replay() {
+    use crate::souls::demolition::{demolition_quote, demolition_status};
+    let (mut active, house) = road_house_fixture();
+    let (mut sim, _) = road_house_fixture();
+    let (playback, _) = road_house_fixture();
+    for city in [&sim, &playback] {
+        assert!(city.map_mut().mark_growable_abandoned(house, 0));
+    }
+    let quote = demolition_quote(&sim, house).unwrap().quote;
+    let edit = WorldCommand::MapStartDemolition { site: house, quote };
+    apply(&mut active, std::slice::from_ref(&edit));
+    assert_eq!(active.read::<CommandOutcomes>().rejections_for(0),
+        &[("MapStartDemolition", Rejection::StaleDemolitionQuote)]);
+    assert!(demolition_status(&active, house).is_none());
+    replay_edits(&mut sim, playback, edit);
+    assert!(demolition_status(&sim, house).unwrap().phase.is_some());
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert!(sim.map().get(house).unwrap().is_abandoned_growable());
+    assert!(demolition_status(&sim, house).is_none());
+}
