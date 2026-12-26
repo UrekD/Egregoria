@@ -174,12 +174,7 @@ pub(super) fn properties(uiworld: &UiWorld, tool: Tool) {
                             selected = other_stock_mode(old);
                         }
                         if selected != old {
-                            state.line.set_mode(selected, || {
-                                uiworld
-                                    .read::<crate::gui::addtrain::TrainSpawnResource>()
-                                    .wagons
-                                    .clone()
-                            });
+                            state.line.set_mode(selected, uiworld);
                             state.tram_click = TramClick::default();
                             state.status = None;
                         }

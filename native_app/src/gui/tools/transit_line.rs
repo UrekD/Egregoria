@@ -119,15 +119,14 @@ impl LineDraft {
         self.mode
     }
 
-    pub(super) fn set_mode(
-        &mut self,
-        mode: LineMode,
-        consist: impl FnOnce() -> Vec<RollingStockID>,
-    ) {
+    pub(super) fn set_mode(&mut self, mode: LineMode, uiworld: &UiWorld) {
         self.cancel();
         self.mode = mode;
         if mode == LineMode::Rail {
-            self.consist = consist();
+            self.consist = uiworld
+                .read::<crate::gui::addtrain::TrainSpawnResource>()
+                .wagons
+                .clone();
             if self.consist.is_empty() {
                 self.consist
                     .push(RollingStockID::new("passenger-emu-front"));
@@ -372,6 +371,61 @@ mod tests {
 
     fn stop(index: u64) -> StopID {
         StopID::from(KeyData::from_ffi((1 << 32) | index))
+    }
+
+    #[test]
+    fn rail_line_uses_train_picker_after_tool_update_and_defaults_when_empty() {
+        use super::super::TransitTools;
+        use crate::gui::addtrain::TrainSpawnResource;
+        use crate::gui::{run_ui_systems, toolbox::select_mode, PotentialCommands, ToolMode};
+        use crate::rendering::OrbitCamera;
+
+        crate::init::ensure_test_env();
+        let sim = Simulation::new(false);
+        let mut uiw = UiWorld::with_defaults();
+        let camera = geom::Camera::new(geom::vec3(4000.0, 4000.0, 25.0), 1280.0, 720.0);
+        uiw.insert(camera);
+        uiw.insert(OrbitCamera::from_camera(camera));
+
+        select_mode(&uiw, ToolMode::Trains);
+        let mut selected = vec![RollingStockID::new("passenger-wagon"); 12];
+        selected[0] = RollingStockID::new("locomotive");
+        {
+            let mut picker = uiw.write::<TrainSpawnResource>();
+            picker.wagons.clone_from(&selected);
+            picker.calculate();
+        }
+        uiw.write::<PotentialCommands>()
+            .set(WorldCommand::SpawnTrain {
+                wagons: selected.clone(),
+                lane: Default::default(),
+                dist: 0.0,
+            });
+
+        let new_line = || {
+            select_mode(&uiw, ToolMode::BusLine);
+            // The rail button only appears on a later frame of the line tool.
+            run_ui_systems(&sim, &uiw);
+            assert!(uiw.read::<PotentialCommands>().0.is_empty());
+            assert!(uiw.commands().is_empty());
+            let mut tools = uiw.write::<TransitTools>();
+            tools.line.set_mode(LineMode::Rail, &uiw);
+            assert!(tools.line.select_stop(stop(1)).is_none());
+            assert!(tools.line.select_stop(stop(2)).is_none());
+            let Some(WorldCommand::TransitCreateRailLine { calls, consist, .. }) =
+                tools.line.select_stop(stop(1))
+            else {
+                panic!("closing the loop should create a passenger line");
+            };
+            assert_eq!(calls, [stop(1), stop(2)]);
+            consist
+        };
+        assert_eq!(new_line(), selected);
+
+        select_mode(&uiw, ToolMode::BusStop);
+        run_ui_systems(&sim, &uiw);
+        assert!(uiw.read::<TrainSpawnResource>().wagons.is_empty());
+        assert_eq!(new_line(), [RollingStockID::new("passenger-emu-front")]);
     }
 
     #[test]
