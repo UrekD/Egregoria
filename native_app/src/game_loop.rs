@@ -627,6 +627,7 @@ impl engine::framework::State for State {
 }
 
 pub(crate) fn stage_frame_commands(uiw: &UiWorld) -> Result<Option<Request>, WorldCommands> {
+    gui::bulldozer::finish_auto_bulldoze(uiw);
     let commands = std::mem::take(&mut *uiw.commands());
     let guard = uiw.write::<gui::overlays::cache::FrameGuard>().0.take();
     if commands.is_empty() {
@@ -1078,6 +1079,9 @@ impl State {
         if self.driver.is_some() {
             self.seal_frame_commands();
             self.update_warp();
+        } else {
+            // Network sessions hand the sealed queue to sim_update directly.
+            gui::bulldozer::finish_auto_bulldoze(&self.uiw);
         }
         ctx.present_prepared(gui, |ctx| self.draw_prepared(ctx, frame.world_draw));
     }
