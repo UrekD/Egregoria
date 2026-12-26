@@ -997,6 +997,7 @@ impl State {
                     infill.promote(
                         staged.input.full_refresh,
                         &staged.input.affected_chunks,
+                        &staged.staging.road_regions,
                         renderer.meshb.chunk_props().cloned(),
                     );
                 }

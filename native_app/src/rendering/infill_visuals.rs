@@ -103,6 +103,7 @@ struct Edits {
     full: bool,
     chunks: BTreeMap<SubscriberChunkID, UpdateType>,
     props: Vec<Arc<ChunkProps>>,
+    regions: Vec<AABB>,
 }
 
 #[derive(Default)]
@@ -194,30 +195,70 @@ impl Worker {
         );
     }
 
-    fn upload(&mut self, rev: Revision, mut send: impl FnMut(BlockKey, (Vec2, Vec2))) {
-        if self.revision != Some(rev) {
+    fn upload(
+        &mut self,
+        rev: Revision,
+        pending: Option<&Edits>,
+        mut send: impl FnMut(BlockKey, (Vec2, Vec2), AABB),
+    ) {
+        let Some(built) = self.revision else { return };
+        // A partial promotion describes all changes since the in-flight job.
+        // Without that journal even a zones-only mismatch must fail closed.
+        if built.generation != rev.generation
+            || pending.is_some_and(|e| e.full)
+            || (built != rev && pending.is_none())
+        {
             return;
         }
         let deadline = Instant::now() + SLICE;
-        for i in 0..UPLOAD_CAP {
-            if i > 0 && Instant::now() >= deadline {
+        let mut sent = 0;
+        for _ in 0..self.ready.len() {
+            if sent == UPLOAD_CAP || (sent > 0 && Instant::now() >= deadline) {
                 break;
             }
-            let Some(key) = self.ready.pop_front() else {
-                break;
-            };
-            send(key, self.visuals.quads[&key]);
+            let key = self.ready.pop_front().unwrap();
+            let patch = self.visuals.quads[&key];
+            let bounds = self
+                .source
+                .index()
+                .get(key)
+                .map_or_else(|| AABB::new_ll_ur(patch.0, patch.1), |block| block.aabb);
+            if pending.is_some_and(|e| overlaps(&e.regions, bounds)) {
+                // Refresh will evict stale faces. Retain conservative matches until
+                // then so a false positive cannot permanently lose a queued upload.
+                self.ready.push_back(key);
+                continue;
+            }
+            send(key, patch, bounds);
+            sent += 1;
         }
     }
 }
 
-#[derive(Default)]
-pub(crate) struct InfillRenderer {
+fn overlaps(regions: &[AABB], bounds: AABB) -> bool {
+    regions.iter().any(|area| bounds.intersects(area))
+}
+
+pub(crate) struct InfillRenderer<M = Arc<Mesh>> {
     worker: Worker,
     running: Option<mpsc::Receiver<Worker>>,
     pending: Option<Edits>,
-    validated: Option<Revision>,
-    meshes: BTreeMap<BlockKey, (Vec2, Arc<Mesh>)>,
+    current: Option<(u64, Revision)>,
+    in_flight: Vec<AABB>,
+    meshes: BTreeMap<BlockKey, (Vec2, AABB, M)>,
+}
+
+impl<M> Default for InfillRenderer<M> {
+    fn default() -> Self {
+        Self {
+            worker: Worker::default(),
+            running: None,
+            pending: None,
+            current: None,
+            in_flight: Vec::new(),
+            meshes: BTreeMap::new(),
+        }
+    }
 }
 
 impl InfillRenderer {
@@ -230,28 +271,9 @@ impl InfillRenderer {
             *slot = None;
         } else if slot.is_none() {
             let mut renderer = Self::default();
-            renderer.promote(true, &BTreeMap::new(), props());
+            renderer.promote(true, &BTreeMap::new(), &[], props());
             *slot = Some(renderer);
         }
-    }
-
-    pub fn promote(
-        &mut self,
-        full: bool,
-        chunks: &BTreeMap<SubscriberChunkID, UpdateType>,
-        props: impl Iterator<Item = Arc<ChunkProps>>,
-    ) {
-        let edits = self.pending.get_or_insert_with(Edits::default);
-        edits.full |= full;
-        if full {
-            self.meshes.clear();
-        }
-        if !edits.full {
-            for (&chunk, &kind) in chunks {
-                *edits.chunks.entry(chunk).or_insert(UpdateType::empty()) |= kind;
-            }
-        }
-        edits.props = props.collect();
     }
 
     pub fn draw(
@@ -261,55 +283,127 @@ impl InfillRenderer {
         camera: Vec2,
         ctx: &mut FrameContext<'_>,
     ) {
+        self.prepare(
+            map,
+            stamp,
+            camera,
+            |ll, ur| build_patch(map, ll, ur, ctx).map(Arc::new),
+            rayon::spawn,
+        );
+        for mesh in self.drawable(Revision::new(map, stamp), camera) {
+            ctx.draw(mesh.clone());
+        }
+    }
+}
+
+impl<M> InfillRenderer<M> {
+    pub fn promote(
+        &mut self,
+        full: bool,
+        chunks: &BTreeMap<SubscriberChunkID, UpdateType>,
+        road_regions: &[AABB],
+        props: impl Iterator<Item = Arc<ChunkProps>>,
+    ) {
+        let edits = self.pending.get_or_insert_with(Edits::default);
+        edits.full |= full;
+        if full {
+            self.meshes.clear();
+        }
+        if !edits.full {
+            edits
+                .regions
+                .extend(road_regions.iter().map(|area| area.expand(2.)));
+            for (&chunk, &kind) in chunks {
+                // Match InfillSource's raster fringe and cross-border aprons.
+                if kind.intersects(UpdateType::Building | UpdateType::Yard) {
+                    edits.regions.push(chunk.bbox().expand(112.));
+                } else if kind
+                    .intersects(UpdateType::Water | UpdateType::Land | UpdateType::Terrain)
+                {
+                    edits.regions.push(chunk.bbox());
+                }
+                *edits.chunks.entry(chunk).or_insert(UpdateType::empty()) |= kind;
+            }
+        }
+        edits.props = props.collect();
+    }
+
+    fn prepare(
+        &mut self,
+        map: &Arc<RenderMap>,
+        stamp: ViewStamp,
+        camera: Vec2,
+        mut upload: impl FnMut(Vec2, Vec2) -> Option<M>,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>),
+    ) {
         let rev = Revision::new(map, stamp);
         let focus = ChunkID_128::new(camera);
+        if self.current.is_some_and(|(world, old)| {
+            map.identity() != world
+                || old.generation != rev.generation
+                || (old != rev && self.pending.is_none())
+        }) {
+            self.meshes.clear();
+            self.pending.get_or_insert_with(Edits::default).full = true;
+        }
+        self.current = Some((map.identity(), rev));
         if let Some(rx) = &self.running {
             match rx.try_recv() {
                 Ok(worker) => {
+                    self.in_flight.clear();
                     self.worker = worker;
                     self.running = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => (),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.running = None;
+                    self.meshes.clear();
                     self.pending.get_or_insert_with(Edits::default).full = true;
                 }
             }
         }
         if self.running.is_none() {
-            if self.pending.is_none() && self.worker.revision == Some(rev) {
-                for key in std::mem::take(&mut self.worker.evicted) {
-                    self.meshes.remove(&key);
-                }
-                self.validated = Some(rev);
-                self.worker.upload(rev, |key, (ll, ur)| {
-                    if let Some(mesh) = build_patch(map, ll, ur, ctx) {
-                        self.meshes.insert(key, ((ll + ur) * 0.5, Arc::new(mesh)));
+            for key in std::mem::take(&mut self.worker.evicted) {
+                self.meshes.remove(&key);
+            }
+            self.worker
+                .upload(rev, self.pending.as_ref(), |key, (ll, ur), bounds| {
+                    if let Some(mesh) = upload(ll, ur) {
+                        self.meshes.insert(key, ((ll + ur) * 0.5, bounds, mesh));
                     }
                 });
-            }
             if self.pending.is_some()
                 || self.worker.focus != Some(focus)
                 || self.worker.source.has_work()
             {
                 let mut worker = std::mem::take(&mut self.worker);
-                let edits = self.pending.take();
+                let mut edits = self.pending.take();
+                if let Some(changes) = &mut edits {
+                    self.in_flight = std::mem::take(&mut changes.regions);
+                }
                 let map = map.clone();
                 let (tx, rx) = mpsc::channel();
                 self.running = Some(rx);
-                rayon::spawn(move || {
+                spawn(Box::new(move || {
                     worker.advance(&map, rev, focus, edits);
                     let _ = tx.send(worker);
-                });
+                }));
             }
         }
-        if self.validated == Some(rev) {
-            for (p, mesh) in self.meshes.values() {
-                if camera.distance2(*p) <= 600. * 600. {
-                    ctx.draw(mesh.clone());
-                }
-            }
-        }
+    }
+
+    fn drawable(&self, rev: Revision, camera: Vec2) -> impl Iterator<Item = &M> {
+        let valid = self.current.is_some_and(|(_, current)| current == rev);
+        self.meshes.values().filter_map(move |(p, bounds, mesh)| {
+            (valid
+                && camera.distance2(*p) <= 600. * 600.
+                && !overlaps(&self.in_flight, *bounds)
+                && !self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|e| e.full || overlaps(&e.regions, *bounds)))
+            .then_some(mesh)
+        })
     }
 }
 
@@ -443,13 +537,15 @@ mod tests {
                 .quads
                 .insert(key(n), (Vec2::ZERO, Vec2::splat(1.)));
         }
-        worker.upload(rev, |_, _| panic!("stale zone revision reached the GPU"));
+        worker.upload(rev, None, |_, _, _| {
+            panic!("stale zone revision reached the GPU")
+        });
         assert_eq!(worker.ready.len(), expected.len());
         worker.revision = Some(rev);
         let mut uploaded = Vec::new();
         while !worker.ready.is_empty() {
             let start = uploaded.len();
-            worker.upload(rev, |k, _| uploaded.push(k));
+            worker.upload(rev, None, |k, _, _| uploaded.push(k));
             assert!((1..=UPLOAD_CAP).contains(&(uploaded.len() - start)));
         }
         assert_eq!(uploaded, expected);
@@ -480,6 +576,73 @@ mod tests {
         });
         InfillRenderer::set_enabled(&mut slot, false, std::iter::empty);
         assert!(slot.is_none());
+    }
+
+    #[test]
+    fn infill_draw_survives_promotions_before_worker_completion() {
+        let mut city = scenarios::ScenarioCtx::new(simulation::SimulationOptions {
+            terrain_size: simulation::NewGameOptions::MIN_TERRAIN_CHUNKS,
+            preset: simulation::MapPreset::Flat,
+            save_replay: false,
+            ..simulation::SimulationOptions::LEGACY
+        });
+        scenarios::builders::grid_city(&mut city, Vec2::splat(32.), 4, 4, 80.);
+        let map = Arc::new(city.sim.map().render_snapshot());
+        let camera = Vec2::splat(160.);
+        let mut renderer = InfillRenderer::<usize>::default();
+        let mut job: Option<Box<dyn FnOnce() + Send>> = None;
+        let mut uploaded = 0;
+        let mut visible = BTreeSet::new();
+        for epoch in 1..=16 {
+            let full = epoch == 1 || epoch == 15;
+            let position = if epoch == 13 {
+                camera
+            } else {
+                Vec2::splat(1800.)
+            };
+            renderer.promote(
+                full,
+                &BTreeMap::from([(SubscriberChunkID::new(position), UpdateType::Building)]),
+                &[],
+                std::iter::empty(),
+            );
+            if let Some(run) = job.take() {
+                run();
+            }
+            let stamp = ViewStamp {
+                generation: 1,
+                view_seq: epoch,
+                map_epoch: epoch,
+                completed_step: epoch,
+                sample_time: Instant::now(),
+            };
+            let before = uploaded;
+            renderer.prepare(
+                &map,
+                stamp,
+                camera,
+                |_, _| {
+                    uploaded += 1;
+                    Some(uploaded)
+                },
+                |run| job = Some(run),
+            );
+            let drawn: BTreeSet<_> = renderer
+                .drawable(Revision::new(&map, stamp), camera)
+                .copied()
+                .collect();
+            assert!(uploaded - before <= UPLOAD_CAP);
+            if full || epoch == 13 {
+                assert!(drawn.is_empty(), "stale geometry on frame {epoch}");
+            } else {
+                assert!(!drawn.is_empty(), "worker starved on frame {epoch}");
+                assert!(visible.is_subset(&drawn), "distant edit blanked a mesh");
+                if epoch == 12 {
+                    assert!(drawn.len() >= 4, "queue must keep advancing");
+                }
+            }
+            visible = drawn;
+        }
     }
 
     #[test]
@@ -519,7 +682,7 @@ mod tests {
                 background.push(start.elapsed());
                 let start = Instant::now();
                 let before = uploaded.len();
-                worker.upload(rev, |key, (ll, ur)| {
+                worker.upload(rev, None, |key, (ll, ur), _| {
                     assert!(uploaded.insert(key));
                     let mut mesh = MeshBuilder::<false>::new_without_mat();
                     emit_patch(&map, ll, ur, &mut mesh).unwrap();

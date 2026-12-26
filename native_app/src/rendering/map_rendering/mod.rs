@@ -22,6 +22,7 @@ use crate::rendering::map_rendering::trees::TreesRender;
 use crate::rendering::map_rendering::yard::YardMeshes;
 
 mod frontage;
+mod ground_changes;
 mod lamps;
 mod map_mesh;
 mod placeholder_color;
@@ -71,6 +72,8 @@ fn client_max_ground_preview_restores_debug_disc() {
 pub(crate) struct MapStaging {
     remaining: BTreeMap<SubscriberChunkID, UpdateType>,
     frontages: Option<FrontageInvalidation>,
+    previous: Option<Arc<RenderMap>>,
+    pub(crate) road_regions: Vec<geom::AABB>,
 }
 
 impl MapStaging {
@@ -78,7 +81,7 @@ impl MapStaging {
         remaining: BTreeMap<SubscriberChunkID, UpdateType>,
         previous: Option<Arc<RenderMap>>,
     ) -> Self {
-        let frontages = previous
+        let frontages = previous.clone()
             .filter(|_| {
                 remaining
                     .values()
@@ -88,6 +91,8 @@ impl MapStaging {
         Self {
             remaining,
             frontages,
+            previous,
+            road_regions: Vec::new(),
         }
     }
 
@@ -106,6 +111,11 @@ impl MapStaging {
         }
         while !self.remaining.is_empty() && can_continue() {
             let (chunk, kinds) = self.remaining.pop_first().unwrap();
+            if kinds.intersects(UpdateType::Road | UpdateType::RoadSupport) {
+                if let Some(before) = &self.previous {
+                    ground_changes::road_regions(before, map, chunk, &mut self.road_regions);
+                }
+            }
             stage_chunk(chunk, kinds);
             completed.insert(chunk, kinds);
         }
