@@ -2265,7 +2265,7 @@ impl Display for SaveLoadError {
             Self::NotFound => f.write_str("Save not found"),
             Self::SnapshotChanged => f.write_str("Save changed since it was listed"),
             Self::SnapshotTooLarge { limit } => {
-                write!(f, "Save exceeds the inflate size limit of {limit} bytes")
+                write!(f, "Save exceeds the snapshot size limit of {limit} bytes")
             }
             Self::Incompatible { version } => {
                 write!(
@@ -2466,6 +2466,11 @@ impl SlotCapture {
             Ok(CompressedBincode::compress(&bytes))
         })()
         .map_err(|error| slot_encode_error(error, limit))?;
+        if snapshot.len() > MAX_ZIP_BYTES {
+            return Err(SaveLoadError::SnapshotTooLarge {
+                limit: MAX_ZIP_BYTES,
+            });
+        }
         Ok(EncodedSlot {
             snapshot,
             replay,
@@ -2776,6 +2781,8 @@ fn read_snapshot_header(
 }
 
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+// Leave room for deflate framing on incompressible, full-budget worlds.
+const MAX_ZIP_BYTES: usize = MAX_SNAPSHOT_BYTES + 4 * 1024 * 1024;
 
 fn current_snapshot_file(mut file: fs::File, kind: SnapshotKind) -> Result<bool, SaveLoadError> {
     let header = read_snapshot_header(&mut file, kind)?;
@@ -2813,9 +2820,27 @@ pub fn slot_snapshot_is_current_format(path: &Path, kind: SnapshotKind) -> io::R
     })
 }
 
-fn read_snapshot(mut file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, SaveLoadError> {
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(SaveLoadError::Io)?;
+fn read_snapshot(file: fs::File, kind: SnapshotKind) -> Result<Vec<u8>, SaveLoadError> {
+    let limit = if kind == SnapshotKind::Zip {
+        MAX_ZIP_BYTES
+    } else {
+        MAX_SNAPSHOT_BYTES
+    };
+    let len = file.metadata().map_err(SaveLoadError::Io)?.len();
+    if len > limit as u64 {
+        return Err(SaveLoadError::SnapshotTooLarge { limit });
+    }
+    // A concurrent append can invalidate the size check. Bound the read too.
+    let mut bytes = Vec::with_capacity(len as usize + 1);
+    file.take(len + 1)
+        .read_to_end(&mut bytes)
+        .map_err(SaveLoadError::Io)?;
+    if bytes.len() > limit {
+        return Err(SaveLoadError::SnapshotTooLarge { limit });
+    }
+    if bytes.len() as u64 != len {
+        return Err(SaveLoadError::SnapshotChanged);
+    }
     if kind == SnapshotKind::Bc {
         return Ok(bytes);
     }

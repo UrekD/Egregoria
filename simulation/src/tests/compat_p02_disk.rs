@@ -668,3 +668,42 @@ fn fix_recovery_refuses_orphans_and_remaining_obstructions() {
     );
     assert!(p.meta.is_dir());
 }
+
+#[test]
+fn fix_prior_file_is_bounded_even_when_inflated_city_is_small() {
+    let save = "p02priorlimit";
+    let (test, paths) = recorded(save);
+    let before = pair(&paths);
+    let plain = CompressedBincode::decompress(&before[0]).unwrap();
+    for (path, prefix, limit) in [
+        (&paths.zip, &before[0], crate::MAX_ZIP_BYTES),
+        (&paths.bc, &plain, crate::MAX_SNAPSHOT_BYTES),
+    ] {
+        fs::write(path, prefix).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        let len = limit as u64 + 1;
+        file.set_len(len).unwrap();
+        drop(file);
+        assert_eq!(test.g.save_snapshot_and_replay(save), SaveOutcome::Refused);
+        assert!(matches!(
+            Simulation::load_from_disk(save),
+            Err(SaveLoadError::SnapshotTooLarge { limit: actual }) if actual == limit
+        ));
+        assert_eq!(fs::read(&paths.replay).unwrap(), before[1]);
+        assert_eq!(fs::metadata(path).unwrap().len(), len);
+        let mut file = fs::File::open(path).unwrap();
+        let mut bytes = vec![0; prefix.len()];
+        std::io::Read::read_exact(&mut file, &mut bytes).unwrap();
+        assert_eq!(&bytes, prefix);
+        let mut block = [0; 65536];
+        loop {
+            let n = std::io::Read::read(&mut file, &mut block).unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(block[..n].iter().all(|&b| b == 0));
+        }
+        drop(file);
+        fs::remove_file(path).unwrap();
+    }
+}
