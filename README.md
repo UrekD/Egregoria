@@ -17,7 +17,9 @@ The game is still in early development, but you can already play it and give som
 By being open source, the hope is to get more people involved in the development of the game.  
 Mod support is wanted but the design has not been found yet.
 
-## What you can do today (v0.16.2)
+**v0.17 requires a fresh save.** Start a new city or open a bundled v0.17 city. Keep earlier saves and replays with their original game version.
+
+## Features in v0.16.2 (15 December 2026)
 
 - Zone residential, commercial, industrial, office and mixed-use land at low, medium and high density, and watch demand, households and growth respond.
 - Build and repair roads: curbs, sidewalks, pedestrian streets, footpaths and crossings, roundabouts, surface lots and parking garages, with live traffic inspection and quoted edits.

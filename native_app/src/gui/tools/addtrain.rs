@@ -27,10 +27,15 @@ pub struct TrainSpawnResource {
 /// It allows to add a train to any rail lane
 pub fn addtrain(sim: &Simulation, uiworld: &UiWorld) {
     profiling::scope!("gui::addtrain");
-    let state = &mut *uiworld.write::<TrainSpawnResource>();
     let tool = *uiworld.read::<Tool>();
+    // The line tool reads the picker when the player chooses "New rail line".
+    // Keep the selection between frames without running the placement preview.
+    if tool == Tool::TransitLine {
+        return;
+    }
 
-    if !matches!(tool, Tool::Train) {
+    let state = &mut *uiworld.write::<TrainSpawnResource>();
+    if tool != Tool::Train {
         state.wagons.clear();
         state.set_zero();
         return;

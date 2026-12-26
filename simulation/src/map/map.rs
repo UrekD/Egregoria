@@ -1,3 +1,4 @@
+use super::change_detection::WindowOccupancy;
 use super::height_override::{ConstructionCut, CutHeights};
 use super::terrain::TERRAIN_CHUNK_RESOLUTION;
 use crate::map::electricity_cache::ElectricityCache;
@@ -424,7 +425,7 @@ pub struct RenderMap {
     parking_pavement: BTreeMap<BuildingID, Vec<[Vec3; 2]>>,
     /// Night window-light occupancy multiplier per building (0 = dark,
     /// 1 = fully occupied). Empty means "unknown" and renders dark.
-    occupancy: BTreeMap<BuildingID, f32>,
+    pub(super) occupancy: WindowOccupancy,
 }
 
 impl RenderMap {
@@ -451,13 +452,13 @@ impl RenderMap {
     }
 
     pub fn with_occupancy(mut self, occupancy: BTreeMap<BuildingID, f32>) -> Self {
-        self.occupancy = occupancy;
+        self.occupancy = WindowOccupancy::from_levels(&self.map, occupancy);
         self
     }
 
     /// Night window-light occupancy multiplier for `building`; 0.0 when unknown.
     pub fn occupancy(&self, building: BuildingID) -> f32 {
-        self.occupancy.get(&building).copied().unwrap_or(0.0)
+        self.occupancy.get(&self.map, building)
     }
 
     pub fn is_ruined(&self, id: BuildingID) -> bool {
@@ -683,7 +684,7 @@ impl Map {
                 ..Self::empty()
             },
             parking_pavement: BTreeMap::new(),
-            occupancy: BTreeMap::new(),
+            occupancy: WindowOccupancy::default(),
         }
     }
 

@@ -65,7 +65,7 @@ for dll in libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do
 	fi
 	cp "$path" "$PKG/"
 done
-cp -r assets base_mod README.md LICENSE docs/perf-report.md "$PKG/"
+cp -r assets base_mod README.md ROADMAP.md CHANGELOG.md LICENSE docs docs/perf-report.md "$PKG/"
 if [ -n "$SLOTS" ]; then
 	mkdir -p "$PKG/world"
 	cp -r "$SLOTS"/. "$PKG/world/"

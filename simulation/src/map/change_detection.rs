@@ -9,6 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "windows.rs"]
+mod windows;
+pub(super) use windows::WindowOccupancy;
+
 // CanonicalPosition is a trait that describes the canonical position of an object.
 // It is used to determine which chunk an object belongs to.
 pub trait CanonicalPosition {
@@ -149,6 +153,7 @@ impl MapSubscribers {
 pub struct MapSubscriberInner {
     updated_chunks: BTreeMap<SubscriberChunkID, UpdateType>,
     pub cleared: bool,
+    windows: Option<WindowOccupancy>,
 }
 
 /// Describes a subscriber to a specific UpdateType
