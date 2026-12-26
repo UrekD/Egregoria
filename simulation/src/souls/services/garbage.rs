@@ -25,7 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::map::{
     Building, BuildingID, BuildingKind, LaneID, LaneKind, Map, RoadID, Traversable, TraverseDirection,
-    TraverseKind, TurnKind,
+    TraverseKind, TurnID, TurnKind,
 };
 use crate::map_dynamic::active_business;
 use crate::map_dynamic::{BuildingInfos, ElectricityFlow, Itinerary, ParkingManagement};
@@ -528,6 +528,7 @@ pub struct GarbageTrip {
     #[serde(deserialize_with = "crate::world_command::bounded_command_vec::<_, _, MAX_LIST>")]
     crew: Vec<Option<HumanID>>,
     return_leg: Option<DriveLeg>,
+    recovery_search: Option<Box<RecoverySearch>>,
     movement_deadline: u64,
     unloading_since: Option<u64>,
     unload_deadline: u64,
@@ -535,6 +536,22 @@ pub struct GarbageTrip {
     returning_routed: bool,
     shift: u32,
     crew_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecoverySearch {
+    access_revision: u64,
+    policy_revision: u64,
+    rejected: Option<TurnID>,
+    search: DriveSearch,
+}
+
+impl RecoverySearch {
+    fn current(&self, map: &Map, access_revision: u64) -> bool {
+        // A stop-line edit can change exit clearance without changing the turn mask.
+        self.access_revision == access_revision
+            && self.policy_revision == map.junction_policy_revision()
+    }
 }
 
 impl GarbageTrip {
@@ -1905,6 +1922,7 @@ fn assign(
         stops: item.offer.stops,
         crew: item.crew,
         return_leg: Some(item.offer.returning),
+        recovery_search: None,
         movement_deadline: now + MOTION_TIMEOUT,
         unloading_since: None,
         unload_deadline: 0,
@@ -1938,8 +1956,12 @@ fn release_remaining(
     }
 }
 
-fn current_anchor(map: &Map, vehicle: &crate::VehicleEnt) -> Option<DirectedLaneAnchor> {
-    if let Some(turn) = vehicle.it.rejected_exit() {
+fn current_anchor(
+    map: &Map,
+    vehicle: &crate::VehicleEnt,
+    rejected: Option<TurnID>,
+) -> Option<DirectedLaneAnchor> {
+    if let Some(turn) = rejected {
         if let Some(anchor) = super::access::current_anchor(map, turn.src, vehicle.trans.pos) {
             return Some(anchor);
         }
@@ -1955,6 +1977,42 @@ fn current_anchor(map: &Map, vehicle: &crate::VehicleEnt) -> Option<DirectedLane
     }
     let lane = map.nearest_lane(vehicle.trans.pos, LaneKind::Driving, Some(2.0))?;
     super::access::current_anchor(map, lane, vehicle.trans.pos)
+}
+
+fn recovery_leg(
+    map: &Map,
+    access_revision: u64,
+    vehicle: &crate::VehicleEnt,
+    to: DirectedLaneAnchor,
+    pending: &mut Option<Box<RecoverySearch>>,
+) -> Result<DriveLeg, AccessError> {
+    let mut work = AccessBudget(ROUTE_WORK);
+    work.charge(1)?;
+    let saved = pending.take().filter(|s| s.current(map, access_revision));
+    // The itinerary's ordinary retry timer can expire while the fleet is searching.
+    let rejected = vehicle
+        .it
+        .rejected_exit()
+        .or_else(|| saved.as_ref()?.rejected);
+    let from = current_anchor(map, vehicle, rejected).ok_or(AccessError::NoReturnLoop)?;
+    let mut state = saved
+        .filter(|s| s.rejected == rejected && s.search.matches(from, to))
+        .unwrap_or_else(|| {
+            Box::new(RecoverySearch {
+                access_revision,
+                policy_revision: map.junction_policy_revision(),
+                rejected,
+                search: DriveSearch::new(from, to),
+            })
+        });
+    match state.search.advance_avoiding(map, &mut work, rejected) {
+        Ok((_, reversed)) => DriveLeg::new(from, to, reversed),
+        Err(AccessError::WorkLimit) => {
+            *pending = Some(state);
+            Err(AccessError::WorkLimit)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn arrived(sim: &Simulation, truck: VehicleID, anchor: DirectedLaneAnchor) -> bool {
@@ -1987,6 +2045,7 @@ fn begin_recovery(
     trip.recover = true;
     trip.returning_routed = false;
     trip.return_leg = None;
+    trip.recovery_search = None;
     trip.wake_at = now;
     if matches!(
         trip.phase,
@@ -2079,6 +2138,7 @@ fn step_trip(
     truck: VehicleID,
     trip: &mut GarbageTrip,
     unload_bay: Option<u8>,
+    access_revision: u64,
     now: u64,
 ) -> TripStep {
     use ServiceTripPhase::*;
@@ -2178,16 +2238,18 @@ fn step_trip(
         }
         Returning if !trip.returning_routed => {
             let next = if trip.recover {
-                let map = sim.map();
-                current_anchor(&map, &sim.world.vehicles[truck]).and_then(|from| {
-                    let mut work = AccessBudget(ROUTE_WORK);
-                    work.charge(1).ok()?;
-                    let rejected = sim.world.vehicles[truck].it.rejected_exit();
-                    let (_, reversed) = DriveSearch::new(from, apron.arrival)
-                        .advance_avoiding(&map, &mut work, rejected)
-                        .ok()?;
-                    DriveLeg::new(from, apron.arrival, reversed).ok()
-                })
+                match recovery_leg(
+                    &sim.map(),
+                    access_revision,
+                    &sim.world.vehicles[truck],
+                    apron.arrival,
+                    &mut trip.recovery_search,
+                ) {
+                    Ok(leg) => Some(leg),
+                    // Continue next fleet step. Only a failed route needs the minute backoff.
+                    Err(AccessError::WorkLimit) => return noop,
+                    Err(_) => None,
+                }
             } else {
                 trip.return_leg.take()
             };
@@ -2321,6 +2383,7 @@ fn advance_trips(sim: &mut Simulation, fleet: &mut GarbageFleet, waste: &mut Was
             truck,
             &mut trip,
             unloading,
+            fleet.access_changes.revision,
             now,
         );
         let discarded = depot.storage.overflow_lost - overflow;
@@ -2835,6 +2898,15 @@ impl GarbageFleet {
                     || (trip.phase == LeavingTruck && trip.onboard_q8 != 0)
                     || (trip.phase == Unloading && trip.onboard_q8 == 0)
                     || (trip.returning_routed && (collecting || trip.return_leg.is_none()))
+                    || trip.recovery_search.as_ref().is_some_and(|s| {
+                        trip.phase != Returning
+                            || !trip.recover
+                            || trip.returning_routed
+                            || trip.return_leg.is_some()
+                            || (s.current(&map, self.access_changes.revision)
+                                && (!s.search.matches(s.search.departure(), bay.apron.arrival)
+                                    || !s.search.valid_on(&map)))
+                    })
                     || (!trip.recover
                         && collecting
                         && (trip.return_leg.is_none() || trip.stops.is_empty()))

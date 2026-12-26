@@ -922,7 +922,7 @@ impl DriveSearch {
     }
 
     pub(super) fn advance_avoiding(
-        mut self,
+        &mut self,
         map: &Map,
         work: &mut AccessBudget,
         rejected: Option<TurnID>,
