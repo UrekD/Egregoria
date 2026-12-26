@@ -1,6 +1,6 @@
 use crate::economy::population::PopulationScale;
 use crate::utils::scheduler::SeqSchedule;
-use crate::world_command::{CommandGuard, ReplayWorldCommand, WorldCommand, INACTIVE_DISTRICT_COMMAND};
+use crate::world_command::{CommandGuard, ReplayWorldCommand, WorldCommand};
 use crate::{SaveLoadError, Simulation, SimulationOptions, INITIAL_TICK, START_COMMANDS};
 use common::saveload::{Encoder, JSONPretty, SnapshotRevision, COMMAND_PROTOCOL_REVISION, JSON};
 use prototypes::Tick;
@@ -106,15 +106,18 @@ impl ReplayCommands {
     }
 
     fn validate_export(&self) -> io::Result<()> {
-        let is_staged = |(_, command): &ReplayEntry| command.is_staged_district_command();
-        let contains_staged = match self {
-            Self::Recording(log) => log.iter().any(is_staged),
-            Self::Playback(commands) => commands.iter().any(is_staged),
+        let validate = |(_, command): &ReplayEntry| {
+            command.validate_district_wire().map_err(|reason| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid district edit: {reason:?}"),
+                )
+            })
         };
-        if contains_staged {
-            return Err(invalid_replay(INACTIVE_DISTRICT_COMMAND));
+        match self {
+            Self::Recording(log) => log.iter().try_for_each(validate),
+            Self::Playback(commands) => commands.iter().try_for_each(validate),
         }
-        Ok(())
     }
 
     fn push(&mut self, entry: ReplayEntry) {
@@ -568,8 +571,8 @@ impl ReplayHeader {
 impl ReplayJson {
     pub(crate) const RESOURCE_NAME: &'static str = "replay";
 
-    // Streaming writers must validate before starting the JSON envelope.
     pub(crate) fn encode_writer(replay: &Replay, output: impl Write) -> io::Result<()> {
+        // Fail before streaming any part of the envelope.
         replay.commands.validate_export()?;
         JSON::encode_writer(replay, output)
     }

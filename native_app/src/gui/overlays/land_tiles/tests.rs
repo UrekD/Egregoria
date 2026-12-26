@@ -174,6 +174,7 @@ fn land_tiles_open_preserves_the_held_shortcut() {
     scenarios::ensure_repo_root_cwd();
     crate::init::init();
     let uiw = UiWorld::with_defaults();
+    *uiw.write::<Tool>() = Tool::District;
     let mut physical = engine::InputContext::default();
     physical.keyboard.pressed.insert(engine::Key::c("L"));
     let sim = native_fixture();
@@ -190,12 +191,46 @@ fn land_tiles_open_preserves_the_held_shortcut() {
     prepare(&engine::InputContext::default());
     assert!(shortcut(&uiw, &sim));
     assert!(uiw.read::<GuiState>().windows.land_tiles_open);
+    assert!(*uiw.read::<Tool>() == Tool::Hand);
     assert!(!shortcut(&uiw, &sim));
     prepare(&physical);
     assert!(shortcut(&uiw, &sim));
     prepare(&physical);
     assert!(!shortcut(&uiw, &sim));
     assert!(!uiw.read::<GuiState>().windows.land_tiles_open);
+}
+
+#[test]
+fn land_tiles_toolbar_closes_each_tool() {
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    let uiw = UiWorld::with_defaults();
+    for tool in [
+        Tool::Hand,
+        Tool::RoadbuildStraight,
+        Tool::RoadbuildCurved,
+        Tool::RoadEditor,
+        Tool::Bulldozer,
+        Tool::LotBrush,
+        Tool::SpecialBuilding,
+        Tool::Train,
+        Tool::Terraforming,
+        Tool::Zoning,
+        Tool::TransitStop,
+        Tool::TransitLine,
+        Tool::ParkingGarage,
+        Tool::Footpath,
+        Tool::LocalOneWay,
+        Tool::ParkingLot,
+        Tool::MoveBuilding,
+        Tool::District,
+    ] {
+        *uiw.write::<Tool>() = tool;
+        toggle(&uiw);
+        assert!(uiw.read::<GuiState>().windows.land_tiles_open);
+        assert!(*uiw.read::<Tool>() == Tool::Hand);
+        toggle(&uiw);
+    }
 }
 
 fn native_fixture() -> Simulation {

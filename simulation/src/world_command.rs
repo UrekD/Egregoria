@@ -78,7 +78,6 @@ use crate::{
 
 pub(crate) const MAX_TILED_COMMANDS: usize = 256;
 pub(crate) const MAX_WIRE_COMMANDS: usize = 65_536;
-pub(crate) const INACTIVE_DISTRICT_COMMAND: &str = "district commands are inactive in this command protocol";
 use crate::map_dynamic::transit::{RailPlatformSpec, RailSchedule, MAX_PASSENGER_STOCK};
 
 const MAX_WAGONS: usize = 256;
@@ -360,8 +359,10 @@ fn bounded_frame_wire<'de, D: serde::Deserializer<'de>>(
                         "construction history is local to the player session",
                     ));
                 }
-                if command.is_staged_district_command() {
-                    return Err(A::Error::custom(INACTIVE_DISTRICT_COMMAND));
+                if let Err(reason) = command.validate_district_wire() {
+                    return Err(A::Error::custom(format_args!(
+                        "invalid district edit: {reason:?}"
+                    )));
                 }
                 remaining = remaining
                     .checked_sub(command.wire_descriptors())
@@ -673,8 +674,10 @@ impl ReplayWorldCommand {
         deserializer: D,
     ) -> Result<WorldCommand, D::Error> {
         let command = ReplayCommandDto::deserialize(deserializer)?;
-        if command.is_staged_district_command() {
-            return Err(serde::de::Error::custom(INACTIVE_DISTRICT_COMMAND));
+        if let Err(reason) = command.validate_district_wire() {
+            return Err(serde::de::Error::custom(format_args!(
+                "invalid district edit: {reason:?}"
+            )));
         }
         Ok(command)
     }
@@ -841,6 +844,8 @@ pub struct PrepareBudget {
     demolition_preparations: u8,
     remaining: usize,
     district: DistrictMeter,
+    pub(crate) track_district_strokes: bool,
+    pub(crate) stroke: Option<Box<crate::construction_history::Entry>>,
 }
 
 impl PrepareBudget {
@@ -855,6 +860,8 @@ impl PrepareBudget {
             demolition_preparations: 32,
             remaining: work_units.min(MAX_WATER_BATCH_WORK),
             district: DistrictMeter::default(),
+            track_district_strokes: false,
+            stroke: None,
         }
     }
 
@@ -891,6 +898,8 @@ impl PrepareBudget {
             demolition_preparations: 32,
             remaining: MAX_WATER_BATCH_WORK,
             district: DistrictMeter::default(),
+            track_district_strokes: false,
+            stroke: None,
         };
         if !guard_terraform || commands.len() < 2 {
             return batch;
@@ -1223,6 +1232,15 @@ impl PreparedAction<'_> {
                     .dispatch_chunks(UpdateType::Yard, chunks.into_iter());
             }
             Self::DistrictEdit(edit) => {
+                if budget.track_district_strokes {
+                    if let PreparedDistrictEdit::Paint(target, paint) = &edit {
+                        let districts = sim.resources.read::<Districts>();
+                        budget.stroke =
+                            crate::construction_history::ConstructionHistory::prepare_stroke(
+                                &districts, *target, paint,
+                            );
+                    }
+                }
                 WorldCommand::charge_construction(sim, edit.cost(), construction);
                 edit.commit(&mut sim.write::<Districts>());
             }
@@ -2588,6 +2606,7 @@ impl WorldCommand {
                 | MapBuildSpecialBuilding { .. }
                 | UpdateZone { .. }
                 | ZonePaint { .. }
+                | DistrictPaint { .. }
                 | MapUpgradeRoad { .. }
                 | MapSetJunctionRules { .. }
                 | MapStartDemolition { .. }
@@ -2618,6 +2637,12 @@ impl WorldCommand {
 
     /// Returns true if the command can be applied without any systems needed to be run afterward
     pub fn is_instant(&self) -> bool {
+        if matches!(
+            self,
+            DistrictCreate { .. } | DistrictEdit { .. } | DistrictSetPolicy { .. }
+        ) {
+            return self.validate_district_wire().is_ok();
+        }
         matches!(
             self,
             MapBuildHouse(_)
@@ -2897,8 +2922,7 @@ impl WorldCommand {
         }
     }
 
-    // Enable these DTO variants in frames and replays with the protocol bump.
-    pub(crate) fn is_staged_district_command(&self) -> bool {
+    fn is_district_command(&self) -> bool {
         matches!(
             self,
             DistrictCreate { .. }
@@ -2907,6 +2931,20 @@ impl WorldCommand {
                 | DistrictEdit { .. }
                 | DistrictRemove { .. }
         )
+    }
+
+    // Only state-independent checks belong on the wire. Ownership, district
+    // existence and affordability depend on earlier commands in the batch.
+    pub(crate) fn validate_district_wire(&self) -> Result<(), Rejection> {
+        match self {
+            DistrictCreate { name, color } | DistrictEdit { name, color, .. } => {
+                validate_district_name(name)?;
+                validate_district_color(*color)
+            }
+            DistrictPaint { area, .. } => validate_district_paint_area(area),
+            DistrictSetPolicy { policy, .. } => validate_district_policy(*policy),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn wire_descriptors(&self) -> usize {
@@ -2963,10 +3001,6 @@ impl WorldCommand {
             zone.poly.len() <= MAX_ZONE_VERTICES
                 && zone.poly.as_slice().iter().all(|point| point.is_finite())
                 && zone.area.is_finite()
-        };
-        // Live batches keep district edits inactive until P10-A.
-        let inactive_district = |shape: Result<(), Rejection>| {
-            Some(Ok(shape.err().unwrap_or(Rejection::MutationFailed)))
         };
         let fits = match self {
             Terraform {
@@ -3075,13 +3109,11 @@ impl WorldCommand {
             TransitAddRailPlatform { platform } => {
                 platform.offset.is_finite() && platform.length.is_finite()
             }
-            DistrictCreate { name, color } | DistrictEdit { name, color, .. } => {
-                return inactive_district(validate_district_name(name)
-                    .and_then(|_| validate_district_color(*color)));
-            }
-            DistrictPaint { area, .. } => return inactive_district(validate_district_paint_area(area)),
-            DistrictSetPolicy { policy, .. } => return inactive_district(validate_district_policy(*policy)),
-            DistrictRemove { .. } => return inactive_district(Ok(())),
+            DistrictCreate { .. }
+            | DistrictEdit { .. }
+            | DistrictPaint { .. }
+            | DistrictSetPolicy { .. }
+            | DistrictRemove { .. } => return self.validate_district_wire().err().map(Ok),
             TransitSetRailSchedule { .. } => true,
             TransitCreateRailLine { calls, consist, .. } => {
                 calls.len() <= MAX_LINE_STOPS && consist.len() <= MAX_PASSENGER_STOCK
@@ -5059,7 +5091,7 @@ impl WorldCommand {
         sim: &Simulation,
         budget: &mut PrepareBudget,
     ) -> Result<PreparedAction<'a>, Rejection> {
-        if self.is_staged_district_command() {
+        if self.is_district_command() {
             let edit = Government::prepare_district_edit(self, sim, &mut budget.district)?;
             Self::affordable_cost(sim, Some(edit.cost()))?;
             return Ok(PreparedAction::DistrictEdit(edit));

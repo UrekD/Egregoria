@@ -65,6 +65,66 @@ pub(crate) fn apply_detached_map_batch(
 }
 
 #[test]
+fn district_metadata_at_zero_warp_preserves_time_but_building_advances() {
+    use simulation::map::districts::{DistrictID, Districts, Policy};
+    use WorldCommand::*;
+    let (_, schedule) = world();
+    let sim = Simulation::new_authored_flat(1, 0).unwrap();
+    let tick = sim.get_tick();
+    let mut driver = SimThread::start(sim, schedule, 7, None);
+    let id = DistrictID(0);
+    let policy = Policy {
+        tax_delta_permille: [30, 0, 0, 0],
+        ..Default::default()
+    };
+    let mut submit = |command| {
+        assert!(driver
+            .submit(Request::Batch(WorldCommands::from(vec![command])))
+            .is_ok());
+        let ReplyKind::Applied(applied) = receive(&mut driver).kind else {
+            panic!("expected district edit acknowledgement");
+        };
+        assert!(applied.rejections.is_empty(), "{:?}", applied.rejections);
+        (applied.advanced, applied.boundary.tick)
+    };
+    for edit in [
+        DistrictCreate {
+            name: "Hill".into(),
+            color: 1,
+        },
+        DistrictEdit {
+            id,
+            name: "East".into(),
+            color: 1,
+        },
+        DistrictEdit {
+            id,
+            name: "East".into(),
+            color: 3,
+        },
+        DistrictSetPolicy { id, policy },
+    ] {
+        assert_eq!(submit(edit), (false, tick));
+    }
+    let center = geom::Vec2::splat(48.);
+    assert_eq!(
+        submit(DistrictPaint {
+            area: geom::OBB::new(center, geom::Vec2::X, 32., 32.),
+            district: Some(id),
+        }),
+        (true, tick + 1)
+    );
+    let view = driver.view();
+    let sim = view.try_read().unwrap();
+    let districts = sim.read::<Districts>();
+    assert_eq!(districts.at(center), Some(id));
+    let district = &districts.defs[&id];
+    assert_eq!(district.name, "East");
+    assert_eq!(district.color, 3);
+    assert_eq!(district.policy.tax_delta_permille, [30, 0, 0, 0]);
+}
+
+#[test]
 fn scale_t1_fifo_pause_capture_and_serial_parity() {
     let (sim, schedule) = world();
     let (mut serial, mut serial_schedule) = world();

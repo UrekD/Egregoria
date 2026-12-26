@@ -1,5 +1,6 @@
 use crate::economy::{BudgetCategory, Government};
 use crate::map::building_parking::ParkingLayout;
+use crate::map::districts::{DCell, DistrictID, DistrictState, Districts, PreparedPaint};
 use crate::map::{
     same_record, BuildingID, BuildingKind, IntersectionID, LaneID, Map, MapPatch, ProjectFilter,
     ProjectKind, RecordPatch, RemovedProps, RemovedSet, RoadID, SubscriberChunkID, TraverseKind,
@@ -73,6 +74,48 @@ impl ConstructionHistory {
         }
     }
 
+    pub(crate) fn flush(
+        &mut self,
+        pending: &mut Entry,
+        rejection: &mut Option<Rejection>,
+        changed_chunks: &BTreeSet<SubscriberChunkID>,
+    ) {
+        if let Some(reason) = rejection.take() {
+            *pending = Entry::default();
+            self.record(Err(reason));
+        } else if !pending.is_empty() {
+            pending.measure_retained_bytes();
+            self.record(Ok(std::mem::take(pending)));
+            self.invalidate_chunks(changed_chunks);
+        }
+    }
+
+    // A stroke is already rasterized, authorized and affordable. Save only
+    // changed cells. A pending removal reads as empty and must stay removed.
+    pub(crate) fn prepare_stroke(
+        districts: &Districts,
+        target: Option<DistrictID>,
+        paint: &PreparedPaint,
+    ) -> Option<Box<Entry>> {
+        let mut entry = Entry::default();
+        for &cell in &paint.cells {
+            let before = districts
+                .cells
+                .get(&cell)
+                .copied()
+                .filter(|id| districts.defs[id].state == DistrictState::Active);
+            if before != target {
+                entry.stroke.0.insert(cell, [before, target]);
+            }
+        }
+        if entry.stroke.0.is_empty() {
+            return None;
+        }
+        entry.spent = i128::from(paint.cost.inner());
+        entry.bytes = entry.stroke.bytes();
+        Some(Box::new(entry))
+    }
+
     pub(crate) fn step(sim: &mut Simulation, redo: bool) -> Result<(), Rejection> {
         let history = &mut sim.construction_history;
         let batch = if redo {
@@ -88,7 +131,10 @@ impl ConstructionHistory {
             return Err(Rejection::ConstructionChanged);
         }
         let result = batch.apply(sim, redo);
-        if redo == result.is_ok() {
+        if !batch.stroke.0.is_empty() && result == Err(Rejection::ConstructionChanged) {
+            // District IDs are never reused. Don't strand older undo entries.
+            sim.construction_history.retained -= batch.bytes;
+        } else if redo == result.is_ok() {
             sim.construction_history.undo.push_back(Ok(batch));
         } else {
             sim.construction_history.redo.push(batch);
@@ -414,6 +460,7 @@ fn zone_sites(map: &Map, cell: ZoneCellCoord) -> BTreeSet<BuildingID> {
 #[derive(Default)]
 pub(crate) struct Entry {
     map: MapPatch,
+    stroke: RecordPatch<DCell, DistrictID>,
     zones: RecordPatch<ZoneCellCoord, ZoneCell>,
     zone_sites: BTreeMap<ZoneCellCoord, BTreeSet<BuildingID>>,
     parking: RecordPatch<BuildingID, (ParkingLayout, bool)>,
@@ -509,6 +556,31 @@ impl Entry {
 
     fn apply(&mut self, sim: &mut Simulation, redo: bool) -> Result<(), Rejection> {
         let (from, to) = if redo { (0, 1) } else { (1, 0) };
+        if !self.stroke.0.is_empty() {
+            let districts = sim.read::<Districts>();
+            for (cell, sides) in &self.stroke.0 {
+                if districts.cells.get(cell).copied() != sides[from]
+                    || sides.iter().flatten().any(|id| {
+                        districts
+                            .defs
+                            .get(id)
+                            .is_none_or(|d| d.state != DistrictState::Active)
+                    })
+                {
+                    return Err(Rejection::ConstructionChanged);
+                }
+            }
+            drop(districts);
+            let debit = if redo { self.spent } else { -self.spent };
+            let cost = WorldCommand::affordable_cost(
+                sim,
+                i64::try_from(debit).ok().map(Money::new_inner),
+            )?;
+            sim.write::<Districts>()
+                .restore_stroke(self.stroke.0.iter().map(|(&cell, sides)| (cell, sides[to])));
+            WorldCommand::charge_construction(sim, cost, BudgetCategory::Construction);
+            return Ok(());
+        }
         {
             let removed = sim.read::<RemovedProps>();
             let map = sim.map();
