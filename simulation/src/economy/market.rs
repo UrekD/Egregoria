@@ -1453,6 +1453,9 @@ impl TieredMatcher<'_> {
         // Visit higher-tier openings first across the city, so a lower ID
         // Basic opening cannot take the only graduate from a Skilled opening.
         let resume = self.tiers.continuation.as_ref().unwrap().applicant;
+        let start = self.tiers.match_cursor;
+        let hires = self.work.hires;
+        let mut next = None;
         if let Some(search) = resume {
             // The common employer cursor may have moved on another tier.
             // Resume the exact vacancy, even if the old window changed.
@@ -1461,6 +1464,7 @@ impl TieredMatcher<'_> {
             }
             self.tiers.continuation.as_mut().unwrap().applicant = None;
             self.tiers.match_cursor = Some(search.company);
+            next = Some(search.company);
         }
         for tier in JobTier::DESCENDING {
             // An unfillable graduate vacancy must not spend every Basic
@@ -1472,12 +1476,15 @@ impl TieredMatcher<'_> {
             }) {
                 continue;
             }
-            let mut employers_left = self.employer_budget
-                - usize::from(resume.is_some_and(|search| search.minimum == tier));
+            let resumed = resume.is_some_and(|search| search.minimum == tier);
+            let mut employers_left = self.employer_budget - usize::from(resumed);
+            // All tiers start at the same saved cursor. Otherwise an isolated
+            // skilled site can rewind the Basic cursor on every pass.
+            let mut cursor = if resumed { self.tiers.match_cursor } else { start };
             while !self.out_of_hires() && employers_left > 0 && self.has_applicants(tier) {
                 let companies = Self::employer_window(
                     &self.tiers.openings_by_tier[tier as usize],
-                    self.tiers.match_cursor,
+                    cursor,
                     employers_left,
                 );
                 let previously_hired = self.work.hires;
@@ -1487,12 +1494,24 @@ impl TieredMatcher<'_> {
                     if self.out_of_hires() || self.match_company(company, tier).is_err() {
                         return;
                     }
-                    self.tiers.match_cursor = Some(company);
+                    cursor = Some(company);
+                    self.tiers.match_cursor = cursor;
+                }
+                // Rotate to the end of the shortest visited prefix, counting
+                // wraparound, so a no-hire pass still advances every tier.
+                if let Some(last) = cursor.filter(|_| self.work.hires == hires && employers_left == 0) {
+                    let order = |id| (Some(id) <= start, id);
+                    if next.is_none_or(|id| order(last) < order(id)) {
+                        next = Some(last);
+                    }
                 }
                 if self.work.hires == previously_hired {
                     break;
                 }
             }
+        }
+        if self.work.hires == hires {
+            self.tiers.match_cursor = next.or(self.tiers.match_cursor);
         }
     }
 
@@ -4477,10 +4496,11 @@ mod routing_fix {
     }
 
     fn firm(sim: &mut Simulation, name: &str, y: f32, max_workers: u32) -> CompanyID {
+        let x = if name == "office-l1" { 330. } else { 230. };
         let proto = GoodsCompanyID::new(name).prototype();
         let ProjectKind::Road(road) = sim
             .map()
-            .project(vec3(230., y, 0.), 2., ProjectFilter::ROAD)
+            .project(vec3(x, y, 0.), 2., ProjectFilter::ROAD)
             .kind
         else {
             panic!()
@@ -4488,7 +4508,7 @@ mod routing_fix {
         let building = sim
             .map_mut()
             .build_special_building(
-                &OBB::new(vec2(230., y - 40.), Vec2::X, 20., 20.),
+                &OBB::new(vec2(x, y - 40.), Vec2::X, 20., 20.),
                 BuildingKind::GoodsCompany(proto.id),
                 proto.bgen,
                 None,
@@ -4556,6 +4576,26 @@ mod routing_fix {
                 assert_eq!(sim.world.companies[shop].workers.0.len(), 1);
             });
         }
+    }
+
+    #[test]
+    fn unreachable_skilled_opening_cannot_rewind_the_basic_window() {
+        let (mut ctx, house) = streets(1);
+        let sim = &mut ctx.g;
+        let worker = resident(sim, house);
+        sim.write::<Demography>().lives.get_mut(&worker).unwrap().edu = EduLevel::Secondary;
+        labor::on_education_changed(&sim.resources, worker, EduLevel::Secondary);
+        let office = firm(sim, "office-l1", 300., 1);
+        let isolated = firm(sim, "commercial-l1", 300., 1);
+        let reachable = firm(sim, "commercial-l1", 100., 1);
+        compare(sim, |sim| {
+            for _ in 0..8 {
+                update(sim);
+            }
+            assert!(sim.world.companies[office].workers.0.is_empty());
+            assert!(sim.world.companies[isolated].workers.0.is_empty());
+            assert_eq!(sim.world.companies[reachable].workers.0, [worker]);
+        });
     }
 
     fn transfer_check(reverse: bool) {
