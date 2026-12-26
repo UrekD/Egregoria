@@ -157,14 +157,7 @@ impl PreparedDistrictEdit {
             }
             Self::Paint(target, paint) => {
                 for cell in paint.cells {
-                    if districts.cells.get(&cell).copied() == target {
-                        continue;
-                    }
-                    districts.clear_cell(cell);
-                    if let Some(id) = target {
-                        districts.cells.insert(cell, id);
-                        districts.cells_by_district.entry(id).or_default().insert(cell);
-                    }
+                    districts.set_cell(cell, target);
                 }
             }
             Self::SetPolicy(id, policy) => districts.defs.get_mut(&id).unwrap().policy = policy,
@@ -365,6 +358,24 @@ impl Districts {
 
     fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(crate) fn restore_stroke(&mut self, cells: impl Iterator<Item = (DCell, Option<DistrictID>)>) {
+        for (cell, target) in cells {
+            self.set_cell(cell, target);
+        }
+        self.bump_revision();
+    }
+
+    fn set_cell(&mut self, cell: DCell, target: Option<DistrictID>) {
+        if self.cells.get(&cell).copied() == target {
+            return;
+        }
+        self.clear_cell(cell);
+        if let Some(id) = target {
+            self.cells.insert(cell, id);
+            self.cells_by_district.entry(id).or_default().insert(cell);
+        }
     }
 
     fn clear_cell(&mut self, cell: DCell) {

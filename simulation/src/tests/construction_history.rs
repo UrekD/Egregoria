@@ -938,3 +938,73 @@ fn construction_history_move_uses_shared_work_before_authorizing_source() {
     ));
     assert!(sim.map().get(site).is_some());
 }
+
+#[test]
+fn district_strokes_undo_individually_and_replay() {
+    use crate::map::districts::{DistrictID, Districts};
+    use geom::{vec2, Vec2, OBB};
+    use WorldCommand::*;
+
+    super::init_test_simulation();
+    let mut sim = Simulation::new_game_with_replay(&crate::NewGameOptions {
+        preset: crate::MapPreset::Flat,
+        terrain_chunks: crate::NewGameOptions::MIN_TERRAIN_CHUNKS,
+        ..Default::default()
+    }).unwrap();
+    let a = DistrictID(0);
+    let b = DistrictID(1);
+    for (name, color) in [("East", 0), ("West", 1)] {
+        DistrictCreate { name: name.into(), color }.apply(&mut sim);
+    }
+    let paint = |x, w, district| DistrictPaint {
+        area: OBB::new(vec2(x, 48.0), Vec2::X, w, 32.0),
+        district,
+    };
+    let cells = |sim: &Simulation| {
+        let d = sim.read::<Districts>();
+        [48., 80., 112.].map(|x| d.at(vec2(x, 48.0)))
+    };
+    let opening = sim.read::<Government>().money;
+    // The owner can drain multiple released gestures in one frame.
+    apply(&mut sim, &[paint(64., 64., Some(a)), paint(96., 64., Some(b))]);
+    assert_eq!(cells(&sim), [Some(a), Some(b), Some(b)]);
+    apply(&mut sim, &[UndoConstruction]);
+    assert_eq!(cells(&sim), [Some(a), Some(a), None]);
+    assert_eq!(sim.read::<Districts>().cells_by_district[&a].len(), 2);
+    assert_eq!(sim.read::<Government>().money, opening - prototypes::Money::new_bucks(2));
+    apply(&mut sim, &[RedoConstruction]);
+    assert_eq!(cells(&sim), [Some(a), Some(b), Some(b)]);
+    apply(&mut sim, &[paint(80., 96., None)]);
+    assert_eq!(cells(&sim), [None; 3]);
+    apply(&mut sim, &[UndoConstruction]);
+    assert_eq!(cells(&sim), [Some(a), Some(b), Some(b)]);
+    apply(&mut sim, &[UndoConstruction]);
+    apply(&mut sim, &[UndoConstruction]);
+    assert_eq!(cells(&sim), [None; 3]);
+    assert_eq!(sim.read::<Government>().money, opening);
+    let (mut playback, mut loader) = Simulation::from_replay(sim.read::<Replay>().clone());
+    assert!(loader.advance_tick(&mut playback, &mut Simulation::schedule()));
+    assert_eq!(sim.hashes(), playback.hashes());
+}
+
+#[test]
+fn district_undo_cannot_resurrect_a_removed_definition() {
+    use crate::map::districts::{DistrictID, Districts};
+    use geom::{Vec2, OBB};
+    use WorldCommand::*;
+
+    let mut sim = flat_city();
+    let id = DistrictID(0);
+    DistrictCreate { name: "Hill".into(), color: 2 }.apply(&mut sim);
+    let area = OBB::new(Vec2::splat(48.), Vec2::X, 32., 32.);
+    apply(&mut sim, &[DistrictPaint { area, district: Some(id) }]);
+    apply(&mut sim, &[DistrictPaint { area, district: None }]);
+    DistrictRemove { id }.apply(&mut sim);
+    crate::map::districts::districts_removal_update(&mut sim);
+    let before = sim.hashes();
+    apply(&mut sim, &[UndoConstruction]);
+    assert_eq!(sim.read::<CommandOutcomes>().rejections_for(0),
+        &[("UndoConstruction", Rejection::ConstructionChanged)]);
+    assert!(sim.read::<Districts>().cells.is_empty());
+    assert_eq!(sim.hashes(), before);
+}

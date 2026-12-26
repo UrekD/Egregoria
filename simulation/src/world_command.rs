@@ -824,6 +824,7 @@ pub struct PrepareBudget {
     demolition_preparations: u8,
     remaining: usize,
     district: DistrictMeter,
+    pub(crate) track_district_strokes: bool,
 }
 
 impl PrepareBudget {
@@ -838,6 +839,7 @@ impl PrepareBudget {
             demolition_preparations: 32,
             remaining: work_units.min(MAX_WATER_BATCH_WORK),
             district: DistrictMeter::default(),
+            track_district_strokes: false,
         }
     }
 
@@ -874,6 +876,7 @@ impl PrepareBudget {
             demolition_preparations: 32,
             remaining: MAX_WATER_BATCH_WORK,
             district: DistrictMeter::default(),
+            track_district_strokes: false,
         };
         if !guard_terraform || commands.len() < 2 {
             return batch;
@@ -1189,6 +1192,12 @@ impl PreparedAction<'_> {
             }
             Self::Paint(cells) => sim.zone_grid_mut().paint_prepared(cells),
             Self::DistrictEdit(edit) => {
+                if budget.track_district_strokes {
+                    if let PreparedDistrictEdit::Paint(target, paint) = &edit {
+                        let districts = sim.resources.read::<Districts>();
+                        sim.construction_history.record_stroke(&districts, *target, paint);
+                    }
+                }
                 WorldCommand::charge_construction(sim, edit.cost(), construction);
                 edit.commit(&mut sim.write::<Districts>());
             }
@@ -2491,6 +2500,7 @@ impl WorldCommand {
                 | MapBuildSpecialBuilding { .. }
                 | UpdateZone { .. }
                 | ZonePaint { .. }
+                | DistrictPaint { .. }
                 | MapUpgradeRoad { .. }
                 | MapSetJunctionRules { .. }
                 | MapStartDemolition { .. }

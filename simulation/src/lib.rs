@@ -1318,6 +1318,7 @@ impl Simulation {
         };
         let mut apron_revision = topology_generation;
         let history_marker = checkpoint.filter(|_| parent.is_none());
+        water.track_district_strokes = history_marker.is_some();
         let mut reset_history = history_marker == Some(true);
         if reset_history && guard.is_none() {
             self.construction_history.reset();
@@ -1374,6 +1375,8 @@ impl Simulation {
                             if history_marker.is_some()
                                 && entry_rejection.is_none()
                                 && command.is_tracked_construction()
+                                // Each released stroke records its own prepared cells at commit.
+                                && !matches!(command, WorldCommand::DistrictPaint { .. })
                             {
                                 history_frame =
                                     Some(construction_history::Frame::capture(self, command));
