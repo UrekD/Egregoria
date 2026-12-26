@@ -115,9 +115,13 @@ impl<K: Ord + Copy, V: Clone + Serialize> RecordPatch<K, V> {
 
 impl Map {
     pub(crate) fn begin_construction_observation(&mut self) {
-        let subscriber = self
-            .construction_subscriber
-            .get_or_insert_with(|| self.subscribers.subscribe(UpdateType::all()));
+        // Yard is render-only (plate invalidation for painting and lot layout):
+        // observing it here would let a cosmetic dispatch invalidate unrelated
+        // history entries and block their undo.
+        let subscriber = self.construction_subscriber.get_or_insert_with(|| {
+            self.subscribers
+                .subscribe(UpdateType::all() ^ UpdateType::Yard)
+        });
         subscriber.take_cleared();
         let _ = subscriber.take_updated_chunks();
     }

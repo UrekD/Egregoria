@@ -3,7 +3,7 @@ use crate::map::building_parking::ParkingLayout;
 use crate::map::{
     same_record, BuildingID, BuildingKind, IntersectionID, LaneID, Map, MapPatch, ProjectFilter,
     ProjectKind, RecordPatch, RemovedProps, RemovedSet, RoadID, SubscriberChunkID, TraverseKind,
-    ZoneCell, ZoneCellCoord, ZoneGrid,
+    UpdateType, ZoneCell, ZoneCellCoord, ZoneGrid,
 };
 use crate::map_dynamic::{BuildingInfos, Itinerary, ItineraryTarget, ParkingManagement, Transit};
 use crate::services::fire::{check_construction_aprons, restore_station_aprons};
@@ -641,6 +641,19 @@ impl Entry {
         }
         sim.zone_grid_mut()
             .restore_construction(self.zones.0.iter().map(|(&cell, sides)| (cell, sides[to])));
+        if !self.zones.0.is_empty() {
+            // Render-only: the committed-yard vote follows the restored cells,
+            // so undo and redo must dirty the yard plates under them.
+            let chunks = crate::map::chunks_covering(self.zones.0.iter().map(|(&cell, _)| {
+                AABB::centered(
+                    crate::map::zonegrid::cell_center(cell),
+                    Vec2::splat(crate::map::ZONE_CELL_SIZE),
+                )
+            }));
+            sim.map_mut()
+                .subscribers
+                .dispatch_chunks(UpdateType::Yard, chunks.into_iter());
+        }
         for &id in &lifecycle_sites {
             sim.write::<BuildingInfos>().remove(id);
             if sim

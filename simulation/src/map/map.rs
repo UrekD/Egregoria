@@ -425,6 +425,8 @@ pub struct RenderMap {
     /// Night window-light occupancy multiplier per building (0 = dark,
     /// 1 = fully occupied). Empty means "unknown" and renders dark.
     occupancy: BTreeMap<BuildingID, f32>,
+    /// Render-only committed yard plates (PI-LOTFILL-R2), ordered by centre.
+    yard: Vec<super::lotfill::YardPlate>,
 }
 
 impl RenderMap {
@@ -442,6 +444,16 @@ impl RenderMap {
     pub fn with_parking_pavement(mut self, pavement: BTreeMap<BuildingID, Vec<[Vec3; 2]>>) -> Self {
         self.parking_pavement = pavement;
         self
+    }
+
+    /// Attaches the committed yard plates computed from the live zone grid.
+    pub fn with_yard(mut self, yard: Vec<super::lotfill::YardPlate>) -> Self {
+        self.yard = yard;
+        self
+    }
+
+    pub fn yard(&self) -> &[super::lotfill::YardPlate] {
+        &self.yard
     }
 
     pub fn parking_pavement(&self, building: BuildingID) -> &[[Vec3; 2]] {
@@ -462,6 +474,12 @@ impl RenderMap {
 
     pub fn is_ruined(&self, id: BuildingID) -> bool {
         self.map.is_ruined(id)
+    }
+
+    /// The source map's identity: a new world gets a new one, so render caches
+    /// can tell a world switch from a mere snapshot refresh.
+    pub fn identity(&self) -> u64 {
+        self.map.identity()
     }
 
     pub fn environment(&self) -> &Environment {
@@ -490,6 +508,13 @@ impl RenderMap {
 
     pub fn lots(&self) -> &Lots {
         self.map.lots()
+    }
+
+    /// The lot origin of a built growable: its frontage road and parcel OBB.
+    /// Vacant lots come from [`RenderMap::lots`]; built parcels consume their
+    /// lot record, so their footprint is only reachable through this origin.
+    pub fn lot_origin(&self, building: BuildingID) -> Option<&LotOrigin> {
+        self.map.lot_origin(building)
     }
 
     pub fn canonical_position(&self, object: ProjectKind) -> Vec2 {
@@ -674,6 +699,7 @@ impl Map {
                 intersections: self.intersections.clone(),
                 buildings: self.buildings.clone(),
                 lots: self.lots.clone(),
+                lot_origins: self.lot_origins.clone(),
                 spatial_map: self.spatial_map.clone(),
                 environment: self.environment.clone(),
                 ruins: self.ruins.clone(),
@@ -684,6 +710,7 @@ impl Map {
             },
             parking_pavement: BTreeMap::new(),
             occupancy: BTreeMap::new(),
+            yard: Vec::new(),
         }
     }
 
@@ -4150,11 +4177,19 @@ impl Map {
         frontage.retain(|&road| self.roads.contains_key(road) && !self.no_frontage.contains(&road));
 
         let empty = self.lots.keys().map(ProjectKind::Lot).collect();
+        let before: Vec<AABB> = self.lots.values().map(|lot| lot.shape.bbox()).collect();
         self.clean_lots_inner(empty);
         for road in frontage {
             Lot::generate_along_road(self, road);
         }
         self.check_invariants();
+
+        // Render-only: the replaced lots' plates must be rebuilt. The union of
+        // the old and new lot footprints covers every changed parcel.
+        let after: Vec<AABB> = self.lots.values().map(|lot| lot.shape.bbox()).collect();
+        let chunks = super::change_detection::chunks_covering(before.into_iter().chain(after));
+        self.subscribers
+            .dispatch_chunks(UpdateType::Yard, chunks.into_iter());
     }
 
     pub fn set_lot_kind(&mut self, lot: LotID, kind: LotKind) {

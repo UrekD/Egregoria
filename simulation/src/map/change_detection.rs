@@ -4,7 +4,7 @@
 
 use crate::map::{Building, Intersection, Lot, Road, TerrainChunkID, WaterDirtyChunks};
 use common::{ChunkID, ChunkID_1024};
-use geom::Vec2;
+use geom::{AABB, Vec2};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,25 @@ pub trait CanonicalPosition {
 
 pub type SubscriberChunkID = ChunkID_1024;
 
+/// Subscriber chunks covering the given world-space AABBs, per rect rather
+/// than one bounding rectangle over their union: distant parcels must not
+/// dirty every chunk between them. Render-only yard invalidation (paint, lot
+/// layout) uses it to mark the parcels whose plates must be rebuilt; it never
+/// feeds the simulation.
+pub fn chunks_covering(rects: impl IntoIterator<Item = AABB>) -> Vec<SubscriberChunkID> {
+    let mut chunks = BTreeSet::new();
+    for rect in rects {
+        let lo = SubscriberChunkID::new(rect.ll);
+        let hi = SubscriberChunkID::new(rect.ur);
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                chunks.insert(SubscriberChunkID::new_i16(x, y));
+            }
+        }
+    }
+    chunks.into_iter().collect()
+}
+
 bitflags::bitflags! {
     #[derive(Debug, Copy, Clone)]
     pub struct UpdateType: u8 {
@@ -26,6 +45,9 @@ bitflags::bitflags! {
         const Water = 1 << 3;
         const RoadSupport = 1 << 4;
         const Land = 1 << 5;
+        /// Render-only: zoning paint or lot layout changed under yard plates.
+        /// Never part of save/command identity.
+        const Yard = 1 << 6;
     }
 }
 
