@@ -1196,6 +1196,7 @@ fn replacement_auto_abandonment_quote_undo_replay() {
     let (mut sim, _) = road_house_fixture();
     let (playback, _) = road_house_fixture();
     for city in [&sim, &playback] {
+        crate::service_demand::ServiceDemand::enable(city);
         assert!(city.map_mut().mark_growable_abandoned(house, 0));
     }
     let quote = demolition_quote(&sim, house).unwrap().quote;
@@ -1208,6 +1209,7 @@ fn replacement_auto_abandonment_quote_undo_replay() {
     assert!(demolition_status(&active, house).is_none());
     replay_edits(&mut sim, playback, edit);
     assert!(demolition_status(&sim, house).unwrap().phase.is_some());
+    reopen(&sim);
     apply(&mut sim, &[WorldCommand::UndoConstruction]);
     assert!(sim.map().get(house).unwrap().is_abandoned_growable());
     assert!(demolition_status(&sim, house).is_none());
@@ -1222,13 +1224,18 @@ fn compare_cities(sim: &Simulation, other: &Simulation) {
     assert_eq!(a, b);
 }
 
-fn reopen_and_continue(sim: &Simulation) {
+fn reopen(sim: &Simulation) -> Simulation {
     let snapshot = sim
         .encode_slot(crate::SnapshotRevision::new(1))
         .unwrap()
         .into_snapshot_bytes();
-    let mut restored = Simulation::load_compressed_snapshot(&snapshot, 64 * 1024 * 1024).unwrap();
+    let restored = Simulation::load_compressed_snapshot(&snapshot, 64 * 1024 * 1024).unwrap();
     compare_cities(sim, &restored);
+    restored
+}
+
+fn reopen_and_continue(sim: &Simulation) {
+    let mut restored = reopen(sim);
     restored.tick(&mut Simulation::schedule(), []);
 }
 
@@ -1262,6 +1269,9 @@ fn replacement_prices_match_government_estimates() {
 fn replacement_road_combined_price_undo_replay_and_reopen() {
     let (mut sim, house) = road_house_fixture();
     let (playback, _) = road_house_fixture();
+    for city in [&sim, &playback] {
+        crate::service_demand::ServiceDemand::enable(city);
+    }
     let mut edit = road_over(&sim, house);
     let preview = edit.preview(&sim).unwrap();
     let price = crate::souls::demolition::demolition_quote(&sim, house)

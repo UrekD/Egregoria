@@ -843,11 +843,16 @@ impl MapPatch {
             publish_geometry(map, id.into(), sides, from, to, UpdateType::Building);
             map.fire_cohorts
                 .remove(&crate::souls::events::cohort_key(id));
-            if let Some(site) = &sides[to] {
+            if let Some(site) = sides[to]
+                .as_ref()
+                .filter(|site| site.kind != BuildingKind::SiteRemnant)
+            {
                 map.index_fire_candidate(id);
                 map.water_services
                     .building_changed(&map.environment, &map.roads, site);
             } else {
+                // Both clearance and closure retire the live service address.
+                map.service_site_observer.removed(id);
                 map.water_services.building_removed(&map.environment, id);
             }
         }
