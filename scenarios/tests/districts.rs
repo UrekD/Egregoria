@@ -38,9 +38,9 @@ fn district_removal_resumes_after_reload_mid_cleanup() {
     let count = primary_cells + other_cells;
     assert!(extent.x as usize * height >= count);
     {
-        // Seed the slot through the saved representation while edits are staged.
+        // Seed a cleanup backlog larger than one stroke through the saved representation.
         let mut districts: Districts = serde_json::from_value(serde_json::json!({
-            "next_id": 3, "defs": {}, "cells": {}
+            "next_id": 3, "defs": {}, "cells": {}, "receipts": {}
         }))
         .unwrap();
         for (id, name) in [(id, "Riverside"), (other, "Market"), (empty, "Empty")] {
@@ -118,7 +118,7 @@ fn district_removal_drains_reopened_empty_backlog_within_budget() {
     let budget = district_removal_cell_budget(&sim.map());
     let count = 2 * budget + 1;
     let mut districts: Districts = serde_json::from_value(serde_json::json!({
-        "next_id": count, "defs": {}, "cells": {}
+        "next_id": count, "defs": {}, "cells": {}, "receipts": {}
     }))
     .unwrap();
     districts.defs.extend((0..count as u32).rev().map(|id| {
