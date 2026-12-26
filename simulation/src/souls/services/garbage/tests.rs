@@ -1769,3 +1769,20 @@ fn streets_partial_pickup(expire_claimed: bool, leftover: u64) {
         2
     );
 }
+
+#[test]
+fn streets_full_planned_pickup_leaves_fresh_accrual_for_the_next_request() {
+    let mut town = town(&[220.0]);
+    let site = town.pickup;
+    seed_pickup(&town.city.g, site, 12 * Q8);
+    until(&mut town, ServiceTripPhase::Outbound);
+    // New production after planning is not an uncollected part of this load.
+    town.city.g.write::<WasteBook>().credit(site, Q8);
+    until(&mut town, ServiceTripPhase::Returning);
+    let fleet = town.city.g.read::<GarbageFleet>();
+    let waste = town.city.g.read::<WasteBook>();
+    assert_eq!(u64::from(waste.units(site)), Q8);
+    assert!(waste.site(site).unwrap().request.is_none());
+    assert!(waste.stop_claim(site).is_none());
+    assert!(waste.ledger(&fleet).is_balanced());
+}

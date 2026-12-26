@@ -2025,9 +2025,14 @@ fn pickup(
                 waste.update_pile(building, false);
             }
         }
-        // Release reindexes a partial pickup, even below the threshold
-        // that opened the request. Only the final load can complete it.
-        if waste.units(claim.site) == 0 {
+        // Planning takes the whole pile unless the payload limit cuts it
+        // short. With room left, a small balance is fresh production since
+        // dispatch. Let it accrue toward the next request. A full truck
+        // must leave even a small remainder indexed under the old deadline.
+        let remaining = waste.units(claim.site);
+        if remaining == 0
+            || (remaining < PICKUP_THRESHOLD_Q8 && trip.onboard_q8 < payload_q8(spec))
+        {
             waste.remove_request(claim.site).map(|request| {
                 let outcome = if now <= request.due_by {
                     Outcome::OnTime
