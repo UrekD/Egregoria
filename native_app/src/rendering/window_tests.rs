@@ -58,9 +58,10 @@ fn homes(sim: &mut Simulation, limit: usize) -> Vec<BuildingID> {
 #[test]
 fn night_windows_capture_blackout_recovery_and_staffing_without_geometry() {
     let mut ctx = city(9);
-    grid_city(&mut ctx, vec2(240.0, 240.0), 2, 2, 420.0);
-    let plant = place_company(&mut ctx, "coal-power-plant", vec2(440.0, 110.0)).unwrap();
-    let shop = place_company(&mut ctx, "bakery", vec2(440.0, 740.0)).unwrap();
+    // The bakery must not get refreshed just because the plant changed staffing.
+    grid_city(&mut ctx, vec2(240.0, 760.0), 2, 2, 420.0);
+    let plant = place_company(&mut ctx, "coal-power-plant", vec2(440.0, 630.0)).unwrap();
+    let shop = place_company(&mut ctx, "bakery", vec2(440.0, 1260.0)).unwrap();
     let home = homes(&mut ctx.sim, 1)[0];
     // An independent network in a different render chunk must stay lit.
     grid_city(&mut ctx, vec2(1280.0, 240.0), 2, 2, 420.0);
@@ -72,9 +73,15 @@ fn night_windows_capture_blackout_recovery_and_staffing_without_geometry() {
     let employer = open(sim, shop);
     staff(sim, generator, 10);
     staff(sim, employer, 1);
+    let chunk = |id| SubscriberChunkID::new(sim.map().buildings()[id].obb.center());
+    let plant_chunk = chunk(plant);
+    let shop_chunk = chunk(shop);
+    assert_ne!(plant_chunk, shop_chunk);
+    let grid = sim.map().electricity.net_id(plant).unwrap();
+    assert_eq!(sim.map().electricity.net_id(shop), Some(grid));
     let geometry = sim.map().subscribers.geometry_revision();
     let mut cache = SnapshotSource::default();
-    let mut capture = |sim: &Simulation, expected, residential, commercial| {
+    let mut capture = |sim: &Simulation, expected, residential, commercial, dirty: &[_]| {
         assert_eq!(cache.capture_map(sim, 1, false), expected);
         let input = cache.pending_map.take().unwrap();
         assert_eq!(input.source.occupancy(other), 0.5);
@@ -82,28 +89,30 @@ fn night_windows_capture_blackout_recovery_and_staffing_without_geometry() {
         assert_eq!(input.source.occupancy(shop), commercial);
         if expected > 1 {
             assert!(!input.full_refresh);
-            assert_eq!(input.affected_chunks.len(), 1);
-            let chunk = SubscriberChunkID::new(sim.map().buildings()[shop].obb.center());
-            assert_eq!(
-                input.affected_chunks[&chunk].bits(),
-                UpdateType::Building.bits()
-            );
+            assert_eq!(input.affected_chunks.len(), dirty.len());
+            for chunk in dirty {
+                assert_eq!(
+                    input.affected_chunks[chunk].bits(),
+                    UpdateType::Building.bits()
+                );
+            }
         }
         assert_eq!(cache.capture_map(sim, 1, false), expected);
         assert!(cache.pending_map.is_none());
         input.source
     };
-    let pinned = capture(sim, 1, 1.0, 0.5);
+    let both = [plant_chunk, shop_chunk];
+    let pinned = capture(sim, 1, 1.0, 0.5, &[]);
     staff(sim, generator, 0);
-    capture(sim, 2, 0.0, 0.0);
+    capture(sim, 2, 0.0, 0.0, &both);
     assert_eq!(pinned.occupancy(home), 1.0);
     assert_eq!(pinned.occupancy(shop), 0.5);
     staff(sim, generator, 10);
-    capture(sim, 3, 1.0, 0.5);
+    capture(sim, 3, 1.0, 0.5, &both);
     staff(sim, employer, 0);
-    capture(sim, 4, 1.0, 0.0);
+    capture(sim, 4, 1.0, 0.0, &[shop_chunk]);
     staff(sim, employer, 1);
-    capture(sim, 5, 1.0, 0.5);
+    capture(sim, 5, 1.0, 0.5, &[shop_chunk]);
     staff(sim, employer, 2);
     assert_eq!(cache.capture_map(sim, 1, false), 5);
     assert!(cache.pending_map.is_none());
