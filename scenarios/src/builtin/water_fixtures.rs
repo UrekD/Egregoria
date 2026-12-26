@@ -548,6 +548,12 @@ fn publish(sim: &Simulation, root: &Path, stem: &str, display_name: &str) -> Res
         SavePhase::SidecarsFailed { replay, meta } => Err(format!(
             "{stem}: snapshot published but sidecars failed: replay={replay:?}, metadata={meta:?}"
         )),
+        SavePhase::SnapshotNotDurable => Err(format!(
+            "{stem}: snapshot published but its durability is uncertain (directory sync failed)"
+        )),
+        SavePhase::SidecarsNotDurable { replay, meta } => Err(format!(
+            "{stem}: sidecars published with uncertain durability (replay={replay}, metadata={meta})"
+        )),
     }
 }
 
