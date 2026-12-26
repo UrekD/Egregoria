@@ -784,10 +784,11 @@ fn s0_partial_budget_resume_matches_the_full_pass() {
         *test2.g.write::<GameTime>() = GameTime::new(Tick(tick));
         coverage_update(&mut test2.g);
         passes += 1;
-        // A one-visit budget pops exactly one intersection per pass (plus
-        // visited-skips), so convergence needs roughly the reachable
-        // intersection count — keep a wide cap.
-        assert!(passes <= 4096, "the resumed passes must converge");
+        // At most two seeds and one pop per directed edge.
+        assert!(
+            passes <= 2 + 2 * test2.g.map().roads().len(),
+            "the resumed passes must converge"
+        );
         resumed = test2
             .g
             .read::<CoverageGrid>()
@@ -891,7 +892,10 @@ fn s0_completed_provider_waits_only_for_its_own_resume() {
         west_complete_epoch = Some(*epoch);
     }
     while entry.partial() {
-        assert!(passes <= 256, "the resumed passes must converge");
+        assert!(
+            (passes as usize) < 2 + 2 * test.g.map().roads().len(),
+            "the resumed passes must converge"
+        );
         tick += REFRESH_INTERVAL;
         *test.g.write::<GameTime>() = GameTime::new(Tick(tick));
         coverage_update(&mut test.g);
@@ -1564,4 +1568,44 @@ fn s0_unreachable_site_loses_its_cached_distance() {
         !after.response.contains_key(&(station, house)),
         "a site without a road is unreachable"
     );
+}
+
+fn stations_on_one_road(length: f32) -> (TestCtx, BuildingID, BuildingID) {
+    use geom::{vec3, Vec2};
+    let mut test = flat_test(3);
+    test.build_roads(&[vec3(50., 50., 0.), vec3(50. + length, 50., 0.)]);
+    let road = test.g.map().roads().keys().next().unwrap();
+    let middle = place_service_at(
+        &mut test,
+        "fire-station",
+        vec2(50. + length / 2., 80.),
+        Vec2::Y,
+        road,
+    );
+    let west = place_service_at(&mut test, "fire-station", vec2(120., 80.), Vec2::Y, road);
+    (test, middle, west)
+}
+
+#[test]
+fn s0_providers_complete_on_pass_two_and_three_without_restarts() {
+    use crate::map_dynamic::{coverage_telemetry::ScanState, set_telemetry_scan_budget};
+    // Both endpoints are in range. Only the west station can also enqueue
+    // the opposite endpoint from the near end inside the 1500 m limit.
+    let (mut test, middle, west) = stations_on_one_road(1200.);
+    set_telemetry_scan_budget(Some(1));
+    for pass in 1..=4 {
+        let entry = fire_pass_at(
+            &mut test,
+            REFRESH_SLOT * 3 / 2 + (pass - 1) * REFRESH_INTERVAL,
+        );
+        for (station, finish) in [(middle, 2), (west, 3)] {
+            assert_eq!(
+                matches!(entry.scan[&station], ScanState::Complete { .. }),
+                pass >= finish,
+                "station {station:?} on pass {pass}"
+            );
+        }
+        assert_eq!(u64::from(entry.distance_passes), pass.min(3));
+    }
+    set_telemetry_scan_budget(None);
 }
