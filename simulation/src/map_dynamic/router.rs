@@ -947,10 +947,18 @@ fn routing_changed(
             ),
             _ => h.trans.pos,
         };
+        let parked_owner = match h.location {
+            Location::Vehicle(car) if router.personal_car == Some(car)
+                && world.vehicles.get(car).is_some_and(|v| v.vehicle.state.is_parked()) =>
+            {
+                Some(car)
+            }
+            _ => None,
+        };
         let mut transit_steps = None;
         if active_service
             && router.allows_transit(&h.household)
-            && !matches!(h.location, Location::Vehicle(_))
+            && (!matches!(h.location, Location::Vehicle(_)) || parked_owner.is_some())
             && (router.vehicle.is_none() || router.vehicle == router.personal_car)
             && !h
                 .work
@@ -1057,7 +1065,10 @@ fn routing_changed(
         // Set where an owner's drive is given up for a walk: the only walks that cost the
         // destination cell a penalty.
         let mut fell_back = false;
-        let mut route = if let Some((steps, paths, ordinals)) = transit_steps {
+        let mut route = if let Some((mut steps, paths, ordinals)) = transit_steps {
+            if let Some(car) = parked_owner {
+                steps.insert(0, RoutingStep::GetOutVehicle(car));
+            }
             resources.write::<crate::map_dynamic::transit::JourneyStats>().install_plan(
                 id, router.trip_start.unwrap_or_else(|| elapsed_ticks(resources)), &steps, &transit, ordinals,
             );
@@ -5370,6 +5381,80 @@ mod tests {
         ));
         for spot in held {
             ctx.g.write::<ParkingManagement>().free(spot);
+        }
+    }
+
+    #[test]
+    fn fire2_parked_owner_can_leave_for_running_transit() {
+        for running in [false, true] {
+            let ctx = TestCtx::new();
+            for y in [100.0, 400.0] {
+                ctx.build_roads(&[vec3(100.0, y, 0.0), vec3(900.0, y, 0.0)]);
+            }
+            let mut f = RouteFixture::serving(ctx, |ctx, _| {
+                RouteFixture::sidewalk_at(ctx, vec3(700.0, 400.0, 0.0))
+            });
+            let car = crate::transportation::spawn_parked_vehicle(
+                &mut f.ctx.g,
+                VehicleKind::Car,
+                f.origin,
+            )
+            .unwrap();
+            let h = &mut f.ctx.g.world.humans[f.human];
+            h.router = Router::new(Some(car));
+            h.location = Location::Vehicle(car);
+            h.trans.pos = f.destination;
+            if let Some(collider) = h.collider.take() {
+                f.ctx.g.write::<TransportGrid>().remove_maintain(collider.0);
+            }
+            f.ctx.g.write::<Transit>().lines[f.line].suspended = !running;
+            let reserved = Bincode::encode(&*f.ctx.g.read::<ParkingManagement>()).unwrap();
+            let steps = f.plan(400);
+            if running {
+                assert!(
+                    matches!(steps.last(), Some(RoutingStep::GetOutVehicle(v)) if *v == car),
+                    "{steps:?}"
+                );
+                assert!(steps
+                    .iter()
+                    .any(|s| matches!(s, RoutingStep::RideTransit { .. })));
+            } else {
+                assert!(steps.is_empty());
+                let router = &f.ctx.g.world.humans[f.human].router;
+                assert!(matches!(
+                    router.last_error,
+                    Some(RouterError::NoWalkingRoute)
+                ));
+                assert!(router.target_dest.is_none() && router.cur_dest.is_none());
+            }
+            assert_eq!(
+                reserved,
+                Bincode::encode(&*f.ctx.g.read::<ParkingManagement>()).unwrap()
+            );
+            assert!(f.ctx.g.world.vehicles[car].vehicle.state.is_parked());
+            let mut resumed: crate::Simulation =
+                Bincode::decode(&Bincode::encode(&f.ctx.g).unwrap()).unwrap();
+            assert_eq!(f.ctx.g.hashes(), resumed.hashes());
+            for sim in [&mut f.ctx.g, &mut resumed] {
+                if !running {
+                    assert!(matches!(
+                        sim.world.humans[f.human].router.last_error,
+                        Some(RouterError::NoWalkingRoute)
+                    ));
+                    sim.write::<Transit>().lines[f.line].suspended = false;
+                    let (world, resources) = sim.world_res();
+                    world.humans[f.human]
+                        .router
+                        .go_to(Destination::Outside(f.destination));
+                    routing_changed(world, resources, |_, _| Some(400));
+                }
+                let (world, resources) = sim.world_res();
+                routing_update_system(world, resources);
+                crate::utils::scheduler::drain_commands(sim);
+                assert_eq!(sim.world.humans[f.human].location, Location::Outside);
+                assert!(sim.world.humans[f.human].router.last_error.is_none());
+            }
+            assert_eq!(f.ctx.g.hashes(), resumed.hashes());
         }
     }
 
