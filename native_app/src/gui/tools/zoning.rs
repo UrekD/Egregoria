@@ -315,21 +315,24 @@ pub fn properties(uiworld: &UiWorld, width: f32) {
     .hovered;
 }
 
-/// Owner 12-12 (PI-UX-ROADS-ZONES-3 item 3): show the zone overlay while a road tool is
-/// placing roads, so the player sees which zones the road will cut or create. Render-only:
-/// queues the same overlay frame the zoning tool draws, with an empty brush stamp and no
-/// pointer interaction. Issues no command and touches no sim state.
+impl ZoningState {
+    fn overlay_grid(&mut self, world: u64, sim: &Simulation) -> Arc<ZoneGrid> {
+        let zones = sim.read::<ZoneGrid>();
+        let grid = self
+            .overlay_grid
+            .get_or_insert_with(|| (world, Arc::new((*zones).clone())));
+        if grid.0 != world || grid.1.generation() != zones.generation() {
+            *grid = (world, Arc::new((*zones).clone()));
+        }
+        grid.1.clone()
+    }
+}
+
+/// Show the committed zones without a brush or pointer interaction.
 fn road_tool_zone_overlay(sim: &Simulation, uiworld: &UiWorld, state: &mut ZoningState) {
     let map = sim.map();
     let world = uiworld.read::<SessionState>().generation;
-    let zones = sim.read::<ZoneGrid>();
-    let grid = state
-        .overlay_grid
-        .get_or_insert_with(|| (world, Arc::new((*zones).clone())));
-    if grid.0 != world || grid.1.generation() != zones.generation() {
-        *grid = (world, Arc::new((*zones).clone()));
-    }
-    let grid = grid.1.clone();
+    let grid = state.overlay_grid(world, sim);
     let camera = uiworld.camera();
     let empty = EligiblePaintCells::default();
     MapRenderer::queue_zoning_overlay(
@@ -481,14 +484,7 @@ pub fn zoning(sim: &Simulation, uiworld: &UiWorld) {
     }
 
     let world = uiworld.read::<SessionState>().generation;
-    let zones = sim.read::<ZoneGrid>();
-    let grid = state
-        .overlay_grid
-        .get_or_insert_with(|| (world, Arc::new((*zones).clone())));
-    if grid.0 != world || grid.1.generation() != zones.generation() {
-        *grid = (world, Arc::new((*zones).clone()));
-    }
-    let grid = grid.1.clone();
+    let grid = state.overlay_grid(world, sim);
     let (stamp, denied) = ZoneGrid::preview_paint_stroke(&map, &areas, kind, state.density)
         .unwrap_or_else(|denied| (EligiblePaintCells::default(), Some(denied)));
     let warning = MapRenderer::queue_zoning_overlay(
@@ -787,6 +783,7 @@ mod tests {
         *uiw.write::<Tool>() = tool;
         MapRenderer::discard_zoning_preview();
         zoning_frame(&uiw, &ctx.sim, false, false, Vec2::splat(1500.0));
+        assert!(uiw.commands().is_empty());
         MapRenderer::discard_stale_zoning_request(&uiw);
         MapRenderer::zoning_overlay_queued()
     }

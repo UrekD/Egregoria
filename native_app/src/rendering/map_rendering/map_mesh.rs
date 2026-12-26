@@ -943,8 +943,7 @@ impl super::MapRenderer {
     /// left zoning or the interaction ended — so the departed tool cannot draw
     /// the retained frame for one extra frame.
     pub(crate) fn discard_stale_zoning_request(uiw: &crate::uiworld::UiWorld) {
-        if *uiw.read::<crate::gui::Tool>() != crate::gui::Tool::Zoning
-            || !crate::session::world_interaction(uiw)
+        if !uiw.read::<crate::gui::Tool>().shows_zoning() || !crate::session::world_interaction(uiw)
         {
             ZONING_FRAME.take();
         }
