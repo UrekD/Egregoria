@@ -553,8 +553,8 @@ fn publish_snapshot(
         SavePhase::SidecarsFailed { replay, meta } => Err(format!(
             "{NAME}: snapshot published but sidecars failed (replay: {replay:?}, metadata: {meta:?})"
         )),
-        SavePhase::SnapshotNotDurable => Err(format!(
-            "{NAME}: snapshot published but its durability is uncertain (directory sync failed)"
+        SavePhase::SnapshotNotDurable { replay, meta } => Err(format!(
+            "{NAME}: snapshot published but its durability is uncertain (directory sync failed), replay={replay:?}, metadata={meta:?}"
         )),
         SavePhase::SidecarsNotDurable { replay, meta } => Err(format!(
             "{NAME}: sidecars published with uncertain durability (replay={replay}, metadata={meta})"

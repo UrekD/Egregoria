@@ -2893,6 +2893,38 @@ fn apply_delete_success(
         .or(retired)
 }
 
+fn publication_notice(phase: simulation::SavePhase) -> String {
+    use saveload::AtomicWriteError::{PostCommitDurability, PreCommit};
+    use simulation::SavePhase;
+    let mut message = String::from("City saved.");
+    let (replay, meta) = match phase {
+        SavePhase::Complete => return message,
+        SavePhase::SnapshotNotDurable { replay, meta } => {
+            message.push_str(" Snapshot durability uncertain (directory sync failed).");
+            (replay, meta)
+        }
+        SavePhase::SidecarsFailed { replay, meta } => (replay, meta),
+        SavePhase::SidecarsNotDurable { replay, meta } => {
+            let files = match (replay, meta) {
+                (true, true) => "replay and metadata",
+                (true, false) => "replay",
+                _ => "metadata",
+            };
+            return format!("{message} {files} durability uncertain.");
+        }
+    };
+    for (name, error) in [("replay", replay), ("metadata", meta)] {
+        match error {
+            Some(PreCommit(_)) => message.push_str(&format!(" Could not save {name}.")),
+            Some(PostCommitDurability(_)) => {
+                message.push_str(&format!(" {name} durability uncertain."))
+            }
+            None => {}
+        }
+    }
+    message
+}
+
 fn apply_save_result(
     uiw: &UiWorld,
     save: SaveInFlight,
@@ -2935,25 +2967,12 @@ fn apply_save_result(
                 }
             }
             destination = departure.map(|departure| departure.destination);
-            if let simulation::SavePhase::SidecarsFailed { replay, meta } = phase {
-                log::warn!("Saved snapshot; sidecar errors: replay={replay:?}, metadata={meta:?}");
-                let sidecars = match (replay.is_some(), meta.is_some()) {
-                    (true, true) => "replay and metadata",
-                    (true, false) => "replay",
-                    _ => "metadata",
-                };
-                Some(format!("City saved. Could not save {sidecars}."))
-            } else if matches!(phase, simulation::SavePhase::SnapshotNotDurable) {
-                log::warn!("Snapshot {} was replaced but its durability is uncertain", save.request.slot);
-                Some("City saved. Durability uncertain (directory sync failed).".into())
-            } else if let simulation::SavePhase::SidecarsNotDurable { replay, meta } = phase {
-                log::warn!("Saved snapshot; sidecar durability uncertain: replay={replay}, metadata={meta}");
-                let sidecars = match (replay, meta) {
-                    (true, true) => "replay and metadata",
-                    (true, false) => "replay",
-                    _ => "metadata",
-                };
-                Some(format!("City saved. {sidecars} durability uncertain."))
+            if !matches!(phase, simulation::SavePhase::Complete) {
+                log::warn!(
+                    "Snapshot {} published with issues: {phase:?}",
+                    save.request.slot
+                );
+                Some(publication_notice(phase))
             } else if matches!(save.request.kind, SaveKind::Manual | SaveKind::SaveAs) {
                 Some("City saved.".into())
             } else {
@@ -3508,6 +3527,24 @@ mod p4_fix_esc_tests {
             result,
         };
         (uiw, save, progress)
+    }
+
+    #[test]
+    fn p02_mixed_sidecar_notice_distinguishes_visible_replay() {
+        use common::saveload::AtomicWriteError::*;
+        let (uiw, save, progress) = save_ack_fixture();
+        let phase = simulation::SavePhase::SidecarsFailed {
+            replay: Some(PostCommitDurability(std::io::Error::other("sync"))),
+            meta: Some(PreCommit(std::io::Error::other("rename"))),
+        };
+        apply_save_result(&uiw, save, Ok((progress, phase)), SaveDisposition::Current);
+        let io = uiw.read::<SaveLoadState>();
+        let text = &io.notice.as_ref().unwrap().1;
+        assert!(
+            text.contains("Could not save metadata.")
+                && text.contains("replay durability uncertain"),
+            "{text}"
+        );
     }
 
     #[test]

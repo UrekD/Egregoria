@@ -680,6 +680,8 @@ impl CompressedBincode {
 }
 
 fn open_regular(path: &Path) -> io::Result<File> {
+    #[cfg(feature = "test-seams")]
+    super::faults::check(super::faults::Operation::Read, path)?;
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]

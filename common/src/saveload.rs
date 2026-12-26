@@ -10,9 +10,9 @@ use std::sync::OnceLock;
 mod atomic;
 mod slots;
 
-pub use atomic::{sweep_stale_tmp, write_atomic, AtomicWriteError};
 #[cfg(feature = "test-seams")]
-pub use atomic::set_directory_sync_fault;
+pub use atomic::faults;
+pub use atomic::{remove_durable, sweep_stale_tmp, write_atomic, AtomicWriteError};
 use atomic::{write_staged, Durability};
 
 /// Stream a durable replacement into a buffered file beside the destination.

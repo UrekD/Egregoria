@@ -3,27 +3,56 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "test-seams")]
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 const MAX_STAGING_ATTEMPTS: usize = 1024;
 static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
 
-/// Test-only fault injection, compiled only with the `test-seams` feature:
-/// consulted after a successful rename and before the destination directory
-/// is synced. When the callback returns `Err`, the replacement stays visible
-/// and the write reports [`AtomicWriteError::PostCommitDurability`] — the
-/// crash-durability failure mode of an already-committed replacement.
 #[cfg(feature = "test-seams")]
-pub fn set_directory_sync_fault(
-    fault: Option<Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync + 'static>>,
-) {
-    *DIRECTORY_SYNC_FAULT.lock().unwrap() = fault;
+pub mod faults {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Operation {
+        Read,
+        Rename,
+        Remove,
+        Sync,
+    }
+
+    thread_local! {
+        static PENDING: RefCell<Vec<(Operation, PathBuf)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Faults are scoped to this writer thread and must each fire exactly once.
+    pub fn during<T>(faults: &[(Operation, &Path)], write: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PENDING.with_borrow_mut(Vec::clear);
+            }
+        }
+        let _reset = Reset;
+        PENDING.with_borrow_mut(|pending| {
+            assert!(pending.is_empty());
+            pending.extend(faults.iter().map(|(op, path)| (*op, path.to_path_buf())));
+        });
+        let result = write();
+        PENDING.with_borrow(|pending| assert!(pending.is_empty(), "unused faults: {pending:?}"));
+        result
+    }
+
+    pub(in crate::saveload) fn check(op: Operation, path: &Path) -> io::Result<()> {
+        PENDING.with_borrow_mut(|pending| {
+            if let Some(i) = pending.iter().position(|(o, p)| *o == op && p == path) {
+                pending.remove(i);
+                return Err(io::Error::other(format!("injected {op:?} failure")));
+            }
+            Ok(())
+        })
+    }
 }
-#[cfg(feature = "test-seams")]
-static DIRECTORY_SYNC_FAULT: Mutex<Option<Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>>> =
-    Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Durability {
@@ -91,7 +120,11 @@ pub(super) fn write_staged(
     })();
     drop(file);
 
-    let result = prepared.and_then(|()| replace_file(&staging, path, durability));
+    let result = prepared.and_then(|()| {
+        #[cfg(feature = "test-seams")]
+        faults::check(faults::Operation::Rename, path)?;
+        replace_file(&staging, path, durability)
+    });
     if let Err(error) = result {
         let _ = fs::remove_file(staging);
         return Err(AtomicWriteError::PreCommit(error));
@@ -99,15 +132,25 @@ pub(super) fn write_staged(
 
     if durable {
         #[cfg(feature = "test-seams")]
-        {
-            let fault = DIRECTORY_SYNC_FAULT.lock().unwrap().clone();
-            if let Some(fault) = fault {
-                fault(path).map_err(AtomicWriteError::PostCommitDurability)?;
-            }
-        }
+        faults::check(faults::Operation::Sync, path)
+            .map_err(AtomicWriteError::PostCommitDurability)?;
         sync_directory(parent).map_err(AtomicWriteError::PostCommitDurability)?;
     }
     Ok(())
+}
+
+/// Remove a stale recording with the same commit boundary as replacement.
+pub fn remove_durable(path: &Path) -> Result<(), AtomicWriteError> {
+    #[cfg(feature = "test-seams")]
+    faults::check(faults::Operation::Remove, path).map_err(AtomicWriteError::PreCommit)?;
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(AtomicWriteError::PreCommit(error)),
+    }
+    #[cfg(feature = "test-seams")]
+    faults::check(faults::Operation::Sync, path).map_err(AtomicWriteError::PostCommitDurability)?;
+    sync_directory(parent_directory(path)).map_err(AtomicWriteError::PostCommitDurability)
 }
 
 fn parent_directory(path: &Path) -> &Path {
