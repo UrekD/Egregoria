@@ -8,7 +8,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::saveload::{self, SlotCamera, SlotEntry, SlotId, SnapshotKind, SnapshotRevision};
+use common::saveload::{self, SlotCamera, SlotEntry, SlotId, SnapshotRevision};
 use serde::Deserialize;
 #[cfg(test)]
 use simulation::utils::scheduler::SeqSchedule;
@@ -340,20 +340,9 @@ fn known_slot_ids(uiw: &UiWorld) -> Vec<SlotId> {
 fn choose_city_slot(root: &Path, name: &str, mut existing: Vec<SlotId>) -> io::Result<SlotId> {
     loop {
         let slot = city_slot(name, &existing);
-        match saveload::slot_paths(root, &slot) {
-            Ok(paths) => {
-                let mut occupied = false;
-                for path in [paths.zip, paths.bc, paths.meta, paths.replay] {
-                    match path.symlink_metadata() {
-                        Ok(_) => occupied = true,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                if !occupied {
-                    return Ok(slot);
-                }
-            }
+        match slot_vacant(root, &slot) {
+            Ok(true) => return Ok(slot),
+            Ok(false) => {}
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {}
             Err(error) => return Err(error),
         }
@@ -361,27 +350,9 @@ fn choose_city_slot(root: &Path, name: &str, mut existing: Vec<SlotId>) -> io::R
     }
 }
 
-/// A JSON reservation belongs to another file. All other inspection errors
-/// propagate so the caller can refresh the catalog and retry.
-fn autosave_available(root: &Path, id: &SlotId, replace: bool) -> io::Result<bool> {
-    let paths = match saveload::slot_paths(root, id) {
-        Ok(paths) => paths,
-        Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    for (path, kind) in [
-        (&paths.zip, SnapshotKind::Zip),
-        (&paths.bc, SnapshotKind::Bc),
-    ] {
-        match path.symlink_metadata() {
-            Ok(_) if replace => return simulation::slot_snapshot_is_current_format(path, kind),
-            Ok(_) => return Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    // A replay or metadata file can exist without a catalog entry.
-    for path in [&paths.meta, &paths.replay] {
+fn slot_vacant(root: &Path, id: &SlotId) -> io::Result<bool> {
+    let paths = saveload::slot_paths(root, id)?;
+    for path in [paths.zip, paths.bc, paths.meta, paths.replay] {
         match path.symlink_metadata() {
             Ok(_) => return Ok(false),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -391,6 +362,18 @@ fn autosave_available(root: &Path, id: &SlotId, replace: bool) -> io::Result<boo
     Ok(true)
 }
 
+#[derive(Debug)]
+pub(crate) enum AutosaveError {
+    Exhausted,
+    Inspection(io::Error),
+}
+
+impl From<io::Error> for AutosaveError {
+    fn from(error: io::Error) -> Self {
+        Self::Inspection(error)
+    }
+}
+
 /// Rotate eligible slots in order. Only reuse an extended slot published by
 /// this world, and only while its revision still belongs to this session.
 pub(crate) fn autosave_target(
@@ -398,15 +381,22 @@ pub(crate) fn autosave_target(
     index: u8,
     blocked: &[SlotId],
     root: &Path,
-) -> io::Result<SlotId> {
+) -> Result<SlotId, AutosaveError> {
     if let Some(error) = &session.slot_error {
-        return Err(io::Error::other(error.clone()));
+        return Err(io::Error::other(error.clone()).into());
     }
+    let occupied = saveload::autosave_occupancy(root)?;
     let eligible = |id: &SlotId| -> io::Result<bool> {
         if blocked.contains(id) {
             return Ok(false);
         }
-        autosave_available(root, id, true)
+        match occupied.get(id) {
+            None => Ok(true),
+            Some(saveload::AutosaveOccupancy::Blocked) => Ok(false),
+            Some(saveload::AutosaveOccupancy::Snapshot(path, kind)) => {
+                simulation::slot_snapshot_is_current_format(path, *kind)
+            }
+        }
     };
     let recovery = || -> io::Result<Option<SlotId>> {
         let Some(id) = &session.autosave_recovery else {
@@ -436,7 +426,7 @@ pub(crate) fn autosave_target(
     // occupied neighbor. Use a vacant rotation slot when possible.
     for n in 0..3 {
         let id = SlotId::autosave(n);
-        if !blocked.contains(&id) && autosave_available(root, &id, false)? {
+        if !blocked.contains(&id) && !occupied.contains_key(&id) {
             return Ok(id);
         }
     }
@@ -447,11 +437,11 @@ pub(crate) fn autosave_target(
     }
     for n in 3..=u8::MAX {
         let id = SlotId::autosave(n);
-        if !blocked.contains(&id) && autosave_available(root, &id, false)? {
+        if !blocked.contains(&id) && !occupied.contains_key(&id) {
             return Ok(id);
         }
     }
-    Err(io::Error::other("No free autosave slot"))
+    Err(AutosaveError::Exhausted)
 }
 
 /// Load-compatible imports also need protection. Inspect only autosaves,

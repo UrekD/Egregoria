@@ -27,9 +27,9 @@ pub fn write_atomic_with(
     })
 }
 pub use slots::{
-    delete_slot, list_slots, list_slots_with_revisions, read_slot_meta, slot_paths,
-    write_slot_meta, SlotCamera, SlotEntry, SlotId, SlotIdError, SlotMeta, SlotPaths, SnapshotKind,
-    SnapshotRevision,
+    autosave_occupancy, delete_slot, list_slots, list_slots_with_revisions, read_slot_meta,
+    slot_paths, write_slot_meta, AutosaveOccupancy, SlotCamera, SlotEntry, SlotId, SlotIdError,
+    SlotMeta, SlotPaths, SnapshotKind, SnapshotRevision,
 };
 
 static SAVE_DIR: OnceLock<PathBuf> = OnceLock::new();

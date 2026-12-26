@@ -2547,11 +2547,18 @@ impl State {
             let slot = match session::autosave_target(&state, io.autosave_index, &blocked, root) {
                 Ok(slot) => slot,
                 Err(error) => {
+                    let message = match error {
+                        session::AutosaveError::Exhausted => {
+                            io.autosave_index = (io.autosave_index + 1) % 3;
+                            "No free autosave slot".to_owned()
+                        }
+                        session::AutosaveError::Inspection(error) => error.to_string(),
+                    };
                     io.please_save = false;
                     drop(io);
                     drop(state);
                     uiw.write::<SessionState>().refresh_slots = true;
-                    session::notify(uiw, format!("Could not choose an autosave slot. {error}"));
+                    session::notify(uiw, format!("Could not choose an autosave slot. {message}"));
                     return;
                 }
             };
@@ -3756,6 +3763,57 @@ mod p4_fix_esc_tests {
             assert!(p.zip.exists());
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn fix_exhausted_autosave_turn_advances_but_scan_error_does_not() {
+        use crate::gui::windows::settings::AutoSaveEvery;
+        use std::fs;
+        let (uiw, city) = save_world(saveable_city(), SlotId::new("city").unwrap());
+        uiw.write::<Settings>().auto_save_every = AutoSaveEvery::OneMinute;
+        let root = std::env::temp_dir().join(format!("exhausted-{}", session::random_seed()));
+        fs::create_dir(&root).unwrap();
+        let slot = |n| SlotId::autosave(n);
+        let blocked_path = |n| {
+            let suffix = [".zip", "_replay.json", ".meta.json", ".json", ".BC"][n as usize % 5];
+            root.join(format!("{}{suffix}", slot(n)))
+        };
+        for n in 0..=u8::MAX {
+            if n == 1 || n == 2 {
+                city.read()
+                    .unwrap()
+                    .save_to_slot(&root, &slot(n), session::snapshot_revision())
+                    .unwrap();
+            } else {
+                fs::write(blocked_path(n), [n]).unwrap();
+            }
+        }
+        let interval = || {
+            uiw.write::<GuiState>().last_save = Instant::now() - Duration::from_secs(61);
+            gui::auto_save(&uiw);
+            assert!(uiw.read::<SaveLoadState>().please_save);
+        };
+        for error in [true, false] {
+            uiw.write::<SessionState>().update_slot_catalog(if error {
+                Err(std::io::Error::other("scan failed"))
+            } else {
+                session::discover_slots(&root)
+            });
+            interval();
+            State::dispatch_save(&uiw, &root, &city, None, &Fence::Open, &mut None, &mut None);
+            let io = uiw.read::<SaveLoadState>();
+            assert!(io.save_result.is_none() && !io.please_save);
+            assert_eq!(io.autosave_index, if error { 0 } else { 1 });
+        }
+        let first = saveload::slot_paths(&root, &slot(1)).unwrap().zip;
+        let before = fs::read(&first).unwrap();
+        interval();
+        assert!(dispatch_and_finish(&uiw, &root, &city, false));
+        assert!(before != fs::read(first).unwrap());
+        for n in (0..=u8::MAX).filter(|n| ![1, 2].contains(n)) {
+            assert_eq!(fs::read(blocked_path(n)).unwrap(), [n]);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

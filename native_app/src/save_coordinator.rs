@@ -92,7 +92,7 @@ impl SaveCoordinator {
                     return None;
                 }
             }
-            None if !super::autosave_available(root, slot, false).ok()? => return None,
+            None if !super::slot_vacant(root, slot).ok()? => return None,
             None => {}
         }
         Some(guard)
