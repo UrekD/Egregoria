@@ -66,6 +66,21 @@ pub(crate) struct DistrictTool {
     pub(crate) selected: Option<DistrictID>,
     brush: Option<Brush>,
     drag: Option<Drag>,
+    overlay: Option<DistrictOverlay>,
+}
+
+#[derive(PartialEq)]
+struct OverlayKey {
+    map: u64,
+    terrain: (u64, u64),
+    revision: u64,
+    low: DCell,
+    high: DCell,
+}
+
+struct DistrictOverlay {
+    key: OverlayKey,
+    fills: Vec<(OBB, f32, LinearColor)>,
 }
 
 impl DistrictTool {
@@ -163,7 +178,9 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
     panel.refresh(uiw, &districts);
     let state = &mut panel.tool;
     if active || panel.open {
-        draw_districts(sim, uiw, &districts);
+        draw_districts(sim, uiw, &districts, &mut state.overlay);
+    } else {
+        state.overlay = None;
     }
     if !active {
         state.cancel();
@@ -174,8 +191,14 @@ pub(crate) fn update(sim: &Simulation, uiw: &UiWorld) {
 
 // The district index is sorted by (x, y). Query only the visible rows of
 // each visible column, even when the map is painted to its edges.
-fn draw_districts(sim: &Simulation, uiw: &UiWorld, districts: &Districts) {
+fn draw_districts(
+    sim: &Simulation,
+    uiw: &UiWorld,
+    districts: &Districts,
+    cache: &mut Option<DistrictOverlay>,
+) {
     if districts.cells.is_empty() {
+        *cache = None;
         return;
     }
     let map = sim.map();
@@ -189,28 +212,63 @@ fn draw_districts(sim: &Simulation, uiw: &UiWorld, districts: &Districts) {
         }
         None => env.bounds(),
     };
-    let low = (bounds.ll / DISTRICT_CELL_M).floor();
-    let high = (bounds.ur / DISTRICT_CELL_M).floor();
+    let cell = |p: Vec2| {
+        let p = (p / DISTRICT_CELL_M).floor();
+        (p.x as i32, p.y as i32)
+    };
+    let key = OverlayKey {
+        map: map.identity(),
+        terrain: map.terrain_view_revision(),
+        revision: districts.revision,
+        low: cell(bounds.ll),
+        high: cell(bounds.ur),
+    };
+    if cache.as_ref().is_none_or(|overlay| overlay.key != key) {
+        *cache = Some(DistrictOverlay::build(key, districts, env));
+    }
     let mut draw = uiw.write::<ImmediateDraw>();
-    for x in low.x as i32..=high.x as i32 {
-        let column = (x, low.y as i32)..=(x, high.y as i32);
-        for (&(x, y), id) in districts.cells.range(column) {
-            let Some(district) = districts
-                .defs
-                .get(id)
-                .filter(|d| d.state == DistrictState::Active)
-            else {
-                continue;
-            };
-            let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * DISTRICT_CELL_M;
-            let area = OBB::new(center, Vec2::X, DISTRICT_CELL_M, DISTRICT_CELL_M);
-            let z = env
-                .true_height(center)
-                .unwrap_or_default()
-                .max(water_floor(env, &area));
-            draw.obb(area, z + 0.4)
-                .color(linear_color(swatch(district.color)).a(0.35));
+    for &(area, z, color) in &cache.as_ref().unwrap().fills {
+        draw.obb(area, z).color(color);
+    }
+}
+
+impl DistrictOverlay {
+    fn build(key: OverlayKey, districts: &Districts, env: &Environment) -> Self {
+        let mut fills = Vec::new();
+        let m = DISTRICT_CELL_M;
+        for x in key.low.0..=key.high.0 {
+            let column = (x, key.low.1)..=(x, key.high.1);
+            let mut cells = districts
+                .cells
+                .range(column)
+                .filter_map(|(&(x, y), &id)| {
+                    let district = districts.defs.get(&id)?;
+                    if district.state != DistrictState::Active {
+                        return None;
+                    }
+                    let center = vec2(x as f32 + 0.5, y as f32 + 0.5) * m;
+                    let area = OBB::new(center, Vec2::X, m, m);
+                    let z = env
+                        .true_height(center)
+                        .unwrap_or_default()
+                        .max(water_floor(env, &area));
+                    Some((y, id, z))
+                })
+                .peekable();
+
+            // Merge only contiguous cells of the same district and height.
+            while let Some((start, id, z)) = cells.next() {
+                let mut end = start + 1;
+                while cells.next_if_eq(&(end, id, z)).is_some() {
+                    end += 1;
+                }
+                let center = vec2(x as f32 + 0.5, (start + end) as f32 * 0.5) * m;
+                let area = OBB::new(center, Vec2::X, m, (end - start) as f32 * m);
+                let color = linear_color(swatch(districts.defs[&id].color)).a(0.35);
+                fills.push((area, z + 0.4, color));
+            }
         }
+        Self { key, fills }
     }
 }
 
@@ -344,6 +402,11 @@ pub(crate) fn update_brush(
             ErrorTooltip::new(command_message("DistrictPaint", reason))
         }
     };
+    if commit {
+        if let Some(reason) = &tooltip.msg {
+            crate::session::notify(uiw, reason.to_string());
+        }
+    }
     *uiw.write::<ErrorTooltip>() = tooltip;
 }
 
@@ -630,6 +693,35 @@ mod tests {
     }
 
     #[test]
+    fn district_overlay_batches_level_cells_and_refreshes_after_erase() {
+        let (uiw, sim) = fixture();
+        let id = DistrictID(0);
+        let mut districts = sim.write::<Districts>();
+        districts.defs.insert(id, district(DistrictState::Active));
+        for x in 0..16 {
+            for y in 0..16 {
+                districts.cells.insert((x, y), id);
+            }
+        }
+        drop(districts);
+        uiw.write::<GuiState>().windows.districts.open = true;
+        update(&sim, &uiw);
+        assert_eq!(uiw.read::<ImmediateDraw>().orders.len(), 16);
+        uiw.write::<ImmediateDraw>().orders.clear();
+        {
+            let mut districts = sim.write::<Districts>();
+            districts.cells.remove(&(2, 4));
+            districts.revision += 1;
+        }
+        update(&sim, &uiw);
+        let draw = uiw.read::<ImmediateDraw>();
+        assert_eq!(draw.orders.len(), 17);
+        let erased = vec2(2.5, 4.5) * DISTRICT_CELL_M;
+        assert!(draw.orders.iter().all(|order| matches!(&order.kind,
+            OrderKind::OBB { obb, .. } if !obb.contains(erased))));
+    }
+
+    #[test]
     fn p10_7a_hover_quotes_overlap_and_emits_only_the_released_area() {
         let (uiw, sim) = fixture();
         let target = DistrictID(0);
@@ -729,6 +821,24 @@ mod tests {
             Some("Not enough money")
         );
         assert!(uiw.commands().is_empty());
+        assert_eq!(
+            uiw.read::<crate::uiworld::SaveLoadState>()
+                .notice
+                .as_ref()
+                .map(|(_, msg)| msg.as_str()),
+            Some("Not enough money"),
+            "the reason should survive a cursor move"
+        );
+
+        sim.write::<Government>().money = Money::new_bucks(1);
+        set_pointer(&uiw, 48.0, true);
+        update_brush(&sim, &uiw, &districts, &mut state);
+        set_pointer(&uiw, 48.0, false);
+        update_brush(&sim, &uiw, &districts, &mut state);
+        assert!(matches!(
+            uiw.commands().as_ref(),
+            [WorldCommand::DistrictPaint { district: None, .. }]
+        ));
     }
 
     #[test]
