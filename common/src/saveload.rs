@@ -46,7 +46,7 @@ pub fn save_dir() -> &'static Path {
     SAVE_DIR.get().map_or(Path::new("world"), PathBuf::as_path)
 }
 
-/// Move a world and its replay aside without replacing any existing backup.
+/// Move a world, its metadata and its replay aside without replacing any existing backup.
 pub fn backup_save_files(name: &str, version: Option<&str>) -> Result<Vec<PathBuf>> {
     backup_save_files_in(save_dir(), name, version)
 }
@@ -65,6 +65,7 @@ fn backup_save_files_in(dir: &Path, name: &str, version: Option<&str>) -> Result
     // Move the replay and legacy save before the compressed save so a failed
     // backup can be retried at startup while the refused save is still in place.
     let save_files = [
+        format!("{name}.meta.{}", JSONPretty::EXTENSION),
         format!("{name}_replay.{}", JSONPretty::EXTENSION),
         format!("{name}_replay.{}", CompressedBincode::EXTENSION),
         format!("{name}.{}", Bincode::EXTENSION),

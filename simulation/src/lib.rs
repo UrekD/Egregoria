@@ -1742,10 +1742,12 @@ impl Simulation {
     pub fn load_or_new(save_name: &str) -> Result<(Self, Option<String>), String> {
         let error = match Self::load_from_disk(save_name) {
             Ok(sim) => return Ok((sim, None)),
-            Err(SaveLoadError::NotFound) => return Ok((Self::new(true), None)),
+            Err(SaveLoadError::NotFound) => {
+                require_vacant_world(save_name)?;
+                return Ok((Self::new(true), None));
+            }
             Err(SaveLoadError::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {
-                let message = format!("Could not read save ({error}). Started a new world with the obstructed save left in place.");
-                return Ok((Self::new(true), Some(message)));
+                return Err(format!("Cannot start a new world. Please move the obstruction and retry. {error}"));
             }
             Err(error @ SaveLoadError::Io(_)) => return Err(error.to_string()),
             Err(error) => error,
@@ -1773,6 +1775,7 @@ impl Simulation {
         let backups = saveload::backup_save_files(save_name, version).map_err(|backup_error| {
             format!("{error}. Could not back up the save: {backup_error}")
         })?;
+        require_vacant_world(save_name)?;
         let message = format!(
             "{error}. Moved {} save file(s) to .bak files in {} and started a new world.",
             backups.len(),
@@ -1854,12 +1857,7 @@ impl Simulation {
         save_name: &str,
         limit: usize,
     ) -> SaveOutcome {
-        let paths = saveload::SlotPaths {
-            zip: CompressedBincode::filename(save_name),
-            bc: Bincode::filename(save_name),
-            replay: ReplayJson::filename(&format!("{save_name}_replay")),
-            meta: saveload::JSONPretty::filename(&format!("{save_name}.meta")),
-        };
+        let paths = raw_save_paths(save_name);
         let revision = Self::fresh_snapshot_revision();
         let result = self
             .capture_slot_with_limit(revision, limit)
@@ -2651,6 +2649,34 @@ impl EncodedSlot {
             }
         }))
     }
+}
+
+fn raw_save_paths(name: &str) -> saveload::SlotPaths {
+    saveload::SlotPaths {
+        zip: CompressedBincode::filename(name),
+        bc: Bincode::filename(name),
+        replay: ReplayJson::filename(&format!("{name}_replay")),
+        meta: saveload::JSONPretty::filename(&format!("{name}.meta")),
+    }
+}
+
+// Backups skip directories, and a missing snapshot may still have companions.
+// Never accept play in a replacement world that the raw writer cannot publish.
+fn require_vacant_world(name: &str) -> Result<(), String> {
+    let paths = raw_save_paths(name);
+    for path in [paths.zip, paths.bc, paths.replay, paths.meta] {
+        match path.symlink_metadata() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Cannot inspect {}. {error}", path.display())),
+            Ok(_) => {
+                return Err(format!(
+                    "Cannot save a new world. Please move {} aside and restart.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn verify_readable(path: &Path) -> io::Result<bool> {

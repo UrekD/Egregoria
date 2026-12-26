@@ -612,3 +612,59 @@ fn disk_and_slot_never_replace_or_remove_a_linked_recording() {
         assert!(!paths.meta.exists());
     }
 }
+
+#[test]
+fn fix_recovery_backs_up_family_and_can_resume_after_save() {
+    let dir = claim_save_dir("recover");
+    let _test = TestCtx::new_fast();
+    let save = "p02recover";
+    let p = slot_paths(&dir, &SlotId::new(save).unwrap()).unwrap();
+    let files = [&p.zip, &p.bc, &p.replay, &p.meta];
+    for (n, path) in files.iter().enumerate() {
+        fs::write(path, [n as u8; 8]).unwrap();
+    }
+    let (mut city, recovery) = Simulation::load_or_new(save).unwrap();
+    assert!(recovery.is_some());
+    city.tick(&mut Simulation::schedule(), &[]);
+    assert_eq!(city.save_snapshot_and_replay(save), SaveOutcome::Saved);
+    let (reopened, message) = Simulation::load_or_new(save).unwrap();
+    assert!(message.is_none());
+    assert_eq!(reopened.hashes(), city.hashes());
+    for (n, path) in files.iter().enumerate() {
+        assert_eq!(
+            fs::read(format!("{}.unknown.bak", path.display())).unwrap(),
+            [n as u8; 8]
+        );
+    }
+}
+
+#[test]
+fn fix_recovery_refuses_orphans_and_remaining_obstructions() {
+    let dir = claim_save_dir("orphaned");
+    let _test = TestCtx::new_fast();
+    let save = "p02orphaned";
+    let p = slot_paths(&dir, &SlotId::new(save).unwrap()).unwrap();
+    for path in [&p.replay, &p.meta] {
+        fs::write(path, b"preserve").unwrap();
+        let error = Simulation::load_or_new(save)
+            .err()
+            .expect("orphan blocks saving");
+        assert!(
+            error.contains(&path.display().to_string()) && error.contains("move"),
+            "{error}"
+        );
+        assert_eq!(fs::read(path).unwrap(), b"preserve");
+        fs::remove_file(path).unwrap();
+    }
+    fs::create_dir(&p.meta).unwrap();
+    fs::write(&p.zip, b"broken").unwrap();
+    let error = Simulation::load_or_new(save)
+        .err()
+        .expect("directory still blocks saving");
+    assert!(error.contains(&p.meta.display().to_string()), "{error}");
+    assert_eq!(
+        fs::read(format!("{}.unknown.bak", p.zip.display())).unwrap(),
+        b"broken"
+    );
+    assert!(p.meta.is_dir());
+}
