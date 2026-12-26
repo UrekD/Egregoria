@@ -219,7 +219,7 @@ pub fn building_diagnostics(sim: &Simulation, id: BuildingID) -> Option<Building
 
     let retail = house.then(|| {
         let index = ActiveRetailIndex::build(&map, &infos, sim.world());
-        index.nearby(building.door_pos.xy()).collect::<Vec<_>>()
+        index.reachable_stores(sim, building).collect::<Vec<_>>()
     });
     let retail_access = retail.as_ref().map(|nearby| !nearby.is_empty());
     if retail_access == Some(false) {
@@ -413,8 +413,10 @@ mod tests {
         let home_door = test.g.map().get(house).unwrap().door_pos.xy();
         let store = GoodsCompanyID::new("commercial-high-l1");
         let footprint = OBB::new(home_door + Vec2::x(1540.0), Vec2::Y, 50.0, 50.0);
+        // The shop and the home share a sidewalk network. Only the
+        // door distance changes at the retail radius boundary.
         let store_endpoints = [
-            (footprint.center() - Vec2::x(100.0)).z(0.0),
+            vec3(400.0, 150.0, 0.0),
             (footprint.center() + Vec2::x(100.0)).z(0.0),
         ];
         let old_roads = test.g.map().roads().keys().collect::<Vec<_>>();

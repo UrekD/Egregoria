@@ -1869,8 +1869,9 @@ mod staged {
     #[test]
     fn p9b_hiring_skips_a_closed_workplace() {
         for closed in [false, true] {
-            let mut town = Town::new(2);
-            let house = town.houses[0];
+            // A reachable clinic isolates the effect of closing the site.
+            let mut town = Town::new(0);
+            let house = town.ctx.build_house_near(vec2(300., 125.));
             let human = spawn_human(&mut town.ctx.g, house).unwrap();
             let (building, owner) = company_at(&mut town, 433., "clinic");
             let SoulID::GoodsCompany(company) = owner else {

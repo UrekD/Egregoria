@@ -27,7 +27,7 @@ use crate::map::{
     MAX_ZONE_AREA,
 };
 use crate::map_dynamic::{
-    active_business, BuildingInfos, Destination, ElectricityFlow, UtilityTotals,
+    active_business, applicant_reaches, BuildingInfos, Destination, ElectricityFlow, UtilityTotals,
 };
 use crate::souls::demography::{Demography, EduLevel};
 use crate::souls::desire::WorkKind;
@@ -1733,6 +1733,11 @@ impl TieredMatcher<'_> {
                     .is_none_or(|human| pools.entries.contains_key(&human))
         });
         let mut stale = Vec::new();
+        let workplace = self
+            .world
+            .companies
+            .get(company)
+            .and_then(|company| self.map.get(company.comp.building));
         let eligible_position = |human| {
             let life = self.demo.lives.get(&human);
             let available = labor::is_workforce(life)
@@ -1745,8 +1750,12 @@ impl TieredMatcher<'_> {
                 stale.push(human);
                 return None;
             }
-            (life.map_or(EduLevel::None, |life| life.edu) >= jobtiers::MIN_EDU[tier as usize])
-                .then(|| self.market.buy_orders[&SoulID::Human(human)].pos)
+            // An unreachable applicant stays in the pool for other sites.
+            (life.map_or(EduLevel::None, |life| life.edu) >= jobtiers::MIN_EDU[tier as usize]
+                && workplace.is_some_and(|site| {
+                    applicant_reaches(self.map, self.world, self.resources, human, site)
+                }))
+            .then(|| self.market.buy_orders[&SoulID::Human(human)].pos)
         };
         let start = self.work.applicant_inspections;
         let applicant = if let Some(search) = &mut resume {
@@ -2973,6 +2982,12 @@ impl Market {
                 let applicant = market
                     .buy_orders
                     .iter()
+                    .filter(|&(&buyer, _)| match buyer {
+                        SoulID::Human(id) => {
+                            applicant_reaches(&map, world, resources, id, building)
+                        }
+                        _ => true,
+                    })
                     .min_by_key(|&(buyer, order)| {
                         let time_or_distance = if priority == HiringPriority::Freight {
                             match *buyer {

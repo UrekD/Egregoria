@@ -4,16 +4,12 @@
 //! mode still reaches the destination: walking, the household's own car (a
 //! driving route from where it stands), or a transit line connecting the two
 //! sides. Destination choice, retail credit and hiring all ask this one rule.
-//!
-//! PI-HOTFIX-0161-H-fallback: the walk||car||transit rule at the hiring,
-//! retail-credit and destination-choice call sites is reverted to master
-//! behaviour for v0.16.1 (the open-High review parts move to v0.17,
-//! streams/POST-V016-PLAN.md V017-FOLLOWUPS). The helpers stay — including
-//! the running-transit rule (a line counts only with running service) — and
-//! are exercised directly by tests/hotfix0161.rs until the v0.17 work wires
-//! them back in.
-#![allow(dead_code)]
 
+use crate::map_dynamic::{
+    curb_exit, ParkingManagement, NEAR_PARKING_RADIUS, PERSONAL_CAR_ACCESS_RADIUS,
+};
+use crate::utils::resources::Resources;
+use crate::{HumanID, World};
 use geom::Vec3;
 
 use crate::economy::WalkingComponents;
@@ -28,32 +24,75 @@ pub(crate) fn any_mode_reaches(
     walking: &mut WalkingComponents,
     origin: Vec3,
     target: &Building,
-    car: Option<Vec3>,
+    car: Option<(Vec3, &Resources)>,
     transit: Option<&Transit>,
 ) -> bool {
     walk_reaches(map, walking, origin, target)
-        || car.is_some_and(|pos| car_reaches(map, pos, target))
+        || car.is_some_and(|(pos, resources)| {
+            car_reaches(map, walking, origin, pos, target, resources)
+        })
         || transit.is_some_and(|network| transit_connects(network, walking, map, origin, target))
 }
 
-/// Whether the household's car can drive to the building's frontage: the
-/// building fronts a road the car can reach, aimed at that road's frontage
-/// point so a door beside an unrelated stretch of asphalt does not make a
-/// disconnected frontage car-reachable (PI-HOTFIX-0161-H). This is the metering
-/// question every destination choice, retail credit and hiring gate shares:
-/// *does the household own a car that reaches the door's street?* Getting the
-/// resident to the car, a free bay and the curb-to-door walk are dispatch
-/// concerns the router validates when a trip is committed — parking availability
-/// deliberately does not gate this: when no bay is free the router drops the
-/// resident at the curb and walks them in. A drivable commute therefore counts
-/// even from a lot isolated on foot (the household's car is available to the
-/// household wherever it stands).
-fn car_reaches(map: &Map, car: Vec3, target: &Building) -> bool {
-    let Some(road) = target.connected_road.and_then(|road| map.get(road)) else {
+/// Check the walk to the car, the drive to a free curb and the walk from
+/// that curb. Peeking neither reserves a bay nor changes parking statistics.
+fn car_reaches(
+    map: &Map,
+    walking: &mut WalkingComponents,
+    origin: Vec3,
+    car: Vec3,
+    target: &Building,
+    resources: &Resources,
+) -> bool {
+    if target.connected_road.and_then(|id| map.get(id)).is_none()
+        || !walking
+            .component_at(map, origin)
+            .is_some_and(|from| walking.component_at(map, car) == Some(from))
+    {
+        return false;
+    }
+    let mut parking = resources.write::<ParkingManagement>();
+    let mut work = 128;
+    let spot = [NEAR_PARKING_RADIUS, PERSONAL_CAR_ACCESS_RADIUS]
+        .into_iter()
+        .find_map(|radius| {
+            parking.peek_near_radius(target.door_pos, map, radius, &mut work, |_| false)
+        });
+    spot.is_some_and(|id| {
+        map.parking_to_drive_pos(id)
+            .is_some_and(|pos| can_drive(map, car, pos))
+            && map
+                .parking
+                .get(id)
+                .is_some_and(|spot| walk_reaches(map, walking, curb_exit(spot.trans), target))
+    })
+}
+
+pub(crate) fn applicant_reaches(
+    map: &Map,
+    world: &World,
+    resources: &Resources,
+    id: HumanID,
+    target: &Building,
+) -> bool {
+    let Some(human) = world.humans.get(id) else {
         return false;
     };
-    let anchor = road.points.project(target.door_pos);
-    can_drive(map, car, anchor)
+    let Some(home) = map.get(human.home.house) else {
+        return false;
+    };
+    let car = human
+        .router
+        .personal_car
+        .and_then(|id| world.vehicles.get(id));
+    any_mode_reaches(
+        map,
+        &mut resources.write::<WalkingComponents>(),
+        home.door_pos,
+        target,
+        car.map(|car| (car.trans.pos, resources)),
+        Some(&resources.read::<Transit>()),
+    )
 }
 
 /// Whether the resident can walk to the target's door: same walking component

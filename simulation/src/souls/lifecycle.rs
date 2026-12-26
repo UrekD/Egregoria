@@ -3590,16 +3590,32 @@ mod p10_retirement_tests {
 
     fn staffed_city_with_company(name: &str) -> (TestCtx, HumanID, CompanyID, BuildingID) {
         let mut ctx = TestCtx::new_fast();
-        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(450.0, 100.0, 0.0)]);
-        let home = ctx.build_house_near(vec2(150.0, 130.0));
+        ctx.build_roads(&[
+            vec3(75., 100., 0.),
+            vec3(750., 100., 0.),
+            vec3(750., 500., 0.),
+            vec3(75., 500., 0.),
+            vec3(75., 100., 0.),
+        ]);
+        let home = ctx.build_house_near(vec2(300.0, 125.0));
         ctx.g.write::<Demography>().start_at(0);
         let human = spawn_human(&mut ctx.g, home).unwrap();
         let proto = GoodsCompanyID::new(name);
+        // Keep the workplace on the same sidewalk as both generations of workers.
         let company_site = {
             let mut map = ctx.g.map_mut();
-            let road = map.roads().keys().next().unwrap();
+            let crate::map::ProjectKind::Road(road) = map
+                .project(
+                    vec3(433.0, 100.0, 0.0),
+                    2.0,
+                    crate::map::ProjectFilter::ROAD,
+                )
+                .kind
+            else {
+                panic!("missing workplace frontage");
+            };
             map.build_special_building(
-                &OBB::new(vec2(310.0, 65.0), Vec2::X, 20.0, 20.0),
+                &OBB::new(vec2(433.0, 145.0), Vec2::X, 20.0, 20.0),
                 BuildingKind::GoodsCompany(proto),
                 BuildingGen::CenteredDoor {
                     vertical_factor: 1.0,
@@ -3614,6 +3630,15 @@ mod p10_retirement_tests {
         else {
             unreachable!()
         };
+        {
+            let map = ctx.g.map();
+            let origin = map.get(home).unwrap().door_pos;
+            let target = map.get(company_site).unwrap();
+            let mut walk = ctx.g.write::<crate::economy::WalkingComponents>();
+            assert!(crate::map_dynamic::walk_reaches(
+                &map, &mut walk, origin, target
+            ));
+        }
         hire(&mut ctx.g);
         assert_eq!(ctx.g.world.companies[company].workers.0, [human]);
         (ctx, human, company, company_site)

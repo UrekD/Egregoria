@@ -945,7 +945,11 @@ fn write_route_position(hash: &mut impl Hasher, pos: Vec3) {
 fn write_routing_step(hash: &mut impl Hasher, step: Option<&RoutingStep>) {
     match step {
         None => hash.write_u8(0),
-        Some(RoutingStep::WalkTo(pos) | RoutingStep::WalkProperty(pos, _)) => {
+        Some(
+            RoutingStep::WalkTo(pos)
+            | RoutingStep::WalkProperty(pos, _)
+            | RoutingStep::WalkFromParking(_, pos, _),
+        ) => {
             hash.write_u8(1);
             write_route_position(hash, *pos);
         }

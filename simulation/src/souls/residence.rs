@@ -737,7 +737,12 @@ pub(crate) fn requirements_with_stores(
     };
     let door = building.door_pos.xy();
     let retail_access = stores.map_or_else(
-        || ActiveRetailIndex::build(&map, &infos, sim.world()).has_access(door),
+        || {
+            ActiveRetailIndex::build(&map, &infos, sim.world())
+                .reachable_stores(sim, building)
+                .next()
+                .is_some()
+        },
         |stores| has_retail_access(stores, door),
     );
     let pipes = connected_site_network(&map, building)
@@ -887,7 +892,7 @@ pub fn residence_update(sim: &mut Simulation) {
                     next.level,
                     resident_counts(sim, &demography, &info.residents),
                     residences.by_building[&id].capacity as usize,
-                    retail.has_access(building.door_pos.xy()),
+                    retail.reachable_stores(sim, building).next().is_some(),
                     pipes,
                 )
                 .all(|requirement| requirement.met);

@@ -3051,7 +3051,7 @@ impl SimulationDeser {
             services::fire::migrate_legacy_staffing(&mut sim)
                 .map_err(|reason| corrupt(reason.into()))?;
         }
-        services::restore_services(&sim)
+        services::restore_services(&mut sim)
             .map_err(|reason| corrupt(reason.into()))?;
         sim.read::<economy::cargo::FreightTrace>()
             .validate_ownership(

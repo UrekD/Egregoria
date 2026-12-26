@@ -28,7 +28,7 @@ use crate::map_dynamic::transit::{
 use crate::map_dynamic::{
     coverage_update, dispatch_system, electricity_flow_system, env_update, itinerary_kernel, reroute_batch_kernel,
     routing_changed_system, routing_update_system, utility_flow_update, BuildingInfos,
-    CoverageGrid, Destination, Dispatcher, ElectricityFlow, EnvGrid, ParkingManagement, Transit,
+    CoverageGrid, Dispatcher, ElectricityFlow, EnvGrid, ParkingManagement, Transit,
     UtilityFlow,
 };
 use crate::multiplayer::MultiplayerState;
@@ -52,7 +52,7 @@ use crate::utils::replay::ReplayJson;
 use crate::utils::resources::Resources;
 use crate::utils::scheduler::{KernelFn, RunnableSystem, SeqSchedule};
 use crate::world::{
-    CompanyEnt, FreightStationEnt, FreightStationID, HumanEnt, HumanID, TrainEnt, VehicleEnt,
+    CompanyEnt, FreightStationEnt, FreightStationID, HumanEnt, TrainEnt, VehicleEnt,
     WagonEnt,
 };
 use crate::World;
@@ -371,6 +371,19 @@ fn register_systems_and_resources() {
                 Ok(())
             }),
         });
+        // P1.1: persisted roadside lane cursors (alarm progress). Optional so
+        // snapshots without the entry keep decoding; the default-state hash
+        // entry drops out, so cursor-free simulations keep their old hash map.
+        SAVELOAD_FUNCS.push(SaveLoadFunc {
+            name: "fire_lane_progress",
+            optional: true,
+            hash_default: Some(
+                Bincode::encode(&crate::services::fire::LaneProgressWire::new())
+                    .unwrap(),
+            ),
+            save: Box::new(|sim, output| FireFleet::save_lane_progress(sim, output)),
+            load: Box::new(|sim, data| FireFleet::load_lane_progress(sim, data)),
+        });
     }
     // Both resources are required in saves. Their defaults read prototypes for new games.
     register_resource_noinit::<Market, Bincode>("market");
@@ -436,7 +449,6 @@ fn register_systems_and_resources() {
     register_closure_sweeps();
     register_service_demand();
     register_rail_trips();
-    register_trip_origins();
     register_optional_resource::<crate::map_dynamic::transit::JourneyStats>(
         "passenger_journey_stats",
     );
@@ -1003,34 +1015,6 @@ fn register_rail_trips() {
                         }
                         station.f.rail_trips = trips;
                     }
-                }
-                Ok(())
-            }),
-        });
-    }
-}
-
-// Keep the positional Bincode encoding of Router compatible with existing saves.
-fn register_trip_origins() {
-    unsafe {
-        SAVELOAD_FUNCS.push(SaveLoadFunc {
-            name: "trip_origins",
-            optional: true,
-            hash_default: None,
-            save: Box::new(|sim, output| {
-                let origins: BTreeMap<_, _> = sim
-                    .world()
-                    .humans
-                    .iter()
-                    .filter_map(|(id, human)| Some((id, human.router.trip_origin()?)))
-                    .collect();
-                Bincode::encode_writer(&origins, output)
-            }),
-            load: Box::new(|sim, data| {
-                let origins: BTreeMap<HumanID, Destination> = Bincode::decode(data)?;
-                for (id, origin) in origins {
-                    sim.world
-                        .edit_human(id, |human| human.router.restore_trip_origin(origin));
                 }
                 Ok(())
             }),
