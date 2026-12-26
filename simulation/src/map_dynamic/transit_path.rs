@@ -292,6 +292,8 @@ pub(super) struct SearchSlice<'a> {
     /// No ride that starts or ends with a longer walk than this is of any use.
     walk_cutoff: f64,
     pub deferred: bool,
+    /// The ride still beats walking. Only a confirmed drive can displace it.
+    pub prefer_car: bool,
 }
 
 impl<'a> SearchSlice<'a> {
@@ -303,6 +305,7 @@ impl<'a> SearchSlice<'a> {
             candidates: ROUTE_CANDIDATES_PER_SLICE,
             walk_cutoff: f64::INFINITY,
             deferred: false,
+            prefer_car: false,
         }
     }
 
@@ -768,7 +771,9 @@ impl<'a> TransitPaths<'a> {
                     + seconds(drive, CAR_SPEED)
                     + PARKING_SECONDS * TICKS_PER_REALTIME_SECOND as f64;
                 if ticks + COST_EPSILON >= car_ticks {
-                    return None;
+                    // The live router will try the car first. Standalone cost
+                    // queries have no parking phase and only want the winner.
+                    search?.prefer_car = true;
                 }
             }
         }

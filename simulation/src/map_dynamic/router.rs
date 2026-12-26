@@ -966,6 +966,7 @@ fn routing_changed(
             _ => None,
         };
         let mut transit_steps = None;
+        let mut prefer_car = false;
         if active_service
             && router.allows_transit(&h.household)
             && (!matches!(h.location, Location::Vehicle(_)) || parked_owner.is_some())
@@ -1035,6 +1036,7 @@ fn routing_changed(
                             let mut work = allotment;
                             let mut slice = SearchSlice::new(&mut pending, &mut work);
                             transit_steps = plan(Some(&mut slice));
+                            prefer_car = slice.prefer_car;
                             let deferred = slice.deferred;
                             // A new request pays from the shared pool; a resumed one
                             // from its allotment and returns what is left.
@@ -1088,16 +1090,9 @@ fn routing_changed(
         // Set where an owner's drive is given up for a walk: the only walks that cost the
         // destination cell a penalty.
         let mut fell_back = false;
-        let mut route = if let Some((mut steps, paths, ordinals)) = transit_steps {
-            if let Some(car) = parked_owner {
-                steps.insert(0, RoutingStep::GetOutVehicle(car));
-            }
-            resources.write::<crate::map_dynamic::transit::JourneyStats>().install_plan(
-                id, router.trip_start.unwrap_or_else(|| elapsed_ticks(resources)), &steps, &transit, ordinals,
-            );
-            let mut paths = paths.into_iter();
-            router.transit_walks = Some(Box::new(std::array::from_fn(|_| paths.next())));
-            Ok(steps)
+        let mut route = if transit_steps.is_some() && !prefer_car {
+            // Install the ride below, once parking can no longer defer the choice.
+            Ok(Vec::new())
         } else {
             if !transit.lines.is_empty() {
                 let mut journeys = resources.write::<crate::map_dynamic::transit::JourneyStats>();
@@ -1198,6 +1193,22 @@ fn routing_changed(
         {
             suspend_property_route(id, h, &mut driveways.properties, pending);
             return;
+        }
+        // A faster drive estimate did not include parking, pickup or the
+        // last walk. Keep the metered ride until all three have succeeded.
+        if let Some((mut steps, paths, ordinals)) =
+            transit_steps.filter(|_| !route.as_ref().is_ok_and(|steps| drives(steps)))
+        {
+            if let Some(car) = parked_owner {
+                steps.insert(0, RoutingStep::GetOutVehicle(car));
+            }
+            resources.write::<crate::map_dynamic::transit::JourneyStats>().install_plan(
+                id, router.trip_start.unwrap_or(now), &steps, &transit, ordinals,
+            );
+            let mut paths = paths.into_iter();
+            router.transit_walks = Some(Box::new(std::array::from_fn(|_| paths.next())));
+            fell_back = false;
+            route = Ok(steps);
         }
         if matches!(route, Err(RouterError::ReservingParkingSpot(_))) {
             if let Some(car) = router
@@ -5471,6 +5482,79 @@ mod tests {
         ));
         for spot in held {
             ctx.g.write::<ParkingManagement>().free(spot);
+        }
+    }
+
+    #[test]
+    fn routing_fix_full_curbs_keep_the_slower_ride() {
+        for running in [false, true] {
+            let ctx = TestCtx::new();
+            for y in [100., 400.] {
+                ctx.build_roads(&[vec3(100., y, 0.), vec3(900., y, 0.)]);
+            }
+            {
+                use crate::map::{LanePatternBuilder, ProjectFilter};
+                let mut m = ctx.g.map_mut();
+                let a = m.project(vec3(500., 100., 0.), 0., ProjectFilter::ALL);
+                let b = m.project(vec3(500., 400., 0.), 0., ProjectFilter::ALL);
+                m.make_connection(
+                    a,
+                    b,
+                    None,
+                    &LanePatternBuilder::new()
+                        .sidewalks(false)
+                        .parking(false)
+                        .build(),
+                );
+            }
+            let mut f = RouteFixture::serving(ctx, |ctx, _| {
+                RouteFixture::sidewalk_at(ctx, vec3(700., 400., 0.))
+            });
+            let sim = &mut f.ctx.g;
+            let car = crate::transportation::spawn_parked_vehicle(sim, VehicleKind::Car, f.origin)
+                .unwrap();
+            let start = sim.world.vehicles[car].trans.pos;
+            assert!(can_drive(&sim.map(), start, f.destination));
+            assert!(!walk_exists(&sim.map(), f.origin, f.destination));
+            sim.world.edit_human(f.human, |h| {
+                h.router = Router::new(Some(car));
+                h.location = Location::Vehicle(car);
+                h.router.go_to(Destination::Outside(f.destination));
+            });
+            sim.write::<Transit>().lines[f.line].suspended = !running;
+            let mut copy: crate::Simulation =
+                Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap();
+            for sim in [sim, &mut copy] {
+                let (world, res) = sim.world_res();
+                let mut holds = Vec::new();
+                while let Ok(spot) = res.write::<ParkingManagement>().reserve_near_radius(
+                    f.destination,
+                    &res.read(),
+                    PERSONAL_CAR_ACCESS_RADIUS,
+                ) {
+                    holds.push(spot);
+                }
+                assert!(!holds.is_empty());
+                routing_changed(world, res, |_, _| Some(50_000));
+                let r = &world.humans[f.human].router;
+                assert_eq!(
+                    r.steps
+                        .iter()
+                        .any(|s| matches!(s, RoutingStep::RideTransit { .. })),
+                    running,
+                    "{:?}",
+                    r.steps
+                );
+                assert_eq!(
+                    matches!(r.last_error, Some(RouterError::NoWalkingRoute)),
+                    !running
+                );
+                assert!(!r.has_reserved_spot(|_| true));
+                for spot in holds {
+                    res.write::<ParkingManagement>().free(spot);
+                }
+            }
+            assert_eq!(f.ctx.g.hashes(), copy.hashes());
         }
     }
 
