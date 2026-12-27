@@ -1531,6 +1531,9 @@ mod tests {
         let (expected, serial) = trace(1, ParPolicy::Never, None);
         assert!(serial.values().all(|stat| stat.parallel_runs == 0), "{name}");
         let mut pooled: BTreeMap<&'static str, KernelStats> = BTreeMap::new();
+        let pooled_check_required = cases.iter().any(|&(workers, policy, _)| {
+            policy == ParPolicy::Always && workers > 1
+        });
         for &(workers, policy, resume) in cases {
             let (actual, kernels) = trace(workers, policy, resume);
             assert_eq!(actual.len(), expected.len());
@@ -1551,35 +1554,87 @@ mod tests {
                 }
             }
         }
-        assert_kernels_pooled(
-            name,
-            &pooled,
-            &["pedestrian_decision_system", "transport_grid_synchronize"],
-        );
+        // Never/Auto-only rows have no pooled runs to aggregate. The Always
+        // rows provide that matrix-level check in the independent test list.
+        if pooled_check_required {
+            assert_kernels_pooled(
+                name,
+                &pooled,
+                &["pedestrian_decision_system", "transport_grid_synchronize"],
+            );
+        }
     }
 
-    #[test]
-    fn scale_s6_paris_hashes_ignore_workers_policy_and_resume() {
-        use simulation::utils::scheduler::ParPolicy::{Always, Auto, Never};
-
-        let cases = [
-            (2, Always, None),
-            (3, Always, None),
-            (5, Always, None),
-            (8, Always, None),
-            (16, Always, None),
-            (16, Never, None),
-            (3, Always, Some(8)),
-            (16, Always, Some(1)),
-            (2, Never, Some(5)),
-            (4, Auto, Some(2)),
-        ];
-        assert_matches_across_workers_and_policies("paris", 400, &cases, || {
+    fn run_s6_paris_case(case: Case) {
+        let (workers, policy, resume) = case;
+        let name = format!("paris: {workers} workers, {policy:?}, resume on {resume:?}");
+        assert_matches_across_workers_and_policies(&name, 400, &[case], || {
             let mut ctx = ScenarioCtx::new(perf::OPTIONS);
             setup_paris(&mut ctx, 1_500).unwrap();
             ctx
         });
     }
+
+    /// Expand the original comparison list into independent tests. Keeping the
+    /// rows and test names together makes a missing or duplicated comparison
+    /// visible in the coverage test below.
+    macro_rules! s6_paris_tests {
+        ($(($name:ident, ($workers:expr, $policy:expr, $resume:expr))),+ $(,)?) => {
+            const S6_PARIS_COMPARISON_LIST: &[Case] =
+                &[$(($workers, $policy, $resume)),+];
+
+            $(
+                #[test]
+                fn $name() {
+                    run_s6_paris_case(($workers, $policy, $resume));
+                }
+            )+
+
+            #[test]
+            fn scale_s6_paris_hashes_comparison_list_is_complete() {
+                let expected: [Case; 10] = [
+                    (2, Always, None),
+                    (3, Always, None),
+                    (5, Always, None),
+                    (8, Always, None),
+                    (16, Always, None),
+                    (16, Never, None),
+                    (3, Always, Some(8)),
+                    (16, Always, Some(1)),
+                    (2, Never, Some(5)),
+                    (4, Auto, Some(2)),
+                ];
+                assert_eq!(S6_PARIS_COMPARISON_LIST, expected.as_slice());
+                let mut seen = BTreeSet::new();
+                for &case in S6_PARIS_COMPARISON_LIST {
+                    assert!(
+                        seen.insert(format!("{case:?}")),
+                        "duplicate comparison: {case:?}"
+                    );
+                }
+                assert!(S6_PARIS_COMPARISON_LIST.iter().any(|&(workers, policy, _)| {
+                    policy == simulation::utils::scheduler::ParPolicy::Always && workers > 1
+                }));
+            }
+        };
+    }
+
+    use simulation::utils::scheduler::ParPolicy::{Always, Auto, Never};
+
+    // This is the original ten-case matrix, in its original order. The macro
+    // gives every row its own test; no row is only represented indirectly.
+    s6_paris_tests!(
+        (scale_s6_paris_hashes_ignore_workers_2_always, (2, Always, None)),
+        (scale_s6_paris_hashes_ignore_workers_3_always, (3, Always, None)),
+        (scale_s6_paris_hashes_ignore_workers_5_always, (5, Always, None)),
+        (scale_s6_paris_hashes_ignore_workers_8_always, (8, Always, None)),
+        (scale_s6_paris_hashes_ignore_workers_16_always, (16, Always, None)),
+        (scale_s6_paris_hashes_ignore_workers_16_never, (16, Never, None)),
+        (scale_s6_paris_hashes_ignore_workers_3_always_resume_8, (3, Always, Some(8))),
+        (scale_s6_paris_hashes_ignore_workers_16_always_resume_1, (16, Always, Some(1))),
+        (scale_s6_paris_hashes_ignore_workers_2_never_resume_5, (2, Never, Some(5))),
+        (scale_s6_paris_hashes_ignore_workers_4_auto_resume_2, (4, Auto, Some(2))),
+    );
 
     #[test]
     #[ignore = "requires generated showcase_city, lesce_osm and lesce_town slots in EGR_L3_SLOT_ROOT; EGR_S6_TICKS sets the length (multiple of 200)"]
