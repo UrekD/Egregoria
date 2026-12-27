@@ -27,7 +27,7 @@ Mod support is wanted but the design has not been found yet.
 - Staff fire stations with multiple crews and patrols, plus clinics, police coverage, schools, garbage collection and parks, with coverage overlays.
 - Provide power, water pumping and sewage, shape rivers and cross them with bridges, and watch pollution and land value.
 - Expand by buying land tiles, undo and redo construction, save and load named slots, and play multiplayer.
-- Play the bundled demo cities (Starter Town, Showcase City) or the real-scale Lesce, Slovenia OpenStreetMap import.
+- Play the bundled cities: Starter Town, Showcase City, Lesce Town and the real-scale Lesce, Slovenia OpenStreetMap import.
 
 Where to go next:
 
@@ -56,11 +56,11 @@ For a separate save directory, run `cargo run --locked --release -p scenarios --
 
 Run `make osm-lesce` and open **Lesce, Slovenia** from **Load**. The Free-build slot uses local OpenStreetMap road and rail geometry, occupied houses, and zoning from mapped buildings and land use. The import report identifies supplemental employment, utilities, freight and motorway turnarounds. Bridges and tunnels are rendered flat. Road boundary stubs are cosmetic, and outside trade uses freight rail. Lesce earns high income under the game's default tax rates, so the opening treasury grows quickly during free build.
 
-The pinned extract opens with 2,903 residents in 1,366 homes, $250,000 in the treasury, and full utility service. The opening has two mapped fire stations and a supplemental station between Lesce and Radovljica.
+The pinned extract opens with 2,921 residents in 1,375 homes, $250,000 in the treasury, and full utility service. The opening has two mapped fire stations and a supplemental station between Lesce and Radovljica.
 
-The three-day check ends with 3,129 residents in 1,311 homes and full utility service at every four-hour sample. The treasury gains about $121,000–$126,000 per game day.
+After three game days it has 3,154 residents in 1,373 homes, and every standing building has utilities at each four-hour sample. The treasury gains about $97,000–$109,000 per game day.
 
-The default extract cache is `target/osm-cache/lesce-20261122-signals.overpass.json`. Set `EGR_OSM_CACHE` to choose another cache directory or `EGR_OSM_INPUT` to use a local Overpass response without fetching. The fetch uses `curl` and `jq`, and the generator uses `sha256sum`. Set `EGR_OSM_SAVE_ROOT` to change the default `world/` save root. Use `EGR_OSM_FLAGS=--check` to run the three-game-day growth, utilities, employment and freight checks before publication. Use `--replace` in `EGR_OSM_FLAGS` to explicitly replace an existing Lesce slot.
+The default extract cache is `target/osm-cache/lesce-20261122-signals.overpass.json`. Set `EGR_OSM_CACHE` to choose another cache directory or `EGR_OSM_INPUT` to use a local Overpass response without fetching. The fetch uses `curl` and `jq`, and the generator uses `sha256sum`. Set `EGR_OSM_SAVE_ROOT` to change the default `world/` save root. Use `EGR_OSM_FLAGS=--check` to run the three-game-day growth, utilities, employment and freight checks before publication. The check currently counts rubble from demolished buildings as missing utilities, so it stops at hour 4 on the pinned extract. Use `--replace` in `EGR_OSM_FLAGS` to explicitly replace an existing Lesce slot.
 
 On Linux, run `make osm-lesce-shots EGR_OSM_SAVE_ROOT=<dir>` to capture the opening camera, zoning and traffic under Xvfb. The generated slot, import report and attribution are local artifacts.
 

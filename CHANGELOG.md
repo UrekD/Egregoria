@@ -10,7 +10,7 @@ Changes since v0.16.2.
 - **Roundabout conversions.** Turn an existing junction into a roundabout. Check the clearance preview and see what needs to change when space is tight.
 - **Automatic demolition.** Choose whether to clear abandoned buildings automatically in Settings or the bulldozer toolbar. It starts off.
 - **Yards and block interiors.** Yards follow the terrain and leave room for roads, water, entrances and driveways. Turn on Block decorations in Graphics to fill open spaces inside blocks.
-- TODO-MERGE **Lesce Town.** Release downloads include a fresh v0.17.0 edition of Lesce Town.
+- **Lesce Town.** Release downloads include a new v0.17.0 edition with a new layout, staffed garbage depots across town and direct buses from the South and West neighborhoods to the jobs district.
 
 ### Changed
 - Service inspectors show crew availability and estimated call rates. Police capacity is labeled as an estimate. Clinics count complete crews on working ambulances. Fire stations show Calculating while estimates are pending, and missing estimates no longer appear as zero calls.
@@ -26,10 +26,11 @@ Changes since v0.16.2.
 - Erasing zoning across a boundary clears stale lot outlines and keeps valid zone colors visible. Yards and block decorations stay visible while you edit elsewhere, with fewer gaps on slopes.
 - Windows go dark during blackouts and light up when power returns. Business windows follow staffing changes.
 - New passenger lines use the train you assembled. An empty selection still gives you the default passenger EMU.
-- TODO-MERGE Busy junctions respect priority and keep traffic moving through crowds. Roundabouts and short roads check for space ahead. Buses and garbage trucks can detour around exits too short to clear safely.
-- TODO-MERGE Full garbage trucks leave unfinished pickups queued for another truck, even after the deadline or a reload. Each request counts once. Fresh waste after a completed pickup gets its own deadline.
-- TODO-MERGE Fire crews can try another roadside stop when the first has no return route, including after a reload. Standby overtime counts elapsed time across midnight and reloads.
-- TODO-MERGE Residents can switch travel modes after a failed walk. Failed trips keep their explanations after a reload. Hiring and shopping access take reachable destinations into account.
+- Busy junctions respect priority and keep traffic moving through crowds. Roundabouts and short roads check for space ahead. Buses and garbage trucks can detour around exits too short to clear safely, and detouring cars wait at the stop line until the junction is clear.
+- Full garbage trucks leave unfinished pickups queued for another truck, even after the deadline or a reload. Each request counts once. Fresh waste after a completed pickup gets its own deadline. Trucks can finish planning long detours after a reload without losing their load.
+- Fire crews can try another roadside stop when the first has no return route, including after a reload. Dispatchers retry usable stops when a search ends empty or another crew comes on duty. An engine that turns back frees the curb for other stations and can finish its trip after a reload. Road edits that send an engine home put the fire back in the queue. Standby overtime counts from the shift change, across midnight and reloads.
+- Residents can switch travel modes after a failed walk and take a slower bus when parking fails. Failed walks release reserved parking, and failed trips keep their explanations after a reload. Shoppers carrying groceries finish a long walk home before they go back to work.
+- Hiring takes reachable workplaces into account, including the walk to and from bus stops. Jobs nobody can reach no longer stop other employers or other job levels from hiring. Neighborhood shopping access counts stores reachable on foot.
 
 ### Saves and replays
 
