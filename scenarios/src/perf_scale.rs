@@ -1283,7 +1283,8 @@ fn report(
             .ok_or("missing measured p95")?,
         p99_ms_per_tick: measured
             .extra
-            .remove(P99_MS_PER_TICK)
+            .get(P99_MS_PER_TICK)
+            .copied()
             .ok_or("missing measured p99")?,
         measured,
         timings,
@@ -1313,6 +1314,7 @@ fn memory_kib(_field: &str) -> Option<u64> {
             let (field, value) = line.split_once(':')?;
             if field == _field {
                 value.split_whitespace().next()?.parse().ok()
+        // Also stays in `extra`, where scripts/perf reads it.
             } else {
                 None
             }
@@ -2199,6 +2201,9 @@ mod tests {
         assert_eq!(report["initial_agents"], 4);
         assert_eq!(report["peak_agents"], 4);
         assert_eq!(report["actual_agents"], 4);
+            // scripts/perf reads the bench-slot p99 from `extra`.
+            assert!(report["p99_ms_per_tick"].is_number(), "{report}");
+            assert_eq!(report["extra"]["p99_ms_per_tick"], report["p99_ms_per_tick"]);
         assert_eq!(report["persons_per_agent"], 4);
         assert_eq!(report["initial_population"], 16);
         assert_eq!(report["peak_population"], 16);
@@ -2378,3 +2383,4 @@ mod tests {
         }
     }
 }
+        assert_eq!(report["extra"]["p99_ms_per_tick"], report["p99_ms_per_tick"]);
