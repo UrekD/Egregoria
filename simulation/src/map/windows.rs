@@ -1,7 +1,10 @@
 //! Window levels belong to the render subscriber. A pinned map can outlive
 //! subsequent power changes, so both the chunk index and its pages are shared.
 use super::{CanonicalPosition, MapSubscriber, MapSubscribers, SubscriberChunkID, UpdateType};
-use crate::map::{Building, BuildingID, Map, ProjectFilter, RenderMap};
+use crate::map::{
+    Building, BuildingID, ElectricityNetwork, Map, NetworkObjectID, ProjectFilter, ProjectKind,
+    RenderMap,
+};
 use crate::map_dynamic::{BuildingInfos, ElectricityFlow};
 use crate::souls::residence::{window_light, window_occupancy};
 use crate::Simulation;
@@ -71,6 +74,82 @@ impl WindowOccupancy {
     }
 }
 
+/// Roads and junctions whose network is in a blackout, for the street lamps.
+#[derive(Clone, Default)]
+pub(in crate::map) struct DarkRoads(
+    Arc<BTreeMap<SubscriberChunkID, Arc<BTreeSet<NetworkObjectID>>>>,
+);
+
+fn street(map: &Map, object: NetworkObjectID) -> Option<SubscriberChunkID> {
+    let position = match object {
+        NetworkObjectID::Road(id) => map.roads().get(id)?.canonical_position(),
+        NetworkObjectID::Intersection(id) => map.intersections().get(id)?.canonical_position(),
+        NetworkObjectID::Building(_) => return None,
+    };
+    Some(SubscriberChunkID::new(position))
+}
+
+impl DarkRoads {
+    fn capture(sim: &Simulation) -> Self {
+        let map = sim.map();
+        let power = sim.read::<ElectricityFlow>();
+        let mut pages = BTreeMap::<_, Arc<BTreeSet<_>>>::new();
+        for network in map.electricity.networks() {
+            if !power.blackout(network.id) {
+                continue;
+            }
+            for &object in &network.objects {
+                if let Some(key) = street(&map, object) {
+                    Arc::make_mut(pages.entry(key).or_default()).insert(object);
+                }
+            }
+        }
+        Self(Arc::new(pages))
+    }
+
+    pub(in crate::map) fn contains(&self, map: &Map, object: NetworkObjectID) -> bool {
+        !self.0.is_empty()
+            && street(map, object)
+                .and_then(|key| self.0.get(&key))
+                .is_some_and(|page| page.contains(&object))
+    }
+
+    /// Only the chunks the renderer stages again, so this stays what is on screen.
+    fn refresh(&mut self, sim: &Simulation, changes: &BTreeMap<SubscriberChunkID, UpdateType>) {
+        let map = sim.map();
+        let power = sim.read::<ElectricityFlow>();
+        for (&key, kinds) in changes {
+            if !kinds.intersects(UpdateType::Road | UpdateType::Building) {
+                continue;
+            }
+            let page: BTreeSet<_> = map
+                .spatial_map()
+                .query(key.bbox(), ProjectFilter::ROAD | ProjectFilter::INTER)
+                .filter_map(|project| {
+                    let object = match project {
+                        ProjectKind::Road(id) => NetworkObjectID::Road(id),
+                        ProjectKind::Intersection(id) => NetworkObjectID::Intersection(id),
+                        _ => return None,
+                    };
+                    let dark = street(&map, object) == Some(key)
+                        && map
+                            .electricity
+                            .net_id(object)
+                            .is_some_and(|network| power.blackout(network));
+                    dark.then_some(object)
+                })
+                .collect();
+            if page.is_empty() {
+                if self.0.contains_key(&key) {
+                    Arc::make_mut(&mut self.0).remove(&key);
+                }
+            } else {
+                Arc::make_mut(&mut self.0).insert(key, Arc::new(page));
+            }
+        }
+    }
+}
+
 impl MapSubscriber {
     pub fn render_snapshot(
         &self,
@@ -87,11 +166,47 @@ impl MapSubscriber {
             snapshot = snapshot.with_occupancy(window_occupancy(sim));
             inner.windows = Some(snapshot.occupancy.clone());
         }
+        match inner.dark_roads.as_mut().filter(|_| !full) {
+            Some(dark) => dark.refresh(sim, changes),
+            None => inner.dark_roads = Some(DarkRoads::capture(sim)),
+        }
+        snapshot.dark_roads = inner.dark_roads.clone().unwrap_or_default();
         snapshot
     }
 }
 
 impl MapSubscribers {
+    /// Stage the lamps again where a network differs from the last capture.
+    /// Like the windows, lamps never advance geometry.
+    pub(crate) fn dispatch_lamps(&self, map: &Map, networks: &[(&ElectricityNetwork, bool)]) {
+        for sub in self.subscribers.lock().unwrap().iter_mut() {
+            let inner = sub.inner.lock().unwrap();
+            let Some(captured) = &inner.dark_roads else {
+                continue;
+            };
+            if inner.cleared {
+                continue;
+            }
+            let mut dirty = BTreeSet::new();
+            for &(network, dark) in networks {
+                if !dark && captured.0.is_empty() {
+                    continue;
+                }
+                for &object in &network.objects {
+                    if let Some(key) = street(map, object) {
+                        if captured.contains(map, object) != dark {
+                            dirty.insert(key);
+                        }
+                    }
+                }
+            }
+            drop(inner);
+            for key in dirty {
+                sub.dispatch(UpdateType::Building, key);
+            }
+        }
+    }
+
     /// Compare against the last capture, including after a network split or
     /// merge resets the power cache. Light changes never advance geometry.
     pub(crate) fn dispatch_windows(

@@ -19,7 +19,7 @@ impl LampsRender {
         }
     }
 
-    pub(super) fn stage_chunk(&mut self, map: &RenderMap, chunk: SubscriberChunkID) {
+    pub(in crate::rendering) fn stage_chunk(&mut self, map: &RenderMap, chunk: SubscriberChunkID) {
         let mut by_chunk: AABBGrid<(), AABB3> = AABBGrid::new(LampLights::LIGHTCHUNK_SIZE as i32);
 
         let mut add_light = |p: Vec3| {
@@ -36,6 +36,8 @@ impl LampsRender {
                     return;
                 }
                 match proj {
+                    ProjectKind::Road(rid) if map.is_dark(rid) => {}
+                    ProjectKind::Intersection(iid) if map.is_dark(iid) => {}
                     ProjectKind::Road(rid) => chunk_roads.push(rid),
                     ProjectKind::Intersection(iid) => chunk_inter.push(iid),
                     _ => unreachable!(),
@@ -91,6 +93,11 @@ impl LampsRender {
             );
         }
         self.staged.insert(chunk, lights);
+    }
+
+    #[cfg(test)]
+    pub(in crate::rendering) fn staged_lights(&self) -> usize {
+        self.staged.values().map(Vec::len).sum()
     }
 
     pub fn promote(&mut self, ctx: &mut Context) {

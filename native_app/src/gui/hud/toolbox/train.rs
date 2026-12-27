@@ -11,6 +11,7 @@ use yakui::{button, divider, label, CrossAxisAlignment, MainAxisAlignment};
 
 use crate::gui::addtrain::TrainSpawnResource;
 use crate::gui::specialbuilding::{SpecialBuildKind, SpecialBuildingResource};
+use crate::gui::toolbox::building::BuildingTab;
 use crate::gui::Tool;
 use crate::uiworld::UiWorld;
 
@@ -26,6 +27,7 @@ pub fn train_properties(uiw: &UiWorld) {
             mincolumn(0.1, || {
                 if uiw.can_author() && button("Passenger Station").clicked {
                     *uiw.write::<Tool>() = Tool::SpecialBuilding;
+                    *uiw.write::<BuildingTab>() = BuildingTab::Transport;
                     uiw.write::<SpecialBuildingResource>().opt = Some(SpecialBuildKind {
                         company: None,
                         make: Box::new(|args| {
@@ -51,7 +53,7 @@ pub fn train_properties(uiw: &UiWorld) {
                 label(format!("Acceleration: {:.1} m/s^2", state.acceleration));
                 label(format!("Deceleration: {:.1} m/s^2", state.deceleration));
                 let length = train_length(&state.wagons).ceil();
-                label(format!("Train length: {length} m"));
+                label(length_text(&state.wagons));
                 label(format!(
                     "Passenger lines: up to {MAX_PASSENGER_STOCK} vehicles"
                 ));
@@ -98,6 +100,25 @@ pub fn train_properties(uiw: &UiWorld) {
             });
         });
     });
+}
+
+/// The sum of no lengths is -0, so an empty train gets words instead of a number.
+fn length_text(wagons: &[RollingStockID]) -> String {
+    if wagons.is_empty() {
+        return "Train length: no vehicles yet".into();
+    }
+    format!("Train length: {} m", train_length(wagons).ceil())
+}
+
+#[cfg(test)]
+#[test]
+fn polish17_an_empty_train_has_no_length() {
+    scenarios::ensure_repo_root_cwd();
+    crate::init::init();
+    assert_eq!(length_text(&[]), "Train length: no vehicles yet");
+    let stock = prototypes_iter::<RollingStockPrototype>().next().unwrap();
+    let expected = format!("Train length: {} m", stock.length.ceil());
+    assert_eq!(length_text(&[stock.id]), expected);
 }
 
 /*

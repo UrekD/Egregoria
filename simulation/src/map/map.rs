@@ -1,4 +1,4 @@
-use super::change_detection::WindowOccupancy;
+use super::change_detection::{DarkRoads, WindowOccupancy};
 use super::height_override::{ConstructionCut, CutHeights};
 use super::terrain::TERRAIN_CHUNK_RESOLUTION;
 use crate::map::blocks::{Block, RoadEdge};
@@ -414,7 +414,7 @@ impl TrafficNetwork {
 #[derive(Clone, Debug, Default)]
 pub struct UtilityProof {
     key: Option<(u64, u64)>,
-    after: Option<super::NetworkObjectID>,
+    after: Option<NetworkObjectID>,
     checked: usize,
 }
 
@@ -433,6 +433,8 @@ pub struct RenderMap {
     /// Night window-light occupancy multiplier per building (0 = dark,
     /// 1 = fully occupied). Empty means "unknown" and renders dark.
     pub(super) occupancy: WindowOccupancy,
+    /// Roads and junctions without power. Empty means all street lamps are lit.
+    pub(super) dark_roads: DarkRoads,
     /// Render-only committed yard plates (PI-LOTFILL-R2), ordered by centre.
     yard: Arc<[super::lotfill::YardPlate]>,
     yard_by_cell: BTreeMap<common::ChunkID_128, Vec<usize>>,
@@ -801,6 +803,11 @@ impl RenderMap {
         self.occupancy.get(&self.map, building)
     }
 
+    /// Whether the street lamps of a road or junction are off in a blackout.
+    pub fn is_dark(&self, object: impl Into<NetworkObjectID>) -> bool {
+        self.dark_roads.contains(&self.map, object.into())
+    }
+
     pub fn is_ruined(&self, id: BuildingID) -> bool {
         self.map.is_ruined(id)
     }
@@ -1040,6 +1047,7 @@ impl Map {
             },
             parking_pavement: BTreeMap::new(),
             occupancy: WindowOccupancy::default(),
+            dark_roads: DarkRoads::default(),
             yard: Arc::default(),
             yard_by_cell: BTreeMap::new(),
             zones: Arc::default(),

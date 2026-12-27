@@ -224,20 +224,22 @@ impl NetworkLoads {
 }
 
 impl PowerCache {
+    /// Returns whether the networks were rebuilt.
     fn update(
         &mut self,
         key: PowerCacheKey,
         map: &Map,
         residences: &Residences,
         flowmap: &mut BTreeMap<ElectricityNetworkID, NetworkFlow>,
-    ) {
+    ) -> bool {
         if self.key == Some(key) {
-            return;
+            return false;
         }
-        if self.key.is_none_or(|previous| {
+        let topology_changed = self.key.is_none_or(|previous| {
             previous.map_identity != key.map_identity
                 || previous.topology_generation != key.topology_generation
-        }) {
+        });
+        if topology_changed {
             self.networks = map
                 .electricity
                 .networks()
@@ -267,6 +269,7 @@ impl PowerCache {
             loads.residential_watts = residential_watts;
         }
         self.key = Some(key);
+        topology_changed
     }
 }
 
@@ -296,7 +299,7 @@ fn update_electricity_flow(world: &World, resources: &Resources) {
         power_cache,
     } = &mut *flow;
 
-    power_cache.update(
+    let topology_changed = power_cache.update(
         PowerCacheKey::new(&map, &residences),
         &map,
         &residences,
@@ -304,6 +307,7 @@ fn update_electricity_flow(world: &World, resources: &Resources) {
     );
 
     let mut window_changes = Vec::new();
+    let mut lamp_changes = Vec::new();
     for loads in &mut power_cache.networks {
         let start = window_changes.len();
         // Compare live inputs without resolving prototypes or recomputing loads.
@@ -332,6 +336,7 @@ fn update_electricity_flow(world: &World, resources: &Resources) {
         let consumed_power = Power::new(consumed_watts);
         let previous = flowmap.get_mut(&loads.id).unwrap();
         if previous.blackout != (consumed_power > produced_power) {
+            lamp_changes.push(loads.id);
             // A blackout transition affects even sites whose inputs stayed fixed.
             window_changes.truncate(start);
             window_changes.extend(loads.live_sites.iter().map(|site| site.id));
@@ -343,9 +348,20 @@ fn update_electricity_flow(world: &World, resources: &Resources) {
         };
     }
     if !window_changes.is_empty() {
-        map.subscribers.dispatch_windows(&map, &window_changes, |building| {
-            crate::souls::residence::window_light(building, &map, &flow, &infos, world)
-        });
+        map.subscribers
+            .dispatch_windows(&map, &window_changes, |building| {
+                crate::souls::residence::window_light(building, &map, &flow, &infos, world)
+            });
+    }
+    if topology_changed || !lamp_changes.is_empty() {
+        // A split or merge moves roads between networks without a transition.
+        let networks: Vec<_> = map
+            .electricity
+            .networks()
+            .filter(|network| topology_changed || lamp_changes.contains(&network.id))
+            .map(|network| (network, flow.blackout(network.id)))
+            .collect();
+        map.subscribers.dispatch_lamps(&map, &networks);
     }
 }
 

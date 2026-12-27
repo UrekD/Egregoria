@@ -212,6 +212,36 @@ mod tests {
         validate("heightmap/heightmap.frag", &[]);
     }
 
+    #[test]
+    fn polish17_window_light_stays_warm_on_screen() {
+        let source = preprocess("instanced_mesh.vert", &[]) + &preprocess("pixel.frag", &[]);
+        let color = |name: &str| -> Vec<f32> {
+            let (_, rest) = source.split_once(&format!("const {name}")).unwrap();
+            let (_, rest) = rest.split_once("= vec3<f32>(").unwrap();
+            let (values, _) = rest.split_once(')').unwrap();
+            values
+                .split(',')
+                .map(|v| v.trim().parse().unwrap())
+                .collect()
+        };
+        // The night exposure must not reach the window light.
+        assert!(source.contains("tonemap(autoexposure * color + emissive)"));
+        // tonemap.wgsl, then the sRGB target.
+        let screen = |x: f32| {
+            let linear = (1.830796 * x / (x * 1.24068 + 1.682186)).min(1.0);
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        for name in ["WINDOW_AMBER", "WINDOW_PALE"] {
+            let [r, g, b] = color(name)[..] else { panic!() };
+            let (r, g, b) = (screen(r), screen(g), screen(b));
+            assert!(r > 0.9, "{name} is dim: {r}");
+            assert!(
+                r > g + 0.04 && g > b + 0.1,
+                "{name} is not warm: {r} {g} {b}"
+            );
+        }
+    }
+
     /// One vertex/fragment pairing the engine builds a pipeline from: the preprocessed
     /// vertex source, and the fragment source with its entry point - `None` for the
     /// fragment-less depth/shadow passes. wgpu 0.21 only validates the vertex/fragment

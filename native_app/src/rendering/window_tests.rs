@@ -6,6 +6,7 @@ use simulation::map::{BuildingID, Density, ZoneCell, ZoneKind};
 use simulation::map_dynamic::{electricity_flow_system, BuildingInfos};
 use simulation::souls::goods_company::company_soul;
 use simulation::{CompanyID, HumanID, SimulationOptions, SoulID};
+use std::collections::BTreeSet;
 
 fn city(size: u16) -> ScenarioCtx {
     scenarios::ensure_repo_root_cwd();
@@ -127,6 +128,80 @@ fn night_windows_capture_blackout_recovery_and_staffing_without_geometry() {
     assert_eq!(water.source.occupancy(home), 1.0);
     assert_eq!(water.source.occupancy(shop), 0.5);
     assert_eq!(water.source.occupancy(other), 0.5);
+}
+
+#[test]
+fn polish17_street_lamps_follow_the_power() {
+    use crate::rendering::map_rendering::LampsRender;
+    let mut ctx = city(9);
+    grid_city(&mut ctx, vec2(240.0, 760.0), 2, 2, 420.0);
+    let plant = place_company(&mut ctx, "coal-power-plant", vec2(440.0, 630.0)).unwrap();
+    let shop = place_company(&mut ctx, "bakery", vec2(440.0, 1260.0)).unwrap();
+    // Streets without a consumer are not part of the dark grid.
+    grid_city(&mut ctx, vec2(1280.0, 240.0), 2, 2, 420.0);
+    let sim = &mut ctx.sim;
+    let generator = open(sim, plant);
+    let employer = open(sim, shop);
+    staff(sim, employer, 1);
+    staff(sim, generator, 10);
+
+    let grid = sim.map().electricity.net_id(plant).unwrap();
+    let mut chunks = [BTreeSet::new(), BTreeSet::new()];
+    for (id, road) in sim.map().roads() {
+        let own = sim.map().electricity.net_id(id) == Some(grid);
+        let mid =
+            SubscriberChunkID::new(simulation::map::CanonicalPosition::canonical_position(road));
+        chunks[usize::from(!own)].insert(mid);
+    }
+    let [dark, lit] = chunks;
+    assert!(dark.is_disjoint(&lit) && !lit.is_empty());
+    let lights = |map: &RenderMap, chunks: &BTreeSet<SubscriberChunkID>| {
+        let mut lamps = LampsRender::new();
+        for &chunk in chunks {
+            lamps.stage_chunk(map, chunk);
+        }
+        lamps.staged_lights()
+    };
+
+    let mut cache = SnapshotSource::default();
+    cache.capture_map(sim, 1, false);
+    let before = cache.pending_map.take().unwrap().source;
+    let (all, others) = (lights(&before, &dark), lights(&before, &lit));
+    assert!(all > 0 && others > 0);
+
+    staff(sim, generator, 0);
+    cache.capture_map(sim, 1, false);
+    let input = cache.pending_map.take().unwrap();
+    assert!(!input.full_refresh);
+    for chunk in &dark {
+        assert!(input.affected_chunks[chunk].contains(UpdateType::Building));
+    }
+    assert!(lit
+        .iter()
+        .all(|chunk| !input.affected_chunks.contains_key(chunk)));
+    assert_eq!(lights(&input.source, &dark), 0);
+    assert_eq!(lights(&input.source, &lit), others);
+    assert_eq!(lights(&before, &dark), all);
+
+    staff(sim, generator, 10);
+    cache.capture_map(sim, 1, false);
+    let after = cache.pending_map.take().unwrap().source;
+    assert_eq!(lights(&after, &dark), all);
+
+    // The dark network goes away with its only consumer: no blackout ends, but the lamps
+    // must not stay off.
+    staff(sim, generator, 0);
+    cache.capture_map(sim, 1, false);
+    cache.pending_map = None;
+    sim.write::<Map>().remove_building(shop).unwrap();
+    let (world, resources) = sim.unrestricted_world_res().unwrap();
+    electricity_flow_system(world, resources);
+    cache.capture_map(sim, 1, false);
+    let input = cache.pending_map.take().unwrap();
+    for chunk in &dark {
+        assert!(input.affected_chunks.contains_key(chunk));
+    }
+    assert_eq!(lights(&input.source, &dark), all);
 }
 
 #[test]

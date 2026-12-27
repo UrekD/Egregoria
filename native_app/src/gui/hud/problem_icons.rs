@@ -61,7 +61,7 @@ impl BadgeKind {
     fn appearance(self) -> (&'static str, &'static str, Color) {
         match self {
             Self::Fire => ("Fire", "F", Color::rgb(255, 153, 96)),
-            Self::Blackout => ("", "", Color::WHITE),
+            Self::Blackout => ("No power", "", Color::rgb(255, 226, 120)),
             Self::Disconnected => ("Disconnected", "D", Color::rgb(210, 195, 255)),
             Self::NoWater => ("No water", "W", Color::rgb(135, 216, 255)),
             Self::NoSewage => ("No sewage", "S", Color::rgb(255, 212, 132)),
@@ -120,7 +120,16 @@ impl Badge {
         // Reserve room for the count before clustering so the placed badge can grow in place.
         let glyph_width = 7.0;
         let width = if self.kind == BadgeKind::Blackout {
-            BLACKOUT_ICON_SIZE + BADGE_ROW_SPACING + glyph_width * (1 + count_digits) as f32
+            // The icon stands for the short label.
+            let (label, ..) = self.kind.appearance();
+            let single = if self.depth < COMPACT_BADGE_DEPTH {
+                label.len()
+            } else {
+                0
+            };
+            BLACKOUT_ICON_SIZE
+                + BADGE_ROW_SPACING
+                + glyph_width * single.max(1 + count_digits) as f32
         } else {
             let (label, short, _) = self.kind.appearance();
             let single = if self.depth < COMPACT_BADGE_DEPTH {
@@ -303,7 +312,8 @@ fn capture_with(
                 .electricity
                 .net_id(id)
                 .filter(|_| !building.is_orphaned());
-            if network.is_some_and(|net| power.blackout(net)) {
+            let blackout = network.is_some_and(|net| power.blackout(net));
+            if blackout {
                 page.keep(marker(BadgeKind::Blackout));
             }
             let load = effective_load(
@@ -328,6 +338,17 @@ fn capture_with(
             };
             if let Some(totals) = totals {
                 if !totals.has_water() {
+                    if blackout {
+                        // Pumps that would cover the demand only wait for power.
+                        match page.pipes.pumps_cover(sim, &map, network, totals, meter) {
+                            Poll::Ready(true) => continue,
+                            Poll::Ready(false) => {}
+                            Poll::Pending => {
+                                page.building = Some(id);
+                                break;
+                            }
+                        }
+                    }
                     page.keep(marker(BadgeKind::NoWater));
                 } else if !totals.has_sewage() {
                     page.keep(marker(BadgeKind::NoSewage));
@@ -523,9 +544,14 @@ fn show_badge_content(
                     let mut image = yakui::widgets::Image::new(no_power_img, size);
                     image.color = Color::WHITE.with_alpha(0.7);
                     image.show();
+                    let (label, _, color) = badge.kind.appearance();
                     if count > 1 {
                         yakui::widgets::Text::new(BADGE_TEXT_SIZE, format!("+{}", count - 1))
                             .show();
+                    } else if badge.depth < COMPACT_BADGE_DEPTH {
+                        let mut text = yakui::widgets::Text::new(BADGE_TEXT_SIZE, label);
+                        text.style.color = color;
+                        text.show();
                     }
                 });
             } else {
@@ -934,6 +960,123 @@ mod tests {
         assert!(markers
             .iter()
             .any(|marker| marker.kind == BadgeKind::NoWater && marker.building == house));
+    }
+
+    #[test]
+    fn polish17_a_blackout_hides_the_water_shortage_it_causes() {
+        use crate::gui::overlays::cache::{fixtures::view_ui, reference_work, HUD_PAGE_PENDING};
+        use prototypes::{GameTime, Tick};
+        use scenarios::builders::{grid_city, place_company};
+        use scenarios::ScenarioCtx;
+        use simulation::economy::balance::DEMAND_INTERVAL_TICKS;
+        use simulation::info_views::WorkMeter;
+        use simulation::map_dynamic::{electricity_flow_system, utility_flow_update};
+        use simulation::souls::goods_company::company_soul;
+        use simulation::{HumanID, SimulationOptions, SoulID};
+
+        crate::init::ensure_test_env();
+        let mut test = ScenarioCtx::new(SimulationOptions {
+            terrain_size: 1,
+            save_replay: false,
+            ..SimulationOptions::LEGACY
+        });
+        grid_city(&mut test, vec2(150.0, 150.0), 2, 2, 320.0);
+        // The bakery needs power and water, and nothing on this grid makes power.
+        let shop = place_company(&mut test, "bakery", vec2(310.0, 190.0)).unwrap();
+        let pump = place_company(&mut test, "water-pump", vec2(310.0, 430.0)).unwrap();
+        let sim = &mut test.sim;
+        let mut open = |building| {
+            if let Some(SoulID::GoodsCompany(owner)) = sim.read::<BuildingInfos>().owner(building) {
+                return owner;
+            }
+            let kind = sim.map().buildings()[building].kind.as_goods_company();
+            match company_soul(sim, building, kind.unwrap()) {
+                Some(SoulID::GoodsCompany(company)) => company,
+                _ => panic!("missing operator"),
+            }
+        };
+        let (bakery, waterworks) = (open(shop), open(pump));
+        let badges = |sim: &mut Simulation, staff: usize| {
+            let workers = |count| vec![HumanID::default(); count];
+            let world = sim.world_mut_unchecked();
+            world.companies[bakery].workers.0 = workers(1);
+            world.companies[waterworks].workers.0 = workers(staff);
+            *sim.write::<GameTime>() = GameTime::new(Tick(DEMAND_INTERVAL_TICKS + 1));
+            let (world, resources) = sim.unrestricted_world_res().unwrap();
+            electricity_flow_system(world, resources);
+            utility_flow_update(sim);
+            let ui = view_ui(
+                vec2(310.0, 310.0),
+                400.0,
+                crate::gui::overlays::OverlayMode::Off,
+            );
+            let camera = ui.camera().camera;
+            CANDIDATES.with_borrow_mut(|page| *page = None);
+            for _ in 0..64 {
+                // Too little to scan the network in one frame.
+                let mut meter = WorkMeter::new(reference_work().with(WorkKind::Membership, 24));
+                let markers = capture_with(sim, &camera, 1, 1, &mut meter);
+                if !HUD_PAGE_PENDING.get() {
+                    let mut kinds: Vec<_> = markers
+                        .iter()
+                        .filter(|marker| marker.building == shop)
+                        .map(|marker| marker.kind)
+                        .collect();
+                    kinds.sort_by_key(|kind| kind.priority());
+                    return kinds;
+                }
+            }
+            panic!("the page never completed");
+        };
+
+        let full = prototypes::GoodsCompanyID::new("water-pump")
+            .prototype()
+            .n_workers as usize;
+        assert!(full > 0);
+        assert_eq!(badges(sim, full), [BadgeKind::Blackout]);
+        // Without staff the pump would not run with power either.
+        assert_eq!(badges(sim, 0), [BadgeKind::Blackout, BadgeKind::NoWater]);
+    }
+
+    #[test]
+    fn polish17_the_blackout_badge_says_no_power() {
+        let badge = |depth| Badge {
+            point: vec2(100.0, 50.0),
+            depth,
+            kind: BadgeKind::Blackout,
+            building: BuildingID::default(),
+        };
+        for (depth, words) in [(100.0, true), (COMPACT_BADGE_DEPTH, false)] {
+            let badge = badge(depth);
+            let mut ui = yakui::Yakui::new();
+            let viewport = yakui::Vec2::new(200.0, 100.0);
+            ui.set_surface_size(viewport);
+            ui.set_unscaled_viewport(yakui::Rect::from_pos_size(yakui::Vec2::ZERO, viewport));
+            ui.start();
+            let shown = reflow(
+                Alignment::TOP_LEFT,
+                Pivot::BOTTOM_CENTER,
+                Dim2::pixels(100.0, 50.0),
+                || {
+                    show_badge(&badge, 1, TextureId::User(0), None, false);
+                },
+            );
+            ui.finish();
+            let id = ui.dom().get(shown.id).unwrap().children[0];
+            let (mut texts, mut open) = (String::new(), vec![id]);
+            while let Some(id) = open.pop() {
+                let node = ui.dom().get(id).unwrap();
+                if let Some(text) = node.widget.downcast_ref::<yakui::widgets::TextWidget>() {
+                    texts += &format!("{text:?}");
+                }
+                open.extend(node.children.iter().copied());
+            }
+            assert_eq!(texts.contains("No power"), words, "{depth}: {texts}");
+            // Placement reserves at least what the badge covers.
+            let width = ui.layout_dom().get(id).unwrap().rect.size().x;
+            let reserved = badge.footprint(1);
+            assert!(width <= reserved.ur.x - reserved.ll.x, "{width}");
+        }
     }
 
     #[test]

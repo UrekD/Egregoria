@@ -115,6 +115,29 @@ pub(crate) fn debug_replay(ui: &mut egui::Ui, uiw: &UiWorld) {
     }
 }
 
+/// Keeps the list buttons clear of the scrollbar.
+const SCROLLBAR_GUTTER: f32 = 14.0;
+const MAX_NAME_CHARS: usize = 40;
+
+/// The list shortens long names; the delete dialog shows them in full.
+fn short_name(name: &str) -> String {
+    if name.chars().count() <= MAX_NAME_CHARS {
+        return name.to_owned();
+    }
+    let start: String = name.chars().take(MAX_NAME_CHARS - 1).collect();
+    format!("{}…", start.trim_end())
+}
+
+#[cfg(test)]
+#[test]
+fn polish17_short_name_cuts_only_long_names() {
+    let limit = "ž".repeat(MAX_NAME_CHARS);
+    assert_eq!(short_name(&limit), limit);
+    let cut = short_name(&"ž".repeat(MAX_NAME_CHARS + 1));
+    assert_eq!(cut.chars().count(), MAX_NAME_CHARS);
+    assert!(cut.ends_with('…'));
+}
+
 pub(crate) fn render_slots(uiw: &UiWorld) {
     use crate::session::{SessionState, SessionUi};
     use goryak::{
@@ -133,52 +156,58 @@ pub(crate) fn render_slots(uiw: &UiWorld) {
         textc(on_secondary_container(), "No saved cities.");
     } else {
         VertScrollSize::Fixed(310.0).show(|| {
-            goryak::mincolumn(10.0, || {
-                for (entry, compatibility) in &state.slots {
-                    let name = session::display_name(entry);
-                    goryak::mincolumn(3.0, || {
-                        minrow(12.0, || {
-                            if let Some(reason) = compatibility.unavailable_reason() {
-                                textc(
-                                    on_secondary_container().adjust(0.6),
-                                    format!("{name} ({reason})"),
-                                );
-                            } else if button_primary(name).show().clicked {
-                                load = Some(entry.clone());
+            let mut gutter = yakui::widgets::Pad::ZERO;
+            gutter.right = SCROLLBAR_GUTTER;
+            gutter.show(|| {
+                goryak::mincolumn(10.0, || {
+                    for (entry, compatibility) in &state.slots {
+                        let name = short_name(session::display_name(entry));
+                        goryak::mincolumn(3.0, || {
+                            minrow(12.0, || {
+                                if let Some(reason) = compatibility.unavailable_reason() {
+                                    textc(
+                                        on_secondary_container().adjust(0.6),
+                                        format!("{name} ({reason})"),
+                                    );
+                                } else if button_primary(name).show().clicked {
+                                    load = Some(entry.clone());
+                                }
+                                if button_secondary("Delete").show().clicked {
+                                    delete = Some(entry.id.clone());
+                                }
+                            });
+                            let mut identity = format!("Slot {}", entry.id);
+                            if let Some(revision) = entry.revision {
+                                let short = (revision.get() >> 96) as u32;
+                                identity.push_str(&format!("  ·  Rev {short:08x}"));
                             }
-                            if button_secondary("Delete").show().clicked {
-                                delete = Some(entry.id.clone());
-                            }
-                        });
-                        let mut identity = format!("Slot {}", entry.id);
-                        if let Some(revision) = entry.revision {
-                            let short = (revision.get() >> 96) as u32;
-                            identity.push_str(&format!("  ·  Rev {short:08x}"));
-                        }
-                        identity
-                            .push_str(&format!("  ·  {}", population_scale(entry.meta.as_ref())));
-                        textc(on_secondary_container(), identity);
-                        let saved_at = entry
-                            .meta
-                            .as_ref()
-                            .map_or(entry.modified_unix, |meta| meta.saved_at_unix);
-                        textc(
-                            on_secondary_container(),
-                            format!("Saved {}", saved_time(saved_at)),
-                        );
-                        if let Some(meta) = &entry.meta {
+                            identity.push_str(&format!(
+                                "  ·  {}",
+                                population_scale(entry.meta.as_ref())
+                            ));
+                            textc(on_secondary_container(), identity);
+                            let saved_at = entry
+                                .meta
+                                .as_ref()
+                                .map_or(entry.modified_unix, |meta| meta.saved_at_unix);
                             textc(
                                 on_secondary_container(),
-                                format!(
-                                    "Tick {}  ·  Population {}  ·  {}",
-                                    meta.game_tick,
-                                    meta.population,
-                                    prototypes::Money::new_cents(meta.money_cents)
-                                ),
+                                format!("Saved {}", saved_time(saved_at)),
                             );
-                        }
-                    });
-                }
+                            if let Some(meta) = &entry.meta {
+                                textc(
+                                    on_secondary_container(),
+                                    format!(
+                                        "Tick {}  ·  Population {}  ·  {}",
+                                        meta.game_tick,
+                                        meta.population,
+                                        prototypes::Money::new_cents(meta.money_cents)
+                                    ),
+                                );
+                            }
+                        });
+                    }
+                });
             });
         });
     }

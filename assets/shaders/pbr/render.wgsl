@@ -42,6 +42,9 @@ fn GeometrySmith(NdotV: f32, NdotL: f32, roughness: f32) -> f32 {
 
 const LIGHTCHUNK_SIZE: f32 = 32.0;
 
+// White lamps turn the grass beside every road bright green under the night exposure.
+const LAMP_COLOR: vec3<f32> = vec3<f32>(1.0, 0.72, 0.42);
+
 fn decodeLight(chunk: vec2<u32>, light: u32) -> vec3<f32> {
     let x: u32 = light >> 20u;
     let y: u32 = (light >> 8u) & (0xFFFu);
@@ -124,19 +127,19 @@ fn calc_packed_light(Lo_: vec3<f32>,
     var Lo = Lo_;
     if(data.x != 0u) {
         let light = decodeLight(chunk_id, data.x);
-        Lo = calc_light(Lo, normalize(light - wpos), V, normal, albedo, metallic, roughness, F0, vec3(lightPower(wpos, light)), 1.0, ssao);
+        Lo = calc_light(Lo, normalize(light - wpos), V, normal, albedo, metallic, roughness, F0, LAMP_COLOR * lightPower(wpos, light), 1.0, ssao);
     }
     if(data.y != 0u) {
         let light = decodeLight(chunk_id, data.y);
-        Lo = calc_light(Lo, normalize(light - wpos), V, normal, albedo, metallic, roughness, F0, vec3(lightPower(wpos, light)), 1.0, ssao);
+        Lo = calc_light(Lo, normalize(light - wpos), V, normal, albedo, metallic, roughness, F0, LAMP_COLOR * lightPower(wpos, light), 1.0, ssao);
     }
     if(data.z != 0u) {
         let light = decodeLight(chunk_id, data.z);
-        Lo = calc_light(Lo, normalize(light - wpos), V, normal, albedo, metallic, roughness, F0, vec3(lightPower(wpos, light)), 1.0, ssao);
+        Lo = calc_light(Lo, normalize(light - wpos), V, normal, albedo, metallic, roughness, F0, LAMP_COLOR * lightPower(wpos, light), 1.0, ssao);
     }
     if(data.w != 0u) {
         let light = decodeLight(chunk_id, data.w);
-        Lo = calc_light(Lo, normalize(light - wpos), V, normal, albedo, metallic, roughness, F0, vec3(lightPower(wpos, light)), 1.0, ssao);
+        Lo = calc_light(Lo, normalize(light - wpos), V, normal, albedo, metallic, roughness, F0, LAMP_COLOR * lightPower(wpos, light), 1.0, ssao);
     }
     return Lo;
 }
@@ -176,13 +179,13 @@ fn render(sun: vec3<f32>,
     let dkD: vec3<f32> = (1.0 - F_spec) * (1.0 - vec3(metallic));
 
     let ambient: vec3<f32> = (0.2 * dkD * (0.04 + irradiance_diffuse) * albedo + specular) * ssao;
-    // NIGHT-1: window emissive rides after Lo and before the autoexposure boost, so it
-    // stays hot through the x11 night exposure (see window_lights.wgsl).
-    var color: vec3<f32>   = ambient + Lo + fog + emissive;
+    var color: vec3<f32>   = ambient + Lo + fog;
 
     let autoexposure = 1.0 + smoothstep(0.0, 0.1, -sun.z) * 10.0;
 
-    color = tonemap(autoexposure * color);
+    // NIGHT-1: the x11 night exposure would clip the window light to white
+    // (see window_lights.wgsl).
+    color = tonemap(autoexposure * color + emissive);
 
     color += dither(position);
 

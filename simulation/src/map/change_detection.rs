@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 #[path = "windows.rs"]
 mod windows;
-pub(super) use windows::WindowOccupancy;
+pub(super) use windows::{DarkRoads, WindowOccupancy};
 
 // CanonicalPosition is a trait that describes the canonical position of an object.
 // It is used to determine which chunk an object belongs to.
@@ -176,6 +176,7 @@ pub struct MapSubscriberInner {
     updated_chunks: BTreeMap<SubscriberChunkID, UpdateType>,
     pub cleared: bool,
     windows: Option<WindowOccupancy>,
+    dark_roads: Option<DarkRoads>,
 }
 
 /// Describes a subscriber to a specific UpdateType

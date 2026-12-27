@@ -26,13 +26,15 @@ use crate::rendering::service_mesh::render_asset;
 use crate::service_icon::ServiceIcon;
 use crate::uiworld::UiWorld;
 
-/// Which hand-placed buildings the shelf lists; each is its own toolbar category.
+/// Which hand-placed buildings the shelf lists; each is its own toolbar category, except
+/// for the stations, which are placed from the train shelf.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum BuildingTab {
     Utilities,
     Services,
     #[default]
     Industry,
+    Transport,
 }
 
 impl BuildingTab {

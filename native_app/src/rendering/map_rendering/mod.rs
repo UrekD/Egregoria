@@ -17,7 +17,7 @@ use simulation::map::{
 use terrain::TerrainRender;
 
 use crate::rendering::immediate::ImmediateDraw;
-use crate::rendering::map_rendering::lamps::LampsRender;
+pub(super) use crate::rendering::map_rendering::lamps::LampsRender;
 use crate::rendering::map_rendering::trees::TreesRender;
 use crate::rendering::map_rendering::yard::YardMeshes;
 
@@ -221,7 +221,8 @@ impl MapRenderer {
                         self.terrain.upload_bucket(gfx, map, chunk);
                     }
                 }
-                if kinds.contains(UpdateType::Road) {
+                // Lamps go dark and come back with the power, which arrives as Building.
+                if kinds.intersects(UpdateType::Road | UpdateType::Building) {
                     self.lamps.stage_chunk(map, chunk);
                 }
             },

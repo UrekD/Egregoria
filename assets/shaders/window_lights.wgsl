@@ -6,6 +6,11 @@
 // way on every run at the same simulation time and identically across LODs. No
 // textures, no extra uniforms.
 
+// Input of the tonemap, which clips each channel from about 2.8: only red may come close,
+// or the glass turns white. pbr/render.wgsl adds it after the night exposure.
+const WINDOW_AMBER: vec3<f32> = vec3<f32>(2.7, 0.85, 0.2);
+const WINDOW_PALE: vec3<f32> = vec3<f32>(2.7, 1.6, 0.75);
+
 /// 32-bit integer avalanche (murmur3-style finalizer), stable across drivers. WGSL
 /// integer multiplication wraps, so the multiplies need no wrapping form.
 fn pane_hash(id: u32, floor_id: u32, bucket: u32) -> f32 {
@@ -52,7 +57,5 @@ fn window_emissive(attrs: vec4<f32>, occ: f32, _wpos: vec3<f32>, sun: vec3<f32>,
 
     // Warm interior light, varied per pane by a second hash.
     let warm = pane_hash(pane_id ^ 0x5bf03635u, floor_id + 0x1f3b7eu, bucket);
-    let tint = mix(vec3(1.0, 0.75, 0.45), vec3(1.0, 0.95, 0.85), warm);
-    // Hot enough to stay bright after the x11 night autoexposure boost (pbr/render.wgsl).
-    return tint * 3.0 * night;
+    return mix(WINDOW_AMBER, WINDOW_PALE, warm) * night;
 }

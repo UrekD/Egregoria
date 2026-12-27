@@ -200,6 +200,9 @@ fn tool_properties(uiw: &UiWorld, sim: &Simulation, yakui_width: f32) -> bool {
         Tool::RoadEditor => {
             mincolumn(0.0, || roadedit::roadedit_properties(uiw, sim));
         }
+        Tool::SpecialBuilding if *uiw.read::<BuildingTab>() == BuildingTab::Transport => {
+            transport_properties(uiw, sim, Tool::Train);
+        }
         Tool::SpecialBuilding => {
             building::special_building_properties(uiw, sim);
         }
@@ -763,6 +766,16 @@ mod toolbar1_tests {
         }
     }
 
+    fn find_button(ui: &Yakui, id: WidgetId, label: &str) -> Option<Rect> {
+        let node = ui.dom().get(id).unwrap();
+        if node.widget.is::<ButtonWidget>() && has_text(ui, id, label) {
+            return Some(ui.layout_dom().get(id).unwrap().rect);
+        }
+        node.children
+            .iter()
+            .find_map(|&child| find_button(ui, child, label))
+    }
+
     fn has_text(ui: &Yakui, id: WidgetId, part: &str) -> bool {
         let node = ui.dom().get(id).unwrap();
         node.widget
@@ -865,6 +878,61 @@ mod toolbar1_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn polish17_choosing_a_station_stays_on_the_train_shelf() {
+        use yakui::event::Event;
+        use yakui::input::MouseButton;
+
+        let (mut uiw, sim) = fixture();
+        uiw.insert(UiTextures::default());
+        let size = Vec2::new(1600.0, 900.0);
+        uiw.insert(OrbitCamera::from_camera(Camera::new(
+            geom::Vec3::ZERO,
+            size.x,
+            size.y,
+        )));
+        select_tool(&uiw, &sim, ToolSelection::Mode(ToolMode::Trains));
+        let mut ui = render(&uiw, &sim, size);
+        let root = ui.dom().root();
+        let station = find_button(&ui, root, "Passenger Station").expect("station button");
+        for event in [
+            Event::CursorMoved(Some(station.pos() + station.size() * 0.5)),
+            Event::MouseButtonChanged {
+                button: MouseButton::One,
+                down: true,
+            },
+            Event::MouseButtonChanged {
+                button: MouseButton::One,
+                down: false,
+            },
+        ] {
+            ui.handle_event(event);
+        }
+        ui.start();
+        new_toolbox(&uiw, &sim, size.x);
+        ui.finish();
+
+        assert!(tool(&uiw) == Tool::SpecialBuilding);
+        assert!(uiw.read::<SpecialBuildingResource>().opt.is_some());
+        assert_eq!(current_mode(&uiw), Some(ToolMode::Trains));
+        let ui = render(&uiw, &sim, size);
+        assert!(find_button(&ui, ui.dom().root(), "Passenger Station").is_some());
+
+        // Back to the trains or on to another shelf: the station is put away.
+        select_mode(&uiw, ToolMode::Trains);
+        assert!(tool(&uiw) == Tool::Train);
+        assert!(uiw.read::<SpecialBuildingResource>().opt.is_none());
+        toggle_category(&uiw, &sim, ToolCategory::Industry);
+        assert_eq!(current_mode(&uiw), Some(ToolMode::Industry));
+    }
+
+    #[test]
+    fn polish17_line_tab_name_fits_every_line_mode() {
+        // Bus, tram and rail lines are all drawn from this tab.
+        assert_eq!(ToolMode::BusLine.label(), "Transit line");
+        assert_eq!(ToolMode::BusLine.path(), "transport/bus-line");
     }
 
     /// Controls of one shelf stacked on each other cannot be read or clicked.

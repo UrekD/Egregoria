@@ -125,6 +125,15 @@ pub(super) fn utility_display(
 pub(crate) struct UtilitySamples {
     key: Option<(u64, u64, u64)>,
     entries: common::FastMap<simulation::map::ElectricityNetworkID, SampleEntry>,
+    pumps: common::FastMap<simulation::map::ElectricityNetworkID, PumpScan>,
+}
+
+/// A resumable sum of what the pumps of one network deliver with power.
+#[derive(Default)]
+struct PumpScan {
+    last: Option<simulation::map::BuildingID>,
+    production: f64,
+    done: bool,
 }
 
 enum SampleEntry {
@@ -153,6 +162,7 @@ impl UtilitySamples {
         if self.key != Some(key) {
             self.key = Some(key);
             self.entries.clear();
+            self.pumps.clear();
         }
         let entry = self
             .entries
@@ -176,6 +186,59 @@ impl UtilitySamples {
         };
         *entry = SampleEntry::Done(readout.clone());
         Poll::Ready(readout)
+    }
+
+    /// Whether the pumps of `network` would cover the sampled demand if they had power.
+    /// Call it after [`Self::sample`], which drops the scans of an older sample.
+    pub fn pumps_cover(
+        &mut self,
+        sim: &simulation::Simulation,
+        map: &simulation::map::Map,
+        network: simulation::map::ElectricityNetworkID,
+        sampled: simulation::map_dynamic::UtilityTotals,
+        meter: &mut WorkMeter,
+    ) -> Poll<bool> {
+        use simulation::map::river_site_summary;
+        use simulation::map_dynamic::{active_business, effective_load, BuildingInfos};
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let scan = self.pumps.entry(network).or_default();
+        if !scan.done {
+            let infos = sim.read::<BuildingInfos>();
+            let sites = map
+                .environment()
+                .strict_water_siting()
+                .then(|| river_site_summary(map));
+            let members = map.electricity.networks().find(|net| net.id == network);
+            let from = scan.last.map_or(Unbounded, Excluded);
+            for &id in members
+                .into_iter()
+                .flat_map(|net| net.buildings.range((from, Unbounded)))
+            {
+                if !meter.spend(WorkKind::Membership, 1) {
+                    return Poll::Pending;
+                }
+                scan.last = Some(id);
+                let Some(building) = map.get(id).filter(|building| !building.is_orphaned()) else {
+                    continue;
+                };
+                let business = active_business(building, &infos, sim.world());
+                let production = effective_load(building, None, business).water_production;
+                if production > 0.0
+                    && sites.as_ref().is_none_or(|sites| {
+                        sites.provider_site(id).is_some_and(|site| site.is_ok())
+                    })
+                {
+                    scan.production += production;
+                }
+            }
+            scan.done = true;
+        }
+        let powered = simulation::map_dynamic::UtilityTotals {
+            water_production: scan.production,
+            ..sampled
+        };
+        Poll::Ready(powered.has_water())
     }
 }
 
