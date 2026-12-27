@@ -99,13 +99,13 @@ pub struct YardPlate {
 pub fn yard_color(parcel: &YardParcel) -> LinearColor {
     use prototypes::{Density, ZoneKind};
     let (r, g, b) = match (parcel.zone.kind, parcel.zone.density) {
-        (ZoneKind::Residential, Density::Low) => (0.080, 0.145, 0.030),
-        (ZoneKind::Residential, Density::Medium) => (0.082, 0.135, 0.036),
-        (ZoneKind::Residential, Density::High) => (0.112, 0.114, 0.106),
-        (ZoneKind::Commercial, _) => (0.122, 0.116, 0.104),
-        (ZoneKind::Office, _) => (0.110, 0.115, 0.118),
-        (ZoneKind::MixedUse, _) => (0.117, 0.115, 0.107),
-        (ZoneKind::Industrial, _) => (0.118, 0.096, 0.068),
+        (ZoneKind::Residential, Density::Low) => (0.070, 0.148, 0.018),
+        (ZoneKind::Residential, Density::Medium) => (0.074, 0.138, 0.024),
+        (ZoneKind::Residential, Density::High) => (0.128, 0.130, 0.122),
+        (ZoneKind::Commercial, _) => (0.137, 0.131, 0.119),
+        (ZoneKind::Office, _) => (0.126, 0.130, 0.133),
+        (ZoneKind::MixedUse, _) => (0.132, 0.130, 0.122),
+        (ZoneKind::Industrial, _) => (0.146, 0.110, 0.066),
     };
     LinearColor { r, g, b, a: 1.0 }
 }
