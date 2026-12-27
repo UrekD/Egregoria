@@ -2904,7 +2904,8 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                       kind: Option<RoadUserKind>,
                       user: Option<MovingOwner>,
                       mut movement: Option<&mut MovementObservation>,
-                      passenger_run: Option<PassengerRun>| {
+                      passenger_run: Option<PassengerRun>,
+                      pickup: Option<PreparedRoute>| {
         if it.is_inert() {
             return (None, None, None);
         }
@@ -3062,6 +3063,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                         owner: EntryOwner::Vehicle(id),
                         ..
                     }) => prepared.remove(&id),
+                    Some(MovingOwner { owner: EntryOwner::Human(_), .. }) => pickup,
                     _ => None,
                 };
                 failures.route_prepared(time.tick, start, target, map, kind, prepared)
@@ -3125,6 +3127,15 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         let clearing = human.it.is_pedestrian_egress();
         let kind = outside.then_some(RoadUserKind::Pedestrian);
         let speed = human.speed.0;
+        let pickup = if human.it.is_wait_for_reroute() == Some(0) {
+            human.router.take_pickup_walk(position, map).map(|(target, plan)| PreparedRoute {
+                tick: time.tick,
+                key: RerouteKey::new(PathKind::Pedestrian, position, ItineraryTarget::Position(target)),
+                result: Some(plan),
+            })
+        } else {
+            None
+        };
         let (itinerary, pos) = human.itinerary_mut();
         let (held, _, _) = update(
             itinerary,
@@ -3137,6 +3148,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             }),
             movement,
             None,
+            pickup,
         );
         if !outside {
             return;
@@ -3255,6 +3267,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 })
                 .map(|traffic| &mut traffic.movement),
             departure,
+            None,
         );
         if held.is_some() {
             vehicle.speed.0 = 0.0;

@@ -25,6 +25,7 @@ use geom::{PolyLine3, Transform, Vec3};
 use prototypes::{Tick, TICKS_PER_MINUTE};
 use serde::{Deserialize, Serialize};
 use slotmapd::HopSlotMap;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeSet;
 
 #[path = "transit_path.rs"]
@@ -52,8 +53,12 @@ fn passenger_work_per_tick() -> usize {
 }
 const PROPERTY_REQUESTS_PER_TICK: usize = 32;
 const PROPERTY_FEASIBILITY_CHECKS: usize = 8;
-// Thirty-two admitted requests can spend at most 32,768 route work units.
+// Thirty-two admitted parking searches can spend 32,768 units per tick.
+// At most one curb pickup per admission gets a separate 1,024 units.
+// A longer pickup can use the shared remainder without taking that floor
+// from other requests. The maximum for all pickups together is 48,128.
 const PROPERTY_WORK_PER_SLICE: usize = 1_024;
+const CURB_PICKUP_EXTRA_PER_TICK: usize = 16_384 - PROPERTY_WORK_PER_SLICE;
 const PROPERTY_WORK_PER_INTENT: usize = 2_048;
 const PROPERTY_SEARCH_DEADLINE: u64 = 64;
 // Lanes a rescue's radius lookup may visit. A lane costs one work unit. The near lookup covers
@@ -801,6 +806,7 @@ fn routing_changed(
     let has_properties = !driveways.properties.is_empty();
     let now = elapsed_ticks(resources);
     let mut property_requests = 0;
+    let pickup_extra = Cell::new(CURB_PICKUP_EXTRA_PER_TICK);
     let has_searches = driveways.properties.has_searches();
     let mut pending_requests = if has_searches {
         driveways.properties.retain_searches(world)
@@ -1122,6 +1128,7 @@ fn routing_changed(
                     &h.location,
                     &world.vehicles,
                     &mut driveways.properties,
+                    &pickup_extra,
                     budget,
                 )
             } else {
@@ -1178,6 +1185,7 @@ fn routing_changed(
                 &h.location,
                 &world.vehicles,
                 &mut driveways.properties,
+                &pickup_extra,
                 parking_budget.insert(PropertyBudget::new(now, None)),
             ) {
                 fell_back = !drives(&steps);
@@ -1796,8 +1804,6 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
         }
 
         let h: &mut HumanEnt = h;
-        let leaving_car = matches!(h.router.cur_step, Some(RoutingStep::GetOutVehicle(car))
-            if h.router.personal_car == Some(car));
         h.router.cur_step = h.router.steps.pop();
 
         let transit_walk = matches!(h.router.steps.last(), Some(RoutingStep::WaitAtStop { .. }))
@@ -1821,10 +1827,7 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             })
                         });
                     }
-                    // A driver parking in place has no known exit until the
-                    // manoeuvre and GetOutVehicle have both completed. Route
-                    // from the settled pedestrian pose or reopen mode choice.
-                    if leaving_car || (h.router.walk_only_pickup && h.household.on_errand()) || transit_walk {
+                    if (h.router.walk_only_pickup && h.household.on_errand()) || transit_walk {
                         route = route.or_else(|| {
                             Itinerary::route(
                                 elapsed_ticks(resources),
@@ -1841,6 +1844,10 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             return;
                         }
                     }
+                    // After Park and GetOutVehicle the itinerary phase can now
+                    // plan from the settled exit. Keep the normal search tick.
+                    // On failure the failed_walk branch reopens mode choice
+                    // before any walking or countdown retry.
                     h.it = route
                         .unwrap_or_else(|| Itinerary::wait_for_reroute(PathKind::Pedestrian, obj));
                 }
@@ -1856,6 +1863,14 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                     h.router.cur_step = Some(RoutingStep::WalkTo(target));
                 }
                 RoutingStep::WalkProperty(target, ref mut plan) => {
+                    // A curb pickup uses the ordinary search tick. Leave its
+                    // answer on the step for the itinerary phase to consume.
+                    if matches!(h.router.steps.last(), Some(RoutingStep::GetInVehicle(car))
+                        if resources.read::<DrivewayTraffic>().properties.pedestrian_gate(*car).is_none())
+                    {
+                        h.it = Itinerary::wait_for_reroute(PathKind::Pedestrian, target);
+                        return;
+                    }
                     h.it = std::mem::take(plan.as_mut());
                     if h.it.is_none_or_wait() {
                         h.it = Itinerary::wait_for_reroute(PathKind::Pedestrian, target);
@@ -2450,6 +2465,14 @@ impl Router {
         !self.walk_only_pickup || (self.personal_car.is_none() && household.on_errand())
     }
 
+    pub(super) fn take_pickup_walk(&mut self, pos: Vec3, map: &Map) -> Option<(Vec3, Itinerary)> {
+        let RoutingStep::WalkProperty(target, plan) = self.cur_step.as_mut()? else {
+            return None;
+        };
+        let walk = std::mem::take(plan.as_mut());
+        walk.proves_pedestrian_route(pos, *target, map).then_some((*target, walk))
+    }
+
     pub(crate) fn has_route_step(&self) -> bool {
         self.cur_step.is_some() || !self.steps.is_empty()
     }
@@ -2945,6 +2968,7 @@ impl Router {
         location: &Location,
         cars: &HopSlotMap<VehicleID, VehicleEnt>,
         properties: &mut BuildingParking,
+        pickup_extra: &Cell<usize>,
         budget: &mut PropertyBudget,
     ) -> Option<Vec<RoutingStep>> {
         let car = self
@@ -3002,18 +3026,35 @@ impl Router {
         // A car already standing at the destination's own site has nowhere to be driven to.
         let at_destination = source.is_some()
             && matches!(self.target_dest, Some(Destination::Building(site)) if Some(site) == source);
-        let pickup = (*location != Location::Vehicle(car))
-            .then(|| properties.pedestrian_gate(car).unwrap_or(actor.trans.pos));
-        if let Some(point) = pickup {
-            // An expired selection can still enter the one curb rescue.
-            // Charge pickup to that search if it hasn't been paid for yet.
-            if budget.exhausted && allow_shared && !at_destination && !budget.rescuing() {
-                budget.start_rescue();
-            }
-            if budget.prepare_pickup(map, pedestrian, point).is_none() {
-                return fallback(budget);
-            }
+        let needs_pickup = *location != Location::Vehicle(car);
+        let pickup_gate = needs_pickup.then(|| properties.pedestrian_gate(car)).flatten();
+        if pickup_gate.is_some_and(|gate| budget.prepare_pickup(map, pedestrian, gate).is_none()) {
+            return fallback(budget);
         }
+
+        // A curb uses the ordinary pedestrian planner. Check it once, just
+        // before taking a bay, with a separate bounded slice so pickup does
+        // not displace parking candidates or spend work on deferred drives.
+        let now = budget.now;
+        let curb_walk = OnceCell::new();
+        let can_pick_up = || {
+            if !needs_pickup || pickup_gate.is_some() {
+                return true;
+            }
+            curb_walk.get_or_init(|| {
+                let extra = pickup_extra.get();
+                let mut work = PROPERTY_WORK_PER_SLICE + extra;
+                let result = Itinerary::route_with_work(
+                    now, pedestrian, None, ItineraryTarget::Position(actor.trans.pos),
+                    map, PathKind::Pedestrian, &mut None, &mut work,
+                );
+                pickup_extra.set(extra.min(work));
+                match result {
+                    std::task::Poll::Ready(plan) => plan,
+                    std::task::Poll::Pending => None,
+                }
+            }).is_some()
+        };
 
         // A public site tried ahead of the curb must also be a short walk, not a trip around the
         // block because a road lies between it and the destination.
@@ -3042,6 +3083,7 @@ impl Router {
                 if preferred && !direct_walk(gate, &egress) {
                     return None;
                 }
+                can_pick_up().then_some(())?;
                 properties.hold(site, slot, driver, car).then_some((
                     drive,
                     RoutingStep::ParkProperty(car, site, Tick(0)),
@@ -3069,6 +3111,7 @@ impl Router {
             let (drive, egress) =
                 budget.candidate_route(map, origin, target, candidate, gate, destination)?;
             let egress = egress.into_itinerary(map)?;
+            can_pick_up().then_some(())?;
             Some((
                 drive,
                 RoutingStep::Park(car, Some(parking.reserve_exact(spot)?)),
@@ -3232,8 +3275,13 @@ impl Router {
         let Some((plan, park, egress)) = selected else {
             return fallback(budget);
         };
-        if let Some(point) = pickup {
-            let Some(plan) = budget.pickup.take().and_then(|plan| plan.into_itinerary(map)) else {
+        if needs_pickup {
+            let plan = if pickup_gate.is_some() {
+                budget.pickup.take().and_then(|plan| plan.into_itinerary(map))
+            } else {
+                curb_walk.into_inner().flatten()
+            };
+            let Some(plan) = plan else {
                 match park {
                     RoutingStep::Park(_, Some(reservation)) => parking.free(reservation),
                     RoutingStep::ParkProperty(..) => properties.release_arrival(car),
@@ -3241,6 +3289,7 @@ impl Router {
                 }
                 return fallback(budget);
             };
+            let point = pickup_gate.unwrap_or(actor.trans.pos);
             steps.push(RoutingStep::WalkProperty(point, Box::new(plan)));
             steps.push(RoutingStep::GetInVehicle(car));
         }
