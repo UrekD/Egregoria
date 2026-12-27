@@ -243,7 +243,7 @@ fn verify_slot(directory: &Path, bundle_root: &Path, fixture: &SlotFixture) -> R
         let p6_lesce_baseline = staged.snapshot_schema == "0.11.1"
             && fixture.id == "lesce-release"
             && fixture.slot == "lesce_town";
-        if !p6_lesce_baseline && staged.snapshot_schema != include_str!("../../../VERSION").trim() {
+        if !p6_lesce_baseline && staged.snapshot_schema != simulation::GAME_VERSION.trim() {
             return Err(
                 "release snapshot requires the current save schema or the P6 Lesce baseline".into(),
             );

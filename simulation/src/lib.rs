@@ -74,7 +74,7 @@ pub mod world_command;
 
 pub use common::saveload::{
     list_slots_with_revisions, save_dir, slot_paths, SlotCamera, SlotId, SlotMeta, SlotPaths, SnapshotKind,
-    SnapshotRevision,
+    SnapshotRevision, GAME_VERSION,
 };
 pub use economy::population::PopulationScale;
 pub use map::{AuthoredTownError, AuthoredTownOptions};
