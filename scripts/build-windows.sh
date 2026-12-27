@@ -68,7 +68,8 @@ done
 cp -r assets base_mod README.md ROADMAP.md CHANGELOG.md LICENSE docs docs/perf-report.md "$PKG/"
 if [ -n "$SLOTS" ]; then
 	mkdir -p "$PKG/world"
-	cp -r "$SLOTS"/. "$PKG/world/"
+	cp -a "$SLOTS"/. "$PKG/world/"
+	scripts/verify-slots.sh "$PKG/world"
 fi
 
 mkdir -p "$OUT"

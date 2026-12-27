@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Cities
+- Lesce Town opens with a new layout, staffed waste collection bays and direct bus service from South and West to the employment district.
+- Shoppers carrying groceries can resume a long walk home before heading back to work.
+
+### Saves and replays
+- Starting with v0.17, the game refuses older saves and replays and leaves them untouched. Keep their original game version to continue playing them. Start a new city or open one of the four bundled cities in v0.17.
+
 ## v0.16.2
 
 Changes since v0.16.1.
