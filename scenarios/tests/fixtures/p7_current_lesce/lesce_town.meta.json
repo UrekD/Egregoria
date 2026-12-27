@@ -1,0 +1,19 @@
+{
+  "display_name": "Lesce Town · © OpenStreetMap contributors",
+  "game_tick": 720001,
+  "population": 2963,
+  "money_cents": 69538756,
+  "saved_at_unix": 1798331719,
+  "revision": 11377885022282338703069655260150369297,
+  "camera": {
+    "position": [
+      2110.0,
+      1850.0,
+      10.0
+    ],
+    "yaw": -0.35,
+    "pitch": 1.22,
+    "distance": 2250.0
+  },
+  "persons_per_agent": 1
+}

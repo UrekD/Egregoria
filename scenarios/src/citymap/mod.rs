@@ -79,6 +79,22 @@ pub fn schematic_cli(args: impl Iterator<Item = OsString>) -> Result<(), String>
 
 pub fn build_cli(args: impl Iterator<Item = OsString>) -> Result<(), String> {
     let mut args = args.peekable();
+    if args.next_if(|arg| arg == "--verify-slot").is_some() {
+        let usage = "usage: scenarios citymap-build --verify-slot DIR ID";
+        let root = std::path::absolute(PathBuf::from(args.next().ok_or(usage)?))
+            .map_err(|error| error.to_string())?;
+        let name = args.next().and_then(|id| id.into_string().ok()).ok_or(usage)?;
+        if args.next().is_some() {
+            return Err(usage.into());
+        }
+        if name == "lesce_town" {
+            return verify_delivery(&root);
+        }
+        crate::ScenarioCtx::initialize();
+        let (mut sim, _) = load_release_slot(&root, &name)?;
+        sim.tick(&mut Simulation::schedule(), []);
+        return Ok(());
+    }
     if args.next_if(|arg| arg == "--verify").is_some() {
         let path = args.next()
             .filter(|arg| !arg.is_empty() && !arg.as_encoded_bytes().starts_with(b"--"))
@@ -105,6 +121,47 @@ pub fn build_cli(args: impl Iterator<Item = OsString>) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// A packaged ZIP must be current even while the game can read older snapshots.
+pub(crate) fn load_release_slot(
+    root: &Path,
+    name: &str,
+) -> Result<(Simulation, SnapshotRevision), String> {
+    let id = SlotId::new(name).map_err(|error| error.to_string())?;
+    let entries = simulation::list_slots_with_revisions(root, |path, kind| {
+        let header = Simulation::read_slot_snapshot_header(path, kind).ok()?;
+        if header.version != SAVE_VERSION.trim() {
+            return None;
+        }
+        header.revision
+    })
+    .map_err(|error| error.to_string())?;
+    let entry = entries.iter().find(|entry| entry.id == id)
+        .ok_or_else(|| format!("{id} is absent from the slot catalogue"))?;
+    let revision = entry.revision.ok_or_else(|| format!("{id} requires a current snapshot"))?;
+    let meta = entry.meta.as_ref().ok_or_else(|| format!("{id} requires matching metadata"))?;
+    if entry.snapshot != simulation::SnapshotKind::Zip
+        || meta.revision != Some(revision.get())
+        || (name == "lesce_osm" && meta.camera.is_none())
+    {
+        return Err(format!("{id} has invalid ZIP or metadata"));
+    }
+    if name == "lesce_town"
+        && (meta.population == 0 || meta.display_name != SLOT_NAME || meta.camera.is_none())
+    {
+        return Err("lesce_town requires a population, its display name and opening camera".into());
+    }
+    let sim = Simulation::load_listed_snapshot(root, entry)
+        .map_err(|error| format!("{id} load failed: {error}"))?;
+    let scale = sim.population_scale();
+    if meta.game_tick != sim.get_tick()
+        || meta.persons_per_agent != scale.persons_per_agent()
+        || meta.population != scale.persons(sim.world().humans.len())
+    {
+        return Err(format!("{id} tick or population disagrees with metadata"));
+    }
+    Ok((sim, revision))
 }
 
 /// Verifies the commissioned wet bundle using the same catalogue and loader as the game.
@@ -138,35 +195,9 @@ fn verify_delivery(root: &Path) -> Result<(), String> {
         );
     }
 
-    let entries = simulation::list_slots_with_revisions(&root, |path, kind| {
-        let header = Simulation::read_slot_snapshot_header(path, kind).ok()?;
-        if header.version != SAVE_VERSION.trim() {
-            return None;
-        }
-        header.revision
-    })
-    .map_err(|error| error.to_string())?;
-    let entry = entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .ok_or("lesce_town is absent from the slot catalogue")?;
-    if entry.snapshot_path() != entry.paths.zip.as_path() {
-        return Err("lesce_town requires a ZIP snapshot".into());
-    }
-    let revision = entry
-        .revision
-        .ok_or("lesce_town requires a readable ZIP header for the current VERSION")?;
-    let meta = entry
-        .meta
-        .as_ref()
-        .filter(|meta| meta.population > 0)
-        .ok_or("lesce_town requires metadata with a positive commissioned population")?;
-    if meta.display_name != SLOT_NAME || meta.camera.is_none() {
-        return Err("lesce_town metadata is missing its display name or opening camera".into());
-    }
-    let population = meta.population;
+    let (mut loaded, revision) = load_release_slot(&root, id.as_str())?;
+    let population = loaded.world().humans.len() as u64;
     if report["snapshot_revision"] != format!("{:032x}", revision.get())
-        || meta.revision != Some(revision.get())
         || report["opening"]["opening"]["residents"] != population
     {
         return Err(
@@ -174,11 +205,7 @@ fn verify_delivery(root: &Path) -> Result<(), String> {
                 .into(),
         );
     }
-    let loaded = Simulation::load_listed_snapshot(&root, entry)
-        .map_err(|error| format!("lesce_town load failed: {error}"))?;
-    if population != loaded.world().humans.len() as u64
-        || loaded.population_scale() != Default::default()
-        || meta.game_tick != loaded.get_tick()
+    if loaded.population_scale() != Default::default()
         || report["opening_manifest"]["opening_tick"] != loaded.get_tick()
     {
         return Err(
@@ -191,6 +218,7 @@ fn verify_delivery(root: &Path) -> Result<(), String> {
         revision.get(),
         loaded.get_tick()
     );
+    loaded.tick(&mut Simulation::schedule(), []);
     Ok(())
 }
 
@@ -1987,6 +2015,32 @@ mod tests {
         if let Err(error) = result {
             std::panic::resume_unwind(error);
         }
+    }
+
+    #[test]
+    fn release_slot_requires_matching_metadata() {
+        publication_fixture("release-slot", |root| {
+            crate::ScenarioCtx::initialize();
+            let id = SlotId::new("sample").unwrap();
+            let sim = Simulation::new_authored_flat(42, 0).unwrap();
+            sim.save_to_slot(root, &id, SnapshotRevision::new(1)).unwrap();
+            let verify = || {
+                build_cli(
+                    [OsString::from("--verify-slot"), root.into(), "sample".into()].into_iter(),
+                )
+            };
+            verify().unwrap();
+            let path = root.join("sample.meta.json");
+            let mut meta: simulation::SlotMeta =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            meta.game_tick += 1;
+            fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+            assert!(verify().is_err());
+            meta.game_tick -= 1;
+            meta.revision = Some(2);
+            fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+            assert!(verify().is_err());
+        });
     }
 
     #[test]

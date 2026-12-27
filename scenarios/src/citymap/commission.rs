@@ -156,6 +156,13 @@ pub(super) fn configure_commissioned_network(plan: &mut TownPlan) {
             );
         }
     }
+    let turnaround = SourceKey::Way { id: 62789968, span: 0 };
+    if let Some(link) = graph.links.get_mut(&turnaround) {
+        // Cars leaving the kerb overlapped vehicles returning from the
+        // dead end. Retain the drive and both walks without kerb parking.
+        link.class = RoadClass::Collector;
+        graph.record("keep parking clear of the eastern turnaround", &[turnaround]);
+    }
     let west_south_shortcut = SourceKey::Infill { number: 7, part: 4 };
     if let Some(link) = graph.links.get_mut(&west_south_shortcut) {
         // Opposing turns queued through both junctions and blocked this short
@@ -233,22 +240,25 @@ fn prepare_opening(
     let wet = sim.map().environment().has_water_configuration();
     let profiled_wet = wet && ResidencePrototype::iter().any(|home| home.massing.is_some());
     let at = |x, y| super::layout::design_point(vec2(x, y), plan.config);
+    // Account for the jobs already offered by the food chain and civic
+    // sites. Leave room for the player to expand industry without drawing
+    // every last applicant away from their neighbourhood.
     let cohorts = [
         Cohort {
             district: "station",
             anchor: at(2100.0, 1635.0),
             houses: 47,
             infill: 8,
-            retail: 10,
-            industry: 4,
+            retail: if profiled_wet { 2 } else { 10 },
+            industry: if profiled_wet { 1 } else { 4 },
         },
         Cohort {
             district: "hraska",
             anchor: at(1950.0, 2200.0),
             houses: 85,
             infill: if wet { 21 } else { 10 },
-            retail: 14,
-            industry: 6,
+            retail: if profiled_wet { 8 } else { 14 },
+            industry: if profiled_wet { 3 } else { 6 },
         },
         Cohort {
             district: "south",
@@ -257,24 +267,24 @@ fn prepare_opening(
             // denser fringe had the largest clusters of empty pantries.
             houses: if profiled_wet { 94 } else if wet { 110 } else { 98 },
             infill: if wet { 14 } else { 10 },
-            retail: if wet { 24 } else { 16 },
-            industry: if wet { 12 } else { 8 },
+            retail: if profiled_wet { 5 } else if wet { 24 } else { 16 },
+            industry: if profiled_wet { 2 } else if wet { 12 } else { 8 },
         },
         Cohort {
             district: "west",
             anchor: at(1415.0, 1690.0),
             houses: if profiled_wet { 76 } else { 92 },
             infill: if wet { 20 } else { 10 },
-            retail: 14,
-            industry: 8,
+            retail: if profiled_wet { 8 } else { 14 },
+            industry: if profiled_wet { 3 } else { 8 },
         },
         Cohort {
             district: "employment",
             anchor: at(2530.0, 2375.0),
             houses: 0,
             infill: 5,
-            retail: 8,
-            industry: 30,
+            retail: if profiled_wet { 3 } else { 8 },
+            industry: if profiled_wet { 9 } else { 30 },
         },
     ];
     let mut sites = BTreeMap::new();
@@ -514,6 +524,51 @@ fn prepare_opening(
         sites.insert(name.into(), building);
     }
 
+    if profiled_wet {
+        // Reserve a working collection bay on the south-eastern frontage
+        // before selecting residential lots and future infill.
+        let anchor = at(2623.0, 655.0);
+        let (depot, _) = place_scored_company(sim, plan, &roads, "garbage-depot", |_, _, footprint| {
+            let distance = footprint.center().distance2(anchor);
+            (distance <= 140.0_f32.powi(2)).then_some(distance)
+        })?
+        .ok_or("no collection bay on the south-eastern frontage")?;
+        sites.insert("south/east-garbage-depot".into(), depot);
+
+        // The network allocation below assumes a full truck on every circuit.
+        // Leave local collection capacity for shift changes, partial loads
+        // and the extra demand from infill. Once lots are reserved the only
+        // spare bays tend to be along the southern edge of the map.
+        for cohort in cohorts.iter().filter(|cohort| cohort.houses > 0) {
+            let polygon = &plan.districts.iter().find(|d| d.key == cohort.district).unwrap().polygon;
+            let mut locations: Vec<Vec2> = Vec::new();
+            // West has the densest reserve blocks and the intake crews.
+            let count = if cohort.district == "west" { 9 } else { 4 };
+            for index in 1..=count {
+                let Some((site, _)) = place_scored_company(
+                    sim, plan, &roads, "garbage-depot", |_, _, footprint| {
+                        let center = footprint.center();
+                        let separation = locations.iter()
+                            .map(|&other| other.distance(center))
+                            .fold(225.0, f32::min);
+                        contains(polygon, center).then(|| center.distance(cohort.anchor) - 3.0 * separation)
+                    },
+                )? else { break };
+                locations.push(sim.map().buildings()[site].door_pos.xy());
+                sites.insert(format!("{}/collection-{index}", cohort.district), site);
+            }
+        }
+        // The neighbourhood clinics fill before reaching the outfall homes
+        // and the eastern market, especially once the reserves are developed.
+        for (name, anchor) in [
+            ("south/outfall-clinic", at(1700.0, 900.0)),
+            ("south/market-clinic", at(2613.0, 1288.0)),
+        ] {
+            let (clinic, _) = place_company(sim, plan, &roads, "clinic", anchor)?;
+            sites.insert(name.into(), clinic);
+        }
+    }
+
     let mut zoning_roads = roads.clone();
     if let Some(avenue) = built.links.get(&SourceKey::Authored("hraska-west")) {
         // This through avenue has no loading frontage. Its nearest stocked
@@ -645,18 +700,6 @@ fn prepare_opening(
         )?;
         sites.insert("south/east-fire-station".into(), station);
     }
-    if profiled_wet {
-        // Anchored on the Rožna dolina south-east reach: the old anchor (2390, 1125)
-        // lost its frontage to the reserved school apron and dense housing, and the
-        // preview-gated siting rejected every remaining candidate in the district.
-        let depot = place_company_around_parcels(
-            sim,
-            "garbage-depot",
-            at(2623.0, 655.0),
-            Some("south"),
-        )?;
-        sites.insert("south/east-garbage-depot".into(), depot);
-    }
 
     Ok(OpeningLayout {
         cohorts,
@@ -709,39 +752,79 @@ pub(super) fn commission_opening(
             && matches!(parcel.district, "hraska" | "south")
     };
     let mut schedule = Simulation::schedule();
-    if wet {
+    let south = sites.get("south/east-garbage-depot").copied();
+    let mut collected = false;
+    let mut settle = |sim: &mut Simulation, ticks| {
+        for _ in 0..ticks {
+            sim.tick(&mut schedule, []);
+            if let Some(site) = south.filter(|_| !collected) {
+                // A truck only gains cargo when it physically collects waste
+                // at a stop. A staffed roster or a dispatched trip isn't proof.
+                collected = sim.read::<simulation::garbage::GarbageFleet>()
+                    .depot(site).is_some_and(|depot| depot.vehicles().any(|(_, _, trip)| {
+                        trip.is_some_and(|trip| trip.onboard_q8 > 0)
+                    }));
+            }
+        }
+    };
+    if wet && intake_homes.is_empty() {
         // Settle the remaining waterfront housing by the downstream outlets.
         paint(sim, parcels.iter().filter(|parcel| near_outfalls(parcel)))?;
-        advance(sim, &mut schedule, 3 * TICKS_PER_HOUR);
+        settle(sim, 3 * TICKS_PER_HOUR);
         // The eastern supermarket also needs a nearby hiring pool before
         // the town's other workplaces open.
         paint(
             sim,
             parcels.iter().filter(|parcel| near_east_market(parcel)),
         )?;
-        advance(sim, &mut schedule, 2 * TICKS_PER_HOUR);
+        settle(sim, 2 * TICKS_PER_HOUR);
         record_development(&sim.map(), &mut parcels);
     }
     // Ordinary housing opens first so civic and utility sites can hire while
     // the first households arrive.
     let housing = parcels.iter().filter(|parcel| {
         parcel.zoning.kind == ZoneKind::Residential
-            && !(wet && (near_outfalls(parcel) || near_east_market(parcel)
-                || intake_homes.contains(&parcel.lot)))
+            && !intake_homes.contains(&parcel.lot)
+            && !(wet && intake_homes.is_empty() && (near_outfalls(parcel) || near_east_market(parcel)))
     });
     paint(sim, housing)?;
+    if !intake_homes.is_empty() {
+        // Give the matcher a local applicant pool in every neighbourhood
+        // before filling shifts. With one household at a time, the next
+        // opening can be on the opposite side of town.
+        for parcel in parcels.iter().filter(|parcel| {
+            parcel.zoning.kind == ZoneKind::Residential && parcel.building.is_none()
+        }) {
+            let home = match sim.place_zoned_growable(parcel.lot, parcel.zoning) {
+                Ok(home) => home,
+                // Leave frontage blocked by a later service bay zoned for future growth.
+                Err(simulation::map::GrowableLotError::Obstructed) => continue,
+                Err(error) => return Err(format!("could not settle {:?}: {error:?}", parcel.lot)),
+            };
+            for _ in 0..home.housing_slots {
+                simulation::souls::human::spawn_human(sim, home.building)
+                    .ok_or_else(|| format!("could not occupy {:?}", parcel.lot))?;
+            }
+        }
+        record_development(&sim.map(), &mut parcels);
+    }
     verify_votes(
         sim,
         parcels
             .iter()
             .filter(|parcel| parcel.zoning.kind == ZoneKind::Residential),
     )?;
+    if !intake_homes.is_empty() {
+        // Fill the service shifts and food supply chain before the zoned
+        // shops and factories compete for the same applicants.
+        settle(sim, 12 * TICKS_PER_HOUR);
+    }
     if wet {
         // Open local retail while these districts are settling so shops can
         // hire from the neighbourhood before the industrial parcels open.
         paint(sim, parcels.iter().filter(|parcel| early_retail(parcel)))?;
     }
-    advance(sim, &mut schedule, 3 * TICKS_PER_HOUR);
+    settle(sim, 3 * TICKS_PER_HOUR);
     apply(sim, "district depot policies", &depots)?;
     let (station, ent) = sim
         .world()
@@ -760,7 +843,7 @@ pub(super) fn commission_opening(
             .iter()
             .filter(|parcel| parcel.zoning.kind == ZoneKind::Industrial),
     )?;
-    advance(sim, &mut schedule, 4 * TICKS_PER_HOUR);
+    settle(sim, 4 * TICKS_PER_HOUR);
     paint(
         sim,
         parcels
@@ -795,13 +878,24 @@ pub(super) fn commission_opening(
     for day in 1..=warmup_days {
         let target = day * TICKS_PER_BUDGET_DAY;
         let now = elapsed_tick(sim).0;
-        advance(sim, &mut schedule, target - now);
+        settle(sim, target - now);
         eprintln!(
             "CITYMAP warm-up day {day}: {} residents, {} completed transit trips, treasury {}",
             sim.world().humans.len(),
             sim.read::<TripStats>().transit.completed,
             sim.read::<Government>().money
         );
+    }
+    if let Some(site) = south {
+        let fleet = sim.read::<simulation::garbage::GarbageFleet>();
+        let depot = fleet.depot(site).ok_or("lost South collection depot")?;
+        let crew = try_prototype(ServiceID::new("garbage-depot"))
+            .and_then(|service| service.waste).ok_or("missing waste service")?.crew_per_trip as usize;
+        let staffed = depot.roster().chunks_exact(crew).filter(|seats| seats.iter().all(Option::is_some)).count();
+        eprintln!("CITYMAP South depot {site:?}: {staffed} complete crews, pickup observed {collected}");
+        if !collected || !depot.has_access() || staffed == 0 {
+            return Err("South depot needs a staffed collection bay and a completed pickup".into());
+        }
     }
     let transit = sim.read::<Transit>();
     for (&name, line) in &lines {
@@ -1267,12 +1361,14 @@ fn place_civic_sites(
         .chain(reserves)
         .map(|parcel| parcel.footprint)
         .collect();
+    // Commission the services with vehicle bays before ordinary civic
+    // buildings consume the last straight frontage in each district.
     for (name, reach) in [
-        ("school", &foot),
         ("fire-station", &street),
-        ("police-station", &street),
         ("clinic", &street),
         ("garbage-depot", &street),
+        ("school", &foot),
+        ("police-station", &street),
         ("park", &foot),
     ] {
         let service =
@@ -1317,7 +1413,15 @@ fn place_civic_sites(
                 })
                 .collect();
             reachable.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            let mut available = service.capacity * 9 / 10;
+            // Occupants generate a quarter unit per hour. A depot must
+            // process its catchment's waste as well as cover the addresses.
+            let capacity = service.waste.map_or(service.capacity, |spec| {
+                // Budget one full truck per two-hour round trip, including
+                // queueing, loading and the return to its bay.
+                service.capacity.min(4 * spec.process_per_hour)
+                    .min(2 * spec.vehicles * spec.payload_units)
+            });
+            let mut available = capacity * 9 / 10;
             let mut serviced = Vec::new();
             for (_, i) in reachable {
                 if available == 0 {
@@ -1761,9 +1865,11 @@ fn plan_parcels(
             &mut painted,
         )?;
         if cohort.houses > 0 {
+            // Small neighbourhood workshops can hire locally. Keep the
+            // larger mills together on the employment bus loop.
             let workshop = ZoneCell {
                 kind: Industrial,
-                density: Medium,
+                density: if profiled_housing { Low } else { Medium },
             };
             let stores: Vec<_> = painted[base..]
                 .iter()
@@ -2044,6 +2150,14 @@ fn install_bus_loops(
     } else {
         &[0, 1, 2]
     };
+    // Give South and West direct access to jobs across the railway. Share
+    // their berths and run the two loops in opposite directions through
+    // the civic hub so the return trip needn't go via the far bank.
+    let employment: &[usize] = if parkway.is_some() {
+        &[0, 2, 3, 4, 1]
+    } else {
+        &[0, 3, 4]
+    };
     let routes = [
         // South to West has a long detour around the walking-only link.
         (
@@ -2051,7 +2165,7 @@ fn install_bus_loops(
             neighbourhood,
             if parkway.is_some() { 8 } else { 7 },
         ),
-        ("employment", &[0, 3, 4][..], 6),
+        ("employment", employment, if parkway.is_some() { 10 } else { 6 }),
     ];
     let berths = {
         let map = sim.map();
@@ -2159,6 +2273,7 @@ fn install_bus_loops(
                 .enumerate()
                 .map(|(i, berths)| berths[(mask >> i) & 1])
                 .collect();
+            let mut reverse = None;
             let legs = routes.map(|(_, indices, _)| {
                 let a: Vec<_> = indices.iter().map(|&i| candidate[i]).collect();
                 let b = std::iter::once(a[0])
@@ -2166,8 +2281,16 @@ fn install_bus_loops(
                     .collect();
                 [a, b]
                     .into_iter()
-                    .filter_map(|stops| Some((loop_distance(&map, &stops, tick)?, stops)))
+                    .enumerate()
+                    .filter(|(direction, _)| reverse.is_none_or(|dir| dir == *direction))
+                    .filter_map(|(direction, stops)| Some((loop_distance(&map, &stops, tick)?, stops, direction)))
                     .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(distance, stops, direction)| {
+                        if parkway.is_some() {
+                            reverse = Some(direction);
+                        }
+                        (distance, stops)
+                    })
             });
             let [Some((a, first)), Some((b, second))] = legs else {
                 continue;
@@ -4267,6 +4390,11 @@ pub fn check_loaded_opening(
     let infill_housing_capacity = verify_opening_ids(&sim, manifest)?;
     let opening = snapshot(&sim, plan, manifest);
     let mut failures = coverage_failures(&opening);
+    for service in SERVICES {
+        let sources = &opening.provider_capacity[&format!("{service:?}")];
+        eprintln!("CITYMAP {service:?}: {} providers, {:.0} effective capacity",
+            sources.len(), sources.iter().map(|(_, capacity, _)| capacity).sum::<f32>());
+    }
     if opening.utilities.is_empty()
         || opening.utilities.iter().any(|net| !net.adequate)
         || !opening.unserved_buildings.is_empty()
@@ -4632,6 +4760,18 @@ mod tests {
     }
 
     #[test]
+    fn wet_turnaround_keeps_parking_clear_of_returning_cars() {
+        use crate::citymap::{pinned_test_paths, plan_town, read_inputs, SpacingLimits, TownConfig};
+        let inputs = read_inputs(pinned_test_paths()).unwrap();
+        let mut plan = plan_town(&inputs, TownConfig::wet(), SpacingLimits::default()).unwrap();
+        configure_commissioned_network(&mut plan);
+        let stub = &plan.graph.links[&SourceKey::Way { id: 62789968, span: 0 }];
+        assert!(stub.class.driving());
+        assert!(!stub.class.pattern(stub.one_way, 0.0).lanes()
+            .any(|(kind, _, _)| kind == LaneKind::Parking));
+    }
+
+    #[test]
     fn citymap_wet_frontage_serves_homes_and_leaves_infill() {
         use crate::citymap::{
             build_wet_town, pinned_test_paths, plan_town, read_inputs, SpacingLimits, TownConfig,
@@ -4723,6 +4863,14 @@ mod tests {
                 assert!(door.distance(anchor) <= 125.0,
                     "{name} should serve its nearby housing and work frontage, door at {door:?}");
             }
+            // A two-hour collection circuit must have room for the minimum
+            // opening population's waste, even before counting businesses.
+            let spec = try_prototype(ServiceID::new("garbage-depot")).unwrap().waste.unwrap();
+            let fleet = sim.read::<simulation::garbage::GarbageFleet>();
+            let trucks = fleet.depots().filter(|(_, depot)| depot.has_access())
+                .map(|(_, depot)| depot.vehicles().count() as u64).sum::<u64>();
+            assert!(trucks * u64::from(spec.payload_units) >= MIN_OPENING_POPULATION / 2,
+                "{trucks} commissioned trucks cannot carry two hours of household waste");
             let south = super::super::layout::design_point(vec2(2623.0, 655.0), plan.config);
             let depot = &map.buildings()[opening.sites["south/east-garbage-depot"]];
             assert!(

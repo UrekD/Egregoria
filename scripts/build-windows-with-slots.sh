@@ -17,8 +17,8 @@ export CARGO_TARGET_DIR=$2
 town_generator=${3:-}
 cache=$CARGO_TARGET_DIR/windows-slots
 if $release_slots; then
-    # EGR_RELEASE_TOWN_GENERATOR='' skips generating lesce_town (v0.16.0 ships the v0.15.1 slot instead).
-    town_generator=${EGR_RELEASE_TOWN_GENERATOR-citymap-build}
+    town_generator=citymap-build
+    unset EGR_CITYMAP_PUBLISHED
     cache=$CARGO_TARGET_DIR/release-slots
 fi
 current=$cache/current
@@ -73,10 +73,10 @@ fingerprint() {
     # Include the scenarios crate, its local dependencies and runtime inputs.
     # Hash working-tree contents so local edits invalidate a previous build.
     {
-        printf '%s\0' "$town_generator" "${osm_flags[@]}" &&
+        printf '%s\0' "$release_slots" "$town_generator" "${published_town:+published}" "${osm_flags[@]}" &&
         find base_mod {scenarios,simulation,common,geom,prototypes,egui-inspect,egui-inspect-derive}/src \
             -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum -- &&
-        sha256sum -- VERSION Cargo.toml Cargo.lock Makefile scripts/build-windows-with-slots.sh assets/paris_54000.txt \
+        sha256sum -- VERSION Cargo.toml Cargo.lock Makefile scripts/build-windows-with-slots.sh scripts/verify-slots.sh assets/paris_54000.txt \
             {scenarios,simulation,common,geom,prototypes,egui-inspect,egui-inspect-derive}/Cargo.toml \
             scripts/osm/fetch.sh scripts/osm/*.overpassql scripts/osm/ATTRIBUTION-OSM.txt "${inputs[@]}"
     } | sha256sum
@@ -100,13 +100,7 @@ check_town() {
 }
 
 load_release_slots() {
-    local slot
-    for slot in starter_town showcase_city lesce_osm; do
-        # bench-slot opens the snapshot with the game loader before stepping it.
-        cargo run --locked --release -p scenarios -- bench-slot \
-            --root "$1" --slot "$slot" --warmup 0 --ticks 1 >/dev/null || return 1
-    done
-    check_town "$1"
+    scripts/verify-slots.sh "$1" "${slots[@]}"
 }
 
 slot_checksums() (

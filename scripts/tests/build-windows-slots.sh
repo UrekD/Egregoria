@@ -15,6 +15,7 @@ cp "$repo/scripts/osm/ATTRIBUTION-OSM.txt" "$repo"/scripts/osm/*.overpassql scri
 if [[ -f "$repo/scripts/build-windows-with-slots.sh" ]]; then
     cp "$repo/scripts/build-windows-with-slots.sh" scripts/
 fi
+cp "$repo/scripts/verify-slots.sh" scripts/
 touch Cargo.toml Cargo.lock assets/paris_54000.txt base_mod/data.lua
 printf '1.0.0\n' > VERSION
 printf 'user save\n' > world/user.zip
@@ -45,8 +46,11 @@ shift 6
 if [[ $1 == citymap-build && $2 == --verify ]]; then
     printf 'citymap-verify\n' >> "$TRACE"
     set -- citymap-verify "$2" "$3"
-elif [[ $1 == bench-slot ]]; then
-    printf 'load %s\n' "$5" >> "$TRACE"
+elif [[ $1 == citymap-build && $2 == --verify-slot ]]; then
+    [[ $# == 4 ]]
+    printf 'load %s\n' "$4" >> "$TRACE"
+    cmp -- VERSION "$3/$4.zip"
+    exit
 else
     printf '%s\n' "$1" >> "$TRACE"
 fi
@@ -67,11 +71,6 @@ if report != {"variant": "wet", "revision": meta["revision"], "save_version": Pa
 if (root / "lesce_town.zip").read_text() != report["save_version"] + " " + meta["revision"] + "\n":
     sys.exit("lesce_town: corrupt snapshot or header mismatch")
 PY_CHECK
-        exit
-        ;;
-    bench-slot)
-        [[ $# == 9 && $2 == --root && $4 == --slot && $6 == --warmup && $7 == 0 && $8 == --ticks && $9 == 1 ]]
-        cmp -- VERSION "$3/$5.zip"
         exit
         ;;
     demo-cities)
@@ -159,7 +158,7 @@ if build > "$root/cached-unpopulated.log" 2>&1; then
     printf 'Build reused an unpopulated Lesce Town slot\n' >&2
     exit 1
 fi
-rg 'lesce_town.*population' "$root/cached-unpopulated.log"
+grep -E 'lesce_town.*population' "$root/cached-unpopulated.log"
 expect_trace citymap-verify
 cp -- "$root/good-meta.json" "$meta"
 
@@ -226,7 +225,7 @@ if TEST_CITYMAP_POPULATION=0 build > "$root/unpopulated.log" 2>&1; then
     printf 'Build accepted an unpopulated Lesce Town slot\n' >&2
     exit 1
 fi
-rg 'lesce_town.*population' "$root/unpopulated.log"
+grep -E 'lesce_town.*population' "$root/unpopulated.log"
 expect_trace demo-cities osm-city citymap-build citymap-verify
 expect_members lesce_osm lesce_town showcase_city starter_town
 
@@ -252,9 +251,9 @@ release_slots() {
 
 release_loads=('load starter_town' 'load showcase_city' 'load lesce_osm' citymap-verify)
 release_generation=(demo-cities osm-city citymap-build "${release_loads[@]}")
-release_copy=(demo-cities osm-city "${release_loads[@]}")
 
-if ! release_slots "$root/release/world" > "$root/release-slots.log" 2>&1; then
+# No environment setting may silently ship three slots or copy a stale published town.
+if ! EGR_RELEASE_TOWN_GENERATOR= EGR_CITYMAP_PUBLISHED=/missing release_slots "$root/release/world" > "$root/release-slots.log" 2>&1; then
     cat "$root/release-slots.log" >&2
     printf 'Could not stage release slots without running the Windows packager\n' >&2
     exit 1
@@ -277,8 +276,8 @@ release_slots "$root/second-release/world"
 expect_trace "${release_loads[@]}"
 diff -r "$root/release/world" "$root/second-release/world"
 
-EGR_CITYMAP_PUBLISHED="$root/release/world" release_slots "$root/third-release/world"
-expect_trace "${release_copy[@]}"
+EGR_RELEASE_TOWN_GENERATOR=wrong EGR_CITYMAP_PUBLISHED=/missing release_slots "$root/third-release/world"
+expect_trace "${release_loads[@]}"
 diff -r "$root/release/world" "$root/third-release/world"
 
 test_corrupt_release_cache() {
@@ -286,7 +285,7 @@ test_corrupt_release_cache() {
     for slot in starter_town showcase_city lesce_osm lesce_town; do
         printf 'corrupted snapshot\n' > "$cache/slots/$slot.zip"
         release_slots "$root/repaired-$slot/world"
-        expect_trace "${release_copy[@]}"
+        expect_trace "${release_generation[@]}"
         diff -r "$root/release/world" "$root/repaired-$slot/world"
     done
 
@@ -294,8 +293,31 @@ test_corrupt_release_cache() {
     printf 'corrupted snapshot\n' > "$cache/slots/starter_town.zip"
     (cd "$cache/slots" && LC_ALL=C sha256sum -- ./*) > "$cache/checksums"
     release_slots "$root/repaired-after-load/world"
-    expect_trace 'load starter_town' "${release_copy[@]}"
+    expect_trace 'load starter_town' "${release_generation[@]}"
     diff -r "$root/release/world" "$root/repaired-after-load/world"
+}
+
+test_stale_report() {
+    local cache="$CARGO_TARGET_DIR/release-slots/current"
+    for field in variant save_version; do
+        sed -i "s/\"$field\":\"[^\"]*\"/\"$field\":\"stale\"/" "$cache/slots/lesce_town.build.json"
+        (cd "$cache/slots" && LC_ALL=C sha256sum -- ./*) > "$cache/checksums"
+        release_slots "$root/repaired-$field/world"
+        expect_trace "${release_loads[@]}" "${release_generation[@]}"
+        diff -r "$root/release/world" "$root/repaired-$field/world"
+    done
+}
+
+test_supplied_slots() {
+    cp -a "$root/release/world" "$root/supplied"
+    scripts/verify-slots.sh "$root/supplied"
+    expect_trace 'load lesce_osm' citymap-verify 'load showcase_city' 'load starter_town'
+    printf 'corrupt\n' > "$root/supplied/showcase_city.zip"
+    if scripts/verify-slots.sh "$root/supplied"; then
+        echo 'Accepted corrupt supplied slot' >&2
+        exit 1
+    fi
+    expect_trace 'load lesce_osm' citymap-verify 'load showcase_city'
 }
 
 test_trailing_slash() {
@@ -366,6 +388,12 @@ EOF
     [[ ! -s $TRACE ]]
 
     tag_git update-ref "$GITHUB_REF" "$GITHUB_SHA"
+    if bash -euo pipefail "$root/publish-release" > "$root/version-mismatch.log" 2>&1; then
+        printf 'Publisher accepted a tag different from VERSION\n' >&2
+        exit 1
+    fi
+    [[ ! -s $TRACE ]]
+    printf '1.0.0\n' > VERSION
     bash -euo pipefail "$root/publish-release"
     expect_trace create edit
 
@@ -381,7 +409,7 @@ EOF
 )
 
 if (( $# == 0 )); then
-    set -- corrupt_release_cache trailing_slash publish_tag
+    set -- corrupt_release_cache stale_report supplied_slots trailing_slash publish_tag
 fi
 for name in "$@"; do
     EGR_CITYMAP_PUBLISHED="$root/release/world" "test_$name"

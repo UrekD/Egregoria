@@ -124,8 +124,8 @@ pub(super) fn place_scored_company_avoiding(
     let clinic = service.is_some_and(|service| service.care.is_some());
     let garbage_depot = service.is_some_and(|service| service.waste.is_some());
     // Sample recessed sites and shorter frontage intervals for the truck apron.
-    let setbacks: &[f32] = if fire_station { &[2.0, 12.5] } else { &[2.0] };
-    let spacing = if fire_station { 5 } else { 10 };
+    let setbacks: &[f32] = if fire_station || garbage_depot || clinic { &[2.0, 12.5] } else { &[2.0] };
+    let spacing = if fire_station || garbage_depot || clinic { 5 } else { 10 };
     let protected: Vec<_> = protected.iter().map(|parcel| (parcel.bbox(), parcel)).collect();
     let outside_reserves = |frontage: &[OBB]| {
         protected
