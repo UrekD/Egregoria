@@ -4475,9 +4475,13 @@ fn step_trip(
                 (from, apron.arrival, false)
             };
             if !outbound && trip.phase == Merging {
-                // The cached return starts at the scene. Keep both claims
-                // until the new route actually takes us out of Merging.
+                // The cached return starts at the scene. A sound engine keeps
+                // both claims until the new route takes it out of Merging. A
+                // failed one gives the curb to another station at once.
                 trip.inbound = None;
+                if trip.failed {
+                    release_scene(sim, unit_key, trip);
+                }
             }
             if route_from(
                 sim,
@@ -6277,6 +6281,66 @@ mod tests {
         let view = service_station(&test.g, station).unwrap();
         assert!(docking);
         assert_eq!((view.returned, view.recovered), (1, 0));
+        assert_eq!(test.g.hashes(), resumed.hashes());
+    }
+
+    #[test]
+    fn fire_failed_merge_frees_the_scene_curb_while_the_way_home_is_pending() {
+        use ServiceTripPhase::*;
+
+        let (mut test, station, target, crew) = dense_street_fire();
+        // Side streets make the loop home take more than one recovery slice.
+        for (x, end) in [(70.0, 15.0), (420.0, 480.0)] {
+            for y in [145.0, 195.0, 245.0, 295.0, 345.0] {
+                test.build_roads(&[vec3(x, y, 0.0), vec3(end, y, 0.0)]);
+            }
+        }
+        let curb_held = |sim: &Simulation| {
+            let held = sim.map().service_frontage_keys().any(|key| key.1 == target);
+            held
+        };
+        reach_phase(&mut test, station, Merging);
+        assert!(curb_held(&test.g), "control: the engine reserved the curb");
+        test.g
+            .read::<crate::ParCommandBuffer<crate::HumanEnt>>()
+            .kill(crew[0]);
+        crate::utils::scheduler::drain_commands(&mut test.g);
+        let truck = service_station(&test.g, station).unwrap().truck;
+        let pending = |sim: &Simulation| {
+            sim.read::<FireFleet>()
+                .routes
+                .recoveries
+                .contains_key(&truck)
+        };
+        for _ in 0..2_000 {
+            if pending(&test.g) {
+                break;
+            }
+            test.tick_fast();
+        }
+        assert!(pending(&test.g));
+        let mut resumed = Simulation::decode_snapshot(&Bincode::encode(&test.g).unwrap()).unwrap();
+        assert_eq!(test.g.hashes(), resumed.hashes());
+        for sim in [&test.g, &resumed] {
+            let fleet = sim.read::<FireFleet>();
+            let trip = fleet.stations[&station].units[0].trip.as_ref().unwrap();
+            assert_eq!(trip.phase, Merging);
+            assert!(trip.failed);
+            assert!(!trip.scene_reserved, "a failed engine kept its scene");
+            assert!(!curb_held(sim), "a failed engine kept the curb");
+        }
+        let mut schedule = Simulation::schedule();
+        for _ in 0..28_000 {
+            test.tick_fast();
+            resumed.tick(&mut schedule, []);
+            if service_station(&test.g, station).unwrap().phase != Some(Merging) {
+                break;
+            }
+        }
+        assert_ne!(
+            service_station(&test.g, station).unwrap().phase,
+            Some(Merging)
+        );
         assert_eq!(test.g.hashes(), resumed.hashes());
     }
 
