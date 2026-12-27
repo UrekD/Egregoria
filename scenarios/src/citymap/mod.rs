@@ -501,7 +501,7 @@ fn verify_wet_town(
 }
 
 const SLOT_NAME: &str = "Lesce Town · © OpenStreetMap contributors";
-const SAVE_VERSION: &str = include_str!("../../../VERSION");
+const SAVE_VERSION: &str = simulation::GAME_VERSION;
 const DRY_VARIANT: &str = "dry";
 const BUILD_REPORT: &str = "lesce_town.build.json";
 
@@ -2096,11 +2096,13 @@ mod tests {
                 );
             }
             assert_eq!(report["blueprint_sha256"].as_str().map(str::len), Some(64));
-            assert_eq!(
-                report["save_version"],
-                include_str!("../../../VERSION").trim()
-            );
             let id = SlotId::new("lesce_town").unwrap();
+            let header = Simulation::read_slot_snapshot_header(
+                &out.join("lesce_town.zip"),
+                simulation::SnapshotKind::Zip,
+            )
+            .unwrap();
+            assert_eq!(report["save_version"], header.version);
             let loaded = Simulation::load_from_slot(&out, &id).unwrap();
             assert_eq!(loaded.get_tick(), 1);
         });

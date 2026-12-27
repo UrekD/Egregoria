@@ -1113,13 +1113,13 @@ fn run_soak(ctx: &mut ScenarioCtx) -> Result<(), String> {
 
     let root = std::env::var_os("EGR_P9_LESCE_ROOT")
         .map(std::path::PathBuf::from)
-        .ok_or("set EGR_P9_LESCE_ROOT to the packaged Lesce slot root")?;
+        .ok_or("set EGR_P9_LESCE_ROOT to a save root written by `make osm-lesce` from this build")?;
     let slot = simulation::SlotId::new("lesce_osm").map_err(|error| error.to_string())?;
     let mut reference = ScenarioCtx::from_sim(
         Simulation::load_from_slot(&root, &slot).map_err(|error| error.to_string())?,
     );
     if reference.sim.get_tick() != 1048 || reference.sim.world().humans.len() != 2903 {
-        return Err("the release soak requires the packaged 0.12.0 Lesce fixture".into());
+        return Err("the release soak requires a fresh `make osm-lesce` slot from this build".into());
     }
     let stations: Vec<_> = reference
         .sim
