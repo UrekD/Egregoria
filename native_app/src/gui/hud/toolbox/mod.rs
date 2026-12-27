@@ -768,7 +768,8 @@ mod toolbar1_tests {
 
     fn find_button(ui: &Yakui, id: WidgetId, label: &str) -> Option<Rect> {
         let node = ui.dom().get(id).unwrap();
-        if node.widget.is::<ButtonWidget>() && has_text(ui, id, label) {
+        let button = node.widget.downcast_ref::<ButtonWidget>();
+        if button.is_some_and(|button| format!("{button:?}").contains(label)) {
             return Some(ui.layout_dom().get(id).unwrap().rect);
         }
         node.children

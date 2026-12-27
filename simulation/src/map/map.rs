@@ -11,11 +11,11 @@ use crate::map::{
     Building, BuildingID, BuildingKind, ConnectionError, ConnectionOutcome, CrossingEndpoint,
     CrossingWork, Environment, GrowableBusinessState, GrowableLotError, GrowableSiteState,
     Intersection, IntersectionID, JunctionRules, Lane, LaneID, LaneKind, LanePattern,
-    LaneScoringPilot, Lot, LotID, LotKind, LotLayout, MapSubscriber, MapSubscribers, ParkingSpotID,
-    ParkingSpots, PreparedBuilding, PreparedEffects, PreparedGrowableAppearance,
-    PreparedTopologyEdit, ProjectFilter, ProjectKind, Road, RoadID, RoadSegmentKind, SpatialMap,
-    SpatialMapObject, TerraformKind, TerrainChunkID, TurnID, TurnKind, UpdateType, WaterEditError,
-    Zone, ZoneCell, MAX_DECK_TILE_TESTS, ROAD_Z_OFFSET,
+    LaneScoringPilot, Lot, LotID, LotKind, LotLayout, MapSubscriber, MapSubscribers,
+    NetworkObjectID, ParkingSpotID, ParkingSpots, PreparedBuilding, PreparedEffects,
+    PreparedGrowableAppearance, PreparedTopologyEdit, ProjectFilter, ProjectKind, Road, RoadID,
+    RoadSegmentKind, SpatialMap, SpatialMapObject, TerraformKind, TerrainChunkID, TurnID, TurnKind,
+    UpdateType, WaterEditError, Zone, ZoneCell, MAX_DECK_TILE_TESTS, ROAD_Z_OFFSET,
 };
 use crate::map_dynamic::{home_search_cell, HomeChanges};
 use crate::services::garbage::AccessDependency;

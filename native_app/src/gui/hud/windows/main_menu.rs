@@ -234,6 +234,7 @@ mod tests {
         scenarios::ensure_repo_root_cwd();
         crate::init::init();
         let uiw = UiWorld::with_defaults();
+        *uiw.write::<SessionScreen>() = SessionScreen::MainMenu;
         uiw.write::<SessionState>().starting_up = false;
         let ui = show(&uiw);
         // The closing quote rejects a trailing line break.
