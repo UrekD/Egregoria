@@ -152,17 +152,19 @@ fn tool_properties(uiw: &UiWorld, sim: &Simulation, yakui_width: f32) -> bool {
         Tool::Hand => return false,
         Tool::MoveBuilding => crate::gui::move_building::properties(uiw),
         Tool::Bulldozer => {
-            let mut settings = uiw.write::<Settings>();
-            let before = *settings;
-            bulldozer_options(&mut settings);
-            if before.bulldozer_drag != settings.bulldozer_drag {
-                uiw.write::<BulldozerState>().reset_gesture();
-            }
-            if before != *settings {
-                settings.save();
-            }
-            drop(settings);
-            crate::gui::bulldozer::demolition_controls(uiw);
+            mincolumn(0.0, || {
+                let mut settings = uiw.write::<Settings>();
+                let before = *settings;
+                bulldozer_options(&mut settings);
+                if before.bulldozer_drag != settings.bulldozer_drag {
+                    uiw.write::<BulldozerState>().reset_gesture();
+                }
+                if before != *settings {
+                    settings.save();
+                }
+                drop(settings);
+                crate::gui::bulldozer::demolition_controls(uiw);
+            });
         }
         Tool::LotBrush => return false,
         Tool::TransitStop | Tool::TransitLine | Tool::Train | Tool::ParkingGarage => {
@@ -196,7 +198,7 @@ fn tool_properties(uiw: &UiWorld, sim: &Simulation, yakui_width: f32) -> bool {
             });
         }
         Tool::RoadEditor => {
-            roadedit::roadedit_properties(uiw, sim);
+            mincolumn(0.0, || roadedit::roadedit_properties(uiw, sim));
         }
         Tool::SpecialBuilding => {
             building::special_building_properties(uiw, sim);
@@ -761,7 +763,15 @@ mod toolbar1_tests {
         }
     }
 
-    fn layout(uiw: &UiWorld, sim: &Simulation, viewport: Vec2) -> (Vec<Rect>, Vec<Rect>, Vec<Rect>) {
+    fn has_text(ui: &Yakui, id: WidgetId, part: &str) -> bool {
+        let node = ui.dom().get(id).unwrap();
+        node.widget
+            .downcast_ref::<yakui::widgets::TextWidget>()
+            .is_some_and(|text| format!("{text:?}").contains(part))
+            || node.children.iter().any(|&child| has_text(ui, child, part))
+    }
+
+    fn render(uiw: &UiWorld, sim: &Simulation, viewport: Vec2) -> Yakui {
         let mut ui = Yakui::new();
         let fonts = ui.dom().get_global_or_init(Fonts::default);
         fonts.add(
@@ -778,7 +788,11 @@ mod toolbar1_tests {
         ui.start();
         new_toolbox(uiw, sim, yakui_width);
         ui.finish();
+        ui
+    }
 
+    fn layout(uiw: &UiWorld, sim: &Simulation, viewport: Vec2) -> (Vec<Rect>, Vec<Rect>, Vec<Rect>) {
+        let ui = render(uiw, sim, viewport);
         let (mut buttons, mut images) = (Vec::new(), Vec::new());
         widget_rects::<ButtonWidget>(&ui, ui.dom().root(), &mut buttons);
         widget_rects::<ImageButtonWidget>(&ui, ui.dom().root(), &mut images);
@@ -848,6 +862,83 @@ mod toolbar1_tests {
                 }
                 if selection == ToolSelection::Hand {
                     assert!(shelf.is_empty());
+                }
+            }
+        }
+    }
+
+    /// Controls of one shelf stacked on each other cannot be read or clicked.
+    #[test]
+    fn visual17_pending_edits_do_not_cover_the_tool_options() {
+        use crate::gui::roadeditor::{IntersectionComponent, RoadEditorResource};
+        use simulation::map::{BuildingID, IntersectionID, LightPolicy, RoadID, TurnPolicy};
+        use simulation::world_command::{Rejection, WorldCommand};
+        use yakui::widgets::{CheckboxWidget, TextWidget};
+
+        let (mut uiw, sim) = fixture();
+        uiw.insert(UiTextures::stub(&[
+            "roadedit_no_light",
+            "roadedit_light",
+            "roadedit_stop_sign",
+            "roadedit_auto",
+            "roadedit_left_turn",
+            "roadedit_back_turn",
+            "roadedit_crosswalk",
+            "roadedit_roundabout",
+            "roadedit_forbidden",
+            "select_triangle_under",
+        ]));
+        let size = Vec2::new(1600.0, 900.0);
+        let shelf_bottom = size.y - 90.0;
+        uiw.insert(OrbitCamera::from_camera(Camera::new(
+            geom::Vec3::ZERO,
+            size.x,
+            size.y,
+        )));
+        uiw.write::<BulldozerState>().pending_demolitions = vec![
+            WorldCommand::MapRemoveRoad(RoadID::default()),
+            WorldCommand::RemoveProp {
+                building: BuildingID::default(),
+                model: String::new(),
+                name: String::new(),
+            },
+        ];
+        {
+            let mut editor = uiw.write::<RoadEditorResource>();
+            editor.inspect = Some(IntersectionComponent {
+                id: IntersectionID::default(),
+                turn_policy: TurnPolicy::default(),
+                light_policy: LightPolicy::Auto,
+            });
+            // The one refusal that keeps Apply next to Cancel.
+            editor.placement = Some(Err(Rejection::WaterWorkLimit));
+        }
+
+        for (tool, controls) in [(Tool::Bulldozer, 5), (Tool::RoadEditor, 10)] {
+            *uiw.write::<Tool>() = tool;
+            let ui = render(&uiw, &sim, size);
+            let root = ui.dom().root();
+            let mut rects = Vec::new();
+            widget_rects::<CheckboxWidget>(&ui, root, &mut rects);
+            widget_rects::<ImageButtonWidget>(&ui, root, &mut rects);
+            widget_rects::<ButtonWidget>(&ui, root, &mut rects);
+            rects.retain(|r| r.size() != CONSTRUCTION_BUTTON_SIZE && r.max().y < shelf_bottom);
+            assert_eq!(rects.len(), controls, "{rects:?}");
+            let mut texts = Vec::new();
+            widget_rects::<TextWidget>(&ui, root, &mut texts);
+            assert!(texts.iter().all(|r| r.pos().x >= 10.0), "{texts:?}");
+            if tool == Tool::Bulldozer {
+                assert!(has_text(&ui, root, "1 site · "), "singular summary");
+            }
+            for (i, a) in rects.iter().enumerate() {
+                for b in &rects[i + 1..] {
+                    assert!(
+                        a.max().x <= b.pos().x
+                            || b.max().x <= a.pos().x
+                            || a.max().y <= b.pos().y
+                            || b.max().y <= a.pos().y,
+                        "{a:?} covers {b:?}"
+                    );
                 }
             }
         }

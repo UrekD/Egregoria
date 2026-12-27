@@ -38,6 +38,18 @@ impl UiTextures {
         }
     }
 
+    /// Names without pictures, to lay out icon buttons without a GPU.
+    #[cfg(test)]
+    pub(crate) fn stub(names: &[&str]) -> Self {
+        Self {
+            yakui_textures: names
+                .iter()
+                .map(|name| (name.to_string(), yakui::TextureId::User(0)))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
     pub fn get(&self, name: &str) -> yakui::TextureId {
         match self.yakui_textures.get(name) {
             None => panic!("Couldn't find texture (yakui) {}", name),

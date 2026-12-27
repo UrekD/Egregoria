@@ -29,7 +29,7 @@ pub struct BulldozerState {
     previous_buttons: FastSet<MouseButton>,
     press_order: Vec<MouseButton>,
     /// Demolitions and prop removals that wait for the player's confirmation.
-    pending_demolitions: Vec<WorldCommand>,
+    pub(crate) pending_demolitions: Vec<WorldCommand>,
     /// The props the drawn chunks place, handed over by the renderer.
     props: Vec<Arc<ChunkProps>>,
 }
@@ -438,7 +438,10 @@ pub(crate) fn demolition_controls(uiworld: &UiWorld) {
     });
     let mut summary = Vec::new();
     if count > 0 {
-        summary.push(format!("{count} sites · {total}"));
+        summary.push(format!(
+            "{count} {} · {total}",
+            if count == 1 { "site" } else { "sites" }
+        ));
     }
     if props > 0 {
         summary.push(format!(
@@ -446,26 +449,28 @@ pub(crate) fn demolition_controls(uiworld: &UiWorld) {
             if props == 1 { "prop" } else { "props" }
         ));
     }
-    goryak::minrow(8.0, || {
-        // A short summary ("1 prop") would leave the bar narrower than the controls beside it.
-        let min = yakui::Constraints {
-            min: yakui::Vec2::new(SUMMARY_MIN_WIDTH, 0.0),
-            max: yakui::Vec2::splat(f32::INFINITY),
-        };
-        yakui::constrained(min, || {
-            goryak::textc(goryak::on_secondary_container(), summary.join(" · "));
+    goryak::padxy(12.0, 6.0, || {
+        goryak::minrow(8.0, || {
+            // A short summary ("1 prop") would leave the bar narrower than the controls beside it.
+            let min = yakui::Constraints {
+                min: yakui::Vec2::new(SUMMARY_MIN_WIDTH, 0.0),
+                max: yakui::Vec2::splat(f32::INFINITY),
+            };
+            yakui::constrained(min, || {
+                goryak::textc(goryak::on_secondary_container(), summary.join(" · "));
+            });
+            let confirm = if count > 0 {
+                "Confirm demolition"
+            } else {
+                "Confirm removal"
+            };
+            if goryak::button_secondary(confirm).show().clicked {
+                uiworld.commands().extend(state.pending_demolitions.drain(..));
+            }
+            if goryak::button_secondary("Cancel").show().clicked {
+                state.pending_demolitions.clear();
+            }
         });
-        let confirm = if count > 0 {
-            "Confirm demolition"
-        } else {
-            "Confirm removal"
-        };
-        if goryak::button_secondary(confirm).show().clicked {
-            uiworld.commands().extend(state.pending_demolitions.drain(..));
-        }
-        if goryak::button_secondary("Cancel").show().clicked {
-            state.pending_demolitions.clear();
-        }
     });
 }
 
