@@ -263,7 +263,7 @@ fn run_paris(ctx: &mut ScenarioCtx, case: PerfCase) -> Result<MeasuredWindow, St
         ctx,
         case.warmup_ticks,
         case.measured_ticks,
-        Some(case.agents),
+        Some(ExpectedAgents::exactly(case.agents)),
         false,
         false,
         None,
@@ -516,9 +516,15 @@ struct MeasuredWindow {
     completed_steps: u64,
     measured_wall_seconds: f64,
     peak_agents: usize,
-    /// Peak residents with an active trip at the sampled rush-hour ticks.
-    active_trips: usize,
-    active_trip_samples: usize,
+    /// City clock at the start and the end of the measured window.
+    clock_start: String,
+    clock_end: String,
+    /// Residents with an active trip, over `active_trip_samples`.
+    mean_active_trips: f64,
+    min_active_trips: usize,
+    /// In order: every `ACTIVE_TRIP_SAMPLE_INTERVAL` measured ticks and after
+    /// the last one. Nothing from before the first measured tick.
+    active_trip_samples: Vec<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peak_active_vehicles: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -527,6 +533,38 @@ struct MeasuredWindow {
     junction_work: Option<JunctionWork>,
     #[serde(flatten)]
     arm: TramArmReport,
+}
+
+impl MeasuredWindow {
+    /// The commute must fill the whole window: its quietest sample decides, so
+    /// a peak at one end cannot stand for hours without traffic.
+    fn validate_active_trips(&self, real_residents: usize) -> Result<(), String> {
+        if real_residents == 0 {
+            return Err("workload calibration: rush hour had no real residents".into());
+        }
+        let minimum = real_residents.div_ceil(20);
+        if self.min_active_trips < minimum {
+            return Err(format!(
+                "workload calibration: {} to {} is not a rush hour: at least {} and on average {:.0} active trips for {real_residents} real residents; expected at least {minimum} (5%) at every sample",
+                self.clock_start, self.clock_end, self.min_active_trips, self.mean_active_trips,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Resident count a calibrated workload must keep, and how far it may move
+/// after setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExpectedAgents {
+    count: usize,
+    drift: usize,
+}
+
+impl ExpectedAgents {
+    fn exactly(count: usize) -> Self {
+        Self { count, drift: 0 }
+    }
 }
 
 fn active_vehicle_counts(sim: &Simulation, kind: Option<VehicleKind>) -> (usize, usize) {
@@ -553,24 +591,15 @@ fn active_trip_count(sim: &Simulation) -> usize {
         .count()
 }
 
-fn validate_active_trip_floor(real_residents: usize, active_trips: usize) -> Result<(), String> {
-    if real_residents == 0 {
-        return Err("workload calibration: rush hour had no real residents".into());
-    }
-    let minimum = real_residents.div_ceil(20);
-    if active_trips < minimum {
-        return Err(format!(
-            "workload calibration: rush hour had {active_trips} active trips for {real_residents} real residents; expected at least {minimum} (5%)"
-        ));
-    }
-    Ok(())
+fn clock(sim: &Simulation) -> String {
+    GameTime::new(Tick(sim.get_tick())).daytime.to_string()
 }
 
 fn measure_windows(
     ctx: &mut ScenarioCtx,
     warmup_ticks: u64,
     measured_ticks: u64,
-    expected_agents: Option<usize>,
+    expected_agents: Option<ExpectedAgents>,
     track_traffic: bool,
     track_parking_work: bool,
     opening: Option<(crate::runner::ParkingOpening, u128)>,
@@ -584,7 +613,8 @@ fn measure_windows(
     {
         return Err("benchmark window exceeds the simulation tick range".into());
     }
-    sample_workload(ctx, "setup", expected_agents)?;
+    let setup_agents = expected_agents.map(|agents| ExpectedAgents::exactly(agents.count));
+    sample_workload(ctx, "setup", setup_agents)?;
     let mut peak_agents = ctx.sim.world().humans.len();
     ctx.run_ticks_observed(warmup_ticks, |sim| {
         peak_agents = peak_agents.max(sim.world().humans.len())
@@ -613,17 +643,17 @@ fn measure_windows(
     let mut fleet_error = None;
     let mut parking_work =
         track_parking_work.then(|| crate::runner::ParkingWorkload::new(&ctx.sim));
-    let mut peak_active_trips = active_trip_count(&ctx.sim);
-    let mut active_trip_samples = 1usize;
+    let clock_start = clock(&ctx.sim);
+    let mut measured_tick = 0;
+    let mut active_trip_samples = Vec::new();
     ctx.enable_perf_timings();
     junction_work::begin(&arm.junctions);
     let start = Instant::now();
     let completed_steps = ctx.run_ticks_observed(measured_ticks, |sim| {
         peak_agents = peak_agents.max(sim.world().humans.len());
-        if sim.get_tick() % ACTIVE_TRIP_SAMPLE_INTERVAL == 0 {
-            let active = active_trip_count(sim);
-            peak_active_trips = peak_active_trips.max(active);
-            active_trip_samples += 1;
+        measured_tick += 1;
+        if measured_tick % ACTIVE_TRIP_SAMPLE_INTERVAL == 0 || measured_tick == measured_ticks {
+            active_trip_samples.push(active_trip_count(sim));
         }
         if track_traffic || kind.is_some() {
             let (active, matching) = active_vehicle_counts(sim, kind);
@@ -654,33 +684,28 @@ fn measure_windows(
             .extra
             .extend(workload.finish(&ctx.sim));
     }
-    let final_active = active_trip_count(&ctx.sim);
-    peak_active_trips = peak_active_trips.max(final_active);
-    active_trip_samples += 1;
-    let window = MeasuredWindow {
+    let sample_count = active_trip_samples.len().max(1);
+    Ok(MeasuredWindow {
         completed_steps,
         measured_wall_seconds,
         peak_agents,
-        active_trips: peak_active_trips,
+        clock_start,
+        clock_end: clock(&ctx.sim),
+        mean_active_trips: active_trip_samples.iter().sum::<usize>() as f64 / sample_count as f64,
+        min_active_trips: active_trip_samples.iter().copied().min().unwrap_or(0),
         active_trip_samples,
         peak_active_vehicles,
         peak_active_passenger_vehicles,
         rss_after_warmup_kib,
         junction_work,
         arm,
-    };
-    if is_rush_hour_window(warmup_ticks, measured_ticks) {
-        // Use the final real population reported by the benchmark, including
-        // when a long-running city has gained or lost residents naturally.
-        validate_active_trip_floor(ctx.sim.world().humans.len(), window.active_trips)?;
-    }
-    Ok(window)
+    })
 }
 
 fn sample_workload(
     ctx: &mut ScenarioCtx,
     label: &str,
-    expected_agents: Option<usize>,
+    expected_agents: Option<ExpectedAgents>,
 ) -> Result<(), String> {
     let mut extra = BTreeMap::new();
     if let Ok(load_avg) = std::fs::read_to_string("/proc/loadavg") {
@@ -704,11 +729,11 @@ fn sample_workload(
     drop(map);
 
     let world = ctx.sim.world();
-    if let Some(expected) = expected_agents {
+    if let Some(ExpectedAgents { count, drift }) = expected_agents {
         let actual = world.humans.len();
-        if actual != expected {
+        if actual.abs_diff(count) > drift {
             return Err(format!(
-                "workload calibration: {label} had {actual} residents, expected {expected}"
+                "workload calibration: {label} had {actual} residents, expected {count} (up to {drift} more or fewer)"
             ));
         }
     }
@@ -758,8 +783,9 @@ const GRID_SPACING_M: f32 = 280.0;
 const GRID_ORIGIN: geom::Vec2 = vec2(5_200.0, 900.0);
 const CHUNK_M: f32 = 512.0;
 const MAX_TERRAIN_CHUNKS: u16 = 80;
-const RUSH_HOUR_WARMUP_TICKS: u64 = 2_000;
-const RUSH_HOUR_MEASURED_TICKS: u64 = 10_000;
+/// Windows from this length on are calibrated benchmark results, not smoke runs.
+const ACTIVITY_WARMUP_TICKS: u64 = 2_000;
+const ACTIVITY_MEASURED_TICKS: u64 = 10_000;
 const ACTIVE_TRIP_SAMPLE_INTERVAL: u64 = 100;
 const LAYOUT_START_TICK: u64 = 5 * TICKS_PER_MINUTE;
 const EMPLOYER: &str = "clothes-store";
@@ -800,18 +826,23 @@ impl GridFixture {
             workload_revision: 1,
             minimum_employed: case.agents.div_ceil(2),
             minimum_peak_active_vehicles: case.agents.div_ceil(20),
-            activity_floors_checked: is_rush_hour_window(
-                case.warmup_ticks,
-                case.measured_ticks,
-            ),
+            activity_floors_checked: case.warmup_ticks >= ACTIVITY_WARMUP_TICKS
+                && case.measured_ticks >= ACTIVITY_MEASURED_TICKS,
         }
     }
 }
 
-/// A long-running city is allowed to gain or lose residents naturally. Short
+/// A long-running city may gain or lose 1% of its residents naturally. Short
 /// smoke windows retain the exact-count calibration check.
-fn expected_layout_agents(fixture: &GridFixture, case: PerfCase) -> Option<usize> {
-    (!fixture.activity_floors_checked).then_some(case.agents)
+fn expected_layout_agents(fixture: &GridFixture, case: PerfCase) -> ExpectedAgents {
+    ExpectedAgents {
+        count: case.agents,
+        drift: if fixture.activity_floors_checked {
+            case.agents.div_ceil(100)
+        } else {
+            0
+        },
+    }
 }
 
 /// Smallest grid side from `min_side` whose roads have `lots` lots.
@@ -832,10 +863,6 @@ fn terrain_chunks(side: usize) -> Result<u16, String> {
             "a {side}-junction grid does not fit the {MAX_TERRAIN_CHUNKS}-chunk terrain"
         )),
     }
-}
-
-fn is_rush_hour_window(warmup_ticks: u64, measured_ticks: u64) -> bool {
-    warmup_ticks >= RUSH_HOUR_WARMUP_TICKS && measured_ticks >= RUSH_HOUR_MEASURED_TICKS
 }
 
 /// Build a flat, connected commute fixture with the same setup clock across populations.
@@ -872,13 +899,15 @@ fn run_layout(
         &mut ctx,
         case.warmup_ticks,
         case.measured_ticks,
-        expected_layout_agents(&fixture, case),
+        Some(expected_layout_agents(&fixture, case)),
         true,
         false,
         None,
         arm,
     )?;
     if fixture.activity_floors_checked {
+        // Final real residents, not the display-scaled population.
+        window.validate_active_trips(ctx.sim.world().humans.len())?;
         validate_activity(&ctx.samples, &fixture, window.peak_active_vehicles.unwrap())?;
     }
     report(ctx, Workload::Grid { case, fixture }, window)
@@ -1173,7 +1202,10 @@ pub struct BenchmarkReport {
     seed: u64,
     slot_digest: Option<String>,
     save_ms: f64,
+    /// Before the closing save of the grid and Paris benchmarks, as in reports
+    /// from before that save existed. `bench-slot` has always included its save.
     peak_rss_kib: Option<u64>,
+    /// The whole run, with the save.
     peak_memory_bytes: Option<u64>,
     work_units: Option<f64>,
     capped_query_rate: Option<f64>,
@@ -1202,16 +1234,15 @@ pub struct BenchmarkReport {
 
 fn report(
     mut ctx: ScenarioCtx,
-    /// Before the closing save of the grid and Paris benchmarks, as in reports
-    /// from before that save existed. `bench-slot` has always included its save.
     workload: Workload,
-    /// The whole run, with the save.
     window: MeasuredWindow,
 ) -> Result<BenchmarkReport, String> {
+    let peak_rss_kib = memory_kib("VmHWM");
     let save_ms = match &workload {
         Workload::Slot { save_encode_ms, .. } => *save_encode_ms,
         _ => measure_save(&ctx.sim)?,
     };
+    let peak_memory_bytes = memory_kib("VmHWM").map(|kib| kib.saturating_mul(1024));
     let timings = ctx
         .take_measured_timings()
         .ok_or("missing measured timings")?;
@@ -1237,12 +1268,10 @@ fn report(
         .sim
         .world()
         .humans
-    let peak_rss_kib = memory_kib("VmHWM");
         .values()
         .filter(|human| human.work.is_some())
         .count();
     measured.ticks_per_sec = if window.measured_wall_seconds > 0.0 {
-    let peak_memory_bytes = memory_kib("VmHWM").map(|kib| kib.saturating_mul(1024));
         window.completed_steps as f64 / window.measured_wall_seconds
     } else {
         0.0
@@ -1284,6 +1313,7 @@ fn report(
             .extra
             .remove(P95_MS_PER_TICK)
             .ok_or("missing measured p95")?,
+        // Also stays in `extra`, where scripts/perf reads it.
         p99_ms_per_tick: measured
             .extra
             .get(P99_MS_PER_TICK)
@@ -1317,7 +1347,6 @@ fn memory_kib(_field: &str) -> Option<u64> {
             let (field, value) = line.split_once(':')?;
             if field == _field {
                 value.split_whitespace().next()?.parse().ok()
-        // Also stays in `extra`, where scripts/perf reads it.
             } else {
                 None
             }
@@ -1540,9 +1569,12 @@ mod tests {
                 .unwrap();
             ctx.set_sim_policy(policy);
             let mut checkpoints = Vec::new();
+            // A resume builds a new schedule, whose kernel counters start at zero.
+            let mut kernels = Vec::new();
             for step in 1..=ticks / 100 {
                 ctx.run_ticks(100);
                 if let Some(resume_on) = resume_on.filter(|_| step == ticks / 200) {
+                    kernels.push((workers, ctx.kernel_stats()));
                     ctx.set_sim_workers(NonZeroUsize::new(resume_on).unwrap())
                         .unwrap();
                     ctx.reload().unwrap();
@@ -1574,12 +1606,9 @@ mod tests {
                 let label = format!(
                     "{name}: {workers} workers, {policy:?}, resume on {resume:?}, tick {}",
                     expected.0
-            // A resume builds a new schedule, whose kernel counters start at zero.
-            let mut kernels = Vec::new();
                 );
                 assert_eq!(actual.0, expected.0, "{label}");
                 assert_eq!(actual.1, expected.1, "{label}");
-                    kernels.push((workers, ctx.kernel_stats()));
                 if resume.is_none() {
                     assert_eq!(actual.2, expected.2, "{label}");
                 }
@@ -2172,6 +2201,9 @@ mod tests {
             assert_eq!(report["slot_digest"], expected);
             assert_eq!(report["arm"], "zero-tram");
             assert_eq!(report["tape_digests"].as_array().unwrap().len(), 1);
+            // scripts/perf reads the bench-slot p99 from `extra`.
+            assert!(report["p99_ms_per_tick"].is_number(), "{report}");
+            assert_eq!(report["extra"]["p99_ms_per_tick"], report["p99_ms_per_tick"]);
             Ok::<_, String>(())
         })();
         std::fs::remove_dir_all(&root).unwrap();
@@ -2204,9 +2236,6 @@ mod tests {
         assert_eq!(report["initial_agents"], 4);
         assert_eq!(report["peak_agents"], 4);
         assert_eq!(report["actual_agents"], 4);
-            // scripts/perf reads the bench-slot p99 from `extra`.
-            assert!(report["p99_ms_per_tick"].is_number(), "{report}");
-            assert_eq!(report["extra"]["p99_ms_per_tick"], report["p99_ms_per_tick"]);
         assert_eq!(report["persons_per_agent"], 4);
         assert_eq!(report["initial_population"], 16);
         assert_eq!(report["peak_population"], 16);
@@ -2284,10 +2313,38 @@ mod tests {
             workers: 1,
         };
         let fixture = GridFixture::new(PerfLayout::Compact, case);
-        assert_eq!(expected_layout_agents(&fixture, case), None);
+        assert_eq!(
+            expected_layout_agents(&fixture, case),
+            ExpectedAgents { count: 4, drift: 1 }
+        );
+        case.agents = 40_000;
+        let fixture = GridFixture::new(PerfLayout::Compact, case);
+        assert_eq!(
+            expected_layout_agents(&fixture, case),
+            ExpectedAgents { count: 40_000, drift: 400 }
+        );
         case.measured_ticks = 1;
         let fixture = GridFixture::new(PerfLayout::Compact, case);
-        assert_eq!(expected_layout_agents(&fixture, case), Some(4));
+        assert_eq!(
+            expected_layout_agents(&fixture, case),
+            ExpectedAgents::exactly(40_000)
+        );
+    }
+
+    #[test]
+    fn scale_baseline_window_bounds_the_resident_drift() {
+        let mut ctx = ScenarioCtx::new(smoke::OPTIONS);
+        grid_city(&mut ctx, vec2(700.0, 700.0), 2, 2, 160.0);
+        setup_houses(&mut ctx, 4).unwrap();
+        let mut sample = |count, drift| {
+            sample_workload(&mut ctx, "measured", Some(ExpectedAgents { count, drift }))
+        };
+        assert!(sample(5, 1).is_ok());
+        assert!(sample(3, 1).is_ok());
+        for count in [2, 6] {
+            let error = sample(count, 1).unwrap_err();
+            assert!(error.contains("measured had 4 residents"), "{error}");
+        }
     }
 
     #[test]
@@ -2321,8 +2378,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report["real_residents"], 4);
-        assert!(report["active_trips"].is_number());
+        assert_eq!(report["active_trip_samples"].as_array().unwrap().len(), 1);
+        assert_eq!(report["clock_start"], "1d 08:05");
+        assert_eq!(report["clock_end"], "1d 08:05");
         for key in [
+            "mean_active_trips",
+            "min_active_trips",
             "ticks_per_sec",
             "mean_ms_per_tick",
             "p95_ms_per_tick",
@@ -2332,17 +2393,73 @@ mod tests {
         ] {
             assert!(report.get(key).is_some(), "missing {key}: {report}");
         }
+        assert_eq!(report["extra"]["p99_ms_per_tick"], report["p99_ms_per_tick"]);
+    }
+
+    /// A saved city may be measured at any hour: the commute floor is for the
+    /// grid benchmark, whose clock the benchmark sets itself.
+    #[test]
+    fn scale_baseline_saved_city_reports_a_quiet_night() {
+        let mut ctx = ScenarioCtx::new(smoke::OPTIONS);
+        grid_city(&mut ctx, vec2(700.0, 700.0), 2, 2, 160.0);
+        setup_houses(&mut ctx, 4).unwrap();
+        ctx.sim.apply_commands(&[WorldCommand::SetGameTime(GameTime::new(Tick(
+            15 * prototypes::TICKS_PER_HOUR,
+        )))]);
+        let root = std::env::temp_dir().join(format!("scale-night-slot-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let slot = SlotId::new("night").unwrap();
+        let report = ctx
+            .sim
+            .save_to_slot(&root, &slot, SnapshotRevision::new(1))
+            .map_err(|error| error.to_string())
+            .and_then(|_| bench_slot(&root, &slot, 2_000, 10_000));
+        std::fs::remove_dir_all(&root).unwrap();
+        let report = serde_json::to_value(report.unwrap()).unwrap();
+        assert_eq!(report["completed_steps"], 10_000);
+        assert_eq!(report["warmup"]["tick"], 15 * prototypes::TICKS_PER_HOUR + 2_000);
+    }
+
+    /// The peak of the first sample must not carry a window that runs on into
+    /// the quiet late morning.
+    #[test]
+    fn scale_baseline_refuses_a_window_after_the_commute() {
+        let run = |warmup_ticks| {
+            let case = PerfCase {
+                agents: 200,
+                warmup_ticks,
+                measured_ticks: 10_000,
+                workers: 1,
+            };
+            benchmark_layout(case, PerfLayout::Growing)
+        };
+        let error = run(10_000).err().expect("accepted a window after the commute");
+        assert!(error.contains("not a rush hour"), "{error}");
+        assert!(error.contains("1d 09:45 to 1d 11:25"), "{error}");
+
+        let report = serde_json::to_value(run(3_000).unwrap()).unwrap();
+        assert_eq!(report["clock_start"], "1d 08:35");
+        assert_eq!(report["clock_end"], "1d 10:15");
+        assert_eq!(report["active_trip_samples"].as_array().unwrap().len(), 100);
+        let minimum = report["min_active_trips"].as_u64().unwrap();
+        assert!(minimum >= 10, "{report}");
+        assert!(report["mean_active_trips"].as_f64().unwrap() >= minimum as f64);
     }
 
     #[test]
-    fn scale_baseline_rush_hour_floor_uses_real_residents() {
-        assert!(validate_active_trip_floor(100, 5).is_ok());
-        let error = validate_active_trip_floor(100, 4)
-            .err()
-            .expect("accepted fewer than five percent travelling");
+    fn scale_baseline_rush_hour_floor_uses_the_quietest_sample() {
+        let mut ctx = ScenarioCtx::new(smoke::OPTIONS);
+        let mut window = measure_windows(
+            &mut ctx, 0, 1, None, false, false, None, TramArmReport::default(),
+        ).unwrap();
+        window.mean_active_trips = 50.0;
+        window.min_active_trips = 5;
+        assert!(window.validate_active_trips(100).is_ok());
+        assert!(window.validate_active_trips(101).is_err());
+        assert!(window.validate_active_trips(0).is_err());
+        window.min_active_trips = 4;
+        let error = window.validate_active_trips(100).unwrap_err();
         assert!(error.contains("5%"), "{error}");
-        assert!(validate_active_trip_floor(101, 5).is_err());
-        assert!(validate_active_trip_floor(0, 0).is_err());
     }
 
     #[test]
@@ -2386,4 +2503,3 @@ mod tests {
         }
     }
 }
-        assert_eq!(report["extra"]["p99_ms_per_tick"], report["p99_ms_per_tick"]);
