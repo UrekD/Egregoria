@@ -26,7 +26,8 @@ cargo test --locked -p scenarios --test p8_connections -- --ignored --list
 cargo test --locked -p simulation --test p8_transport -- --ignored --nocapture --test-threads=1
 cargo test --locked -p scenarios --test p8_connections p8_bus_stock_reduction -- --ignored --nocapture
 
-# Copy or generate the two named diagnostic slot families in this directory.
+# Generate the two named diagnostic slot families in this directory with the
+# current build. Archived slots from older versions are refused.
 export P8_W0_SLOT_ROOT=/absolute/path/to/private/diagnostic-slots
 cargo test --locked -p scenarios --test p8_connections p8_slot_stock_traces -- --ignored --nocapture
 
