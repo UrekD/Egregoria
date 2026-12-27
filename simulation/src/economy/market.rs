@@ -1456,16 +1456,25 @@ impl TieredMatcher<'_> {
             if self.match_company(search.company, search.minimum).is_err() {
                 return;
             }
-            self.tiers.continuation.as_mut().unwrap().applicant = None;
+            let progress = self.tiers.continuation.as_mut().unwrap();
+            progress.applicant = None;
+            progress.ordinary[search.minimum as usize] = Some(search.company);
             self.tiers.match_cursor = Some(search.company);
             next = Some(search.company);
             employers_left -= 1;
         }
-        for tier in JobTier::DESCENDING {
+        // One search can outlast a pass when nobody in the pool can reach the
+        // vacancy. Once it ends unfilled, the other tiers go before the next one.
+        let unfilled = resume.filter(|_| self.work.hires == hires);
+        let mut tiers = JobTier::DESCENDING;
+        if let Some(search) = unfilled {
+            tiers.rotate_left(JobTier::DESCENDING.len() - search.minimum as usize);
+        }
+        for tier in tiers {
             // An unfillable graduate vacancy must not spend every Basic
             // window. Bound employer visits per tier, sharing the scan and
             // hire caps. Finish an interrupted window before starting over.
-            if resume.is_some_and(|search| {
+            if unfilled.is_none() && resume.is_some_and(|search| {
                 search.minimum < tier
                     && self.tiers.openings_by_tier[search.minimum as usize].contains(&search.company)
             }) {
@@ -1478,6 +1487,11 @@ impl TieredMatcher<'_> {
             if !resumed && self.work.hires == hires {
                 employers_left = self.employer_budget;
                 cursor = start;
+            }
+            // The common cursor follows the interrupted tier, so an unfilled
+            // pass continues each tier from its own last completed employer.
+            if unfilled.is_some() && self.work.hires == hires {
+                cursor = self.tiers.continuation.as_ref().unwrap().ordinary[tier as usize];
             }
             while !self.out_of_hires() && employers_left > 0 && self.has_applicants(tier) {
                 let companies = Self::employer_window(
@@ -1494,10 +1508,13 @@ impl TieredMatcher<'_> {
                     }
                     cursor = Some(company);
                     self.tiers.match_cursor = cursor;
+                    self.tiers.continuation.as_mut().unwrap().ordinary[tier as usize] = cursor;
                 }
                 // Rotate to the end of the shortest visited prefix, counting
                 // wraparound, so a no-hire pass still advances every tier.
-                if let Some(last) = cursor.filter(|_| self.work.hires == hires && employers_left == 0) {
+                if let Some(last) = cursor.filter(|_| {
+                    unfilled.is_none() && self.work.hires == hires && employers_left == 0
+                }) {
                     let order = |id| (Some(id) <= start, id);
                     if next.is_none_or(|id| order(last) < order(id)) {
                         next = Some(last);
@@ -4493,6 +4510,11 @@ mod routing_fix {
 
     fn firm(sim: &mut Simulation, name: &str, y: f32, max_workers: u32) -> CompanyID {
         let x = if name == "office-l1" { 330. } else { 230. };
+        firm_at(sim, name, vec2(x, y), max_workers)
+    }
+
+    fn firm_at(sim: &mut Simulation, name: &str, at: Vec2, max_workers: u32) -> CompanyID {
+        let (x, y) = (at.x, at.y);
         let proto = GoodsCompanyID::new(name).prototype();
         let ProjectKind::Road(road) = sim
             .map()
@@ -4591,6 +4613,60 @@ mod routing_fix {
             assert!(sim.world.companies[office].workers.0.is_empty());
             assert!(sim.world.companies[isolated].workers.0.is_empty());
             assert_eq!(sim.world.companies[reachable].workers.0, [worker]);
+        });
+    }
+
+    fn graduates(sim: &mut Simulation, house: BuildingID, count: u32) {
+        for _ in 0..count {
+            let id = resident(sim, house);
+            sim.write::<Demography>().lives.get_mut(&id).unwrap().edu = EduLevel::Tertiary;
+            labor::on_education_changed(&sim.resources, id, EduLevel::Tertiary);
+        }
+    }
+
+    #[test]
+    fn unfillable_searches_longer_than_a_pass_leave_basic_jobs_open_to_applicants() {
+        let (mut ctx, house) = streets(25);
+        let sim = &mut ctx.g;
+        graduates(sim, house, 25);
+        // Each office search checks every graduate over several passes, and
+        // sixteen offices leave room for a second one in the same window.
+        let offices: Vec<_> = (0..16)
+            .map(|i| firm_at(sim, "office-l1", vec2(200. + 40. * i as f32, 300.), 2))
+            .collect();
+        let shop = firm(sim, "commercial-l1", 100., 1);
+        compare(sim, |sim| {
+            for _ in 0..128 {
+                update(sim);
+            }
+            for &office in &offices {
+                assert!(sim.world.companies[office].workers.0.is_empty());
+            }
+            assert_eq!(sim.world.companies[shop].workers.0.len(), 1);
+        });
+    }
+
+    #[test]
+    fn unfillable_basic_searches_leave_a_later_graduate_job_open_to_applicants() {
+        let (mut ctx, house) = streets(25);
+        let sim = &mut ctx.g;
+        graduates(sim, house, 25);
+        for i in 0..16 {
+            firm_at(sim, "commercial-l1", vec2(200. + 40. * i as f32, 300.), 1);
+        }
+        crate::tests::reseat(sim);
+        for _ in 0..8 {
+            update(sim);
+        }
+        let office = firm(sim, "office-l1", 100., 1);
+        assert!(jobtiers::on_slots_changed(sim, office, 1));
+        compare_pending(sim, |sim| {
+            let search = sim.read::<JobTiers>().continuation.as_ref().unwrap().applicant;
+            assert_eq!(search.unwrap().minimum, JobTier::Basic);
+            for _ in 0..128 {
+                update(sim);
+            }
+            assert_eq!(sim.world.companies[office].workers.0.len(), 1);
         });
     }
 

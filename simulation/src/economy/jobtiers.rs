@@ -130,6 +130,8 @@ pub(crate) struct MatchContinuation {
     pub reverse: [Option<CompanyID>; 3],
     pub forward_donor: DonorCursor,
     pub reverse_donor: DonorCursor,
+    /// Last employer whose ordinary search completed, by tier.
+    pub ordinary: [Option<CompanyID>; 3],
     pub applicant: Option<ApplicantSearch>,
 }
 
@@ -478,11 +480,18 @@ impl WireDecode for JobTiers {
             for cursor in &mut reverse {
                 *cursor = r.option(slot_key)?;
             }
+            let forward_donor = DonorCursor::decode(r)?;
+            let reverse_donor = DonorCursor::decode(r)?;
+            let mut ordinary = [None; 3];
+            for cursor in &mut ordinary {
+                *cursor = r.option(slot_key)?;
+            }
             Some(MatchContinuation {
                 priority,
                 reverse,
-                forward_donor: DonorCursor::decode(r)?,
-                reverse_donor: DonorCursor::decode(r)?,
+                forward_donor,
+                reverse_donor,
+                ordinary,
                 applicant: r.option(|r| {
                     Ok(ApplicantSearch {
                         company: slot_key(r)?,
