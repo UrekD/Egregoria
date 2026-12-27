@@ -527,7 +527,7 @@ impl NetworkReservations {
 /// fresh pass sees first hires and closures without waiting for a map edit.
 #[derive(Default)]
 pub struct ActiveRetailIndex {
-    cells: BTreeMap<(i32, i32), Vec<Vec2>>,
+    cells: BTreeMap<(i32, i32), Vec<(Vec2, BuildingID)>>,
 }
 
 impl ActiveRetailIndex {
@@ -548,7 +548,11 @@ impl ActiveRetailIndex {
                     .is_some_and(|business| business.company == id)
             {
                 let door = building.door_pos.xy();
-                index.cells.entry(Self::cell(door)).or_default().push(door);
+                index
+                    .cells
+                    .entry(Self::cell(door))
+                    .or_default()
+                    .push((door, building.id));
             }
         }
         index
@@ -563,13 +567,56 @@ impl ActiveRetailIndex {
         self.nearby(door).next().is_some()
     }
 
-    pub(crate) fn nearby(&self, door: Vec2) -> impl Iterator<Item = Vec2> + '_ {
+    /// Keep the radius test as a spatial filter. A home can use a shop
+    /// on foot, on a running line or with one of its residents' cars.
+    pub(crate) fn reachable_stores<'a>(
+        &'a self,
+        sim: &'a Simulation,
+        home: &'a Building,
+    ) -> impl Iterator<Item = Vec2> + 'a {
+        self.nearby(home.door_pos.xy())
+            .filter_map(move |(door, id)| {
+                let map = sim.map();
+                let store = map.get(id)?;
+                let mut walking = sim.write::<crate::economy::WalkingComponents>();
+                let reachable = crate::map_dynamic::any_mode_reaches(
+                    &map,
+                    &mut walking,
+                    home.door_pos,
+                    store,
+                    None,
+                    Some(&sim.read::<crate::map_dynamic::Transit>()),
+                ) || sim
+                    .read::<BuildingInfos>()
+                    .get(home.id)
+                    .into_iter()
+                    .flat_map(|info| &info.residents)
+                    .filter_map(|resident| match resident {
+                        crate::SoulID::Human(id) => sim.get(*id)?.router.personal_car,
+                        _ => None,
+                    })
+                    .filter_map(|car| sim.get(car))
+                    .any(|car| {
+                        crate::map_dynamic::any_mode_reaches(
+                            &map,
+                            &mut walking,
+                            home.door_pos,
+                            store,
+                            Some((car.trans.pos, &sim.resources)),
+                            None,
+                        )
+                    });
+                reachable.then_some(door)
+            })
+    }
+
+    fn nearby(&self, door: Vec2) -> impl Iterator<Item = (Vec2, BuildingID)> + '_ {
         let (x, y) = Self::cell(door);
         (x.saturating_sub(1)..=x.saturating_add(1))
             .flat_map(move |x| (y.saturating_sub(1)..=y.saturating_add(1)).map(move |y| (x, y)))
             .filter_map(|cell| self.cells.get(&cell))
             .flatten()
             .copied()
-            .filter(move |store| store.distance2(door) <= RETAIL_ACCESS_RADIUS_M.powi(2))
+            .filter(move |(store, _)| store.distance2(door) <= RETAIL_ACCESS_RADIUS_M.powi(2))
     }
 }

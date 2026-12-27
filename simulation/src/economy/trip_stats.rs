@@ -151,6 +151,7 @@ fn discard_legacy_timeouts<'de, D: serde::Deserializer<'de>>(
 }
 
 pub(crate) fn on_start(router: &mut Router) {
+    router.clear_trip_origin();
     router.trip_start = None;
     router.trip_mode = TripProgress::Walk;
 }
@@ -162,6 +163,7 @@ pub(crate) fn on_arrival(router: &mut Router, resources: &Resources) {
 
 pub fn on_arrival_by_mode(router: &mut Router, resources: &Resources, mode: TripMode) {
     let purpose = std::mem::take(&mut router.trip_purpose);
+    router.clear_trip_origin();
     let Some(start) = router.trip_start.take() else {
         return;
     };

@@ -1063,6 +1063,63 @@ mod tests {
     }
 
     #[test]
+    fn p12_interrupted_basket_replans_and_refunds_exactly_once_after_reload() {
+        use crate::map_dynamic::{
+            routing_changed_system, routing_update_system, Destination, RoutingStep,
+        };
+        let (mut test, id, home) = street();
+        let (shop, seller) = business(&mut test, 230.0, "commercial-l1");
+        let retail = ItemID::new("retail-goods");
+        shelf(&test, seller, retail, 5);
+        due(&mut test, id);
+        test.tick_fast();
+        assert_eq!(test.g.read::<Market>().capital(seller, retail), 0);
+        let basket = test.g.get(id).unwrap().household.basket.unwrap();
+
+        // Between reservation and pickup the shopper is cut off from
+        // both the store and any car parked on the home street.
+        test.build_roads(&[vec3(100.0, 500.0, 0.0), vec3(420.0, 500.0, 0.0)]);
+        let door = test.g.map().get(shop).unwrap().door_pos;
+        test.g.world.edit_human(id, |h| {
+            h.location = Location::Outside;
+            h.trans.pos = vec3(200.0, 500.0, 0.0);
+            h.router.set_test_route(
+                Destination::Building(shop),
+                vec![
+                    RoutingStep::GetOutBuilding(home),
+                    RoutingStep::WalkTo(door),
+                    RoutingStep::GetInBuilding(shop),
+                ],
+            );
+        });
+        let (world, res) = test.g.world_res();
+        routing_update_system(world, res);
+        assert!(world.humans[id].router.target_dest.is_some());
+        assert_eq!(world.humans[id].household.basket, Some(basket));
+        let mut resumed: Simulation = Bincode::decode(&Bincode::encode(&test.g).unwrap()).unwrap();
+        for sim in [&mut test.g, &mut resumed] {
+            let (world, res) = sim.world_res();
+            routing_changed_system(world, res);
+            assert!(world.humans[id].router.target_dest.is_none());
+            for _ in 0..2 {
+                world.humans[id].decision.wait = 0;
+                crate::souls::human::update_decision_system(world, res);
+            }
+            assert!(world.humans[id].household.basket.is_none());
+            let market = res.read::<Market>();
+            assert_eq!(market.capital(seller, retail), 5);
+            assert_eq!(
+                market.basket_failures()[&super::BasketFailure::RouteInterrupted],
+                1
+            );
+            assert!(!res
+                .read::<super::HouseholdClaims>()
+                .baskets
+                .contains_key(&seller));
+        }
+    }
+
+    #[test]
     fn e1_expiry_and_despawn_refund_in_flight_pickups_once() {
         for failure in ["expiry", "despawn", "route"] {
             let (mut test, id, _) = street();

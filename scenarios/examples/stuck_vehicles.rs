@@ -542,7 +542,9 @@ fn classify(
             RoutingStep::Unpark(..) => "Unpark",
             RoutingStep::GetInVehicle(..) => "GetInVehicle",
             RoutingStep::GetOutVehicle(..) => "GetOutVehicle",
-            RoutingStep::WalkTo(..) | RoutingStep::WalkProperty(..) => "WalkTo",
+            RoutingStep::WalkTo(..)
+            | RoutingStep::WalkProperty(..)
+            | RoutingStep::WalkFromParking(..) => "WalkTo",
             RoutingStep::GetInBuilding(..) => "GetInBuilding",
             RoutingStep::GetOutBuilding(..) => "GetOutBuilding",
             RoutingStep::WaitAtStop { .. } => "WaitAtStop",

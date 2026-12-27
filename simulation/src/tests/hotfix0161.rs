@@ -329,3 +329,121 @@ fn idle_line_does_not_make_a_cut_off_destination_reachable() {
         "a line with a running bus did not make the cut-off park reachable"
     );
 }
+
+#[test]
+fn p12_retail_requires_access_and_counts_connected_shops() {
+    for (y, expected) in [(70.0, false), (145.0, true)] {
+        let (mut test, id, home) = street();
+        set_car(&mut test, id, false);
+        let (_, seller) = business_at(&mut test, vec2(300.0, y), "commercial-l1");
+        let SoulID::GoodsCompany(company) = seller else {
+            unreachable!()
+        };
+        crate::tests::staff(&mut test.g, company, id);
+        let report = crate::diagnostics::building_diagnostics(&test.g, home).unwrap();
+        assert_eq!(report.retail_access, Some(expected));
+    }
+}
+
+#[test]
+fn p12_hiring_skips_isolated_applicants_and_keeps_their_orders() {
+    use crate::economy::Market;
+    use prototypes::ItemID;
+    let (mut test, near_id, _home) = street();
+    set_car(&mut test, near_id, false);
+    // A second house on the lower street's side: cut off from the employer's
+    // sidewalk component by the road gap itself.
+    let south = test.build_house_near(vec2(330.0, 30.0));
+    let far_id = spawn_human(&mut test.g, south).unwrap();
+    set_car(&mut test, far_id, false);
+    let (workplace, employer) = business_at(&mut test, vec2(300.0, 145.0), "clinic");
+    // Fixture guard: the far applicant must genuinely be cut off from the
+    // employer (carless, no transit), or this test proves nothing.
+    {
+        let (world, resources) = test.g.world_res();
+        let map = resources.read::<map::Map>();
+        let mut walking = resources.write::<crate::economy::WalkingComponents>();
+        let far_home = map.get(world.humans[far_id].home.house).unwrap();
+        let work = map.get(workplace).unwrap();
+        assert!(
+            !crate::map_dynamic::any_mode_reaches(
+                &map,
+                &mut walking,
+                far_home.door_pos,
+                work,
+                None,
+                None
+            ),
+            "fixture error: the far applicant is not cut off from the employer"
+        );
+    }
+    let _ = workplace;
+    let SoulID::GoodsCompany(_company) = employer else {
+        panic!("the employer has no company");
+    };
+
+    let tick = test.g.read::<GameTime>().tick;
+    let trades = {
+        let (world, resources) = test.g.world_res();
+        let mut market = resources.write::<Market>();
+        market.prepare_legacy_job_matches(world, resources, ItemID::new("job-opening"), tick)
+    };
+    let hired_near = trades
+        .iter()
+        .any(|t| t.buyer.0 == SoulID::Human(near_id) && t.seller.0 == employer);
+    let hired_far = trades
+        .iter()
+        .any(|t| t.buyer.0 == SoulID::Human(far_id) && t.seller.0 == employer);
+    assert!(
+        !hired_far,
+        "an applicant isolated across the road was hired despite no route"
+    );
+    assert!(
+        hired_near,
+        "the reachable applicant was not hired: {trades:?}"
+    );
+    let applies = |test: &TestCtx, human| {
+        test.g.read::<Market>().inner()[&ItemID::new("job-opening")]
+            .buy_order(SoulID::Human(human))
+            .is_some()
+    };
+    assert!(
+        applies(&test, far_id),
+        "the skipped applicant's application was removed"
+    );
+}
+
+#[test]
+fn p12_a_failed_pickup_walk_can_switch_to_the_household_car() {
+    use crate::map_dynamic::{
+        routing_changed_system, routing_update_system, walking_route_distance, Destination,
+        RoutingStep,
+    };
+    use prototypes::ItemID;
+    let (mut test, id, home) = street();
+    set_car(&mut test, id, true);
+    let (shop, _) = business_at(&mut test, vec2(300.0, 70.0), "commercial-l1");
+    let start = test.g.map().get(home).unwrap().door_pos;
+    let end = test.g.map().get(shop).unwrap().door_pos;
+    assert!(walking_route_distance(&test.g.map(), start, end).is_none());
+    let (world, res) = test.g.world_res();
+    let h = &mut world.humans[id];
+    h.location = Location::Outside;
+    h.trans.pos = start;
+    h.household.carried.insert(ItemID::new("retail-goods"), 1);
+    h.router.walk_only_pickup = true;
+    h.router.set_test_route(
+        Destination::Building(shop),
+        vec![
+            RoutingStep::GetOutBuilding(home),
+            RoutingStep::WalkTo(end),
+            RoutingStep::GetInBuilding(shop),
+        ],
+    );
+    routing_update_system(world, res);
+    assert_eq!(world.humans[id].router.target_dest, Some(Destination::Building(shop)));
+    routing_changed_system(world, res);
+    let router = &world.humans[id].router;
+    assert!(router.last_error.is_none());
+    assert!(router.has_reserved_spot(|_| true));
+}
