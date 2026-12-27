@@ -806,6 +806,12 @@ impl GridFixture {
     }
 }
 
+/// A long-running city is allowed to gain or lose residents naturally. Short
+/// smoke windows retain the exact-count calibration check.
+fn expected_layout_agents(fixture: &GridFixture, case: PerfCase) -> Option<usize> {
+    (!fixture.activity_floors_checked).then_some(case.agents)
+}
+
 /// Smallest grid side from `min_side` whose roads have `lots` lots.
 fn side_for_lots(min_side: usize, lots: usize) -> usize {
     (min_side..)
@@ -864,7 +870,7 @@ fn run_layout(
         &mut ctx,
         case.warmup_ticks,
         case.measured_ticks,
-        Some(case.agents),
+        expected_layout_agents(&fixture, case),
         true,
         false,
         None,
@@ -1038,8 +1044,7 @@ fn setup_grid(ctx: &mut ScenarioCtx, side: usize, agents: usize) -> Result<(), S
             .map(|(_, id)| WorldCommand::MapBuildHouse(id))
             .collect()
     };
-    ctx.sim.apply_commands(&homes);
-    require_accepted(&ctx.sim, "houses", agents)?;
+    apply_house_commands(&mut ctx.sim, &homes)?;
     let mut houses: Vec<_> = ctx
         .sim
         .map()
@@ -1059,6 +1064,27 @@ fn setup_grid(ctx: &mut ScenarioCtx, side: usize, agents: usize) -> Result<(), S
             "grid spawned {} of {employers} employers",
             ctx.sim.world().companies.len()
         ));
+    }
+    Ok(())
+}
+
+fn apply_house_commands(sim: &mut Simulation, homes: &[WorldCommand]) -> Result<(), String> {
+    // Preparation uses one shared water-work budget per command batch. Keep
+    // large fixture loads below that budget so every house is actually built.
+    const HOUSE_BATCH_SIZE: usize = 128;
+    let mut accepted = 0;
+    for batch in homes.chunks(HOUSE_BATCH_SIZE) {
+        sim.apply_commands(batch);
+        let outcomes = sim.read::<CommandOutcomes>();
+        if outcomes.accepted.len() != batch.len() {
+            return Err(format!(
+                "grid built {} of {} houses: {:?}",
+                accepted + outcomes.accepted.len(),
+                homes.len(),
+                outcomes.last.first()
+            ));
+        }
+        accepted += outcomes.accepted.len();
     }
     Ok(())
 }
@@ -2232,6 +2258,21 @@ mod tests {
             String::from_utf8(actual).unwrap(),
             String::from_utf8(expected).unwrap()
         );
+    }
+
+    #[test]
+    fn scale_baseline_rush_hour_population_drift_is_measured() {
+        let mut case = PerfCase {
+            agents: 4,
+            warmup_ticks: 2_000,
+            measured_ticks: 10_000,
+            workers: 1,
+        };
+        let fixture = GridFixture::new(PerfLayout::Compact, case);
+        assert_eq!(expected_layout_agents(&fixture, case), None);
+        case.measured_ticks = 1;
+        let fixture = GridFixture::new(PerfLayout::Compact, case);
+        assert_eq!(expected_layout_agents(&fixture, case), Some(4));
     }
 
     #[test]
