@@ -1,8 +1,8 @@
 //! Yard plates (PI-LOTFILL-R2): ground plates for committed parcels.
 //!
-//! Each zoned parcel (vacant lot or built origin) gets a flat plate lifted a
-//! hair above the terrain, clipped exactly to the — possibly rotated — parcel
-//! boundary and cut around walk, foundation and parking surfaces. Plates are
+//! Each built parcel gets a flat plate lifted a hair above the terrain, clipped
+//! exactly to the — possibly rotated — parcel boundary and cut along the edges
+//! of streets, walk, foundation and driveway. Plates are
 //! batched per 32 m chunk, distance-culled to the camera and rebuilt within a
 //! wall-clock and triangle budget. Compare committed plates and staged obstacle
 //! footprints at promotion. Render-only: nothing here touches saves or replay.
@@ -10,7 +10,7 @@
 use super::terrain::GroundCell;
 use common::{ChunkID_32, FastMap};
 use engine::{FrameContext, GfxContext, Mesh, MeshBuilder, MeshVertex};
-use geom::{Camera, Intersect, Shape, Vec2, AABB, OBB};
+use geom::{Camera, Intersect, Shape, Vec2, Vec3, AABB, OBB};
 use simulation::map::{lotfill::YardPlate, BuildingID, ProjectFilter, ProjectKind, RenderMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,9 +25,8 @@ pub(crate) const YARD_LIFT: f32 = 0.015;
 /// Cell pitch for yard sampling, matching the zoning fill's 8 m pitch.
 pub(crate) const YARD_CELL_M: f32 = 8.0;
 
-/// Subdivide up to three times (8 → 4 → 2 → 1 m) to keep narrow flanks. A 1 m
-/// cell still overlapping an exclusion is dropped, so no plate pokes into
-/// walk, foundation or parking surfaces.
+/// Subdivide up to three times (8 → 4 → 2 → 1 m) around water. A 1 m cell that
+/// is still wet is dropped.
 const YARD_MAX_SUBDIV: u32 = 3;
 
 /// Wall-clock rebuild budget per frame, like the zoning overlay's.
@@ -42,8 +41,11 @@ const YARD_TRIANGLE_BUDGET: usize = 16_384;
 /// build starts; bounding the candidate set keeps the sort cheap and fair.
 const YARD_SORT_BOUND: usize = 256;
 
-/// Parking pavement draws a 1.6 m half-width strip; exclude a touch wider.
-const PARKING_HALF_WIDTH: f32 = 2.0;
+/// Cut remainders below one square centimetre are rounding noise.
+const MIN_PIECE_M2: f32 = 1e-4;
+
+/// Half width of a driveway. Its drawing and its cut use the same polygons.
+pub(super) const PAVEMENT_HALF_WIDTH: f32 = 1.6;
 
 /// Buildings' shells and aprons reach beyond their chunk centre by this much.
 const EXCLUSION_QUERY_MARGIN: f32 = 48.0;
@@ -127,8 +129,40 @@ fn clip_to_convex(poly: &[Vec2], region: &[Vec2]) -> Poly {
     out
 }
 
+/// Splits `poly` minus the convex `region` into convex pieces, exactly along the
+/// region's edges. Returns false and leaves `out` alone when they do not overlap.
+fn cut_convex(poly: &[Vec2], region: &[Vec2], out: &mut Vec<Poly>) -> bool {
+    if !convex_overlap(poly, region) || convex_area(&clip_to_convex(poly, region)) <= MIN_PIECE_M2 {
+        return false;
+    }
+    let c = centroid(region);
+    let mut rest = poly.to_vec();
+    for i in 0..region.len() {
+        let (a, b) = (region[i], region[(i + 1) % region.len()]);
+        // A degenerate edge separates nothing.
+        if cross2(b - a, c - a).abs() <= f32::EPSILON {
+            continue;
+        }
+        let outside = clip_side(&rest, a, b, a * 2.0 - c);
+        if convex_area(&outside) > MIN_PIECE_M2 {
+            out.push(outside);
+        }
+        rest = clip_side(&rest, a, b, c);
+        if rest.len() < 3 {
+            break;
+        }
+    }
+    true
+}
+
+fn convex_area(poly: &[Vec2]) -> f32 {
+    (1..poly.len().saturating_sub(1))
+        .map(|i| 0.5 * cross2(poly[i] - poly[0], poly[i + 1] - poly[0]).abs())
+        .sum()
+}
+
 /// Separating-axis test between two convex polygons; touching counts as
-/// overlapping, which only ever triggers an extra subdivision.
+/// overlapping, which only ever triggers an extra subdivision or clip.
 fn convex_overlap(a: &[Vec2], b: &[Vec2]) -> bool {
     for poly in [a, b] {
         for i in 0..poly.len() {
@@ -200,12 +234,15 @@ fn walk_cells(region: AABB, mut f: impl FnMut(AABB)) {
     }
 }
 
-/// A paused plate owns only the subdivision stack and the current clipped fan.
+/// A paused plate owns only the subdivision stack, the pieces of the current
+/// terrain triangle and the current clipped fan.
 /// No terrain sampling or triangle emission happens beyond the frame allowance.
 #[derive(Default)]
 struct PlateWalk {
     cells: Vec<(AABB, u32)>,
     parts: Vec<[Vec2; 3]>,
+    /// Pieces of the last part, with the first exclusion not yet cut out.
+    pieces: Vec<(Poly, usize)>,
     fan: Poly,
     ground: Option<GroundCell>,
     at: usize,
@@ -229,7 +266,11 @@ impl PlateWalk {
         mut emit: impl FnMut(YardTri),
     ) -> bool {
         loop {
-            if self.at + 1 >= self.fan.len() && self.parts.is_empty() && self.cells.is_empty() {
+            if self.at + 1 >= self.fan.len()
+                && self.pieces.is_empty()
+                && self.parts.is_empty()
+                && self.cells.is_empty()
+            {
                 return true;
             }
             if !budget.advance() {
@@ -251,19 +292,30 @@ impl PlateWalk {
                 });
                 continue;
             }
-            if let Some(part) = self.parts.pop() {
-                self.fan = clip_to_convex(&part, &plate.shape.corners);
-                if self.fan.len() >= 3
-                    && GroundCell::at(&mut self.ground, centroid(&part), sample).is_none()
-                {
-                    self.fan.clear();
+            if let Some((piece, from)) = self.pieces.pop() {
+                let mut cut = Vec::new();
+                let hit = (from..exclusions.len())
+                    .find(|&i| cut_convex(&piece, &exclusions[i], &mut cut));
+                if let Some(i) = hit {
+                    self.pieces
+                        .extend(cut.into_iter().map(|piece| (piece, i + 1)));
+                } else {
+                    self.fan = piece;
+                    self.at = 1;
                 }
-                self.at = 1;
+                continue;
+            }
+            if let Some(part) = self.parts.pop() {
+                let piece = clip_to_convex(&part, &plate.shape.corners);
+                if piece.len() >= 3
+                    && GroundCell::at(&mut self.ground, centroid(&part), sample).is_some()
+                {
+                    self.pieces.push((piece, 0));
+                }
                 continue;
             }
             let (cell, depth) = self.cells.pop().unwrap();
-            let corners = cell.points();
-            if blocked(cell) || exclusions.iter().any(|e| convex_overlap(&corners, e)) {
+            if blocked(cell) {
                 if depth < YARD_MAX_SUBDIV {
                     self.cells.extend(
                         quadrants(cell)
@@ -338,14 +390,10 @@ fn emit_plate_geometry(
     );
 }
 
-fn blocked(map: &RenderMap, cell: AABB) -> bool {
-    map.spatial_map()
-        .query(cell, ProjectFilter::ROAD | ProjectFilter::INTER)
-        .next()
-        .is_some()
-        || map
-            .environment()
-            .intersects_water(&geom::Polygon(cell.points().to_vec()))
+/// Streets and junctions are cut out exactly, see `chunk_exclusions`.
+fn wet(map: &RenderMap, cell: AABB) -> bool {
+    map.environment()
+        .intersects_water(&geom::Polygon(cell.points().to_vec()))
 }
 
 #[cfg(test)]
@@ -359,27 +407,34 @@ fn emit_yard_plate(
     emit_plate_geometry(
         plate,
         exclusions,
-        &|cell| blocked(map, cell),
+        &|cell| wet(map, cell),
         &|p| map.environment().true_height(p),
         region,
         out,
     );
 }
 
-/// Exclusion polygons around every developed building near the chunk: the
-/// convex hull of the shell's ground (foundation and walk) faces plus parking
-/// pavement strips.
+/// Exclusion polygons touching the chunk: streets and junctions, and for every
+/// developed building its foundation, walk and driveway.
 pub(crate) fn chunk_exclusions(map: &RenderMap, chunk_bbox: AABB) -> Vec<Poly> {
     let query = AABB::new_ll_ur(
         chunk_bbox.ll - Vec2::splat(EXCLUSION_QUERY_MARGIN),
         chunk_bbox.ur + Vec2::splat(EXCLUSION_QUERY_MARGIN),
     );
-    let mut exclusions: Vec<_> = map
-        .spatial_map()
-        .query(query, ProjectFilter::BUILDING)
-        .filter_map(|p| p.as_building())
-        .flat_map(|id| building_exclusions(map, id))
-        .collect();
+    let corners = chunk_bbox.points();
+    let mut exclusions: Vec<Poly> = Vec::new();
+    for id in map.spatial_map().road_candidates(chunk_bbox) {
+        let road = &map.roads()[id];
+        let segments: Vec<_> = road.points.array_windows().copied().collect();
+        exclusions.extend(outlines(strip_polygons(&segments, road.width * 0.5)));
+    }
+    exclusions.extend(
+        map.spatial_map()
+            .query(query, ProjectFilter::BUILDING)
+            .filter_map(|p| p.as_building())
+            .flat_map(|id| building_exclusions(map, id)),
+    );
+    exclusions.retain(|polygon| convex_overlap(&corners, polygon));
     // A junction's spatial circle can be smaller than its fillets and sidewalks.
     for kind in map
         .spatial_map()
@@ -404,29 +459,64 @@ pub(super) fn building_exclusions(
         .into_iter()
         .filter(|b| b.development().is_some())
         .flat_map(move |b| {
+            let foundation = b
+                .development()
+                .and_then(|site| site.frozen_shell.as_ref())
+                .map(|shell| shell.fit().footprint().corners.to_vec());
+            // The walk is the shell's only triangular ground. The four-sided faces
+            // are the skirts below it and around the foundation.
+            let walk_only = foundation.is_some();
             let ground: Vec<Vec2> = b
                 .mesh
                 .faces
                 .iter()
-                .filter(|(_, color)| {
+                .filter(|(face, color)| {
                     <[f32; 4]>::from(*color) == crate::gui::selectable::GROUND_COLOR
+                        && (face.len() == 3 || !walk_only)
                 })
                 .flat_map(|(face, _)| face.iter().map(|p| p.xy()))
                 .collect();
             let hull = (ground.len() >= 3).then(|| convex_hull(&ground));
-            hull.into_iter().chain(
-                map.parking_pavement(b.id)
-                    .iter()
-                    .filter_map(|seg| parking_strip(seg)),
-            )
+            foundation
+                .into_iter()
+                .chain(hull)
+                .chain(outlines(strip_polygons(
+                    map.parking_pavement(b.id),
+                    PAVEMENT_HALF_WIDTH,
+                )))
         })
 }
 
-fn parking_strip(seg: &[geom::Vec3; 2]) -> Option<Poly> {
-    let dir = (seg[1] - seg[0]).xy().try_normalize()?;
-    let off = dir.perpendicular() * PARKING_HALF_WIDTH;
-    let (a, b) = (seg[0].xy(), seg[1].xy());
-    Some(vec![a + off, b + off, b - off, a - off])
+fn outlines(faces: Vec<Vec<Vec3>>) -> impl Iterator<Item = Poly> {
+    faces
+        .into_iter()
+        .map(|face| face.iter().map(|p| p.xy()).collect())
+}
+
+/// The convex faces of a strip along `segments`. Where two of them meet at an
+/// angle, a wedge closes the gap between their ends on the outside of the bend.
+pub(super) fn strip_polygons(segments: &[[Vec3; 2]], half_width: f32) -> Vec<Vec<Vec3>> {
+    let mut faces = Vec::with_capacity(segments.len() * 2);
+    let mut last: Option<(Vec3, Vec2)> = None;
+    for &[a, b] in segments {
+        let Some(dir) = (b - a).xy().try_normalize() else {
+            continue;
+        };
+        let off = dir.perpendicular().z0() * half_width;
+        if let Some((_, before)) = last.filter(|(end, _)| end.distance(a) < 0.01) {
+            let before_off = before.perpendicular().z0() * half_width;
+            let turn = cross2(before, dir);
+            // Same winding as the quads.
+            if turn > 1e-4 {
+                faces.push(vec![a, a + off, a + before_off]);
+            } else if turn < -1e-4 {
+                faces.push(vec![a, a - before_off, a - off]);
+            }
+        }
+        faces.push(vec![a + off, a - off, b - off, b + off]);
+        last = Some((b, dir));
+    }
+    faces
 }
 
 #[derive(Default)]
@@ -715,7 +805,7 @@ impl ChunkProgress {
             if !walk.emit(
                 plate,
                 &self.exclusions,
-                &|cell| blocked(map, cell),
+                &|cell| wet(map, cell),
                 &|p| map.environment().true_height(p.min(upper)),
                 budget,
                 |tri| {
@@ -801,7 +891,7 @@ fn visible_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use geom::{vec2, vec3, Vec3};
+    use geom::{vec2, vec3};
     use simulation::map::{
         BuildingKind, Density, LanePatternBuilder, LotLayout, Map, UpdateType, ZoneGrid, ZoneKind,
     };
@@ -831,6 +921,13 @@ mod tests {
 
     fn tri_xy_area(t: &YardTri) -> f32 {
         0.5 * cross2(t.b.xy() - t.a.xy(), t.c.xy() - t.a.xy()).abs()
+    }
+
+    fn overlap_area(t: &YardTri, region: &[Vec2]) -> f32 {
+        let poly = clip_to_convex(&[t.a.xy(), t.b.xy(), t.c.xy()], region);
+        (1..poly.len().saturating_sub(1))
+            .map(|i| 0.5 * cross2(poly[i] - poly[0], poly[i + 1] - poly[0]).abs())
+            .sum()
     }
 
     fn point_in_tri_xy(t: &YardTri, p: Vec2) -> bool {
@@ -1051,13 +1148,16 @@ mod tests {
         );
         assert!(!tris.is_empty(), "the flanks must survive");
         for tri in &tris {
-            for point in [tri.a, tri.b, tri.c] {
-                assert!(
-                    !convex_contains(&middle.shape.corners, point.xy()),
-                    "vertex {point:?} pokes into the excluded foundation"
-                );
-            }
+            assert!(
+                overlap_area(tri, &middle.shape.corners) < 1e-4,
+                "{tri:?} pokes into the excluded foundation"
+            );
         }
+        let area: f32 = tris.iter().map(tri_xy_area).sum();
+        assert!(
+            (area - (20. * 12. - 10. * 8.)).abs() < 0.01,
+            "the flanks reach the foundation, plated {area} m2"
+        );
 
         // A road strip cuts through the parcel: no vertex lands on the road.
         let road = AABB::new_ll_size(vec2(56.0, 52.0), vec2(16.0, 24.0));
@@ -1072,6 +1172,88 @@ mod tests {
                     !road.contains(point.xy()),
                     "vertex {point:?} pokes into the road"
                 );
+            }
+        }
+    }
+
+    /// A tilted foundation with its walk: the cut runs along their edges, so the
+    /// plate is the parcel minus both, without steps or a bare ring.
+    #[test]
+    fn yard_cuts_run_along_rotated_exclusions() {
+        let angle = 0.4f32;
+        let turn = |p: Vec2| vec2(64., 64.) + p.rotated_by(vec2(angle.cos(), angle.sin()));
+        let p = plate(vec2(64., 64.), vec2(30., 40.), angle);
+        let rect =
+            |ll: Vec2, ur: Vec2| -> Poly { AABB::new_ll_ur(ll, ur).points().map(turn).to_vec() };
+        let foundation = rect(vec2(-7., -8.), vec2(7., 8.));
+        let walk = rect(vec2(-1.2, -20.), vec2(1.2, -8.));
+        // Overlaps the foundation by 2 x 3 m and the parcel edge by 3 m.
+        let driveway = rect(vec2(5., 5.), vec2(18., 8.));
+        let exclusions = [foundation, walk, driveway];
+        let mut tris = Vec::new();
+        emit_plate_geometry(
+            &p,
+            &exclusions,
+            &no_road,
+            &saddle,
+            p.shape.bbox(),
+            &mut tris,
+        );
+        for tri in &tris {
+            for e in &exclusions {
+                assert!(overlap_area(tri, e) < 1e-3, "{tri:?} overlaps {e:?}");
+            }
+        }
+        let area: f32 = tris.iter().map(tri_xy_area).sum();
+        let want = 30. * 40. - 14. * 16. - 2.4 * 12. - 8. * 3.;
+        assert!((area - want).abs() < 0.1, "plated {area} of {want} m2");
+
+        // The exact pieces are resumable too.
+        let mut resumed = Vec::new();
+        let mut walk = PlateWalk::new(p.shape.bbox());
+        let mut frames = 0;
+        loop {
+            let mut budget = FrameBudget::new(5, None);
+            let start = resumed.len();
+            let done = walk.emit(&p, &exclusions, &no_road, &saddle, &mut budget, |t| {
+                resumed.push(t)
+            });
+            assert!(resumed.len() - start <= 5);
+            frames += 1;
+            assert!(frames <= tris.len());
+            if done {
+                break;
+            }
+        }
+        assert_eq!(resumed.len(), tris.len());
+        for (t, u) in resumed.iter().zip(&tris) {
+            assert_eq!([t.a, t.b, t.c], [u.a, u.b, u.c]);
+        }
+    }
+
+    /// Quads alone leave an open wedge on the outside of every bend.
+    #[test]
+    fn strips_are_closed_on_the_outside_of_bends() {
+        for turn in [0.35f32, -0.35] {
+            let mut points = vec![Vec3::ZERO];
+            for i in 0..6 {
+                let angle = turn * i as f32;
+                points.push(points[i] + vec3(angle.cos(), angle.sin(), 0.1) * 4.);
+            }
+            let segments: Vec<_> = points.windows(2).map(|w| [w[0], w[1]]).collect();
+            let faces: Vec<Poly> = strip_polygons(&segments, 1.6)
+                .iter()
+                .map(|face| face.iter().map(|p| p.xy()).collect())
+                .collect();
+            for joint in &points[1..6] {
+                for i in 0..64 {
+                    let angle = i as f32 * std::f32::consts::TAU / 64.;
+                    let p = joint.xy() + vec2(angle.cos(), angle.sin()) * 1.55;
+                    assert!(
+                        faces.iter().any(|face| convex_contains(face, p)),
+                        "open wedge at {p:?} for a turn of {turn}"
+                    );
+                }
             }
         }
     }
@@ -1370,12 +1552,9 @@ mod tests {
                             .any(|corners| convex_contains(corners, point.xy())),
                         "vertex {point:?} left every zoned parcel"
                     );
-                    for e in &shrunk {
-                        assert!(
-                            !convex_contains(e, point.xy()),
-                            "vertex {point:?} overlaps a fixture"
-                        );
-                    }
+                }
+                for e in &shrunk {
+                    assert!(overlap_area(tri, e) < 1e-3, "{tri:?} overlaps a fixture");
                 }
             }
         }
@@ -1471,9 +1650,12 @@ mod tests {
                 .any(|e| convex_contains(e, vec2(region.ll.x + 1., y))),
             "parking is reserved"
         );
-        let strips: Vec<_> = driveway.iter().filter_map(parking_strip).collect();
-        assert!(!strips.is_empty());
-        assert!(strips.iter().all(|strip| exclusions.contains(strip)));
+        for joint in driveway.iter().flatten() {
+            assert!(
+                exclusions.iter().any(|e| convex_contains(e, joint.xy())),
+                "driveway is reserved at {joint:?}"
+            );
+        }
         let ground: Vec<_> = snap.buildings()[bid]
             .mesh
             .faces
@@ -1500,10 +1682,9 @@ mod tests {
         assert!(!tris.is_empty(), "the parcel keeps its non-excluded ground");
         // No emitted triangle overlaps a production exclusion.
         for tri in &tris {
-            let t = [tri.a.xy(), tri.b.xy(), tri.c.xy()];
             for e in &exclusions {
                 assert!(
-                    !convex_overlap(&t[..], e),
+                    overlap_area(tri, e) < 1e-3,
                     "a plate triangle overlaps a production exclusion"
                 );
             }
@@ -1528,23 +1709,83 @@ mod tests {
             }
         });
         assert!(safe_area > 0. && plated_area >= safe_area - 0.1);
-        let mut plated = false;
-        let mut y = region.ll.y + 0.5;
-        while y < region.ur.y && !plated {
-            let mut x = region.ll.x + 0.5;
-            while x < region.ur.x {
-                let p = vec2(x, y);
-                let open = !exclusions.iter().any(|e| convex_contains(e, p))
-                    && !road_hit(AABB::new_ll_ur(p - Vec2::splat(0.1), p + Vec2::splat(0.1)));
-                if open && any_tri(&tris, |t| point_in_tri_xy(t, p)) {
-                    plated = true;
-                    break;
+        // Nothing is left bare between the plate and what it is cut around:
+        // no ring at the foundation, no wedge beside the walk.
+        let near = |p: Vec2, e: &Poly| {
+            let square = AABB::new_ll_ur(p, p).expand(0.02).points();
+            convex_overlap(&square, e)
+        };
+        let mut open = 0;
+        for i in 0..(region.w() / 0.25) as usize {
+            for j in 0..(region.h() / 0.25) as usize {
+                let p = region.ll + vec2(i as f32 + 0.5, j as f32 + 0.5) * 0.25;
+                if exclusions.iter().any(|e| near(p, e))
+                    || road_hit(AABB::new_ll_ur(p, p).expand(2.))
+                {
+                    continue;
                 }
-                x += 0.5;
+                open += 1;
+                assert!(
+                    any_tri(&tris, |t| point_in_tri_xy(t, p)),
+                    "{p:?} is bare but belongs to the open yard"
+                );
             }
-            y += 0.5;
         }
-        assert!(plated, "the remaining (non-excluded) area is plated");
+        assert!(open > 100, "the parcel keeps its non-excluded ground");
+        // Foundation and walk are separate pieces, not one hull over both.
+        let building = &snap.buildings()[bid];
+        let fit = building
+            .development()
+            .and_then(|site| site.frozen_shell.as_ref())
+            .unwrap()
+            .fit();
+        let corner = fit.footprint().corners[0];
+        let landing = fit.frontage_landing().xy();
+        let beside = corner * 0.7 + landing * 0.3;
+        assert!(
+            !building_exclusions(&snap, bid)
+                .take(2)
+                .any(|e| convex_contains(&e, beside)),
+            "the ground beside the walk belongs to the yard"
+        );
+    }
+
+    /// A yard beside a street that is not parallel to the axes ends in a
+    /// straight line, not in 1 m steps.
+    #[test]
+    fn yard_follows_a_rotated_street() {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let sim = Simulation::new_authored_flat(2, 0).unwrap();
+        let (from, to) = (vec3(100., 100., 0.), vec3(400., 220., 0.));
+        {
+            let mut map = sim.write::<Map>();
+            let a = map.project(from, 0., ProjectFilter::ALL);
+            let b = map.project(to, 0., ProjectFilter::ALL);
+            map.make_connection(a, b, None, &LanePatternBuilder::default().build());
+        }
+        let snap = sim.map().render_snapshot();
+        let half = snap.roads().values().next().unwrap().width * 0.5;
+        let dir = (to - from).xy().normalize();
+        let center = (from + to).xy() * 0.5;
+        // The street runs through the middle of a parcel parallel to it.
+        let p = YardPlate {
+            shape: OBB::new(center, dir, 40., 50.),
+            color: geom::LinearColor::gray(0.5),
+        };
+        let exclusions = chunk_exclusions(&snap, p.shape.bbox());
+        let mut tris = Vec::new();
+        emit_yard_plate(&snap, &p, &exclusions, p.shape.bbox(), &mut tris);
+        let mut area = 0.;
+        for tri in &tris {
+            area += tri_xy_area(tri);
+            for v in [tri.a, tri.b, tri.c] {
+                let away = cross2(dir, v.xy() - center).abs();
+                assert!(away >= half - 0.01, "{v:?} is {away} m from the axis");
+            }
+        }
+        let want = 40. * (50. - 2. * half);
+        assert!((area - want).abs() < 0.1, "plated {area} of {want} m2");
     }
 
     #[test]

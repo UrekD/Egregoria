@@ -3358,14 +3358,13 @@ impl MapBuilders {
                 }
                 continue;
             }
-            for &[from, to] in map.parking_pavement(building.id) {
-                let Some(dir) = (to - from).xy().try_normalize() else {
-                    continue;
-                };
-                let offset = dir.perpendicular().z0() * 1.6;
-                let a = from.up(0.035);
-                let b = to.up(0.035);
-                let face = [a + offset, a - offset, b - offset, b + offset];
+            for mut face in super::yard::strip_polygons(
+                map.parking_pavement(building.id),
+                super::yard::PAVEMENT_HALF_WIDTH,
+            ) {
+                for p in &mut face {
+                    *p = p.up(0.035);
+                }
                 self.houses_mesh.extend_with(None, |vertices, indices| {
                     append_building_face(&face, LinearColor::gray(0.24), vertices, indices);
                 });
