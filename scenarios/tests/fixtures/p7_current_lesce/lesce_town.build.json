@@ -733,8 +733,8 @@
     {
       "activity": {
         "freight": {
-          "export_units": 0,
-          "import_units": 32,
+          "export_units": 8,
+          "import_units": 48,
           "station": {
             "idx": 1,
             "version": 1
@@ -747,7 +747,7 @@
             "idx": 1,
             "version": 1
           },
-          "train_state": "Moving",
+          "train_state": "Arriving",
           "truck": {
             "idx": 4,
             "version": 1
@@ -764,7 +764,7 @@
           ]
         },
         "household": {
-          "basket": 11920922750006197330,
+          "basket": 11089521695988653073,
           "resident": {
             "idx": 3,
             "version": 1
@@ -778,16 +778,16 @@
         },
         "transit": {
           "bus": {
-            "idx": 2192,
+            "idx": 2191,
             "version": 1
           },
           "line": {
             "idx": 1,
             "version": 1
           },
-          "next_stop": 1,
+          "next_stop": 3,
           "passenger": {
-            "idx": 4,
+            "idx": 2438,
             "version": 1
           }
         }
@@ -18531,7 +18531,8 @@
       "sava-rim": [
         {
           "completed_by_purpose": {
-            "Transit": 65,
+            "Freight": 1,
+            "Transit": 64,
             "Work": 8
           },
           "from": {
@@ -18604,8 +18605,8 @@
         },
         {
           "completed_by_purpose": {
-            "Transit": 27,
-            "Work": 4
+            "Transit": 25,
+            "Work": 5
           },
           "from": {
             "idx": 187,
@@ -18622,8 +18623,9 @@
         },
         {
           "completed_by_purpose": {
-            "Transit": 37,
-            "Work": 4
+            "Freight": 1,
+            "Transit": 40,
+            "Work": 3
           },
           "from": {
             "idx": 187,
@@ -18644,54 +18646,54 @@
       {
         "basket_failures": {
           "NoStockInRange": 1,
-          "NoWalkingRoute": 4,
-          "RouteInterrupted": 2
+          "NoWalkingRoute": 5,
+          "RouteInterrupted": 3
         },
-        "baskets_due": 2935,
-        "baskets_filled": 2931,
+        "baskets_due": 2890,
+        "baskets_filled": 2883,
         "budget_inner": {
           "RoadUpkeep": -12111507,
           "ServiceUpkeep": -81200000,
           "SpecialBuildingUpkeep": -6830000,
           "Tax(Commercial)": 111600000,
           "Tax(Industrial)": 64080000,
-          "Tax(Residential)": 1292190000,
-          "TradeExport": 27620403,
-          "TradeImport": -44564370,
+          "Tax(Residential)": 1297590000,
+          "TradeExport": 25014771,
+          "TradeImport": -31485201,
           "TransitUpkeep": -4500000
         },
-        "closing_treasury_inner": 8300160169,
-        "coal_road_units": 86,
+        "closing_treasury_inner": 8326157895,
+        "coal_road_units": 82,
         "coal_station_units": 0,
         "coal_stockout_ticks": 0,
         "coverage_at_close": [],
-        "effective_food_stockout_ticks": 16674497,
+        "effective_food_stockout_ticks": 14987722,
         "elapsed_day": 5,
         "failed_coverage_samples": 0,
         "line_boardings": {
-          "employment": 7,
-          "neighbourhood": 58
+          "employment": 5,
+          "neighbourhood": 95
         },
         "line_completed_journeys": {
           "employment": 4,
-          "neighbourhood": 27
+          "neighbourhood": 62
         },
         "line_loops": {
           "employment": 10,
           "neighbourhood": 16
         },
-        "park_visits": 706,
-        "recurring_balance_inner": 1346284526,
-        "resident_ticks": 426672000,
-        "residents_at_close": 2963,
-        "transit_completed": 39,
+        "park_visits": 670,
+        "recurring_balance_inner": 1362158063,
+        "resident_ticks": 427734006,
+        "residents_at_close": 2972,
+        "transit_completed": 77,
         "units_fulfilled_by_sku": {
-          "groceries": 5624,
-          "retail-goods": 2690
+          "groceries": 5745,
+          "retail-goods": 2699
         },
         "unstocked_retail_samples": {},
         "utility_failures": 0,
-        "work_visits": 2715
+        "work_visits": 2730
       },
       {
         "basket_failures": {
@@ -18699,123 +18701,122 @@
           "NoWalkingRoute": 6,
           "RouteInterrupted": 4
         },
-        "baskets_due": 2890,
-        "baskets_filled": 2885,
+        "baskets_due": 2861,
+        "baskets_filled": 2852,
         "budget_inner": {
           "RoadUpkeep": -12111507,
           "ServiceUpkeep": -81200000,
           "SpecialBuildingUpkeep": -6830000,
           "Tax(Commercial)": 111600000,
           "Tax(Industrial)": 64080000,
-          "Tax(Residential)": 1294110000,
-          "TradeExport": 41577145,
-          "TradeImport": -27640533,
+          "Tax(Residential)": 1300657500,
+          "TradeExport": 33285583,
+          "TradeImport": -17954058,
           "TransitUpkeep": -4500000
         },
-        "closing_treasury_inner": 9679245274,
+        "closing_treasury_inner": 9713185413,
         "coal_road_units": 82,
         "coal_station_units": 0,
         "coal_stockout_ticks": 0,
         "coverage_at_close": [],
-        "effective_food_stockout_ticks": 18427414,
+        "effective_food_stockout_ticks": 17660114,
         "elapsed_day": 6,
         "failed_coverage_samples": 0,
         "line_boardings": {
-          "employment": 8,
-          "neighbourhood": 66
+          "employment": 12,
+          "neighbourhood": 106
         },
         "line_completed_journeys": {
-          "employment": 6,
-          "neighbourhood": 45
+          "employment": 10,
+          "neighbourhood": 79
         },
         "line_loops": {
           "employment": 10,
-          "neighbourhood": 21
+          "neighbourhood": 24
         },
-        "park_visits": 538,
-        "recurring_balance_inner": 1379085105,
-        "resident_ticks": 427122012,
-        "residents_at_close": 2969,
-        "transit_completed": 51,
+        "park_visits": 558,
+        "recurring_balance_inner": 1387027518,
+        "resident_ticks": 428580012,
+        "residents_at_close": 2978,
+        "transit_completed": 89,
         "units_fulfilled_by_sku": {
-          "groceries": 5777,
-          "retail-goods": 2717
+          "groceries": 5770,
+          "retail-goods": 2698
         },
         "unstocked_retail_samples": {},
         "utility_failures": 0,
-        "work_visits": 2676
+        "work_visits": 2669
       },
       {
         "basket_failures": {
           "NoStockInRange": 1,
-          "NoWalkingRoute": 6,
-          "RouteInterrupted": 8
+          "NoWalkingRoute": 3,
+          "RouteInterrupted": 6
         },
-        "baskets_due": 2836,
-        "baskets_filled": 2825,
+        "baskets_due": 2902,
+        "baskets_filled": 2895,
         "budget_inner": {
           "RoadUpkeep": -12111507,
           "ServiceUpkeep": -81200000,
           "SpecialBuildingUpkeep": -6830000,
           "Tax(Commercial)": 111600000,
           "Tax(Industrial)": 64080000,
-          "Tax(Residential)": 1296720000,
-          "TradeExport": 39797180,
-          "TradeImport": -14350119,
+          "Tax(Residential)": 1301580000,
+          "TradeExport": 30393083,
+          "TradeImport": -7431872,
           "TransitUpkeep": -4500000
         },
-        "closing_treasury_inner": 11072450828,
-        "coal_road_units": 70,
+        "closing_treasury_inner": 11108765117,
+        "coal_road_units": 64,
         "coal_station_units": 0,
         "coal_stockout_ticks": 0,
         "coverage_at_close": [],
-        "effective_food_stockout_ticks": 19962958,
+        "effective_food_stockout_ticks": 19036286,
         "elapsed_day": 7,
         "failed_coverage_samples": 0,
         "line_boardings": {
-          "employment": 8,
-          "neighbourhood": 55
+          "employment": 15,
+          "neighbourhood": 83
         },
         "line_completed_journeys": {
-          "employment": 9,
-          "neighbourhood": 39
+          "employment": 11,
+          "neighbourhood": 66
         },
         "line_loops": {
           "employment": 10,
           "neighbourhood": 22
         },
-        "park_visits": 363,
-        "recurring_balance_inner": 1393205554,
-        "resident_ticks": 427536000,
-        "residents_at_close": 2969,
-        "transit_completed": 48,
+        "park_visits": 367,
+        "recurring_balance_inner": 1395579704,
+        "resident_ticks": 428832000,
+        "residents_at_close": 2978,
+        "transit_completed": 77,
         "units_fulfilled_by_sku": {
-          "groceries": 5677,
-          "retail-goods": 2738
+          "groceries": 5820,
+          "retail-goods": 2774
         },
         "unstocked_retail_samples": {},
         "utility_failures": 0,
-        "work_visits": 2736
+        "work_visits": 2748
       }
     ],
     "failures": [],
     "freight": {
       "observed_unloads": {
-        "goods": 315,
-        "iron-ore": 39,
-        "meat": 14
+        "goods": 138,
+        "iron-ore": 39
       },
       "proven_delivery": {
         "buyer": {
           "idx": 619,
           "version": 1
         },
-        "dispatch_tick": 813100,
+        "dispatch_tick": 817900,
         "item": "goods",
-        "loaded_units": 46,
-        "observed_unload_units": 48,
-        "receipt_tick": 817129,
-        "return_tick": 759337,
+        "loaded_units": 16,
+        "observed_unload_units": 58,
+        "receipt_tick": 821718,
+        "return_tick": 733822,
         "station": {
           "idx": 2,
           "version": 1
@@ -18825,26 +18826,24 @@
           "version": 1
         },
         "truck": {
-          "idx": 5,
+          "idx": 7,
           "version": 1
         },
-        "units_from_train": 45,
-        "unload_tick": 756091
+        "units_from_train": 16,
+        "unload_tick": 730576
       },
       "station_receipts": {
-        "carcass": 48,
-        "cereal": 48,
-        "goods": 1300,
-        "iron-ore": 221,
-        "meat": 53,
-        "raw-meat": 74,
+        "flour": 144,
+        "goods": 890,
+        "iron-ore": 195,
+        "meat": 13,
         "vegetable": 25
       },
       "tracked_dispatches": 2,
-      "train_returns_after_unload": 11
+      "train_returns_after_unload": 6
     },
     "infill_housing_capacity": 481,
-    "minimum_treasury_inner": 6951753143,
+    "minimum_treasury_inner": 6963921082,
     "opening": {
       "districts": {
         "employment": {
@@ -18902,12 +18901,12 @@
         },
         "south": {
           "coverage": {
-            "Fire": 975,
-            "Garbage": 966,
-            "Health": 958,
-            "Park": 990,
-            "Police": 1009,
-            "School": 1017
+            "Fire": 981,
+            "Garbage": 972,
+            "Health": 964,
+            "Park": 996,
+            "Police": 1015,
+            "School": 1023
           },
           "developed_blocks": {
             "10": 5,
@@ -18942,7 +18941,7 @@
             "6": 15,
             "8": 17
           },
-          "residents": 1017,
+          "residents": 1023,
           "stocked_shops": 7
         },
         "station": {
@@ -19009,7 +19008,7 @@
         }
       },
       "employed_residents": 2888,
-      "physical_agents": 2963,
+      "physical_agents": 2969,
       "provider_capacity": {
         "Fire": [
           [
@@ -19089,7 +19088,7 @@
               "idx": 167,
               "version": 1
             },
-            371.4285583496094,
+            400.0,
             0.0
           ],
           [
@@ -19171,7 +19170,7 @@
               "idx": 134,
               "version": 1
             },
-            177.60000610351562,
+            200.0,
             0.0
           ],
           [
@@ -19179,7 +19178,7 @@
               "idx": 135,
               "version": 1
             },
-            145.1999969482422,
+            100.0,
             0.0
           ],
           [
@@ -19195,7 +19194,7 @@
               "idx": 137,
               "version": 1
             },
-            116.4000015258789,
+            133.1999969482422,
             0.0
           ],
           [
@@ -19203,7 +19202,7 @@
               "idx": 138,
               "version": 1
             },
-            100.0,
+            133.1999969482422,
             0.0
           ],
           [
@@ -19211,7 +19210,7 @@
               "idx": 139,
               "version": 1
             },
-            138.8000030517578,
+            92.0,
             0.0
           ],
           [
@@ -19219,7 +19218,7 @@
               "idx": 140,
               "version": 1
             },
-            177.60000610351562,
+            400.0,
             0.0
           ],
           [
@@ -19227,7 +19226,7 @@
               "idx": 141,
               "version": 1
             },
-            184.39999389648438,
+            88.80000305175781,
             0.0
           ],
           [
@@ -19235,7 +19234,7 @@
               "idx": 142,
               "version": 1
             },
-            310.8000183105469,
+            400.0,
             0.0
           ],
           [
@@ -19259,7 +19258,7 @@
               "idx": 145,
               "version": 1
             },
-            90.0,
+            56.80000305175781,
             0.0
           ],
           [
@@ -19267,7 +19266,7 @@
               "idx": 146,
               "version": 1
             },
-            266.3999938964844,
+            233.1999969482422,
             0.0
           ],
           [
@@ -19291,7 +19290,7 @@
               "idx": 149,
               "version": 1
             },
-            160.0,
+            133.1999969482422,
             0.0
           ],
           [
@@ -19315,7 +19314,7 @@
               "idx": 152,
               "version": 1
             },
-            400.0,
+            100.0,
             0.0
           ],
           [
@@ -19323,7 +19322,7 @@
               "idx": 153,
               "version": 1
             },
-            256.8000183105469,
+            133.1999969482422,
             0.0
           ],
           [
@@ -19331,7 +19330,7 @@
               "idx": 154,
               "version": 1
             },
-            250.0,
+            400.0,
             0.0
           ],
           [
@@ -19347,7 +19346,7 @@
               "idx": 194,
               "version": 1
             },
-            240.00001525878906,
+            400.0,
             0.0
           ],
           [
@@ -19355,7 +19354,7 @@
               "idx": 195,
               "version": 1
             },
-            360.0,
+            400.0,
             0.0
           ],
           [
@@ -19371,7 +19370,7 @@
               "idx": 197,
               "version": 1
             },
-            290.79998779296875,
+            400.0,
             0.0
           ],
           [
@@ -19403,7 +19402,7 @@
               "idx": 201,
               "version": 1
             },
-            150.0,
+            200.0,
             0.0
           ],
           [
@@ -19411,7 +19410,7 @@
               "idx": 202,
               "version": 1
             },
-            200.0,
+            400.0,
             0.0
           ],
           [
@@ -19419,7 +19418,7 @@
               "idx": 203,
               "version": 1
             },
-            200.0,
+            181.60000610351562,
             0.0
           ],
           [
@@ -19427,7 +19426,7 @@
               "idx": 204,
               "version": 1
             },
-            12.399999618530273,
+            18.799999237060547,
             0.0
           ],
           [
@@ -19435,7 +19434,7 @@
               "idx": 205,
               "version": 1
             },
-            100.0,
+            122.80000305175781,
             0.0
           ],
           [
@@ -19443,7 +19442,7 @@
               "idx": 206,
               "version": 1
             },
-            274.79998779296875,
+            400.0,
             0.0
           ],
           [
@@ -19475,7 +19474,7 @@
               "idx": 210,
               "version": 1
             },
-            164.40000915527344,
+            114.0,
             0.0
           ],
           [
@@ -19483,7 +19482,7 @@
               "idx": 211,
               "version": 1
             },
-            166.40000915527344,
+            168.39999389648438,
             0.0
           ],
           [
@@ -19507,7 +19506,7 @@
               "idx": 214,
               "version": 1
             },
-            400.0,
+            33.19999694824219,
             0.0
           ],
           [
@@ -19523,7 +19522,7 @@
               "idx": 216,
               "version": 1
             },
-            120.00000762939453,
+            400.0,
             0.0
           ],
           [
@@ -19531,7 +19530,7 @@
               "idx": 217,
               "version": 1
             },
-            276.79998779296875,
+            250.0,
             0.0
           ],
           [
@@ -19539,7 +19538,7 @@
               "idx": 218,
               "version": 1
             },
-            400.0,
+            88.80000305175781,
             0.0
           ],
           [
@@ -19547,7 +19546,7 @@
               "idx": 219,
               "version": 1
             },
-            235.99998474121094,
+            200.0,
             0.0
           ],
           [
@@ -19563,7 +19562,7 @@
               "idx": 221,
               "version": 1
             },
-            266.3999938964844,
+            400.0,
             0.0
           ],
           [
@@ -19595,7 +19594,7 @@
               "idx": 225,
               "version": 1
             },
-            266.3999938964844,
+            200.0,
             0.0
           ],
           [
@@ -19627,7 +19626,7 @@
               "idx": 229,
               "version": 1
             },
-            295.6000061035156,
+            400.0,
             0.0
           ],
           [
@@ -19643,7 +19642,7 @@
               "idx": 231,
               "version": 1
             },
-            51.599998474121094,
+            60.000003814697266,
             0.0
           ],
           [
@@ -19651,7 +19650,7 @@
               "idx": 232,
               "version": 1
             },
-            145.1999969482422,
+            133.1999969482422,
             0.0
           ],
           [
@@ -19659,7 +19658,7 @@
               "idx": 233,
               "version": 1
             },
-            133.1999969482422,
+            166.40000915527344,
             0.0
           ],
           [
@@ -19683,7 +19682,7 @@
               "idx": 236,
               "version": 1
             },
-            240.00001525878906,
+            188.0,
             0.0
           ],
           [
@@ -19699,7 +19698,7 @@
               "idx": 238,
               "version": 1
             },
-            290.79998779296875,
+            400.0,
             0.0
           ],
           [
@@ -19707,7 +19706,7 @@
               "idx": 239,
               "version": 1
             },
-            400.0,
+            333.33331298828125,
             0.0
           ]
         ],
@@ -20800,18 +20799,18 @@
           ]
         ]
       },
-      "residents": 2963,
+      "residents": 2969,
       "unfuelled_plant": false,
       "unserved_buildings": [],
       "utilities": [
         {
           "adequate": true,
           "network": "ElectricityNetworkID(Building(BuildingID(2v1)))",
-          "power_demand_w": 733130,
+          "power_demand_w": 733730,
           "power_produced_w": 2460000,
           "sewage_capacity": 12000.0,
-          "sewage_demand": 4091.0,
-          "water_demand": 4091.0,
+          "sewage_demand": 4097.0,
+          "water_demand": 4097.0,
           "water_supply": 12000.0
         }
       ]
@@ -20819,77 +20818,77 @@
     "passenger_examples": {
       "employment": {
         "alight": {
-          "idx": 4,
+          "idx": 5,
           "version": 1
         },
         "board": {
-          "idx": 1,
+          "idx": 4,
           "version": 1
         },
         "destination": {
-          "idx": 646,
+          "idx": 653,
           "version": 1
         },
-        "elapsed_tick": 806549,
+        "elapsed_tick": 813245,
         "passenger": {
-          "idx": 2687,
+          "idx": 2838,
           "version": 1
         },
         "purpose": "Work"
       },
       "neighbourhood": {
         "alight": {
-          "idx": 1,
+          "idx": 2,
           "version": 1
         },
         "board": {
-          "idx": 4,
+          "idx": 1,
           "version": 1
         },
         "destination": {
-          "idx": 655,
+          "idx": 649,
           "version": 1
         },
-        "elapsed_tick": 765337,
+        "elapsed_tick": 758474,
         "passenger": {
-          "idx": 2718,
+          "idx": 2788,
           "version": 1
         },
         "purpose": "Work"
       }
     },
     "traffic": {
-      "car_arrivals": 9716,
+      "car_arrivals": 9789,
       "directed_lanes_entered": 419,
       "longest_blocked_egress": {
-        "idx": 990,
+        "idx": 708,
         "version": 1
       },
       "longest_standing": [
         {
-          "idx": 1399,
+          "idx": 692,
           "version": 1
         },
-        "Truck",
+        "Car",
         [
-          2236.850830078125,
-          1412.017578125,
-          10.28591537475586
+          1865.385009765625,
+          2943.963134765625,
+          10.284680366516113
         ],
         {
           "Lane": {
-            "idx": 364,
+            "idx": 768,
             "version": 1
           }
         }
       ],
       "longest_standing_decision": null,
       "longest_standing_elapsed_window": [
-        784000,
-        785700
+        725150,
+        727600
       ],
-      "max_blocking_ticks": 550,
-      "max_standing_ticks": 1700,
+      "max_blocking_ticks": 250,
+      "max_standing_ticks": 2450,
       "panicking": 0,
       "stranded_drivers": 0
     }
@@ -34411,7 +34410,7 @@
       "without_bridge_check": "far_bank_reachable_without_sava_town"
     }
   ],
-  "save_version": "0.16.0",
+  "save_version": "0.17.0",
   "scope": "Commissioned Sava river town with a buyable land band and split High downtown zoning.",
   "signals": [
     {
@@ -34440,7 +34439,7 @@
     }
   ],
   "slot": "lesce_town",
-  "snapshot_revision": "088f4d0ad9d16c825a46c2e832dc0c11",
+  "snapshot_revision": "40429ae425915cd8d599bd9fb7e5ad54",
   "source_crop_projected_osm_metres": {
     "adjacent_driving_junction_pairs": {
       "count": 266,
@@ -35546,7 +35545,7 @@
         "idx": 16,
         "version": 1
       },
-      "elapsed_tick": 735075,
+      "elapsed_tick": 739667,
       "passenger": {
         "idx": 1444,
         "version": 1
@@ -35560,7 +35559,8 @@
       "sava-rim": [
         {
           "completed_by_purpose": {
-            "Transit": 65,
+            "Freight": 1,
+            "Transit": 64,
             "Work": 8
           },
           "from": {
@@ -35633,8 +35633,8 @@
         },
         {
           "completed_by_purpose": {
-            "Transit": 27,
-            "Work": 4
+            "Transit": 25,
+            "Work": 5
           },
           "from": {
             "idx": 187,
@@ -35651,8 +35651,9 @@
         },
         {
           "completed_by_purpose": {
-            "Transit": 37,
-            "Work": 4
+            "Freight": 1,
+            "Transit": 40,
+            "Work": 3
           },
           "from": {
             "idx": 187,

@@ -13,25 +13,25 @@
         "schedule": "p7_current_lesce_schedule.json"
       },
       "fingerprint": {
-        "source_commit": "366ae322732c013781b83ff093ef2d8b84fd2032",
+        "source_commit": "b32a3ec975e6e12ad452a162a0527c475140f90b",
         "run_source_commit": "at-staging",
-        "prototype_tree": "4c8e7e6dd8891c2f85c31c24fc8252cf4beedf4c",
+        "prototype_tree": "85ad24005cdd0c0ddbdf10ef88f75d55fa78c90c",
         "base_mod_tree": "a9ea3d06992632a9136ae46144c0d223aa8ca045",
         "asset_tree": "c4f6604fe038e32386cd9c42b8ffde0720ace270",
         "build_profile": "at-staging",
         "features": [],
-        "snapshot_schema": "0.16.0",
-        "snapshot_revision": "088f4d0ad9d16c825a46c2e832dc0c11",
-        "snapshot_sha256": "7f913de89969eee934546c84afa9131755f408aad520caee05c4783f11fd8284",
-        "metadata_sha256": "dba9342d16916f041722fd71a43164beae6e8221413fd734ecc74675ea9e8bab",
+        "snapshot_schema": "0.17.0",
+        "snapshot_revision": "40429ae425915cd8d599bd9fb7e5ad54",
+        "snapshot_sha256": "3171f494ddd598f402038b5ad536b72c221bad703af7d86f40b4b7f66cf996bd",
+        "metadata_sha256": "693a66dca74ecf40b9b3a3c4271f3b3594efe26fa61f3881bede9081a85ae19c",
         "replay_sha256": null,
         "schedule_sha256": "7f11e305894d774840e366c4f339368ea6c385d12d27e21190b444ac374101dd",
         "initial_elapsed_tick": 720000,
         "workers": 1,
         "opening": {
           "manifest_sha256": "6b67ed0413ea6c4bfa13f4216066aa1d4b7d097af7497b815ba72ddadff90954",
-          "report_sha256": "3bc28927152b38f77b33e30ea1afc8f4f9c259bda8ae95fb1801e9df9bbcad59",
-          "population": 2963,
+          "report_sha256": "0376c89e6223e855737371f47fa3a19e70a40cfcefc1a715457229d88695dd7b",
+          "population": 2969,
           "passed": true
         }
       }
