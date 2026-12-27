@@ -68,7 +68,7 @@ impl Default for Settings {
             confirm_before_bulldozing: true,
             auto_bulldoze_abandoned: false,
             gfx: GfxSettings::default(),
-            infill_enabled: true,
+            infill_enabled: false,
         }
     }
 }
@@ -451,6 +451,14 @@ mod tests {
             assert!(std::str::from_utf8(&saved).unwrap().contains(&key));
             assert!(settings == JSON::decode::<Settings>(&saved).unwrap());
         }
+    }
+
+    /// The patches are still flat placeholder squares, so players opt in.
+    #[test]
+    fn block_decorations_start_off() {
+        assert!(!Settings::default().infill_enabled);
+        let settings: Settings = JSON::decode(br#"{"infill_enabled":true}"#).unwrap();
+        assert!(settings.infill_enabled);
     }
 
     #[test]
