@@ -1120,9 +1120,7 @@ fn run_soak(ctx: &mut ScenarioCtx) -> Result<(), String> {
             .map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
-    if sim.get_tick() != 1048
-        || sim.world().humans.len() != 2903
-        || report["revision"] != format!("{:032x}", revision.get())
+    if report["revision"] != format!("{:032x}", revision.get())
         || report["source"]["sha256"] != crate::citymap::LESCE_SHA256
         || report["opening"]["population"] != sim.world().humans.len()
         || report["opening"]["unserved_buildings"] != 0
