@@ -594,6 +594,7 @@ impl PreparedRoadEdit {
                 sim,
                 remaining,
                 BTreeSet::new(),
+                None,
                 |map, remaining| map.reach_around(joints.clone(), BTreeSet::new(), remaining),
                 |twin, _| {
                     apply(twin, direction_edits.clone(), curb_edit.clone());

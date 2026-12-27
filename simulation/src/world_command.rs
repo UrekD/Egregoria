@@ -998,6 +998,8 @@ fn dry_water_edit_reservation(edit: &WaterEdit) -> usize {
 #[derive(Clone, Debug, Default)]
 pub struct PlacementClearance {
     pub buildings: BTreeSet<BuildingID>,
+    /// Houses that stay but lose the driveway the new road runs over.
+    pub driveways: BTreeSet<BuildingID>,
     pub vacant_lots: BTreeSet<LotID>,
     pub trees: Vec<Vec2>,
     pub parked_cars: BTreeSet<crate::VehicleID>,
@@ -1049,7 +1051,7 @@ pub(crate) fn reanchor_parking(sim: &mut Simulation, rebase: Option<ParkingRebas
         return;
     };
     let (world, resources) = sim.world_res();
-    resources
+    let occupied = resources
         .write::<crate::transportation::DrivewayTraffic>()
         .properties
         .reanchor(
@@ -1059,6 +1061,16 @@ pub(crate) fn reanchor_parking(sim: &mut Simulation, rebase: Option<ParkingRebas
             world,
             &mut resources.write::<crate::transportation::TransportGrid>(),
         );
+    for id in occupied {
+        crate::transportation::evacuate_site_parking(sim, id);
+        sim.write::<crate::transportation::DrivewayTraffic>()
+            .properties
+            .retire(
+                &mut sim.map_mut(),
+                id,
+                &mut sim.write::<ParkingManagement>(),
+            );
+    }
 }
 
 /// A command stages its parking-sensitive edits on one map copy. After a refused edit,
@@ -1070,6 +1082,7 @@ struct ParkingStage {
     reach: BTreeSet<RoadID>,
     rebase: Option<ParkingRebase>,
     cleared: BTreeSet<BuildingID>,
+    close_private: bool,
 }
 
 impl ParkingStage {
@@ -1118,6 +1131,7 @@ impl ParkingStage {
             &all,
             &sim.read::<ParkingManagement>(),
             &self.cleared,
+            self.close_private,
             remaining,
         )?;
         self.twin = Some(twin);
@@ -1125,11 +1139,13 @@ impl ParkingStage {
     }
 }
 
-/// Stages a single edit using the work left after its geometry was prepared.
+/// Stages a single edit using the work left after its geometry was prepared. With
+/// `driveways` the edit closes those, and any other private driveway it leaves no curb for.
 pub(crate) fn stage_single(
     sim: &Simulation,
     remaining: &mut usize,
-    cleared: BTreeSet<BuildingID>,
+    mut cleared: BTreeSet<BuildingID>,
+    driveways: Option<&BTreeSet<BuildingID>>,
     reach: impl FnOnce(&Map, &mut usize) -> Result<BTreeSet<RoadID>, WaterEditError>,
     edit: impl FnOnce(&mut Map, &mut usize) -> Result<(), Rejection>,
 ) -> Result<Option<ParkingRebase>, Rejection> {
@@ -1142,13 +1158,21 @@ pub(crate) fn stage_single(
     }
     let map = sim.map();
     let reach = reach(&map, remaining).map_err(|_| Rejection::RoadWorkLimit)?;
+    cleared.extend(driveways.into_iter().flatten());
     let mut stage = ParkingStage {
         cleared,
+        close_private: driveways.is_some(),
         ..Default::default()
     };
-    stage
-        .stage(sim, &map, &reach, remaining, edit)
-        .map(|staged| staged.map(|((), rebase)| rebase))
+    let mut rebase = stage
+        .stage(sim, &map, &reach, remaining, edit)?
+        .map(|((), rebase)| rebase);
+    if let Some(driveways) = driveways.filter(|driveways| !driveways.is_empty()) {
+        rebase
+            .get_or_insert_with(ParkingRebase::default)
+            .close(driveways.iter().copied());
+    }
+    Ok(rebase)
 }
 
 pub(crate) enum PreparedAction<'a> {
@@ -1252,6 +1276,7 @@ impl PreparedAction<'_> {
                 topology,
                 replay_work,
                 clearance,
+                quote,
                 total,
                 ..
             } => {
@@ -1264,6 +1289,7 @@ impl PreparedAction<'_> {
                     sim,
                     &mut budget.remaining,
                     clearance.buildings.clone(),
+                    quote.map(|_| &clearance.driveways),
                     |map, remaining| map.retrim_reach([from, to], remaining),
                     |twin, remaining| {
                         spend_parking_work(remaining, replay_work)?;
@@ -1282,7 +1308,7 @@ impl PreparedAction<'_> {
                     .map_err(Rejection::water_connection_error)?;
                 // All fallible road and parking checks have succeeded. Clearing
                 // afterwards also prevents restoring a lot under the new deck.
-                WorldCommand::clear_placement_sites(sim, &clearance.buildings);
+                WorldCommand::clear_placement_sites(sim, &clearance.buildings, rebase.as_ref());
                 let joints: BTreeSet<_> =
                     [outcome.src, outcome.dst].into_iter().flatten().collect();
                 reanchor_parking(sim, rebase);
@@ -1299,6 +1325,7 @@ impl PreparedAction<'_> {
                         sim,
                         &mut budget.remaining,
                         clearance.buildings.clone(),
+                        footprint.as_ref().map(|_| &clearance.driveways),
                         |map, remaining| {
                             map.reach_around(
                                 BTreeSet::from([junction]),
@@ -1320,6 +1347,8 @@ impl PreparedAction<'_> {
                 } else {
                     None
                 };
+                WorldCommand::clear_placement_sites(sim, &clearance.buildings, rebase.as_ref());
+                // Cars from the cleared sites may stand on the roads that change next.
                 let traffic = preview.as_ref().map(|_| {
                     crate::map_dynamic::RoadEditTraffic::capture(
                         sim,
@@ -1327,7 +1356,6 @@ impl PreparedAction<'_> {
                         [ProjectKind::Intersection(junction)],
                     )
                 });
-                WorldCommand::clear_placement_sites(sim, &clearance.buildings);
                 let forced = footprint.as_ref().is_some_and(|(_, _, force)| *force);
                 if let Some((polygon, _, _)) = footprint {
                     sim.map_mut().clear_roundabout_site(&polygon);
@@ -1339,7 +1367,8 @@ impl PreparedAction<'_> {
                         map.commit_intersection_policy(*next);
                     }
                 }
-                if (forced && !clearance.buildings.is_empty()) || !clearance.parked_cars.is_empty()
+                if forced
+                    && !(clearance.buildings.is_empty() && clearance.parked_cars.is_empty())
                 {
                     sim.write::<CommandOutcomes>()
                         .record_irreversible_clearance();
@@ -1359,6 +1388,7 @@ impl PreparedAction<'_> {
                     sim,
                     &mut budget.remaining,
                     BTreeSet::new(),
+                    None,
                     |map, remaining| prepared.reach(map, remaining),
                     |twin, remaining| {
                         spend_parking_work(remaining, replay_work)?;
@@ -1427,7 +1457,7 @@ impl PreparedAction<'_> {
                     sim.write::<crate::transportation::TransportGrid>()
                         .maintain_deterministic();
                 }
-                WorldCommand::clear_placement_sites(sim, &clearance.buildings);
+                WorldCommand::clear_placement_sites(sim, &clearance.buildings, None);
                 let id = {
                     let mut map = sim.map_mut();
                     if !clearance.buildings.is_empty() {
@@ -4184,7 +4214,9 @@ impl WorldCommand {
     }
 
     /// New roads and footpaths may split a road that has parking entrances, as long as the
-    /// entrances are clear of the new junction and nothing is driving into them.
+    /// entrances are clear of the new junction and nothing is driving into them. A road that
+    /// may replace buildings may also take private driveways: this returns the ones it runs
+    /// over, and the staged rebase closes those that no longer fit beside the junction.
     fn guard_connection(
         &self,
         map: &Map,
@@ -4192,7 +4224,7 @@ impl WorldCommand {
         protected: &BTreeSet<RoadID>,
         cleared: &BTreeSet<BuildingID>,
         remaining: &mut usize,
-    ) -> Result<(), Rejection> {
+    ) -> Result<BTreeSet<BuildingID>, Rejection> {
         use crate::map::{ConnectionError, Intersection};
         use geom::{vec2, AABB};
 
@@ -4213,11 +4245,14 @@ impl WorldCommand {
             kind: project.kind,
             pos: project.pos.xy(),
         };
-        let protected_access = if matches!(self, MapMakeWalkingPath { .. }) {
+        let replaces = matches!(self, MapReplaceConnection { .. });
+        let protected_access = if replaces || matches!(self, MapMakeWalkingPath { .. }) {
             Rejection::ParkingEntranceTooClose
         } else {
             Rejection::BusyConflict
         };
+        let mut cleared = cleared.clone();
+        let mut driveways = BTreeSet::new();
         let mut links: Vec<Link> = Vec::new();
         match self {
             MapMakeConnection {
@@ -4325,7 +4360,7 @@ impl WorldCommand {
                     }
                 }
             }
-            _ => return Ok(()),
+            _ => return Ok(driveways),
         }
         // Entrances sit this far from the road end; the lane approach is 5.5 m before and the
         // release 8.5 m after, so a junction needs that much clear road beside it.
@@ -4371,10 +4406,17 @@ impl WorldCommand {
                         ur: p.max(q),
                     }
                     .expand(width * 0.5 + 0.5);
+                    if replaces {
+                        for id in traffic.properties.private_sites_at(&bounds) {
+                            if cleared.insert(id) {
+                                driveways.insert(id);
+                            }
+                        }
+                    }
                     if traffic.overlaps_proof_pad(&bounds)
                         || traffic
                             .properties
-                            .overlapping_road_except(&bounds, true, cleared)
+                            .overlapping_road_except(&bounds, true, &cleared)
                             .is_some()
                     {
                         return Err(Rejection::ParkingEntranceTooClose);
@@ -4417,7 +4459,8 @@ impl WorldCommand {
                             id,
                             station,
                             cm(reach),
-                            cleared,
+                            &cleared,
+                            replaces,
                         ) {
                             return Err(Rejection::ParkingEntranceTooClose);
                         }
@@ -4444,7 +4487,8 @@ impl WorldCommand {
                                 arm,
                                 station,
                                 cm(reach),
-                                cleared,
+                                &cleared,
+                                replaces,
                             ) {
                                 return Err(Rejection::ParkingEntranceTooClose);
                             }
@@ -4454,7 +4498,7 @@ impl WorldCommand {
                 }
             }
         }
-        Ok(())
+        Ok(driveways)
     }
 
     pub(crate) fn guard_driveways(
@@ -4463,11 +4507,12 @@ impl WorldCommand {
         remaining: &mut usize,
     ) -> Result<(), Rejection> {
         // Replacement uses the same checks once the planner knows which
-        // private driveways belong to the quoted, unoccupied sites.
+        // private driveways belong to the quoted sites.
         if matches!(self, MapReplaceConnection { .. }) {
             return Ok(());
         }
         self.guard_remaining_driveways(sim, &BTreeSet::new(), remaining)
+            .map(|_| ())
     }
 
     fn guard_remaining_driveways(
@@ -4475,13 +4520,14 @@ impl WorldCommand {
         sim: &Simulation,
         cleared: &BTreeSet<BuildingID>,
         remaining: &mut usize,
-    ) -> Result<(), Rejection> {
+    ) -> Result<BTreeSet<BuildingID>, Rejection> {
         use crate::transportation::DrivewayTraffic;
         use geom::AABB;
 
         let traffic = sim.read::<DrivewayTraffic>();
+        let none = BTreeSet::new();
         if traffic.is_empty() {
-            return Ok(());
+            return Ok(none);
         }
         if let MapUpdateIntersectionPolicy { inter, turn, .. } = self {
             if turn.roundabout.is_some()
@@ -4491,7 +4537,7 @@ impl WorldCommand {
                     .is_some_and(|joint| joint.turn_policy.roundabout != turn.roundabout)
             {
                 // A ring placement uses the staged footprint and access checks.
-                return Ok(());
+                return Ok(none);
             }
         }
         match self {
@@ -4499,7 +4545,7 @@ impl WorldCommand {
                 return if traffic.properties.busy(*id) {
                     Err(Rejection::BusyConflict)
                 } else {
-                    Ok(())
+                    Ok(none)
                 }
             }
             MapLoadParis | MapLoadTestField { .. } => return Err(Rejection::BusyConflict),
@@ -4515,7 +4561,7 @@ impl WorldCommand {
             | Terraform { .. }
             | MapBuildSpecialBuilding { .. }
             | MapBuildHouse(_) => {}
-            _ => return Ok(()),
+            _ => return Ok(none),
         }
         let map = sim.map();
         let demolition = match self {
@@ -4542,9 +4588,11 @@ impl WorldCommand {
             }
             return traffic
                 .properties
-                .guard_surface_demolition(&map, edit, remaining);
+                .guard_surface_demolition(&map, edit, remaining)
+                .map(|()| none);
         }
-        let protected = if matches!(self, MapMakeWalkingPath { .. }) {
+        let protected = if matches!(self, MapMakeWalkingPath { .. } | MapReplaceConnection { .. })
+        {
             // RoadEditTraffic can unwind a property's interrupted departure. Its physical
             // approach still has to fit, as checked by guard_connection and the staged rebase.
             traffic.proof_protected_roads(&map, remaining)
@@ -4644,7 +4692,7 @@ impl WorldCommand {
         if blocked {
             return Err(Rejection::BusyConflict);
         }
-        Ok(())
+        Ok(none)
     }
 
     /// A new road may not cross the exit of a platform with riders aboard, nor end on it.
@@ -4713,10 +4761,6 @@ impl WorldCommand {
             if demolition.is_some()
                 || crate::souls::service_dispatch::clearance_blocked(sim, id)
                 || crate::souls::events::fire_incident(sim, id).is_some()
-                || sim
-                    .read::<crate::transportation::DrivewayTraffic>()
-                    .properties
-                    .busy(id)
             {
                 return Err(Rejection::BusyConflict);
             }
@@ -4778,9 +4822,21 @@ impl WorldCommand {
         })
     }
 
-    fn clear_placement_sites(sim: &mut Simulation, sites: &BTreeSet<BuildingID>) {
+    /// The cars on the sites leave first. They keep off the bays that `rebase` is about to
+    /// give to the entrances of other sites.
+    fn clear_placement_sites(
+        sim: &mut Simulation,
+        sites: &BTreeSet<BuildingID>,
+        rebase: Option<&ParkingRebase>,
+    ) {
+        for spot in rebase.into_iter().flat_map(ParkingRebase::masks) {
+            sim.write::<ParkingManagement>().restore_mask(spot);
+        }
         for &id in sites {
             crate::transportation::evacuate_site_parking(sim, id);
+        }
+        for spot in rebase.into_iter().flat_map(ParkingRebase::masks) {
+            sim.write::<ParkingManagement>().unmask(spot);
         }
         crate::souls::lifecycle::remove_prepared_sites(sim, sites);
     }
@@ -5419,11 +5475,16 @@ impl WorldCommand {
                     clearance.vacant_lots.clone_from(&effects.removed_lots);
                     let (price, terms) =
                         Self::replacement_terms(sim, &clearance.buildings, budget)?;
-                    self.guard_remaining_driveways(
+                    clearance.driveways = self.guard_remaining_driveways(
                         sim,
                         &clearance.buildings,
                         &mut budget.remaining,
                     )?;
+                    clearance.parked_cars.extend(
+                        sim.read::<crate::transportation::DrivewayTraffic>()
+                            .properties
+                            .stored_cars_at(&clearance.buildings),
+                    );
                     clearance.cost = price;
                     total = Money::new_inner(
                         total
@@ -5439,6 +5500,7 @@ impl WorldCommand {
                         &preview.deck,
                         &preview.junctions,
                         &clearance.buildings,
+                        &clearance.driveways,
                         &clearance.vacant_lots,
                         terms,
                         total,
@@ -6146,6 +6208,7 @@ impl WorldCommand {
                     sim,
                     &mut budget.remaining,
                     retired.clone(),
+                    None,
                     |map, remaining| map.reach_around(joints.clone(), removed, remaining),
                     |twin, _| remove(twin),
                 )?;

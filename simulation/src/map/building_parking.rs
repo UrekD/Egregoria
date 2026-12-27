@@ -714,6 +714,19 @@ pub(crate) struct ParkingRebase {
     failed_roads: BTreeSet<RoadID>,
 }
 
+impl ParkingRebase {
+    pub(crate) fn close(&mut self, driveways: impl IntoIterator<Item = BuildingID>) {
+        self.retire.extend(driveways);
+    }
+
+    /// The curb bays the moved entrances take.
+    pub(crate) fn masks(&self) -> impl Iterator<Item = ParkingSpotID> + '_ {
+        self.layouts
+            .values()
+            .flat_map(|(layout, _)| layout.masks.iter().copied())
+    }
+}
+
 pub(crate) fn spend_parking_work(remaining: &mut usize, units: usize) -> Result<(), Rejection> {
     crate::map::spend_water_work(remaining, units).map_err(|_| Rejection::RoadWorkLimit)
 }
@@ -1680,7 +1693,7 @@ impl BuildingParking {
     /// Some entrance on `road` lies within `radius_cm` of `station_cm`.
     #[cfg(test)]
     pub(crate) fn entrance_within(&self, road: RoadID, station_cm: u32, radius_cm: u32) -> bool {
-        self.entrance_within_except(road, station_cm, radius_cm, &BTreeSet::new())
+        self.entrance_within_except(road, station_cm, radius_cm, &BTreeSet::new(), false)
     }
 
     pub(crate) fn entrance_within_except(
@@ -1689,6 +1702,7 @@ impl BuildingParking {
         station_cm: u32,
         radius_cm: u32,
         cleared: &BTreeSet<BuildingID>,
+        close_private: bool,
     ) -> bool {
         let first = station_cm.saturating_sub(radius_cm);
         let last = station_cm.saturating_add(radius_cm);
@@ -1696,8 +1710,24 @@ impl BuildingParking {
             mouths
                 .range((first, BuildingID::default())..)
                 .take_while(|&&(station, _)| station <= last)
-                .any(|(_, id)| !cleared.contains(id))
+                .any(|(_, id)| {
+                    !cleared.contains(id)
+                        && !(close_private && !self.sites[id].layout.kind.is_public())
+                })
         })
+    }
+
+    /// Private driveways that reach into `bounds`.
+    pub(crate) fn private_sites_at(&self, bounds: &AABB) -> BTreeSet<BuildingID> {
+        parking_bounds_cells(bounds)
+            .filter_map(|cell| self.swept_bounds.get(&cell))
+            .flatten()
+            .copied()
+            .filter(|id| {
+                let layout = &self.sites[id].layout;
+                !layout.kind.is_public() && layout.bounds().intersects(bounds)
+            })
+            .collect()
     }
 
     pub(crate) fn protects_non_surface_road(&self, road: RoadID, retire_vacant: bool) -> bool {
@@ -1882,23 +1912,29 @@ impl BuildingParking {
             .filter_map(|road| self.mouths.get(road))
             .flatten()
             .map(|&(_, id)| id)
-            .filter(|&id| self.can_retire(map, id))
+            .filter(|&id| self.can_retire(map, id, false))
             .collect();
         for id in vacant {
             self.retire(map, id, parking);
         }
     }
 
-    fn can_retire(&self, map: &Map, id: BuildingID) -> bool {
+    /// `occupied` also closes a driveway with cars on it, which have to leave first.
+    fn can_retire(&self, map: &Map, id: BuildingID, occupied: bool) -> bool {
         let layout = &self.sites[&id].layout;
         let anchor = layout.anchor;
-        !self.busy(id)
+        (occupied || !self.busy(id))
             && !layout.kind.is_public()
             && (map.pick_curb(anchor.road, anchor.side, anchor.station_cm) != Some(anchor)
                 || layout.masks.iter().any(|&mask| !map.parking.contains(mask)))
     }
 
-    fn retire(&mut self, map: &mut Map, id: BuildingID, parking: &mut ParkingManagement) {
+    pub(crate) fn retire(
+        &mut self,
+        map: &mut Map,
+        id: BuildingID,
+        parking: &mut ParkingManagement,
+    ) {
         self.remove_empty(id, parking);
         if let Some(building) = map.buildings.get(id) {
             map.subscribers
@@ -1906,6 +1942,8 @@ impl BuildingParking {
         }
     }
 
+    /// Returns the driveways that close once the cars on them have left.
+    #[must_use]
     pub(crate) fn reanchor(
         &mut self,
         map: &mut Map,
@@ -1913,7 +1951,7 @@ impl BuildingParking {
         parking: &mut ParkingManagement,
         world: &mut World,
         grid: &mut TransportGrid,
-    ) {
+    ) -> BTreeSet<BuildingID> {
         let mut moved = false;
         for (id, (layout, geometry)) in rebase.layouts {
             if let Some(geometry) = geometry {
@@ -1924,17 +1962,24 @@ impl BuildingParking {
             }
             moved |= self.align_layout_actors(id, world, grid);
         }
-        for id in rebase.retire {
+        let (occupied, vacant): (BTreeSet<_>, BTreeSet<_>) =
+            rebase.retire.into_iter().partition(|&id| self.busy(id));
+        for id in vacant {
             self.retire(map, id, parking);
         }
         for road in rebase.failed_roads {
-            if self.mouths.contains_key(&road) {
+            if self
+                .mouths
+                .get(&road)
+                .is_some_and(|mouths| mouths.iter().any(|(_, id)| !occupied.contains(id)))
+            {
                 log::error!("parking entrances on {road:?} could not follow a road edit");
             }
         }
         if moved {
             grid.maintain_deterministic();
         }
+        occupied
     }
 
     fn align_layout_actors(
@@ -1982,7 +2027,8 @@ impl BuildingParking {
     }
 
     /// Prepare layouts whose anchors went stale and refuse edits that would strand
-    /// public or occupied parking. Install surface geometry on the copy as it is
+    /// public or occupied parking. With `close_private` an occupied private driveway
+    /// closes like a vacant one. Install surface geometry on the copy as it is
     /// found so later lots are checked with the earlier ones in place.
     pub(crate) fn prepare_rebase(
         &self,
@@ -1990,6 +2036,7 @@ impl BuildingParking {
         reach: &BTreeSet<RoadID>,
         parking: &ParkingManagement,
         cleared: &BTreeSet<BuildingID>,
+        close_private: bool,
         remaining: &mut usize,
     ) -> Result<ParkingRebase, Rejection> {
         spend_parking_work(remaining, reach.len())?;
@@ -2049,7 +2096,7 @@ impl BuildingParking {
             } else {
                 let road = layout.anchor.road;
                 spend_parking_work(remaining, rebase_road_work(map, road) + layout.masks.len())?;
-                if !self.can_retire(map, id) {
+                if !self.can_retire(map, id, close_private) {
                     return Err(Rejection::ParkingEntranceTooClose);
                 }
                 rebase.failed_roads.insert(road);
@@ -2062,7 +2109,7 @@ impl BuildingParking {
                 }
                 let layout = &self.sites[&id].layout;
                 spend_parking_work(remaining, rebase_road_work(map, road) + layout.masks.len())?;
-                if !rebase.layouts.contains_key(&id) && self.can_retire(map, id) {
+                if !rebase.layouts.contains_key(&id) && self.can_retire(map, id, close_private) {
                     rebase.retire.insert(id);
                 }
             }

@@ -1436,8 +1436,12 @@ fn replacement_rejected_segment_keeps_its_house_and_prior_segment_is_undoable() 
     assert!(sim.map().get(house).unwrap().development().is_some());
 }
 
-#[test]
-fn replacement_unoccupied_private_driveway_clears_with_its_house() {
+/// A road with a grown house that has a driveway.
+fn driveway_house_fixture() -> (
+    Simulation,
+    crate::map::BuildingID,
+    crate::map::building_parking::BuildingParkingSummary,
+) {
     use crate::map::{Density, ZoneCell, ZoneKind};
     let mut city = flat_city();
     apply(&mut city, &[road(100., 700.)]);
@@ -1464,6 +1468,246 @@ fn replacement_unoccupied_private_driveway_clears_with_its_house() {
             Some((home, city.building_parking(home)?))
         })
         .expect("one low-density house has a driveway");
+    (city, house, parking)
+}
+
+/// The edit with the quote a player accepts on the click.
+fn quoted(sim: &Simulation, mut edit: WorldCommand) -> WorldCommand {
+    let preview = edit.preview(sim).unwrap();
+    match &mut edit {
+        WorldCommand::MapReplaceConnection { quote, .. } => *quote = preview.replacement_quote,
+        WorldCommand::MapConvertRoundabout { quote, .. } => *quote = preview.roundabout_quote,
+        _ => unreachable!(),
+    }
+    edit
+}
+
+fn join_road(at: geom::Vec3, road: crate::map::RoadID, from_y: f32) -> WorldCommand {
+    WorldCommand::MapReplaceConnection {
+        from: MapProject::ground(vec3(at.x, from_y, 0.)),
+        to: MapProject {
+            pos: vec3(at.x, 100., 0.),
+            kind: ProjectKind::Road(road),
+        },
+        inter: None,
+        pat: LanePatternBuilder::default().build(),
+        quote: None,
+    }
+}
+
+fn assert_accepted(sim: &Simulation) {
+    let outcomes = sim.read::<CommandOutcomes>();
+    let refused = outcomes.rejections_for(0);
+    assert!(refused.is_empty(), "{refused:?}");
+}
+
+/// The resident's car stands somewhere it can be driven from, and its place knows it.
+fn assert_car_kept(sim: &Simulation, car: crate::VehicleID) {
+    use crate::transportation::VehicleState;
+    let actor = sim.world.vehicles.get(car).expect("the car is kept");
+    match &actor.vehicle.state {
+        VehicleState::Parked(spot) => assert_eq!(
+            sim.read::<crate::map_dynamic::ParkingManagement>()
+                .vehicle_claimant(spot.id()),
+            Some(car)
+        ),
+        VehicleState::Driving => assert!(actor.collider.is_some()),
+        // No curb left nearby: it waits beside the road until its owner drives off.
+        VehicleState::ParkedOffRoad => assert!(actor.collider.is_none()),
+        state => panic!("the car is left {state:?}"),
+    }
+}
+
+/// A resident's parked car is no traffic: the road takes the house, the car goes to the curb.
+#[test]
+fn replacement_road_takes_a_lived_in_house_and_moves_its_car() {
+    let fixture = || {
+        let (mut sim, house, parking) = driveway_house_fixture();
+        let human = crate::souls::human::spawn_human(&mut sim, house).unwrap();
+        let car = sim.world.humans[human].router.personal_car.unwrap();
+        (sim, house, parking, car)
+    };
+    let (mut sim, house, parking, car) = fixture();
+    let (playback, ..) = fixture();
+    assert_eq!(sim.building_parking(house).unwrap().occupied, 1);
+    let center = sim.map().lot_origin(house).unwrap().shape.center();
+    let side = (center.y - 100.).signum();
+    let edit = join_road(
+        parking.entrance_pos,
+        parking.entrance.road,
+        100. + side * 70.,
+    );
+    let preview = edit.preview(&sim).unwrap();
+    assert!(preview.clearance.buildings.contains(&house));
+    assert!(preview.clearance.parked_cars.contains(&car));
+    let edit = quoted(&sim, edit);
+    // The other residents of the fixture have nowhere to go, so the household leaves the
+    // city after the edit. Its car has to be somewhere valid until then.
+    let mut kept = fixture().0;
+    apply(&mut kept, std::slice::from_ref(&edit));
+    assert!(kept.map().get(house).is_none());
+    if kept.world.vehicles.contains_key(car) {
+        assert_car_kept(&kept, car);
+    }
+    reopen_and_continue(&mut kept);
+    replay_edits(&mut sim, playback, edit);
+    assert!(sim.map().get(house).is_none());
+    reopen_and_continue(&mut sim);
+}
+
+/// The house beside a new junction stays. Its driveway closes if it no longer fits there.
+#[test]
+fn replacement_road_closes_the_driveway_beside_its_junction() {
+    let (mut sim, house, parking) = driveway_house_fixture();
+    let human = crate::souls::human::spawn_human(&mut sim, house).unwrap();
+    let car = sim.world.humans[human].router.personal_car.unwrap();
+    let center = sim.map().lot_origin(house).unwrap().shape.center();
+    let side = (center.y - 100.).signum();
+    // From the other side of the street, so the house itself is not in the way.
+    let edit = join_road(
+        parking.entrance_pos,
+        parking.entrance.road,
+        100. - side * 70.,
+    );
+    let preview = edit.preview(&sim).unwrap();
+    assert!(!preview.clearance.buildings.contains(&house));
+    assert!(preview.clearance.driveways.contains(&house));
+    let edit = quoted(&sim, edit);
+    apply(&mut sim, &[edit]);
+    assert_accepted(&sim);
+    assert_eq!(sim.map().roads().len(), 3);
+    assert!(sim.map().get(house).is_some());
+    assert!(sim.building_parking(house).is_none());
+    assert_car_kept(&sim, car);
+    reopen_and_continue(&mut sim);
+}
+
+/// A vacant driveway comes back with undo, and closes again with redo.
+#[test]
+fn replacement_road_gives_the_driveway_back_on_undo() {
+    let (mut sim, house, parking) = driveway_house_fixture();
+    let (playback, ..) = driveway_house_fixture();
+    let center = sim.map().lot_origin(house).unwrap().shape.center();
+    let side = (center.y - 100.).signum();
+    let edit = quoted(
+        &sim,
+        join_road(
+            parking.entrance_pos,
+            parking.entrance.road,
+            100. - side * 70.,
+        ),
+    );
+    replay_edits(&mut sim, playback, edit);
+    assert!(sim.building_parking(house).is_none());
+    apply(&mut sim, &[WorldCommand::UndoConstruction]);
+    assert_eq!(sim.map().roads().len(), 1);
+    assert_eq!(
+        sim.building_parking(house).unwrap().entrance,
+        parking.entrance
+    );
+    reopen_and_continue(&mut sim);
+}
+
+/// A car leaving its driveway somewhere along the road does not refuse a new junction there.
+#[test]
+fn replacement_road_does_not_wait_for_a_car_leaving_a_driveway() {
+    use crate::map_dynamic::Destination;
+    let (mut ctx, home, human, car, garage) = super::pathpark_growables::property_trip();
+    ctx.g.world.edit_human(human, |human| {
+        human.router.go_to(Destination::Building(garage));
+    });
+    assert!((0..1_000).any(|_| {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        ctx.g
+            .read::<crate::transportation::DrivewayTraffic>()
+            .properties
+            .is_moving_at(home)
+    }));
+    let road = ctx.g.building_parking(home).unwrap().entrance.road;
+    let edit = quoted(&ctx.g, join_road(vec3(210., 100., 0.), road, 40.));
+    apply(&mut ctx.g, &[edit]);
+    assert_accepted(&ctx.g);
+    assert!(ctx.g.building_parking(home).is_some());
+    for _ in 0..4_000 {
+        ctx.g
+            .world
+            .edit_human(human, |human| human.decision.wait = u8::MAX);
+        ctx.tick_fast();
+        if ctx.g.building_parking(garage).unwrap().occupied == 1 {
+            break;
+        }
+    }
+    assert!(ctx.g.world.vehicles.contains_key(car));
+    assert_eq!(ctx.g.building_parking(garage).unwrap().occupied, 1);
+}
+
+/// The same for a junction: lived-in houses in the ring go, driveways at its arms close.
+#[test]
+fn replacement_roundabout_moves_the_cars_of_lived_in_houses() {
+    use crate::map::{Density, ZoneCell, ZoneKind};
+    let fixture = || {
+        let (mut sim, first, convert) = ring_house_fixture(false);
+        let zone = ZoneCell {
+            kind: ZoneKind::Residential,
+            density: Density::Low,
+        };
+        let mut lots: Vec<_> = sim
+            .map()
+            .lots()
+            .values()
+            .map(|lot| (lot.shape.center().distance2(geom::vec2(250., 300.)) as i32, lot.id))
+            .collect();
+        lots.sort_unstable();
+        let mut cars = Vec::new();
+        for (_, lot) in lots {
+            let Ok(site) = sim.place_zoned_growable(lot, zone) else {
+                continue;
+            };
+            if sim.building_parking(site.building).is_none() {
+                continue;
+            }
+            let human = crate::souls::human::spawn_human(&mut sim, site.building).unwrap();
+            cars.extend(sim.world.humans[human].router.personal_car);
+        }
+        assert!(cars.len() >= 2);
+        (sim, first, convert, cars)
+    };
+    let (mut sim, house, convert, cars) = fixture();
+    let (playback, ..) = fixture();
+    let driveways = |sim: &Simulation| {
+        sim.map()
+            .buildings()
+            .keys()
+            .filter(|&id| sim.building_parking(id).is_some())
+            .count()
+    };
+    let before = driveways(&sim);
+    let edit = quoted(&sim, convert);
+    let mut kept = fixture().0;
+    apply(&mut kept, std::slice::from_ref(&edit));
+    assert_accepted(&kept);
+    assert!(kept.map().get(house).is_none());
+    assert!(driveways(&kept) < before);
+    for car in cars {
+        if kept.world.vehicles.contains_key(car)
+            && kept.read::<crate::transportation::DrivewayTraffic>()
+                .properties
+                .parked_at(car)
+                .is_none()
+        {
+            assert_car_kept(&kept, car);
+        }
+    }
+    reopen_and_continue(&mut kept);
+    replay_edits(&mut sim, playback, edit);
+}
+
+#[test]
+fn replacement_unoccupied_private_driveway_clears_with_its_house() {
+    let (mut city, house, parking) = driveway_house_fixture();
     let entrance = parking.entrance_pos;
     let side = (city.map().lot_origin(house).unwrap().shape.center().y - 100.).signum();
     let mut edit = WorldCommand::MapReplaceConnection {
