@@ -49,6 +49,29 @@ fn available_bytes() -> Option<u64> {
     )
 }
 
+/// Memory limit of the surrounding container (cgroup v2). `/proc/meminfo`
+/// shows the host and does not know about it.
+fn container_limit_bytes() -> Option<u64> {
+    std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// A guard at or above the container limit would never trip: the kernel kills
+/// the run first.
+fn check_container_limit(limit: u64, container: Option<u64>) -> Result<(), String> {
+    match container.filter(|&container| limit >= container) {
+        Some(container) => Err(format!(
+            "--rss-limit-gib {:.2} must be below the container's memory limit of {:.2} GiB",
+            limit as f64 / GIB,
+            container as f64 / GIB
+        )),
+        None => Ok(()),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Breach {
     Rss { rss: u64, limit: u64 },
@@ -96,6 +119,7 @@ pub fn arm_guard(limit_gib: f64) -> Result<(), String> {
     if bytes == 0 {
         return Err("--rss-limit-gib requires a positive number".into());
     }
+    check_container_limit(bytes, container_limit_bytes())?;
     LIMIT_BYTES.store(bytes, Relaxed);
     WATCHDOG.call_once(|| {
         std::thread::Builder::new()
@@ -164,6 +188,17 @@ mod tests {
             Some(Breach::Host { .. })
         ));
         assert_eq!(breach(limit, None, None), None);
+    }
+
+    #[test]
+    fn scale_baseline_guard_stays_below_the_container_limit() {
+        let container = Some(16 << 30);
+        assert!(check_container_limit(12 << 30, container).is_ok());
+        assert!(check_container_limit(12 << 30, None).is_ok());
+        for limit in [16 << 30, 100 << 30] {
+            let error = check_container_limit(limit, container).unwrap_err();
+            assert!(error.contains("16.00 GiB"), "{error}");
+        }
     }
 
     #[test]
