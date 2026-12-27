@@ -1114,13 +1114,20 @@ fn run_soak(ctx: &mut ScenarioCtx) -> Result<(), String> {
     let root = std::env::var_os("EGR_P9_LESCE_ROOT")
         .map(std::path::PathBuf::from)
         .ok_or("set EGR_P9_LESCE_ROOT to the packaged Lesce slot root")?;
-    let slot = simulation::SlotId::new("lesce_osm").map_err(|error| error.to_string())?;
-    let mut reference = ScenarioCtx::from_sim(
-        Simulation::load_from_slot(&root, &slot).map_err(|error| error.to_string())?,
-    );
-    if reference.sim.get_tick() != 1048 || reference.sim.world().humans.len() != 2903 {
-        return Err("the release soak requires the packaged 0.12.0 Lesce fixture".into());
+    let (sim, revision) = crate::citymap::load_release_slot(&root, "lesce_osm")?;
+    let report: serde_json::Value = serde_json::from_reader(
+        std::fs::File::open(root.join("lesce_osm.import-report.json"))
+            .map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    if report["revision"] != format!("{:032x}", revision.get())
+        || report["source"]["sha256"] != crate::citymap::LESCE_SHA256
+        || report["opening"]["population"] != sim.world().humans.len()
+        || report["opening"]["unserved_buildings"] != 0
+    {
+        return Err("the release soak requires the current commissioned Lesce OSM import".into());
     }
+    let mut reference = ScenarioCtx::from_sim(sim);
     let stations: Vec<_> = reference
         .sim
         .map()

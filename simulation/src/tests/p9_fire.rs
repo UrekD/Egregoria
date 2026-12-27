@@ -262,35 +262,50 @@ fn p9_rejects_wrong_legacy_replay_protocol_and_registry() {
 
 #[test]
 #[ignore = "requires the packaged release snapshots under EGR_P9_FIXTURE_ROOT"]
-fn p9_reopens_packaged_legacy_cities_and_preserves_original_files() {
+fn p9_reopens_packaged_current_cities_and_preserves_original_files() {
     use common::saveload::{SlotId, SnapshotRevision};
     use std::fs;
     use std::path::PathBuf;
 
     super::init_test_simulation();
     let root = PathBuf::from(std::env::var_os("EGR_P9_FIXTURE_ROOT").unwrap());
-    let source = SlotId::new("lesce_osm").unwrap();
-    let original = fs::read(root.join("lesce_osm.zip")).unwrap();
-    let restored = Simulation::load_from_slot(&root, &source).unwrap();
-    assert_eq!(restored.get_tick(), 1048);
-    assert_eq!(restored.world().humans.len(), 2903);
-    assert!(restored.read::<Replay>().migrated_city());
-    assert!(restored
-        .save_to_slot(&root, &source, SnapshotRevision::new(9))
-        .is_err());
-    assert_eq!(fs::read(root.join("lesce_osm.zip")).unwrap(), original);
+    let scratch = std::env::temp_dir().join(format!("p9-current-{}", std::process::id()));
+    fs::create_dir(&scratch).unwrap();
+    for name in ["starter_town", "showcase_city", "lesce_osm", "lesce_town"] {
+        let source = SlotId::new(name).unwrap();
+        let paths = crate::slot_paths(&root, &source).unwrap();
+        let original = fs::read(&paths.zip).unwrap();
+        let metadata = fs::read(&paths.meta).unwrap();
+        let meta = common::saveload::read_slot_meta(&root, &source).unwrap();
+        let (mut live, header) = Simulation::load_revisioned_slot(&root, &source).unwrap();
+        assert_eq!(header.version, crate::VERSION);
+        assert!(header.revision.unwrap().matches_sidecar(meta.revision));
+        assert_eq!(live.get_tick(), meta.game_tick);
+        assert_eq!(live.population_scale().persons(live.world().humans.len()), meta.population);
+        assert!(!live.read::<Replay>().migrated_city());
 
-    let dest = SlotId::new("lesce_p9").unwrap();
-    let migrated_state = restored.hashes();
-    for n in [10, 11] {
-        let revision = SnapshotRevision::new(n);
-        restored.save_to_slot(&root, &dest, revision).unwrap();
-        let saved = Simulation::load_from_slot(&root, &dest).unwrap();
-        assert!(saved.read::<Replay>().migrated_city());
-        assert!(!saved.read::<Replay>().enabled);
-        assert_eq!(saved.hashes(), migrated_state);
+        let mut schedule = Simulation::schedule();
+        let mut resumed_schedule =
+            Simulation::schedule_with_workers(std::num::NonZeroUsize::new(8).unwrap()).unwrap();
+        let dest = SlotId::new("continued").unwrap();
+        for n in [10, 11] {
+            live.tick(&mut schedule, []);
+            let revision = SnapshotRevision::new(n);
+            let phase = live.save_to_slot(&scratch, &dest, revision).unwrap();
+            assert!(matches!(phase, crate::SavePhase::Complete));
+            let (mut saved, header) = Simulation::load_revisioned_slot(&scratch, &dest).unwrap();
+            assert_eq!(header.revision, Some(revision));
+            assert!(!saved.read::<Replay>().migrated_city());
+            assert!(!saved.read::<Replay>().enabled);
+            assert_eq!(saved.hashes(), live.hashes(), "{name} reopen");
+            live.tick(&mut schedule, []);
+            saved.tick(&mut resumed_schedule, []);
+            assert_eq!(saved.hashes(), live.hashes(), "{name} continue");
+        }
+        assert_eq!(fs::read(&paths.zip).unwrap(), original);
+        assert_eq!(fs::read(&paths.meta).unwrap(), metadata);
     }
-    assert_eq!(fs::read(root.join("lesce_osm.zip")).unwrap(), original);
+    fs::remove_dir_all(scratch).unwrap();
 }
 
 #[test]
