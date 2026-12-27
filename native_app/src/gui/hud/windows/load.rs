@@ -117,7 +117,8 @@ pub(crate) fn debug_replay(ui: &mut egui::Ui, uiw: &UiWorld) {
 
 /// Keeps the list buttons clear of the scrollbar.
 const SCROLLBAR_GUTTER: f32 = 14.0;
-const MAX_NAME_CHARS: usize = 40;
+/// Long enough for "Lesce Town · © OpenStreetMap contributors": the credit must stay whole.
+const MAX_NAME_CHARS: usize = 48;
 
 /// The list shortens long names; the delete dialog shows them in full.
 fn short_name(name: &str) -> String {
