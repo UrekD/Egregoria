@@ -1554,14 +1554,14 @@ mod tests {
                 };
                 checkpoints.push((ctx.sim.get_tick(), ctx.sim.hashes(), roads));
             }
-            (checkpoints, ctx.kernel_stats())
+            kernels.push((resume_on.unwrap_or(workers), ctx.kernel_stats()));
+            (checkpoints, kernels)
         };
         let (expected, serial) = trace(1, ParPolicy::Never, None);
-        assert!(serial.values().all(|stat| stat.parallel_runs == 0), "{name}");
-        let mut pooled: BTreeMap<&'static str, KernelStats> = BTreeMap::new();
-        let pooled_check_required = cases.iter().any(|&(workers, policy, _)| {
-            policy == ParPolicy::Always && workers > 1
-        });
+        assert!(serial[0].1.values().all(|stat| stat.parallel_runs == 0), "{name}");
+        // Apart for the parts before and after a resume, so neither is only
+        // proved by the other.
+        let mut pooled: BTreeMap<&str, BTreeMap<&'static str, KernelStats>> = BTreeMap::new();
         for &(workers, policy, resume) in cases {
             let (actual, kernels) = trace(workers, policy, resume);
             assert_eq!(actual.len(), expected.len());
@@ -1569,25 +1569,30 @@ mod tests {
                 let label = format!(
                     "{name}: {workers} workers, {policy:?}, resume on {resume:?}, tick {}",
                     expected.0
+            // A resume builds a new schedule, whose kernel counters start at zero.
+            let mut kernels = Vec::new();
                 );
                 assert_eq!(actual.0, expected.0, "{label}");
                 assert_eq!(actual.1, expected.1, "{label}");
+                    kernels.push((workers, ctx.kernel_stats()));
                 if resume.is_none() {
                     assert_eq!(actual.2, expected.2, "{label}");
                 }
             }
-            if policy == ParPolicy::Always && workers > 1 {
-                for (kernel, stat) in kernels {
-                    pooled.entry(kernel).or_default().parallel_runs += stat.parallel_runs;
+            for (part, (workers, kernels)) in ["first part", "after resume"].into_iter().zip(kernels) {
+                // One worker has no pool, and Never/Auto need not use it.
+                if policy == ParPolicy::Always && workers > 1 {
+                    let pooled = pooled.entry(part).or_default();
+                    for (kernel, stat) in kernels {
+                        pooled.entry(kernel).or_default().parallel_runs += stat.parallel_runs;
+                    }
                 }
             }
         }
-        // Never/Auto-only rows have no pooled runs to aggregate. The Always
-        // rows provide that matrix-level check in the independent test list.
-        if pooled_check_required {
+        for (part, kernels) in &pooled {
             assert_kernels_pooled(
-                name,
-                &pooled,
+                &format!("{name}, {part}"),
+                kernels,
                 &["pedestrian_decision_system", "transport_grid_synchronize"],
             );
         }
