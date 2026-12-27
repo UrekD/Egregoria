@@ -45,7 +45,7 @@ Open **Public transport → Parking garages** to build a multi-storey garage or 
 
 ### Try the demo cities
 
-Run `make demo-cities` from the repository root. The generator writes **Starter Town** and **Showcase City** to `world/`, replacing any saves with the same slot IDs. Open either city from **Load**, or use **Continue** for the most recent one.
+Run `make demo-cities` from the repository root. The generator writes **Starter Town** and **Showcase City** to `world/`, replacing any saves with the same slot IDs. Saves from an older game version are never overwritten, so move old copies of these two slots out of `world/` first. Open either city from **Load**, or use **Continue** for the most recent one.
 
 - **Starter Town** has a small zoned grid, utilities, and a road to the rail freight terminal. Resume time to watch the first residents move in and staff the town.
 - **Showcase City** has grown for over three game days. Try its staffed services, traffic and utility overlays, two bus loops, Budget, and City Stats.
