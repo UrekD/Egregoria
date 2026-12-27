@@ -239,15 +239,7 @@ fn verify_slot(directory: &Path, bundle_root: &Path, fixture: &SlotFixture) -> R
 
     // Decode and check only after the bounded files and run context match the pins.
     if fixture.class == FixtureClass::Release {
-        // Keep the published P6 Lesce bytes as the same-slot traffic baseline.
-        let p6_lesce_baseline = staged.snapshot_schema == "0.11.1"
-            && fixture.id == "lesce-release"
-            && fixture.slot == "lesce_town";
-        if !p6_lesce_baseline && staged.snapshot_schema != include_str!("../../../VERSION").trim() {
-            return Err(
-                "release snapshot requires the current save schema or the P6 Lesce baseline".into(),
-            );
-        }
+        require_release_schema(&staged.snapshot_schema)?;
         let sim = Simulation::load_compressed_snapshot(&snapshot, MAX_MEMBER_BYTES)
             .map_err(|err| err.to_string())?;
         let metadata: SlotMeta = serde_json::from_slice(
@@ -283,6 +275,13 @@ fn verify_slot(directory: &Path, bundle_root: &Path, fixture: &SlotFixture) -> R
     }
 
     Ok(SlotInputs { snapshot, metadata, replay, report, schedule })
+}
+
+fn require_release_schema(schema: &str) -> Result<(), String> {
+    if schema != include_str!("../../../VERSION").trim() {
+        return Err("release snapshot requires the current save schema".into());
+    }
+    Ok(())
 }
 
 struct Opening {
@@ -509,6 +508,108 @@ pub(super) fn digest(bytes: &[u8]) -> Result<String, String> {
 mod tests {
     use super::*;
     use simulation::SnapshotRevision;
+
+    /// Publish independent pins for a freshly generated bundle. Metadata includes
+    /// the publication time, so record the actual three files together.
+    #[test]
+    #[ignore = "set EGR_TOWN_ROOT and EGR_PACK_OUT to the release root and a fresh directory"]
+    fn record_current_wet_lesce_pack() {
+        use serde_json::json;
+        let absolute = |name| std::path::absolute(std::env::var_os(name).unwrap()).unwrap();
+        let root = absolute("EGR_TOWN_ROOT");
+        let out = absolute("EGR_PACK_OUT");
+        crate::ScenarioCtx::initialize();
+        let (sim, revision) = crate::citymap::load_release_slot(&root, "lesce_town").unwrap();
+        let snapshot = read_rooted(&root, Path::new("lesce_town.zip"), MAX_MEMBER_BYTES).unwrap();
+        let meta = read_rooted(&root, Path::new("lesce_town.meta.json"), MAX_MANIFEST_BYTES).unwrap();
+        let report = read_rooted(&root, Path::new("lesce_town.build.json"), MAX_MANIFEST_BYTES).unwrap();
+        let opening = parse_opening(&report, digest(&report).unwrap()).unwrap();
+
+        // Preserve the scoring window and thresholds, resolve all live IDs anew.
+        let mut schedule: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/p7_wet_lesce_schedule.json"
+        )).unwrap();
+        schedule["opening_tick"] = json!(sim.get_tick());
+        schedule["seed"] = json!(sim.read::<SimulationOptions>().seed);
+        for (name, line) in schedule["bus_lines"].as_object_mut().unwrap() {
+            *line = opening.manifest["lines"][name]["id"].clone();
+        }
+        for receiver in schedule["freight_receivers"].as_array_mut().unwrap() {
+            let key = receiver["key"].as_str().unwrap();
+            receiver["building"] = opening.manifest["sites"][key].clone();
+        }
+        let map = sim.map();
+        for corridor in schedule["corridors"].as_array_mut().unwrap() {
+            let key = corridor["key"].as_str().unwrap();
+            let bridge = &opening.report["wet_acceptance"]["bridges"][key];
+            let directions = opening.report["wet_acceptance"]["scored_bridge_crossings"][key]
+                .as_array().unwrap().iter().map(|lane| json!({
+                    "from": lane["from"], "to": lane["to"], "lane": lane["lane"]
+                })).collect();
+            let road: simulation::map::RoadID = serde_json::from_value(bridge["road"].clone()).unwrap();
+            let points = map.roads()[road].points();
+            let mid = points.point_dir_along(points.length() * 0.5).0;
+            corridor["point_xy_m"] = json!([mid.x, mid.y]);
+            corridor["road"] = json!(road);
+            corridor["directions"] = Value::Array(directions);
+        }
+        drop(map);
+        let mut schedule = serde_json::to_vec_pretty(&schedule).unwrap();
+        schedule.push(b'\n');
+        let pack = SlotFixturePack {
+            version: 1,
+            fixtures: vec![SlotFixture {
+                id: "lesce-release".into(),
+                slot: "lesce_town".into(),
+                class: FixtureClass::Release,
+                original: SlotFixtureFiles {
+                    snapshot: "lesce_town.zip".into(),
+                    metadata: Some("lesce_town.meta.json".into()),
+                    replay: None,
+                    opening_report: Some("lesce_town.build.json".into()),
+                    schedule: "p7_current_lesce_schedule.json".into(),
+                },
+                fingerprint: FixtureFingerprint {
+                    source_commit: run_revision().unwrap().into(),
+                    run_source_commit: AT_STAGING.into(),
+                    prototype_tree: build_pin(option_env!("P7_PROTOTYPE_TREE")).unwrap().into(),
+                    base_mod_tree: build_pin(option_env!("P7_BASE_MOD_TREE")).unwrap().into(),
+                    asset_tree: build_pin(option_env!("P7_ASSET_TREE")).unwrap().into(),
+                    build_profile: AT_STAGING.into(),
+                    features: build_features(),
+                    snapshot_schema: Simulation::compressed_snapshot_header(&snapshot).unwrap().version,
+                    snapshot_revision: format!("{:032x}", revision.get()),
+                    snapshot_sha256: digest(&snapshot).unwrap(),
+                    metadata_sha256: digest(&meta).unwrap(),
+                    replay_sha256: None,
+                    schedule_sha256: digest(&schedule).unwrap(),
+                    initial_elapsed_tick: elapsed_tick(&sim).0,
+                    workers: 1,
+                    opening: Some(opening.fingerprint),
+                },
+            }],
+        };
+        fs::create_dir(&out).unwrap();
+        let manifest = out.join("p7_current_lesce_release.json");
+        fs::write(out.join(&pack.fixtures[0].original.schedule), schedule).unwrap();
+        fs::write(&manifest, serde_json::to_vec_pretty(&pack).unwrap()).unwrap();
+        let staged = out.join("staged");
+        stage_published_slots(&manifest, FixtureClass::Release, &staged, StageOptions {
+            bundle_root: Some(&root),
+            ..Default::default()
+        }).unwrap();
+        super::super::natural::StagedTraffic::open(&staged, "lesce-release").unwrap();
+    }
+
+    #[test]
+    fn release_slot_refuses_archived_wet_lesce_schema() {
+        let archived: SlotFixturePack = serde_json::from_str(include_str!(
+            "../../tests/fixtures/p7_wet_lesce_release.json"
+        ))
+        .unwrap();
+        let town = &archived.fixtures[0];
+        assert!(require_release_schema(&town.fingerprint.snapshot_schema).is_err());
+    }
 
     #[test]
     fn p7_comparison_release_stages_a_loader_readable_sidecar() {
