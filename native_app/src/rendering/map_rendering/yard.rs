@@ -1292,11 +1292,15 @@ mod tests {
         let zones = sim.read::<ZoneGrid>();
         let plates = simulation::map::lotfill::yard_plates(&sim.map(), &zones);
         drop(zones);
-        assert_eq!(
-            plates.len(),
-            ids.len(),
-            "every painted lot carries exactly one plate"
-        );
+        assert_eq!(plates.len(), 1, "only the developed parcel is plated");
+        // Fit a plate to every parcel, so the rotated ones are checked as well.
+        let plates: Vec<_> = shapes
+            .iter()
+            .map(|&corners| YardPlate {
+                shape: OBB::new_corners(corners),
+                color: plates[0].color,
+            })
+            .collect();
 
         let snap = sim.map().render_snapshot().with_yard(plates);
         let parcels: Vec<[Vec2; 4]> = shapes.clone();

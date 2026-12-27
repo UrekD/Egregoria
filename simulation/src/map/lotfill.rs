@@ -1,9 +1,9 @@
 //! Render-only yard inputs for v0.17 Stage R (PI-LOTFILL-R1).
 //!
 //! Nothing here is registered, saved or replayed: the helpers read persisted
-//! map geometry (vacant lots, built parcel origins, zone votes, road lane
-//! kinds) and derive presentation data for the renderer. Unzoned land
-//! stays bare; a missing frontage road falls back to a neutral character.
+//! map geometry (built parcel origins, zone votes, road lane kinds) and derive
+//! presentation data for the renderer. Vacant and unzoned land stays bare; a
+//! missing frontage road falls back to a neutral character.
 
 use crate::map::{LaneKind, Lot, Map, Road, RoadID, Roads, ZoneCell, ZoneGrid};
 use geom::{LinearColor, OBB};
@@ -91,53 +91,48 @@ pub struct YardPlate {
     pub color: LinearColor,
 }
 
-/// The yard plate colour of a committed parcel: a desaturated zone tone lifted
-/// slightly by density and pulled a little toward the frontage road's fill
-/// character. Cosmetic only, like [`FillCharacter::tint`].
+/// The yard plate colour of a built parcel by its use: a garden around homes up
+/// to medium density, earth and gravel around industry, muted paving for
+/// everything else. Paving stays below the sidewalk colour (`road_hig_col`,
+/// 0.147 linear) so that a yard never outshines the street. Cosmetic only, like
+/// [`FillCharacter::tint`].
 pub fn yard_color(parcel: &YardParcel) -> LinearColor {
-    use prototypes::ZoneKind;
-    let base = match parcel.zone.kind {
-        ZoneKind::Residential => LinearColor { r: 0.40, g: 0.46, b: 0.38, a: 1.0 },
-        ZoneKind::Commercial => LinearColor { r: 0.48, g: 0.46, b: 0.40, a: 1.0 },
-        ZoneKind::Industrial => LinearColor { r: 0.50, g: 0.49, b: 0.46, a: 1.0 },
-        ZoneKind::Office => LinearColor { r: 0.45, g: 0.47, b: 0.47, a: 1.0 },
-        ZoneKind::MixedUse => LinearColor { r: 0.46, g: 0.47, b: 0.42, a: 1.0 },
+    use prototypes::{Density, ZoneKind};
+    let (r, g, b) = match (parcel.zone.kind, parcel.zone.density) {
+        (ZoneKind::Residential, Density::Low) => (0.080, 0.145, 0.030),
+        (ZoneKind::Residential, Density::Medium) => (0.082, 0.135, 0.036),
+        (ZoneKind::Residential, Density::High) => (0.112, 0.114, 0.106),
+        (ZoneKind::Commercial, _) => (0.122, 0.116, 0.104),
+        (ZoneKind::Office, _) => (0.110, 0.115, 0.118),
+        (ZoneKind::MixedUse, _) => (0.117, 0.115, 0.107),
+        (ZoneKind::Industrial, _) => (0.118, 0.096, 0.068),
     };
-    // Denser parcels read as more built ground: lift them a touch.
-    let lift = match parcel.zone.density {
-        prototypes::Density::Low => 0.0,
-        prototypes::Density::Medium => 0.03,
-        prototypes::Density::High => 0.06,
-    };
-    let tint = parcel.fill.tint();
-    LinearColor {
-        r: base.r * 0.8 + tint.r * 0.2 + lift,
-        g: base.g * 0.8 + tint.g * 0.2 + lift,
-        b: base.b * 0.8 + tint.b * 0.2 + lift,
-        a: 1.0,
-    }
+    LinearColor { r, g, b, a: 1.0 }
 }
 
-/// Every committed yard plate of the map: one per zoned vacant lot and one per
-/// built parcel origin, unzoned land excluded. Ordered by plate centre so the
-/// render snapshot is deterministic.
+/// Every yard plate of the map: one per built parcel origin. A vacant lot keeps
+/// its ground; the zoning overlay alone shows its zone. A development keeps the
+/// colour of the use it was built for, whatever is painted over it later; other
+/// buildings follow the committed zone. Ordered by plate centre so the render
+/// snapshot is deterministic.
 pub fn yard_plates(map: &Map, zones: &ZoneGrid) -> Vec<YardPlate> {
-    let parcel = |parent: RoadID, shape: &OBB| {
-        committed_yard(zones, map.roads(), parent, shape).map(|parcel| YardPlate {
-            shape: *shape,
-            color: yard_color(&parcel),
-        })
-    };
     let mut plates: Vec<YardPlate> = map
-        .lots()
-        .values()
-        .map(|lot| (lot.parent, lot.shape))
-        .chain(
-            map.buildings()
-                .iter()
-                .filter_map(|(id, _)| map.lot_origin(id).map(|o| (o.parent_road, o.shape))),
-        )
-        .filter_map(|(parent, shape)| parcel(parent, &shape))
+        .buildings()
+        .iter()
+        .filter_map(|(id, building)| {
+            let origin = map.lot_origin(id)?;
+            let parcel = match building.development() {
+                Some(site) => YardParcel {
+                    zone: site.zone,
+                    fill: FillCharacter::of_road(map.roads().get(origin.parent_road)),
+                },
+                None => committed_yard(zones, map.roads(), origin.parent_road, &origin.shape)?,
+            };
+            Some(YardPlate {
+                shape: origin.shape,
+                color: yard_color(&parcel),
+            })
+        })
         .collect();
     plates.sort_unstable_by(|a, b| {
         let (ac, bc) = (a.shape.center(), b.shape.center());
@@ -173,6 +168,13 @@ mod tests {
         );
         roads[id].make_lanes(pattern, lanes);
         id
+    }
+
+    fn color_of(zone: ZoneCell) -> LinearColor {
+        yard_color(&YardParcel {
+            zone,
+            fill: FillCharacter::Street,
+        })
     }
 
     #[test]
@@ -360,25 +362,21 @@ mod tests {
     }
 
     #[test]
-    fn yard_plates_cover_zoned_parcels_only() {
+    fn yard_plates_cover_built_parcels_only() {
         let mut ctx = TestCtx::new();
         ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(400.0, 100.0, 0.0)]);
         let lots: Vec<_> = ctx.g.map().lots().values().cloned().collect();
         assert!(lots.len() >= 3, "the street must generate several lots");
 
-        // Paint two lots: one stays vacant residential, one becomes a built
-        // commercial parcel.
+        // Paint two lots: one stays vacant, one becomes a built parcel.
+        let paint = |lot: &Lot, kind| WorldCommand::ZonePaint {
+            area: lot.shape,
+            kind: Some(kind),
+            density: Density::High,
+        };
         ctx.apply(&[
-            WorldCommand::ZonePaint {
-                area: lots[0].shape,
-                kind: Some(ZoneKind::Residential),
-                density: Density::Low,
-            },
-            WorldCommand::ZonePaint {
-                area: lots[1].shape,
-                kind: Some(ZoneKind::Commercial),
-                density: Density::High,
-            },
+            paint(&lots[0], ZoneKind::Residential),
+            paint(&lots[1], ZoneKind::Commercial),
         ]);
         let building = ctx
             .g
@@ -386,36 +384,76 @@ mod tests {
             .place_growable(lots[1].id, BuildingKind::House)
             .expect("a house fits the painted lot");
 
+        let map = ctx.g.map();
         let zones = ctx.g.read::<ZoneGrid>();
-        let plates = yard_plates(&ctx.g.map(), &zones);
-        drop(zones);
+        assert!(map.lots().contains_key(lots[0].id));
+        assert!(committed_yard(&zones, map.roads(), lots[0].parent, &lots[0].shape).is_some());
+        // Neither the vacant zoned lot nor the unzoned ones change the ground.
+        let plates = yard_plates(&map, &zones);
+        assert_eq!(plates.len(), 1, "only the built parcel gets a plate");
+        let origin = map.lot_origin(building).expect("built origin");
+        assert_eq!(plates[0].shape.corners, origin.shape.corners);
+    }
 
-        // Unzoned parcels stay bare.
-        for lot in &lots[2..] {
-            assert!(
-                !plates
-                    .iter()
-                    .any(|plate| plate.shape.corners == lot.shape.corners),
-                "unzoned lot {:?} must not get a yard plate",
-                lot.id
+    #[test]
+    fn yard_plate_keeps_the_use_of_its_building() {
+        let mut ctx = TestCtx::new();
+        ctx.build_roads(&[vec3(100.0, 100.0, 0.0), vec3(400.0, 100.0, 0.0)]);
+        let zone = ZoneCell {
+            kind: ZoneKind::Commercial,
+            density: Density::Low,
+        };
+        let lots: Vec<_> = ctx.g.map().lots().keys().collect();
+        let building = lots
+            .into_iter()
+            .find_map(|lot| ctx.g.place_zoned_growable(lot, zone).ok())
+            .expect("a shop fits the street")
+            .building;
+        let shape = ctx.g.map().lot_origin(building).unwrap().shape;
+        for kind in [Some(ZoneKind::Commercial), Some(ZoneKind::Residential), None] {
+            ctx.apply(&[WorldCommand::ZonePaint {
+                area: shape,
+                kind,
+                density: Density::Low,
+            }]);
+            let zones = ctx.g.read::<ZoneGrid>();
+            let plates = yard_plates(&ctx.g.map(), &zones);
+            assert_eq!(plates.len(), 1, "the shop keeps its yard over {kind:?}");
+            assert_eq!(
+                <[f32; 4]>::from(plates[0].color),
+                <[f32; 4]>::from(color_of(zone)),
+                "zoning {kind:?} must not repaint a standing shop"
             );
         }
-        // The painted vacant lot and the built parcel both carry a plate.
-        let vacant = plates
-            .iter()
-            .find(|plate| plate.shape.corners == lots[0].shape.corners)
-            .expect("the vacant zoned lot gets a plate");
-        let map = ctx.g.map();
-        let origin = map.lot_origin(building).expect("built origin");
-        let origin_corners = origin.shape.corners;
-        drop(map);
-        let built = plates
-            .iter()
-            .find(|plate| plate.shape.corners == origin_corners)
-            .expect("the built parcel gets a plate through its origin");
-        // Zone kind tints the plate: residential green-grey differs from commercial.
-        let rgba = |c: LinearColor| (c.r, c.g, c.b);
-        assert_ne!(rgba(vacant.color), rgba(built.color));
+    }
+
+    #[test]
+    fn yard_colours_follow_the_use() {
+        crate::tests::init_test_simulation();
+        let sidewalk = LinearColor::from(crate::colors().road_hig_col).r;
+        let color = |kind, density| color_of(ZoneCell { kind, density });
+        let [low, medium, high] = [Density::Low, Density::Medium, Density::High];
+        for density in [low, medium] {
+            let c = color(ZoneKind::Residential, density);
+            assert!(c.g > c.r * 1.3 && c.r > c.b, "a garden is green: {c:?}");
+        }
+        let paved = [ZoneKind::Commercial, ZoneKind::Office, ZoneKind::MixedUse]
+            .into_iter()
+            .flat_map(|kind| [low, medium, high].map(|density| color(kind, density)))
+            .chain([color(ZoneKind::Residential, high)]);
+        for c in paved {
+            for channel in [c.r, c.g, c.b] {
+                assert!(
+                    (0.6 * sidewalk..=sidewalk).contains(&channel),
+                    "paving stays close to the sidewalk and never brighter: {c:?}"
+                );
+            }
+        }
+        for density in [low, medium, high] {
+            let c = color(ZoneKind::Industrial, density);
+            assert!(c.r > c.g && c.g > c.b, "industry stands on earth: {c:?}");
+            assert!(c.r <= sidewalk, "gravel is not brighter than the sidewalk");
+        }
     }
 
     #[test]
