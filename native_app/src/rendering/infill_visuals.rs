@@ -474,12 +474,13 @@ pub(super) fn emit_patch_geometry(
 ) -> Option<()> {
     let color: LinearColor = Color::from_hex(INFILL_PLACEHOLDER_HEX).into();
     let mut cell = None;
+    // Dropping single wet squares would leave a stepped shore.
+    if wet(AABB::new_ll_ur(ll, ur)) {
+        return None;
+    }
     for y in ll.y as i32..ur.y as i32 {
         for x in ll.x as i32..ur.x as i32 {
             let square = AABB::new_ll_size(Vec2::new(x as f32, y as f32), Vec2::splat(1.));
-            if wet(square) {
-                continue;
-            }
             let ground = GroundCell::at(&mut cell, square.ll, sample)?;
             let mut vertices = [MeshVertex::default(); 4];
             for (v, p) in vertices.iter_mut().zip(square.points()) {
@@ -617,6 +618,25 @@ mod tests {
         let (ll, ur) = raster_extent(&face.raster).unwrap();
         assert_eq!(ll, Vec2::new(14., 22.));
         assert_eq!(ur, Vec2::new(16., 28.));
+    }
+
+    /// A patch that keeps only its dry squares ends in 1 m steps at the shore.
+    #[test]
+    fn infill_patch_touching_water_is_left_out() {
+        let patch = |shore: f32| {
+            let mut mesh = MeshBuilder::<false>::new_without_mat();
+            let water = AABB::new_ll_ur(Vec2::new(shore, -50.), Vec2::splat(50.));
+            emit_patch_geometry(
+                Vec2::ZERO,
+                Vec2::splat(8.),
+                &mut mesh,
+                &|_| Some(0.),
+                |area| area.intersects(&water),
+            );
+            mesh.mk_tess().indices.len() / 3
+        };
+        assert_eq!(patch(9.), 8 * 8 * 2);
+        assert_eq!(patch(5.5), 0);
     }
 
     #[test]
