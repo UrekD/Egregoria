@@ -1,0 +1,277 @@
+[
+ {
+  "LoadSlot": "starter_town"
+ },
+ {
+  "SetWarp": 0
+ },
+ {
+  "WaitFrames": 30
+ },
+ {
+  "Commands": [
+   {
+    "Terraform": {
+     "kind": "Elevation",
+     "center": 4999804828108922880,
+     "radius": 220,
+     "amount": 2000,
+     "level": 0,
+     "slope": null
+    }
+   }
+  ]
+ },
+ {
+  "WaitFrames": 5
+ },
+ {
+  "Commands": [
+   {
+    "Terraform": {
+     "kind": "Elevation",
+     "center": 4999804828108922880,
+     "radius": 220,
+     "amount": 1000,
+     "level": 0,
+     "slope": null
+    }
+   }
+  ]
+ },
+ {
+  "WaitFrames": 5
+ },
+ {
+  "Camera": {
+   "x": 3630,
+   "y": 5930,
+   "z": 6,
+   "yaw": -0.91,
+   "pitch": 1.2,
+   "dist": 420
+  }
+ },
+ {
+  "WaitFrames": 20
+ },
+ {
+  "SelectTool": "roads/straight"
+ },
+ {
+  "WaitFrames": 6
+ },
+ {
+  "Pointer": {
+   "action": "Move",
+   "world_pos": [
+    3630,
+    6120,
+    0
+   ]
+  }
+ },
+ {
+  "WaitFrames": 6
+ },
+ {
+  "Pointer": {
+   "action": "Click",
+   "world_pos": [
+    3630,
+    6120,
+    0
+   ]
+  }
+ },
+ {
+  "WaitFrames": 6
+ },
+ {
+  "Pointer": {
+   "action": "Move",
+   "world_pos": [
+    3630,
+    6000,
+    9
+   ]
+  }
+ },
+ {
+  "WaitFrames": 6
+ },
+ {
+  "Pointer": {
+   "action": "Move",
+   "world_pos": [
+    3630,
+    5890,
+    20
+   ]
+  }
+ },
+ {
+  "WaitFrames": 6
+ },
+ {
+  "Screenshot": "slope-road"
+ },
+ {
+  "Pointer": {
+   "action": "Click",
+   "world_pos": [
+    3630,
+    5890,
+    20
+   ]
+  }
+ },
+ {
+  "WaitFrames": 20
+ },
+ {
+  "DumpState": "slope-road"
+ },
+ {
+  "SelectTool": "hand"
+ },
+ {
+  "WaitFrames": 4
+ },
+ {
+  "Commands": [
+   {
+    "ZonePaint": {
+     "area": {
+      "corners": [
+       4998397453225420800,
+       4999804828108974080,
+       4999804828109404160,
+       4998397453225850880
+      ]
+     },
+     "kind": "Residential",
+     "density": "Low"
+    }
+   },
+   {
+    "ZonePaint": {
+     "area": {
+      "corners": [
+       4999804828108974080,
+       5001212202992527360,
+       5001212202992957440,
+       4999804828109404160
+      ]
+     },
+     "kind": "Commercial",
+     "density": "Low"
+    }
+   }
+  ]
+ },
+ {
+  "WaitFrames": 5
+ },
+ {
+  "Commands": [
+   {
+    "ZonePaint": {
+     "area": {
+      "corners": [
+       4999804828109864960,
+       5001564046714306560,
+       5001564046714511360,
+       4999804828110069760
+      ]
+     },
+     "kind": null,
+     "density": "Low"
+    }
+   }
+  ]
+ },
+ {
+  "WaitFrames": 10
+ },
+ {
+  "DumpState": "slope-setup"
+ },
+ {
+  "Screenshot": "slope-setup"
+ },
+ {
+  "Camera": {
+   "x": 3680,
+   "y": 6370,
+   "z": 0,
+   "yaw": -0.91,
+   "pitch": 1.0,
+   "dist": 150
+  }
+ },
+ {
+  "WaitFrames": 200
+ },
+ {
+  "Screenshot": "block-patch"
+ },
+ {
+  "RunTicks": 144000
+ },
+ {
+  "WaitFrames": 60
+ },
+ {
+  "DumpState": "slope-grown"
+ },
+ {
+  "Camera": {
+   "x": 3630,
+   "y": 5985,
+   "z": 9,
+   "yaw": -0.91,
+   "pitch": 0.45,
+   "dist": 90
+  }
+ },
+ {
+  "WaitFrames": 40
+ },
+ {
+  "Screenshot": "yards-slope"
+ },
+ {
+  "Camera": {
+   "x": 3630,
+   "y": 5985,
+   "z": 9,
+   "yaw": -0.91,
+   "pitch": 0.7,
+   "dist": 230
+  }
+ },
+ {
+  "WaitFrames": 30
+ },
+ {
+  "Screenshot": "yards-slope-middle"
+ },
+ {
+  "Camera": {
+   "x": 3680,
+   "y": 6170,
+   "z": 0,
+   "yaw": -0.91,
+   "pitch": 0.8,
+   "dist": 90
+  }
+ },
+ {
+  "WaitFrames": 30
+ },
+ {
+  "Screenshot": "starter-near"
+ },
+ "Exit"
+]

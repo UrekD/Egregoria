@@ -22,6 +22,9 @@ pub(crate) type YardChunk = ChunkID_32;
 /// lift did exactly that).
 pub(crate) const YARD_LIFT: f32 = 0.015;
 
+/// A foundation corner this far above the ground counts as raised.
+const RAISED_FLOOR_M: f32 = 0.1;
+
 /// Cell pitch for yard sampling, matching the zoning fill's 8 m pitch.
 pub(crate) const YARD_CELL_M: f32 = 8.0;
 
@@ -462,7 +465,12 @@ pub(super) fn building_exclusions(
             let foundation = b
                 .development()
                 .and_then(|site| site.frozen_shell.as_ref())
-                .map(|shell| shell.fit().footprint().corners.to_vec());
+                .map(|shell| {
+                    let fit = shell.fit();
+                    foundation_cut(fit.footprint(), fit.base_z(), |p| {
+                        map.environment().true_height(p)
+                    })
+                });
             // The walk is the shell's only triangular ground. The four-sided faces
             // are the skirts below it and around the foundation.
             let walk_only = foundation.is_some();
@@ -485,6 +493,21 @@ pub(super) fn building_exclusions(
                     PAVEMENT_HALF_WIDTH,
                 )))
         })
+}
+
+/// The foundation itself, so that no grass shows along its edge. Where the floor
+/// stands clear of the ground, terrain would be visible below it: there the
+/// corner moves halfway to the centre and the yard runs on underneath.
+fn foundation_cut(footprint: OBB, floor: f32, height: impl Fn(Vec2) -> Option<f32>) -> Poly {
+    let center = footprint.center();
+    footprint
+        .corners
+        .iter()
+        .map(|&corner| match height(corner) {
+            Some(ground) if floor - ground.max(0.) > RAISED_FLOOR_M => (corner + center) * 0.5,
+            _ => corner,
+        })
+        .collect()
 }
 
 fn outlines(faces: Vec<Vec<Vec3>>) -> impl Iterator<Item = Poly> {
@@ -1748,6 +1771,47 @@ mod tests {
                 .any(|e| convex_contains(&e, beside)),
             "the ground beside the walk belongs to the yard"
         );
+    }
+
+    /// On a slope the floor stands clear of the ground on the downhill side.
+    /// The yard runs on below it there, so no strip of terrain shows.
+    #[test]
+    fn yard_runs_on_below_a_raised_floor() {
+        let footprint = plate(vec2(50., 50.), vec2(8., 6.), 0.4).shape;
+        let yard = plate(vec2(50., 50.), vec2(20., 20.), 0.4);
+        let level = foundation_cut(footprint, 0.025, flat);
+        assert_eq!(level, footprint.corners.to_vec(), "exact on level ground");
+
+        // Falls by 10 % from the first side of the footprint to the opposite one.
+        let [a, b, c, d] = footprint.corners;
+        let down = (d - a).normalize();
+        let slope = |p: Vec2| Some(10. - (p - a).dot(down) * 0.1);
+        let cut = foundation_cut(footprint, 10.025, slope);
+        assert_eq!(cut[..2], [a, b], "exact where the floor meets the ground");
+        let mut tris = Vec::new();
+        emit_plate_geometry(
+            &yard,
+            &[cut],
+            &no_road,
+            &slope,
+            yard.shape.bbox(),
+            &mut tris,
+        );
+        let inside = |t: f32, depth: f32| d + (c - d) * t - down * depth;
+        for i in 1..20 {
+            for depth in [-0.1, 0.1, 1.] {
+                let p = inside(i as f32 / 20., depth);
+                assert!(
+                    any_tri(&tris, |t| point_in_tri_xy(t, p)),
+                    "{p:?} is bare below the raised floor"
+                );
+            }
+        }
+        for tri in &tris {
+            for p in [tri.a, tri.b, tri.c] {
+                assert!(!footprint.contains(p.xy()) || p.z < 10.025);
+            }
+        }
     }
 
     /// A yard beside a street that is not parallel to the axes ends in a

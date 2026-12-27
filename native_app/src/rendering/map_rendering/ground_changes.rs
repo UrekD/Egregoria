@@ -144,7 +144,8 @@ pub(super) fn yard_regions(
     dirty: &mut Vec<AABB>,
 ) {
     use simulation::map::{TerrainChunkID, UpdateType, TERRAIN_CHUNK_RESOLUTION};
-    if kinds.contains(UpdateType::Building) {
+    // The foundation cut depends on the ground at its corners.
+    if kinds.intersects(UpdateType::Building | UpdateType::Terrain) {
         let ids: BTreeSet<_> = [before, after]
             .into_iter()
             .flat_map(|map| map.spatial_map().building_candidates(chunk.bbox()))
