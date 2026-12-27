@@ -1,0 +1,13 @@
+[
+  {"LoadSlot": "starter_town"},
+  {"RunTicks": 200},
+  {"SetWarp": 0},
+  {"WaitFrames": 20},
+  {"Pointer": {"action": "Click", "screen_pos": [224, 23]}},
+  {"WaitFrames": 8},
+  {"Screenshot": "exit-confirm"},
+  {"Pointer": {"action": "Click", "screen_pos": [720, 470]}},
+  {"WaitFrames": 90},
+  {"Screenshot": "exit-warning"},
+  "Exit"
+]

@@ -1,0 +1,21 @@
+[
+  {"LoadSlot": "starter_town"},
+  {"SetWarp": 0},
+  {"WaitFrames": 20},
+  {"SelectTool": "intersections"},
+  {"Camera": {"x": 3730, "y": 6240, "z": 0, "yaw": -0.91, "pitch": 1.1, "dist": 200}},
+  {"WaitFrames": 8},
+  {"Pointer": {"action": "Click", "world_pos": [3730, 6220, 0]}},
+  {"WaitFrames": 8},
+  {"Pointer": {"action": "Click", "screen_pos": [1059, 739]}},
+  {"WaitFrames": 30},
+  {"Screenshot": "roundabout-vacant"},
+  {"Camera": {"x": 3830, "y": 6340, "z": 0, "yaw": -0.91, "pitch": 1.1, "dist": 200}},
+  {"WaitFrames": 8},
+  {"Pointer": {"action": "Click", "world_pos": [3830, 6320, 0]}},
+  {"WaitFrames": 8},
+  {"Pointer": {"action": "Click", "screen_pos": [1059, 739]}},
+  {"WaitFrames": 30},
+  {"Screenshot": "roundabout-vacant-2"},
+  "Exit"
+]

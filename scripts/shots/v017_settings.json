@@ -1,0 +1,10 @@
+[
+  {"LoadSlot": "showcase_city"},
+  {"SetWarp": 0},
+  {"WaitFrames": 30},
+  {"OpenWindow": "Settings"},
+  {"Camera": {"x": 3300, "y": 5820, "z": 0, "yaw": -0.91, "pitch": 1.0, "dist": 280}},
+  {"WaitFrames": 60},
+  {"Screenshot": "settings-window"},
+  "Exit"
+]

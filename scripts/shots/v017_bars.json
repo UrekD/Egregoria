@@ -1,0 +1,21 @@
+[
+  {"LoadSlot": "showcase_city"},
+  {"SetWarp": 0},
+  {"WaitFrames": 20},
+  {"SelectTool": "bulldoze"},
+  {"Camera": {"x": 2940, "y": 5620, "z": 0, "yaw": -0.91, "pitch": 1.1, "dist": 300}},
+  {"WaitFrames": 10},
+  {"Pointer": {"action": "Click", "world_pos": [2940, 5620, 0]}},
+  {"WaitFrames": 10},
+  {"Screenshot": "bar-bulldoze"},
+  {"SelectTool": "hand"},
+  {"SelectTool": "intersections"},
+  {"Camera": {"x": 3170, "y": 5640, "z": 0, "yaw": -0.91, "pitch": 1.1, "dist": 200}},
+  {"WaitFrames": 8},
+  {"Pointer": {"action": "Click", "world_pos": [3170, 5620, 0]}},
+  {"WaitFrames": 8},
+  {"Pointer": {"action": "Click", "screen_pos": [1059, 739]}},
+  {"WaitFrames": 30},
+  {"Screenshot": "bar-junction"},
+  "Exit"
+]

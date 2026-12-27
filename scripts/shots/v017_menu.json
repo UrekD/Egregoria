@@ -1,0 +1,18 @@
+[
+  {"SetSession": "MainMenu"},
+  {"WaitFrames": 40},
+  {"Screenshot": "menu-main"},
+  {"Pointer": {"action": "Click", "screen_pos": [791, 513]}},
+  {"WaitFrames": 12},
+  {"Screenshot": "menu-settings"},
+  {"Key": {"key": "Escape", "down": true}},
+  {"Key": {"key": "Escape", "down": false}},
+  {"WaitFrames": 4},
+  {"SetSession": "LoadGame"},
+  {"WaitFrames": 30},
+  {"Screenshot": "menu-load"},
+  {"SetSession": "NewGame"},
+  {"WaitFrames": 8},
+  {"Screenshot": "menu-new"},
+  "Exit"
+]
