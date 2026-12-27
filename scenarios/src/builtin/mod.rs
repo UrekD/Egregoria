@@ -11,6 +11,7 @@ pub mod p8_tram;
 pub mod pathpark;
 mod pathpark_resume;
 pub mod perf;
+pub mod road_use;
 pub mod services_basic;
 pub mod services_neglect;
 pub mod smoke;

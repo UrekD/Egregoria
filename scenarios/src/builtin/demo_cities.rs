@@ -32,8 +32,8 @@ const OPTIONS: SimulationOptions = SimulationOptions {
     starting_money_bucks: 350_000,
     ..SimulationOptions::LEGACY
 };
-const STARTER_ORIGIN: Vec2 = vec2(3630.0, 6120.0);
-const SHOWCASE_ORIGIN: Vec2 = vec2(3070.0, 5520.0);
+pub(super) const STARTER_ORIGIN: Vec2 = vec2(3630.0, 6120.0);
+pub(super) const SHOWCASE_ORIGIN: Vec2 = vec2(3070.0, 5520.0);
 const SPACING: f32 = 100.0;
 const FREIGHT_APPROACH: Vec2 = vec2(4190.0, 6320.0);
 const SHOWCASE_DAYS: u64 = 3;
