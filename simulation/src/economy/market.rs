@@ -1423,14 +1423,13 @@ impl TieredMatcher<'_> {
         if !carried && self.tiers.reverse_due && self.trades.is_empty() {
             reverse_blocked = self.run_reverse();
         }
-        if !priority_complete || reverse_blocked || !self.has_applicants(JobTier::Basic) {
-            return;
+        if priority_complete && !reverse_blocked && self.has_applicants(JobTier::Basic) {
+            self.run_ordinary();
         }
-        self.run_ordinary();
         // Keep completed priority prefixes while a later search is still
-        // consuming slices. There is only one saved applicant frontier.
+        // consuming slices. A hire changes the pool and starts a fresh round.
         let progress = self.tiers.continuation.as_mut().unwrap();
-        if progress.applicant.is_none() {
+        if self.work.hires != 0 || (priority_complete && progress.applicant.is_none()) {
             for (cursor, done) in progress.priority.iter_mut().zip(finished) {
                 if done {
                     *cursor = None;
@@ -1450,6 +1449,7 @@ impl TieredMatcher<'_> {
         let start = self.tiers.match_cursor;
         let hires = self.work.hires;
         let mut next = None;
+        let mut employers_left = self.employer_budget;
         if let Some(search) = resume {
             // The common employer cursor may have moved on another tier.
             // Resume the exact vacancy, even if the old window changed.
@@ -1459,6 +1459,7 @@ impl TieredMatcher<'_> {
             self.tiers.continuation.as_mut().unwrap().applicant = None;
             self.tiers.match_cursor = Some(search.company);
             next = Some(search.company);
+            employers_left -= 1;
         }
         for tier in JobTier::DESCENDING {
             // An unfillable graduate vacancy must not spend every Basic
@@ -1471,10 +1472,13 @@ impl TieredMatcher<'_> {
                 continue;
             }
             let resumed = resume.is_some_and(|search| search.minimum == tier);
-            let mut employers_left = self.employer_budget - usize::from(resumed);
-            // All tiers start at the same saved cursor. Otherwise an isolated
-            // skilled site can rewind the Basic cursor on every pass.
-            let mut cursor = if resumed { self.tiers.match_cursor } else { start };
+            // Share the ordinary employer budget and cursor on a successful
+            // pass. Only an unfilled window needs independent progress.
+            let mut cursor = self.tiers.match_cursor;
+            if !resumed && self.work.hires == hires {
+                employers_left = self.employer_budget;
+                cursor = start;
+            }
             while !self.out_of_hires() && employers_left > 0 && self.has_applicants(tier) {
                 let companies = Self::employer_window(
                     &self.tiers.openings_by_tier[tier as usize],
@@ -1881,7 +1885,9 @@ impl TieredMatcher<'_> {
         if applicant.is_ok() && same_opening {
             *pending = None;
         } else if applicant.is_err()
-            && (resume.is_some() || start == self.applicant_start || pending.is_none())
+            && (resume.is_some()
+                || start == self.applicant_start
+                || (pending.is_none() && self.work.hires == 0))
         {
             let mut search = resume.unwrap_or(query);
             search.book = self.market.applicants.as_ref().unwrap().book(tier);
