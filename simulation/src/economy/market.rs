@@ -27,7 +27,7 @@ use crate::map::{
     MAX_ZONE_AREA,
 };
 use crate::map_dynamic::{
-    active_business, applicant_reaches, BuildingInfos, Destination, ElectricityFlow, UtilityTotals,
+    active_business, BuildingInfos, Destination, ElectricityFlow, HiringAccess, UtilityTotals,
 };
 use crate::souls::demography::{Demography, EduLevel};
 use crate::souls::desire::WorkKind;
@@ -1243,7 +1243,7 @@ impl ApplicantPools {
         minimum: JobTier,
         pos: Vec2,
         work: &mut JobMatchWork,
-        mut eligible_position: impl FnMut(HumanID) -> Option<Vec2>,
+        mut eligible_position: impl FnMut(HumanID, &mut JobMatchWork) -> Option<Vec2>,
     ) -> Result<Option<HumanID>, ()> {
         for tier in JobTier::ASCENDING.into_iter().skip(minimum as usize) {
             let mut best = None::<(OrderedFloat<f32>, HumanID)>;
@@ -1258,7 +1258,7 @@ impl ApplicantPools {
                     }
                     for &human in point {
                         work.inspect_applicant()?;
-                        if let Some(home) = eligible_position(human) {
+                        if let Some(home) = eligible_position(human, work) {
                             let score = (OrderedFloat(pos.distance2(home)), human);
                             best = Some(best.map_or(score, |best| best.min(score)));
                             // Other eligible IDs at this exact position rank after this one.
@@ -1279,7 +1279,7 @@ impl ApplicantPools {
         search: &mut ApplicantSearch,
         pos: Vec2,
         work: &mut JobMatchWork,
-        mut eligible_position: impl FnMut(HumanID) -> Option<Vec2>,
+        mut eligible_position: impl FnMut(HumanID, &mut JobMatchWork) -> Option<Vec2>,
     ) -> Result<Option<HumanID>, ()> {
         let score = |human, home| {
             (
@@ -1291,7 +1291,7 @@ impl ApplicantPools {
         let mut best = search.best.and_then(|human| {
             work.inspect_applicant()
                 .expect("resumed scans start with a budget");
-            eligible_position(human).map(|home| score(human, home))
+            eligible_position(human, work).map(|home| score(human, home))
         });
         // A worker who became unavailable could have displaced an earlier candidate.
         if search.best.is_some() && best.is_none() {
@@ -1311,7 +1311,7 @@ impl ApplicantPools {
         for &human in basic.merge(skilled).merge(professional.range(range)) {
             work.inspect_applicant()?;
             search.last = Some(human);
-            if let Some(home) = eligible_position(human) {
+            if let Some(home) = eligible_position(human, work) {
                 let candidate = score(human, home);
                 best = Some(best.map_or(candidate, |best| best.min(candidate)));
                 search.best = best.map(|(_, _, human)| human);
@@ -1371,6 +1371,7 @@ struct TieredMatcher<'a> {
     applicant_budget: usize,
     applicant_start: usize,
     max_pipe_demand: OnceCell<f64>,
+    access: HiringAccess,
 }
 
 #[derive(Clone, Copy)]
@@ -1380,6 +1381,19 @@ struct Donor {
     roster_index: usize,
     staffing: usize,
     door: Vec2,
+}
+
+impl Donor {
+    fn next_worker(self) -> DonorCursor {
+        DonorCursor {
+            company: Some(self.company),
+            worker_offset: if self.roster_index + 1 < self.staffing {
+                self.roster_index as u32 + 2
+            } else {
+                0
+            },
+        }
+    }
 }
 
 enum MatchLimit {
@@ -1402,14 +1416,26 @@ impl TieredMatcher<'_> {
         if carried {
             reverse_blocked = self.run_reverse();
         }
-        let priority_complete = self.run_priority(hourly);
+        // A window of stale entries may have an unvisited tail. Remember
+        // which lists ended before a transfer can reopen a vacancy.
+        let mut finished = [false; 5];
+        let priority_complete = self.run_priority(hourly, &mut finished);
         if !carried && self.tiers.reverse_due && self.trades.is_empty() {
             reverse_blocked = self.run_reverse();
         }
-        if !priority_complete || reverse_blocked || !self.has_applicants(JobTier::Basic) {
-            return;
+        if priority_complete && !reverse_blocked && self.has_applicants(JobTier::Basic) {
+            self.run_ordinary();
         }
-        self.run_ordinary();
+        // Keep completed priority prefixes while a later search is still
+        // consuming slices. A hire changes the pool and starts a fresh round.
+        let progress = self.tiers.continuation.as_mut().unwrap();
+        if self.work.hires != 0 || (priority_complete && progress.applicant.is_none()) {
+            for (cursor, done) in progress.priority.iter_mut().zip(finished) {
+                if done {
+                    *cursor = None;
+                }
+            }
+        }
     }
 
     fn run_ordinary(&mut self) {
@@ -1419,12 +1445,44 @@ impl TieredMatcher<'_> {
         self.work.hire_budget = (self.work.hires + self.employer_budget).min(MATCH_HIRES);
         // Visit higher-tier openings first across the city, so a lower ID
         // Basic opening cannot take the only graduate from a Skilled opening.
+        let resume = self.tiers.continuation.as_ref().unwrap().applicant;
+        let start = self.tiers.match_cursor;
+        let hires = self.work.hires;
+        let mut next = None;
         let mut employers_left = self.employer_budget;
+        if let Some(search) = resume {
+            // The common employer cursor may have moved on another tier.
+            // Resume the exact vacancy, even if the old window changed.
+            if self.match_company(search.company, search.minimum).is_err() {
+                return;
+            }
+            self.tiers.continuation.as_mut().unwrap().applicant = None;
+            self.tiers.match_cursor = Some(search.company);
+            next = Some(search.company);
+            employers_left -= 1;
+        }
         for tier in JobTier::DESCENDING {
+            // An unfillable graduate vacancy must not spend every Basic
+            // window. Bound employer visits per tier, sharing the scan and
+            // hire caps. Finish an interrupted window before starting over.
+            if resume.is_some_and(|search| {
+                search.minimum < tier
+                    && self.tiers.openings_by_tier[search.minimum as usize].contains(&search.company)
+            }) {
+                continue;
+            }
+            let resumed = resume.is_some_and(|search| search.minimum == tier);
+            // Share the ordinary employer budget and cursor on a successful
+            // pass. Only an unfilled window needs independent progress.
+            let mut cursor = self.tiers.match_cursor;
+            if !resumed && self.work.hires == hires {
+                employers_left = self.employer_budget;
+                cursor = start;
+            }
             while !self.out_of_hires() && employers_left > 0 && self.has_applicants(tier) {
                 let companies = Self::employer_window(
                     &self.tiers.openings_by_tier[tier as usize],
-                    self.tiers.match_cursor,
+                    cursor,
                     employers_left,
                 );
                 let previously_hired = self.work.hires;
@@ -1434,12 +1492,24 @@ impl TieredMatcher<'_> {
                     if self.out_of_hires() || self.match_company(company, tier).is_err() {
                         return;
                     }
-                    self.tiers.match_cursor = Some(company);
+                    cursor = Some(company);
+                    self.tiers.match_cursor = cursor;
+                }
+                // Rotate to the end of the shortest visited prefix, counting
+                // wraparound, so a no-hire pass still advances every tier.
+                if let Some(last) = cursor.filter(|_| self.work.hires == hires && employers_left == 0) {
+                    let order = |id| (Some(id) <= start, id);
+                    if next.is_none_or(|id| order(last) < order(id)) {
+                        next = Some(last);
+                    }
                 }
                 if self.work.hires == previously_hired {
                     break;
                 }
             }
+        }
+        if self.work.hires == hires {
+            self.tiers.match_cursor = next.or(self.tiers.match_cursor);
         }
     }
 
@@ -1449,7 +1519,7 @@ impl TieredMatcher<'_> {
         matches!(result, Err(MatchLimit::Work))
     }
 
-    fn run_priority(&mut self, hourly: bool) -> bool {
+    fn run_priority(&mut self, hourly: bool, finished: &mut [bool; 5]) -> bool {
         let mut donors = None;
         for (index, priority) in HiringPriority::UTILITY
             .into_iter()
@@ -1493,18 +1563,24 @@ impl TieredMatcher<'_> {
                 .next()
                 .is_some();
             self.work.inspections += usize::from(more);
-            if !more {
-                self.tiers.continuation.as_mut().unwrap().priority[index] = None;
-            }
-            if self.has_applicants(JobTier::Basic) {
+            finished[index] = !more;
+            if !self.has_applicants(JobTier::Basic) {
+                if !more {
+                    self.tiers.continuation.as_mut().unwrap().priority[index] = None;
+                }
+            } else {
                 // Every utility minimum offers Basic seats, which every eligible
                 // applicant can take, including applicants qualified for higher tiers.
                 let reserves_applicants = if priority <= HiringPriority::Sewage {
-                    self.utility_minimum_unresolved(priority)
+                    self.utility_minimum_unresolved(priority, cursor)
                 } else {
-                    self.first_worker_unresolved(index)
+                    more && self.first_worker_unresolved(index, cursor)
                 };
                 if reserves_applicants {
+                    if !more {
+                        // A pipe sample is still pending. Revisit the grid.
+                        self.tiers.continuation.as_mut().unwrap().priority[index] = None;
+                    }
                     return false;
                 }
             }
@@ -1512,8 +1588,12 @@ impl TieredMatcher<'_> {
         true
     }
 
-    fn first_worker_unresolved(&mut self, index: usize) -> bool {
-        for &company in &self.tiers.priority_openings[index] {
+    // The cursor advances only after the applicant scan completes. A still
+    // vacant site in that prefix found nobody it could hire this round.
+    fn first_worker_unresolved(&mut self, index: usize, after: Option<CompanyID>) -> bool {
+        for &company in self.tiers.priority_openings[index]
+            .range((after.map_or(Unbounded, Excluded), Unbounded))
+        {
             self.work.inspections += 1;
             if self.openings(company).is_some() {
                 return true;
@@ -1522,7 +1602,11 @@ impl TieredMatcher<'_> {
         false
     }
 
-    fn utility_minimum_unresolved(&mut self, priority: HiringPriority) -> bool {
+    fn utility_minimum_unresolved(
+        &mut self,
+        priority: HiringPriority,
+        after: Option<CompanyID>,
+    ) -> bool {
         for (&first, companies) in &self.tiers.utility_vacancies.grids[priority as usize] {
             self.work.inspections += 1;
             let network = self.map.electricity.net_id(first).unwrap();
@@ -1558,7 +1642,9 @@ impl TieredMatcher<'_> {
             }
 
             let mut unresolved = false;
-            for &company in companies {
+            // An unfinished pipe sample cannot certify a completed scan.
+            let scanned = after.filter(|_| partial.is_none());
+            for &company in companies.range((scanned.map_or(Unbounded, Excluded), Unbounded)) {
                 self.work.inspections += 1;
                 let Some((_, workplace, offered)) = self.openings(company) else {
                     continue;
@@ -1679,13 +1765,27 @@ impl TieredMatcher<'_> {
                 if !self.inspect_donors(donors.len()) {
                     break;
                 }
-                let Some((index, _)) = donors.iter().enumerate().min_by_key(|(_, donor)| {
-                    (
-                        Reverse(donor.staffing),
-                        OrderedFloat(pos.distance2(donor.door)),
-                        donor.company,
-                    )
-                }) else {
+                let target = &self.map.buildings()[workplace];
+                let Some((index, _)) = donors
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, donor)| {
+                        self.access.reaches(self.map, self.world, self.resources, donor.worker, target)
+                    })
+                    .min_by_key(|(_, donor)| {
+                        (
+                            Reverse(donor.staffing),
+                            OrderedFloat(pos.distance2(donor.door)),
+                            donor.company,
+                        )
+                    })
+                else {
+                    // Start with a different worker on the next hourly
+                    // pass if nobody in this window could commute.
+                    if let Some(first) = donors.first() {
+                        self.tiers.continuation.as_mut().unwrap().forward_donor =
+                            first.next_worker();
+                    }
                     break;
                 };
                 let donor = donors.swap_remove(index);
@@ -1738,7 +1838,7 @@ impl TieredMatcher<'_> {
             .companies
             .get(company)
             .and_then(|company| self.map.get(company.comp.building));
-        let eligible_position = |human| {
+        let eligible_position = |human, work: &mut JobMatchWork| {
             let life = self.demo.lives.get(&human);
             let available = labor::is_workforce(life)
                 && !self.tiers.assign.contains_key(&human)
@@ -1753,7 +1853,20 @@ impl TieredMatcher<'_> {
             // An unreachable applicant stays in the pool for other sites.
             (life.map_or(EduLevel::None, |life| life.edu) >= jobtiers::MIN_EDU[tier as usize]
                 && workplace.is_some_and(|site| {
-                    applicant_reaches(self.map, self.world, self.resources, human, site)
+                    let before = self.access.work;
+                    let eligible = self.access.reaches(
+                        self.map, self.world, self.resources, human, site,
+                    );
+                    work.inspections += self.access.work - before;
+                    // Yield between applicants, never halfway through a
+                    // decision. Allow a saved best and one new candidate
+                    // even when a single dense stop cell fills the window.
+                    if self.access.work >= MATCH_SCAN
+                        && work.applicant_inspections >= self.applicant_start + 2
+                    {
+                        work.scan_budget = work.applicant_inspections;
+                    }
+                    eligible
                 }))
             .then(|| self.market.buy_orders[&SoulID::Human(human)].pos)
         };
@@ -1771,7 +1884,11 @@ impl TieredMatcher<'_> {
         }
         if applicant.is_ok() && same_opening {
             *pending = None;
-        } else if applicant.is_err() && (resume.is_some() || start == self.applicant_start) {
+        } else if applicant.is_err()
+            && (resume.is_some()
+                || start == self.applicant_start
+                || (pending.is_none() && self.work.hires == 0))
+        {
             let mut search = resume.unwrap_or(query);
             search.book = self.market.applicants.as_ref().unwrap().book(tier);
             *pending = Some(search);
@@ -2095,16 +2212,29 @@ impl TieredMatcher<'_> {
                 if let Some((pos, workplace, offered)) = self.openings(company) {
                     if offered[tier as usize] > 0
                         && self.tiers.standard_companies.contains(&company)
-                        && self
+                    {
+                        if !self.access.reaches(
+                            self.map,
+                            self.world,
+                            self.resources,
+                            donor.worker,
+                            &self.map.buildings()[workplace],
+                        ) {
+                            cursor = donor.next_worker();
+                            self.tiers.continuation.as_mut().unwrap().reverse[index] = Some(company);
+                            continue;
+                        }
+                        if self
                             .applicant(company, tier, pos)
                             .map_err(|()| MatchLimit::Work)?
                             .is_none()
-                    {
-                        let continuation = self.tiers.continuation.as_mut().unwrap();
-                        continuation.reverse[index] = Some(company);
-                        continuation.reverse_donor = cursor;
-                        self.transfer(donor, company, workplace, tier);
-                        return Ok(());
+                        {
+                            let continuation = self.tiers.continuation.as_mut().unwrap();
+                            continuation.reverse[index] = Some(company);
+                            continuation.reverse_donor = cursor;
+                            self.transfer(donor, company, workplace, tier);
+                            return Ok(());
+                        }
                     }
                 }
                 self.tiers.continuation.as_mut().unwrap().reverse[index] = Some(company);
@@ -2798,6 +2928,7 @@ impl Market {
             applicant_budget,
             applicant_start: 0,
             max_pipe_demand: OnceCell::new(),
+            access: HiringAccess::default(),
         };
         matcher.run(hourly, daily);
         matcher.trades
@@ -2933,6 +3064,7 @@ impl Market {
             Self::network_staffing(&map, world, &infos, &electricity, &residences, network)
         };
         let mut donors = None;
+        let mut access = HiringAccess::default();
         let mut trades = Vec::new();
         for (priority, id) in vacancies {
             let seller = SoulID::GoodsCompany(id);
@@ -2979,7 +3111,7 @@ impl Market {
                     .iter()
                     .filter(|&(&buyer, _)| match buyer {
                         SoulID::Human(id) => {
-                            applicant_reaches(&map, world, resources, id, building)
+                            access.reaches(&map, world, resources, id, building)
                         }
                         _ => true,
                     })
@@ -3043,6 +3175,7 @@ impl Market {
                                     &world.companies[id],
                                     target,
                                     &demo,
+                                    |worker| access.reaches(&map, world, resources, worker, building),
                                 )?;
                                 let key =
                                     (commute, staffing, OrderedFloat(pos.distance2(door)), id);
@@ -3077,7 +3210,7 @@ impl Market {
             && trades.is_empty()
             && market.buy_orders.is_empty()
         {
-            let recipient = market.sell_orders.iter().find_map(|(&seller, order)| {
+            let mut recipients = market.sell_orders.iter().filter_map(|(&seller, order)| {
                 let SoulID::GoodsCompany(id) = seller else {
                     return None;
                 };
@@ -3094,8 +3227,9 @@ impl Market {
                         .is_some_and(|building| !building.is_orphaned()))
                 .then_some((seller, workplace))
             });
-            if let Some((seller, workplace)) = recipient {
-                let surplus = world.companies.iter().find_map(|(id, company)| {
+            let transfer = recipients.find_map(|(seller, workplace)| {
+                let target = map.get(workplace)?;
+                world.companies.iter().find_map(|(id, company)| {
                     let priority = HiringPriority::for_company(company.comp.proto);
                     if company.workers.0.len() <= 1
                         || !matches!(
@@ -3115,20 +3249,23 @@ impl Market {
                     if building.is_orphaned() || rate <= 0.0 || supply - rate < 1.25 * demand {
                         return None;
                     }
-                    let (_, worker) = Self::transferable_worker(world, &map, company, None, &demo)?;
-                    Some((id, worker))
-                });
-                if let Some((donor, worker)) = surplus {
-                    Self::release_worker(
-                        market, world, resources, &map, job, donor, worker, workplace,
-                    );
-                    trades.push(Self::hire_worker(
-                        market,
-                        job,
-                        seller,
-                        SoulID::Human(worker),
-                    ));
-                }
+                    let (_, worker) = Self::transferable_worker(
+                        world, &map, company, None, &demo,
+                        |worker| access.reaches(&map, world, resources, worker, target),
+                    )?;
+                    Some((seller, workplace, id, worker))
+                })
+            });
+            if let Some((seller, workplace, donor, worker)) = transfer {
+                Self::release_worker(
+                    market, world, resources, &map, job, donor, worker, workplace,
+                );
+                trades.push(Self::hire_worker(
+                    market,
+                    job,
+                    seller,
+                    SoulID::Human(worker),
+                ));
             }
         }
         trades
@@ -3144,6 +3281,7 @@ impl Market {
         company: &CompanyEnt,
         near: Option<Vec2>,
         demo: &Demography,
+        mut reaches: impl FnMut(HumanID) -> bool,
     ) -> Option<(OrderedFloat<f32>, HumanID)> {
         let mut candidates = company.workers.0.iter().copied().filter_map(|worker| {
             let human = world.humans.get(worker)?;
@@ -3151,7 +3289,8 @@ impl Market {
             (company.comp.driver != Some(worker)
                 && labor::may_dispatch(demo.lives.get(&worker))
                 && work.workplace == company.comp.building
-                && matches!(work.kind, WorkKind::Worker))
+                && matches!(work.kind, WorkKind::Worker)
+                && reaches(worker))
             .then(|| {
                 (
                     OrderedFloat(near.map_or(0.0, |near| human.commute_seconds(map, near))),
@@ -4032,7 +4171,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            pools.nearest(JobTier::Professional, Vec2::ZERO, &mut work, |_| {
+            pools.nearest(JobTier::Professional, Vec2::ZERO, &mut work, |_, _| {
                 panic!("incompatible pool was inspected")
             }),
             Ok(None)
@@ -4058,14 +4197,14 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            pools.nearest(JobTier::Skilled, Vec2::ZERO, &mut work, |_| Some(
+            pools.nearest(JobTier::Skilled, Vec2::ZERO, &mut work, |_, _| Some(
                 Vec2::ZERO
             )),
             Ok(Some(worker))
         );
         pools.remove(worker);
         assert_eq!(
-            pools.nearest(JobTier::Skilled, Vec2::ZERO, &mut work, |_| Some(
+            pools.nearest(JobTier::Skilled, Vec2::ZERO, &mut work, |_, _| Some(
                 Vec2::ZERO
             )),
             Ok(Some(crate::HumanID::from(slotmapd::KeyData::from_ffi(2))))
@@ -4312,5 +4451,343 @@ mod tests {
         assert_eq!(prices[&ItemID::new("a")], WORKER_CONSUMPTION_PER_MINUTE);
         assert_eq!(prices[&ItemID::new("b")], WORKER_CONSUMPTION_PER_MINUTE * 2);
         assert_eq!(prices[&ItemID::new("closed")], prototypes::Money::ZERO);
+    }
+}
+
+#[cfg(test)]
+mod routing_fix {
+    use super::*;
+    use crate::map::{ProjectFilter, ProjectKind};
+    use crate::map_dynamic::{Router, Transit};
+    use crate::souls::desire::Work;
+    use crate::souls::goods_company::GoodsCompanyState;
+    use crate::souls::human::spawn_human;
+    use crate::tests::TestCtx;
+    use crate::Simulation;
+    use common::saveload::{Bincode, Encoder};
+    use geom::{vec2, vec3, Transform, OBB};
+    use prototypes::GameTime;
+
+    fn streets(capacity: u32) -> (TestCtx, BuildingID) {
+        let ctx = TestCtx::new();
+        for y in [100., 300.] {
+            ctx.build_roads(&[vec3(100., y, 0.), vec3(980., y, 0.)]);
+        }
+        let house = ctx.build_house_near(vec2(155., 125.));
+        ctx.g
+            .write::<Residences>()
+            .by_building
+            .get_mut(&house)
+            .unwrap()
+            .capacity = capacity;
+        (ctx, house)
+    }
+
+    fn resident(sim: &mut Simulation, house: BuildingID) -> HumanID {
+        let id = spawn_human(sim, house).unwrap();
+        sim.world.edit_human(id, |h| h.router = Router::new(None));
+        sim.write::<Demography>().lives.get_mut(&id).unwrap().edu = EduLevel::Primary;
+        labor::on_education_changed(&sim.resources, id, EduLevel::Primary);
+        id
+    }
+
+    fn firm(sim: &mut Simulation, name: &str, y: f32, max_workers: u32) -> CompanyID {
+        let x = if name == "office-l1" { 330. } else { 230. };
+        let proto = GoodsCompanyID::new(name).prototype();
+        let ProjectKind::Road(road) = sim
+            .map()
+            .project(vec3(x, y, 0.), 2., ProjectFilter::ROAD)
+            .kind
+        else {
+            panic!()
+        };
+        let building = sim
+            .map_mut()
+            .build_special_building(
+                &OBB::new(vec2(x, y - 40.), Vec2::X, 20., 20.),
+                BuildingKind::GoodsCompany(proto.id),
+                proto.bgen,
+                None,
+                Some(road),
+            )
+            .unwrap();
+        let company = sim.world.insert(CompanyEnt {
+            trans: Transform::new(Vec3::ZERO),
+            comp: GoodsCompanyState {
+                proto: proto.id,
+                building,
+                max_workers,
+                progress: 0.,
+                driver: None,
+                trucks: vec![],
+            },
+            workers: Default::default(),
+            sold: Default::default(),
+            bought: Default::default(),
+        });
+        let mut infos = sim.write::<BuildingInfos>();
+        infos.insert(building);
+        infos.set_owner(building, SoulID::GoodsCompany(company));
+        company
+    }
+
+    fn update(sim: &mut Simulation) {
+        assert!(sim.read::<JobTiers>().indexed);
+        let (world, res) = sim.world_res();
+        crate::economy::market_update(world, res);
+    }
+
+    fn compare(sim: &mut Simulation, run: impl Fn(&mut Simulation)) {
+        crate::tests::reseat(sim);
+        compare_pending(sim, run);
+    }
+
+    fn compare_pending(sim: &mut Simulation, run: impl Fn(&mut Simulation)) {
+        let mut copy: Simulation = Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap();
+        run(sim);
+        run(&mut copy);
+        assert_eq!(sim.hashes(), copy.hashes());
+    }
+
+    #[test]
+    fn isolated_clinic_leaves_applicants_for_other_employers() {
+        for count in [1, 25] {
+            let (mut ctx, house) = streets(count);
+            let sim = &mut ctx.g;
+            for _ in 0..count {
+                resident(sim, house);
+            }
+            let clinic = firm(sim, "clinic", 300., 1);
+            let shop = firm(sim, "commercial-l1", 100., 1);
+            crate::tests::reseat(sim);
+            update(sim);
+            compare_pending(sim, |sim| {
+                for _ in 0..32 {
+                    if !sim.world.companies[shop].workers.0.is_empty() {
+                        break;
+                    }
+                    update(sim);
+                }
+                assert!(sim.world.companies[clinic].workers.0.is_empty());
+                assert_eq!(sim.world.companies[shop].workers.0.len(), 1);
+            });
+        }
+    }
+
+    #[test]
+    fn unreachable_skilled_opening_cannot_rewind_the_basic_window() {
+        let (mut ctx, house) = streets(1);
+        let sim = &mut ctx.g;
+        let worker = resident(sim, house);
+        sim.write::<Demography>().lives.get_mut(&worker).unwrap().edu = EduLevel::Secondary;
+        labor::on_education_changed(&sim.resources, worker, EduLevel::Secondary);
+        let office = firm(sim, "office-l1", 300., 1);
+        let isolated = firm(sim, "commercial-l1", 300., 1);
+        let reachable = firm(sim, "commercial-l1", 100., 1);
+        compare(sim, |sim| {
+            for _ in 0..8 {
+                update(sim);
+            }
+            assert!(sim.world.companies[office].workers.0.is_empty());
+            assert!(sim.world.companies[isolated].workers.0.is_empty());
+            assert_eq!(sim.world.companies[reachable].workers.0, [worker]);
+        });
+    }
+
+    fn transfer_check(reverse: bool) {
+        let (mut ctx, house) = streets(2);
+        let sim = &mut ctx.g;
+        let (from, to, interval) = if reverse {
+            ("coal-power-plant", "commercial-l1", TICKS_PER_BUDGET_DAY)
+        } else {
+            ("commercial-l1", "clinic", TICKS_PER_HOUR)
+        };
+        let donor = firm(sim, from, 100., 2);
+        let target = firm(sim, to, 300., 1);
+        let workplace = sim.world.companies[donor].comp.building;
+        for _ in 0..2 {
+            let worker = resident(sim, house);
+            labor::withdraw_application(&sim.resources, worker);
+            sim.world.companies[donor].workers.0.push(worker);
+            sim.world.edit_human(worker, |h| {
+                h.work = Some(Work::new(workplace, WorkKind::Worker, 0.))
+            });
+        }
+        compare(sim, |sim| {
+            let (world, res) = sim.world_res();
+            crate::map_dynamic::electricity_flow_system(world, res);
+            for hour in 1..=3 {
+                sim.write::<GameTime>().tick.0 = crate::INITIAL_TICK + hour * interval + 1;
+                update(sim);
+            }
+            assert!(sim.world.companies[target].workers.0.is_empty());
+            assert_eq!(sim.world.companies[donor].workers.0.len(), 2);
+        });
+    }
+
+    #[test]
+    fn hourly_keeps_worker_when_destination_is_isolated() {
+        transfer_check(false);
+    }
+
+    #[test]
+    fn reverse_keeps_worker_when_destination_is_isolated() {
+        transfer_check(true);
+    }
+
+    fn bus(ctx: &mut TestCtx, endpoints: [Vec3; 2]) {
+        use crate::map_dynamic::BusRun;
+        use crate::transportation::{spawn_driving_vehicle, VehicleKind};
+        use crate::world_command::WorldCommand;
+        let mut stops = vec![];
+        for point in endpoints {
+            let (pos, _, dir) = {
+                let map = ctx.g.map();
+                let lane = map.nearest_lane(point, LaneKind::Driving, None).unwrap();
+                map.lanes()[lane].points.project_segment_dir(point)
+            };
+            ctx.apply(&[WorldCommand::TransitAddStop { pos, dir: dir.xy() }]);
+            let transit = ctx.g.read::<Transit>();
+            stops.push(transit.stops.keys().find(|id| !stops.contains(id)).unwrap());
+        }
+        let first = ctx.g.read::<Transit>().stops[stops[0]].clone();
+        ctx.apply(&[WorldCommand::TransitCreateLine { stops }]);
+        let id = spawn_driving_vehicle(
+            &mut ctx.g,
+            VehicleKind::Bus,
+            Transform {
+                pos: first.berth,
+                dir: first.dir.z0(),
+            },
+        )
+        .unwrap();
+        let mut transit = ctx.g.write::<Transit>();
+        let line = transit.lines.keys().next().unwrap();
+        transit.lines[line].target_vehicles = 1;
+        transit.runs.insert(
+            id,
+            BusRun {
+                line,
+                next_stop_idx: 0,
+                dwell_until: None,
+                leg_started: Tick(0),
+                failures: 0,
+            },
+        );
+        assert!(transit.headway(line).is_some());
+    }
+
+    fn bus_city(board: f32, alight: f32) -> (TestCtx, HumanID, BuildingID, CompanyID) {
+        let (mut ctx, house) = streets(2);
+        {
+            let mut m = ctx.g.map_mut();
+            let a = m.project(vec3(500., 100., 0.), 0., ProjectFilter::ALL);
+            let b = m.project(vec3(500., 300., 0.), 0., ProjectFilter::ALL);
+            m.make_connection(
+                a,
+                b,
+                None,
+                &crate::map::LanePatternBuilder::new()
+                    .sidewalks(false)
+                    .build(),
+            );
+        }
+        let worker = resident(&mut ctx.g, house);
+        let shop = firm(&mut ctx.g, "commercial-l1", 300., 2);
+        let origin = ctx.g.map().get(house).unwrap().door_pos;
+        let dest = ctx
+            .g
+            .map()
+            .get(ctx.g.world.companies[shop].comp.building)
+            .unwrap()
+            .door_pos;
+        bus(
+            &mut ctx,
+            [origin + Vec3::X * board, dest + Vec3::X * alight],
+        );
+        {
+            let t = ctx.g.read::<Transit>();
+            let stops = &t.lines.values().next().unwrap().stops;
+            for (stop, p, d) in [(stops[0], origin, board), (stops[1], dest, alight)] {
+                assert_eq!(t.stops[stop].walk_pos.distance(p) <= 600., d <= 600.);
+            }
+        }
+        (ctx, worker, house, shop)
+    }
+
+    #[test]
+    fn both_commute_stops_must_be_in_range() {
+        for (board, alight, expected) in
+            [(595., 595., true), (605., 595., false), (595., 605., false)]
+        {
+            let (mut ctx, worker, _, shop) = bus_city(board, alight);
+            compare(&mut ctx.g, |sim| {
+                update(sim);
+                assert_eq!(
+                    sim.world.companies[shop].workers.0.contains(&worker),
+                    expected,
+                    "{board} {alight}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn retail_credit_requires_a_walkable_initial_basket() {
+        for access in [595., 605.] {
+            let (mut ctx, worker, house, shop) = bus_city(access, access);
+            labor::withdraw_application(&ctx.g.resources, worker);
+            ctx.g.world.companies[shop].workers.0.push(worker);
+            compare(&mut ctx.g, |sim| {
+                let d = crate::diagnostics::building_diagnostics(sim, house).unwrap();
+                assert_eq!(d.retail_access, Some(false));
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "manual 100k hiring and routing measurement"]
+    fn cost_100k() {
+        use crate::map_dynamic::{routing_changed_system, Destination};
+        use std::time::Instant;
+
+        let (mut ctx, house) = streets(100_000);
+        let sim = &mut ctx.g;
+        let clinic = firm(sim, "clinic", 300., 1);
+        let site = sim.world.companies[clinic].comp.building;
+        let mut active = Vec::new();
+        for i in 0..100_000 {
+            let id = spawn_human(sim, house).unwrap();
+            if i < 1024 {
+                active.push(id);
+            }
+        }
+        crate::tests::reseat(sim);
+        assert_eq!(sim.world.humans.len(), 100_000);
+        assert_eq!(
+            sim.read::<Market>().inner()[&ItemID::new("job-opening")]
+                .buy_orders
+                .len(),
+            100_000
+        );
+        for pass in 0..6 {
+            let start = Instant::now();
+            update(sim);
+            let hire = start.elapsed();
+            let n = sim.read::<JobMatchWork>().applicant_inspections;
+            for &id in &active {
+                sim.world.edit_human(id, |h| {
+                    h.router.reset_dest();
+                    h.router.go_to(Destination::Building(site));
+                });
+            }
+            let (world, res) = sim.world_res();
+            let start = Instant::now();
+            routing_changed_system(world, res);
+            eprintln!(
+                "100k pass={pass} market={hire:?} scans={n} plan1024={:?}",
+                start.elapsed()
+            );
+        }
     }
 }

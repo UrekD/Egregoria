@@ -25,11 +25,12 @@ use geom::{PolyLine3, Transform, Vec3};
 use prototypes::{Tick, TICKS_PER_MINUTE};
 use serde::{Deserialize, Serialize};
 use slotmapd::HopSlotMap;
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeSet;
 
 #[path = "transit_path.rs"]
 mod transit_path;
-pub(super) use transit_path::PendingSearch;
+pub(super) use transit_path::{PendingSearch, ServedStops};
 use transit_path::{SearchSlice, TransitPaths, ValidatedWalk};
 
 pub(crate) const PERSONAL_CAR_ACCESS_RADIUS: f32 = 4.0 * NEAR_PARKING_RADIUS;
@@ -52,8 +53,12 @@ fn passenger_work_per_tick() -> usize {
 }
 const PROPERTY_REQUESTS_PER_TICK: usize = 32;
 const PROPERTY_FEASIBILITY_CHECKS: usize = 8;
-// Thirty-two admitted requests can spend at most 32,768 route work units.
+// Thirty-two admitted parking searches can spend 32,768 units per tick.
+// At most one curb pickup per admission gets a separate 1,024 units.
+// A longer pickup can use the shared remainder without taking that floor
+// from other requests. The maximum for all pickups together is 48,128.
 const PROPERTY_WORK_PER_SLICE: usize = 1_024;
+const CURB_PICKUP_EXTRA_PER_TICK: usize = 16_384 - PROPERTY_WORK_PER_SLICE;
 const PROPERTY_WORK_PER_INTENT: usize = 2_048;
 const PROPERTY_SEARCH_DEADLINE: u64 = 64;
 // Lanes a rescue's radius lookup may visit. A lane costs one work unit. The near lookup covers
@@ -163,7 +168,13 @@ enum ParkingSearchStage {
     Drive(ParkingCandidate, DirectedSearch, Option<ParkingWalkPlan>),
     Selection,
     Retry(ParkingCandidate),
-    Fallback(Vec3, Vec3, Option<Box<crate::map::RouteSearch>>),
+    Fallback(Vec3, Vec3, Option<Box<ExitSearch>>),
+}
+
+#[derive(Serialize, Deserialize)]
+struct ExitSearch {
+    revision: (u64, u64),
+    frontier: crate::map::RouteSearch,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -294,9 +305,11 @@ impl PendingPropertySearch {
             ParkingSearchStage::Fallback(from, to, search) => {
                 if !from.is_finite()
                     || !to.is_finite()
-                    || search
-                        .as_ref()
-                        .is_some_and(|s| s.kind() != PathKind::Pedestrian)
+                    || search.as_ref().is_some_and(|s| {
+                        s.frontier.kind() != PathKind::Pedestrian
+                            || (s.revision == map.directed_route_revision()
+                                && !s.frontier.belongs_to(map))
+                    })
                 {
                     return false;
                 }
@@ -793,6 +806,7 @@ fn routing_changed(
     let has_properties = !driveways.properties.is_empty();
     let now = elapsed_ticks(resources);
     let mut property_requests = 0;
+    let pickup_extra = Cell::new(CURB_PICKUP_EXTRA_PER_TICK);
     let has_searches = driveways.properties.has_searches();
     let mut pending_requests = if has_searches {
         driveways.properties.retain_searches(world)
@@ -966,6 +980,7 @@ fn routing_changed(
             _ => None,
         };
         let mut transit_steps = None;
+        let mut prefer_car = false;
         if active_service
             && router.allows_transit(&h.household)
             && (!matches!(h.location, Location::Vehicle(_)) || parked_owner.is_some())
@@ -1035,6 +1050,7 @@ fn routing_changed(
                             let mut work = allotment;
                             let mut slice = SearchSlice::new(&mut pending, &mut work);
                             transit_steps = plan(Some(&mut slice));
+                            prefer_car = slice.prefer_car;
                             let deferred = slice.deferred;
                             // A new request pays from the shared pool; a resumed one
                             // from its allotment and returns what is left.
@@ -1071,40 +1087,22 @@ fn routing_changed(
         }
         let router = &mut h.router;
         let pending = has_searches.then(|| driveways.properties.take_search(id)).flatten();
-        let mut fallback = None;
-        let pending = match pending {
-            Some(PendingPropertySearch {
-                stage: ParkingSearchStage::Fallback(from, to, search), ..
-            }) if parked_owner.is_some() && from == origin && to == pos
-                && search.as_ref().is_none_or(|s| s.belongs_to(map)) =>
-            {
-                fallback = Some(search.map(|s| *s));
-                None
-            }
-            Some(PendingPropertySearch { stage: ParkingSearchStage::Fallback(..), .. }) => None,
-            other => other,
-        };
+        let resuming_exit = parked_owner.is_some()
+            && matches!(pending.as_ref().map(|p| &p.stage), Some(ParkingSearchStage::Fallback(..)));
         let mut parking_budget = checked_property.then(|| PropertyBudget::new(now, pending));
         // Set where an owner's drive is given up for a walk: the only walks that cost the
         // destination cell a penalty.
         let mut fell_back = false;
-        let mut route = if let Some((mut steps, paths, ordinals)) = transit_steps {
-            if let Some(car) = parked_owner {
-                steps.insert(0, RoutingStep::GetOutVehicle(car));
-            }
-            resources.write::<crate::map_dynamic::transit::JourneyStats>().install_plan(
-                id, router.trip_start.unwrap_or_else(|| elapsed_ticks(resources)), &steps, &transit, ordinals,
-            );
-            let mut paths = paths.into_iter();
-            router.transit_walks = Some(Box::new(std::array::from_fn(|_| paths.next())));
-            Ok(steps)
+        let mut route = if transit_steps.is_some() && !prefer_car {
+            // Install the ride below, once parking can no longer defer the choice.
+            Ok(Vec::new())
         } else {
             if !transit.lines.is_empty() {
                 let mut journeys = resources.write::<crate::map_dynamic::transit::JourneyStats>();
                 journeys.forget_search(id);
                 journeys.discard_plan(id);
             }
-            let property_route = if let Some(car) = parked_owner.filter(|_| fallback.is_some()) {
+            let property_route = if let Some(car) = parked_owner.filter(|_| resuming_exit) {
                 Some(vec![RoutingStep::GetOutVehicle(car), RoutingStep::WalkTo(pos)])
             } else if let Some(budget) = parking_budget.as_mut() {
                 let eligible = building.filter(|&site| {
@@ -1130,6 +1128,7 @@ fn routing_changed(
                     &h.location,
                     &world.vehicles,
                     &mut driveways.properties,
+                    &pickup_extra,
                     budget,
                 )
             } else {
@@ -1186,6 +1185,7 @@ fn routing_changed(
                 &h.location,
                 &world.vehicles,
                 &mut driveways.properties,
+                &pickup_extra,
                 parking_budget.insert(PropertyBudget::new(now, None)),
             ) {
                 fell_back = !drives(&steps);
@@ -1198,6 +1198,22 @@ fn routing_changed(
         {
             suspend_property_route(id, h, &mut driveways.properties, pending);
             return;
+        }
+        // A faster drive estimate did not include parking, pickup or the
+        // last walk. Keep the metered ride until all three have succeeded.
+        if let Some((mut steps, paths, ordinals)) =
+            transit_steps.filter(|_| !route.as_ref().is_ok_and(|steps| drives(steps)))
+        {
+            if let Some(car) = parked_owner {
+                steps.insert(0, RoutingStep::GetOutVehicle(car));
+            }
+            resources.write::<crate::map_dynamic::transit::JourneyStats>().install_plan(
+                id, router.trip_start.unwrap_or(now), &steps, &transit, ordinals,
+            );
+            let mut paths = paths.into_iter();
+            router.transit_walks = Some(Box::new(std::array::from_fn(|_| paths.next())));
+            fell_back = false;
+            route = Ok(steps);
         }
         if matches!(route, Err(RouterError::ReservingParkingSpot(_))) {
             if let Some(car) = router
@@ -1266,11 +1282,30 @@ fn routing_changed(
                 }
                 property_requests += 1;
             }
-            let mut work = parking_budget.as_ref().map_or(PROPERTY_WORK_PER_SLICE, |b| b.work);
-            let mut fallback_search = fallback.flatten();
+            // Start the fallback once, sharing what remains of this tick.
+            // A map edit invalidates the frontier, never its debit or deadline.
+            let mut budget = if resuming_exit {
+                parking_budget.take().unwrap()
+            } else {
+                let mut exit = PropertyBudget::new(now, None);
+                if let Some(previous) = parking_budget.as_ref() {
+                    exit.slice = previous.work;
+                    exit.work = previous.work;
+                }
+                exit
+            };
+            let revision = map.directed_route_revision();
+            let mut search = match budget.previous.take() {
+                Some(ParkingSearchStage::Fallback(from, to, Some(saved)))
+                    if from == origin && to == pos && saved.revision == revision =>
+                {
+                    Some(saved.frontier)
+                }
+                _ => None,
+            };
             match Itinerary::route_with_work(
                 now, origin, None, ItineraryTarget::Position(pos), map, PathKind::Pedestrian,
-                &mut fallback_search, &mut work,
+                &mut search, &mut budget.work,
             ) {
                 std::task::Poll::Ready(Some(plan)) => {
                     route = Ok(vec![RoutingStep::GetOutVehicle(car),
@@ -1278,13 +1313,14 @@ fn routing_changed(
                 }
                 std::task::Poll::Ready(None) => route = Err(RouterError::NoWalkingRoute),
                 std::task::Poll::Pending => {
-                    let mut budget = PropertyBudget::new(now, None);
-                    budget.deferred = Some(ParkingSearchStage::Fallback(
-                        origin, pos, fallback_search.map(Box::new),
+                    budget.defer(ParkingSearchStage::Fallback(
+                        origin, pos, search.map(|frontier| Box::new(ExitSearch { revision, frontier })),
                     ));
-                    let pending = budget.suspend(dest, Some(car)).unwrap();
-                    suspend_property_route(id, h, &mut driveways.properties, pending);
-                    return;
+                    if let Some(pending) = budget.suspend(dest, Some(car)) {
+                        suspend_property_route(id, h, &mut driveways.properties, pending);
+                        return;
+                    }
+                    route = Err(RouterError::NoWalkingRoute);
                 }
             }
         } else if (fell_back || (h.household.on_errand() && !router.walk_only_pickup))
@@ -1441,13 +1477,30 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
             return;
         }
 
-        if matches!(h.router.cur_step, Some(RoutingStep::WalkTo(_)))
-            && h.router.target_dest.is_some()
-            && h.it.is_wait_for_reroute().is_some_and(|ticks| ticks > 0)
-            && h.household.on_errand()
+        if matches!(
+            h.router.cur_step,
+            Some(RoutingStep::WalkTo(_) | RoutingStep::WalkProperty(..))
+        ) && h.router.target_dest.is_some()
+            && h.it.failed_walk()
         {
-            h.router.retry_walk();
+            // A positive retry delay means a search actually failed. A
+            // zero delay is the normal first frame of a queued walk.
+            let replan = h.household.on_errand()
+                || h.router.personal_car.is_some()
+                || matches!(h.router.steps.last(), Some(RoutingStep::WaitAtStop { .. }));
+            if let Some(car) = h.router.personal_car {
+                resources.write::<DrivewayTraffic>().properties.release_arrival(car);
+            }
+            let mut parking = resources.write::<ParkingManagement>();
+            if replan {
+                h.router.clear_steps(&mut parking);
+                h.router.retry_walk();
+            } else {
+                h.router.cancel_route(&mut parking);
+                h.router.last_error = Some(RouterError::NoWalkingRoute);
+            }
             h.it = Itinerary::NONE;
+            h.decision.wait = 0;
             return;
         }
 
@@ -1791,6 +1844,10 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                             return;
                         }
                     }
+                    // After Park and GetOutVehicle the itinerary phase can now
+                    // plan from the settled exit. Keep the normal search tick.
+                    // On failure the failed_walk branch reopens mode choice
+                    // before any walking or countdown retry.
                     h.it = route
                         .unwrap_or_else(|| Itinerary::wait_for_reroute(PathKind::Pedestrian, obj));
                 }
@@ -1806,6 +1863,14 @@ pub fn routing_update_system(world: &mut World, resources: &mut Resources) {
                     h.router.cur_step = Some(RoutingStep::WalkTo(target));
                 }
                 RoutingStep::WalkProperty(target, ref mut plan) => {
+                    // A curb pickup uses the ordinary search tick. Leave its
+                    // answer on the step for the itinerary phase to consume.
+                    if matches!(h.router.steps.last(), Some(RoutingStep::GetInVehicle(car))
+                        if resources.read::<DrivewayTraffic>().properties.pedestrian_gate(*car).is_none())
+                    {
+                        h.it = Itinerary::wait_for_reroute(PathKind::Pedestrian, target);
+                        return;
+                    }
                     h.it = std::mem::take(plan.as_mut());
                     if h.it.is_none_or_wait() {
                         h.it = Itinerary::wait_for_reroute(PathKind::Pedestrian, target);
@@ -2400,6 +2465,14 @@ impl Router {
         !self.walk_only_pickup || (self.personal_car.is_none() && household.on_errand())
     }
 
+    pub(super) fn take_pickup_walk(&mut self, pos: Vec3, map: &Map) -> Option<(Vec3, Itinerary)> {
+        let RoutingStep::WalkProperty(target, plan) = self.cur_step.as_mut()? else {
+            return None;
+        };
+        let walk = std::mem::take(plan.as_mut());
+        walk.proves_pedestrian_route(pos, *target, map).then_some((*target, walk))
+    }
+
     pub(crate) fn has_route_step(&self) -> bool {
         self.cur_step.is_some() || !self.steps.is_empty()
     }
@@ -2895,6 +2968,7 @@ impl Router {
         location: &Location,
         cars: &HopSlotMap<VehicleID, VehicleEnt>,
         properties: &mut BuildingParking,
+        pickup_extra: &Cell<usize>,
         budget: &mut PropertyBudget,
     ) -> Option<Vec<RoutingStep>> {
         let car = self
@@ -2949,12 +3023,38 @@ impl Router {
             return fallback(budget);
         };
 
+        // A car already standing at the destination's own site has nowhere to be driven to.
+        let at_destination = source.is_some()
+            && matches!(self.target_dest, Some(Destination::Building(site)) if Some(site) == source);
         let needs_pickup = *location != Location::Vehicle(car);
         let pickup_gate = needs_pickup.then(|| properties.pedestrian_gate(car)).flatten();
-        if pickup_gate.is_some_and(|gate| budget.prepare_pickup(map, pedestrian, gate).is_none())
-        {
+        if pickup_gate.is_some_and(|gate| budget.prepare_pickup(map, pedestrian, gate).is_none()) {
             return fallback(budget);
         }
+
+        // A curb uses the ordinary pedestrian planner. Check it once, just
+        // before taking a bay, with a separate bounded slice so pickup does
+        // not displace parking candidates or spend work on deferred drives.
+        let now = budget.now;
+        let curb_walk = OnceCell::new();
+        let can_pick_up = || {
+            if !needs_pickup || pickup_gate.is_some() {
+                return true;
+            }
+            curb_walk.get_or_init(|| {
+                let extra = pickup_extra.get();
+                let mut work = PROPERTY_WORK_PER_SLICE + extra;
+                let result = Itinerary::route_with_work(
+                    now, pedestrian, None, ItineraryTarget::Position(actor.trans.pos),
+                    map, PathKind::Pedestrian, &mut None, &mut work,
+                );
+                pickup_extra.set(extra.min(work));
+                match result {
+                    std::task::Poll::Ready(plan) => plan,
+                    std::task::Poll::Pending => None,
+                }
+            }).is_some()
+        };
 
         // A public site tried ahead of the curb must also be a short walk, not a trip around the
         // block because a road lies between it and the destination.
@@ -2983,6 +3083,7 @@ impl Router {
                 if preferred && !direct_walk(gate, &egress) {
                     return None;
                 }
+                can_pick_up().then_some(())?;
                 properties.hold(site, slot, driver, car).then_some((
                     drive,
                     RoutingStep::ParkProperty(car, site, Tick(0)),
@@ -3010,6 +3111,7 @@ impl Router {
             let (drive, egress) =
                 budget.candidate_route(map, origin, target, candidate, gate, destination)?;
             let egress = egress.into_itinerary(map)?;
+            can_pick_up().then_some(())?;
             Some((
                 drive,
                 RoutingStep::Park(car, Some(parking.reserve_exact(spot)?)),
@@ -3040,9 +3142,6 @@ impl Router {
             _ => None,
         };
         budget.previous = None;
-        // A car already standing at the destination's own site has nowhere to be driven to.
-        let at_destination = source.is_some()
-            && matches!(self.target_dest, Some(Destination::Building(site)) if Some(site) == source);
         loop {
             while selected.is_none() && budget.deferred.is_none() && !budget.exhausted {
                 if budget.work == 0 {
@@ -3177,20 +3276,21 @@ impl Router {
             return fallback(budget);
         };
         if needs_pickup {
-            if let Some(gate) = pickup_gate {
-                let Some(pickup) = budget.pickup.take().and_then(|plan| plan.into_itinerary(map))
-                else {
-                    match park {
-                        RoutingStep::Park(_, Some(reservation)) => parking.free(reservation),
-                        RoutingStep::ParkProperty(..) => properties.release_arrival(car),
-                        _ => unreachable!(),
-                    }
-                    return fallback(budget);
-                };
-                steps.push(RoutingStep::WalkProperty(gate, Box::new(pickup)));
+            let plan = if pickup_gate.is_some() {
+                budget.pickup.take().and_then(|plan| plan.into_itinerary(map))
             } else {
-                steps.push(RoutingStep::WalkTo(actor.trans.pos));
-            }
+                curb_walk.into_inner().flatten()
+            };
+            let Some(plan) = plan else {
+                match park {
+                    RoutingStep::Park(_, Some(reservation)) => parking.free(reservation),
+                    RoutingStep::ParkProperty(..) => properties.release_arrival(car),
+                    _ => unreachable!(),
+                }
+                return fallback(budget);
+            };
+            let point = pickup_gate.unwrap_or(actor.trans.pos);
+            steps.push(RoutingStep::WalkProperty(point, Box::new(plan)));
             steps.push(RoutingStep::GetInVehicle(car));
         }
         if source.is_none()
@@ -5472,6 +5572,283 @@ mod tests {
         for spot in held {
             ctx.g.write::<ParkingManagement>().free(spot);
         }
+    }
+
+    #[test]
+    fn routing_fix_full_curbs_keep_the_slower_ride() {
+        for running in [false, true] {
+            let ctx = TestCtx::new();
+            for y in [100., 400.] {
+                ctx.build_roads(&[vec3(100., y, 0.), vec3(900., y, 0.)]);
+            }
+            {
+                use crate::map::{LanePatternBuilder, ProjectFilter};
+                let mut m = ctx.g.map_mut();
+                let a = m.project(vec3(500., 100., 0.), 0., ProjectFilter::ALL);
+                let b = m.project(vec3(500., 400., 0.), 0., ProjectFilter::ALL);
+                m.make_connection(
+                    a,
+                    b,
+                    None,
+                    &LanePatternBuilder::new()
+                        .sidewalks(false)
+                        .parking(false)
+                        .build(),
+                );
+            }
+            let mut f = RouteFixture::serving(ctx, |ctx, _| {
+                RouteFixture::sidewalk_at(ctx, vec3(700., 400., 0.))
+            });
+            let sim = &mut f.ctx.g;
+            let car = crate::transportation::spawn_parked_vehicle(sim, VehicleKind::Car, f.origin)
+                .unwrap();
+            let start = sim.world.vehicles[car].trans.pos;
+            assert!(can_drive(&sim.map(), start, f.destination));
+            assert!(!walk_exists(&sim.map(), f.origin, f.destination));
+            sim.world.edit_human(f.human, |h| {
+                h.router = Router::new(Some(car));
+                h.location = Location::Vehicle(car);
+                h.router.go_to(Destination::Outside(f.destination));
+            });
+            sim.write::<Transit>().lines[f.line].suspended = !running;
+            let mut copy: crate::Simulation =
+                Bincode::decode(&Bincode::encode(sim).unwrap()).unwrap();
+            for sim in [sim, &mut copy] {
+                let (world, res) = sim.world_res();
+                let mut holds = Vec::new();
+                while let Ok(spot) = res.write::<ParkingManagement>().reserve_near_radius(
+                    f.destination,
+                    &res.read(),
+                    PERSONAL_CAR_ACCESS_RADIUS,
+                ) {
+                    holds.push(spot);
+                }
+                assert!(!holds.is_empty());
+                routing_changed(world, res, |_, _| Some(50_000));
+                let r = &world.humans[f.human].router;
+                assert_eq!(
+                    r.steps
+                        .iter()
+                        .any(|s| matches!(s, RoutingStep::RideTransit { .. })),
+                    running,
+                    "{:?}",
+                    r.steps
+                );
+                assert_eq!(
+                    matches!(r.last_error, Some(RouterError::NoWalkingRoute)),
+                    !running
+                );
+                assert!(!r.has_reserved_spot(|_| true));
+                for spot in holds {
+                    res.write::<ParkingManagement>().free(spot);
+                }
+            }
+            assert_eq!(f.ctx.g.hashes(), copy.hashes());
+        }
+    }
+
+    #[test]
+    fn routing_fix_unreachable_curb_pickup_cannot_hold_property_bay() {
+        let (mut ctx, human, car, _) = traffic1_owner_with_car_on(400., 400.);
+        let lot = {
+            let map = ctx.g.map();
+            map.lots()
+                .values()
+                .filter(|lot| !crate::map::Lot::footprint_obstructed(&map, lot.shape, false))
+                .min_by_key(|lot| lot.shape.center().distance2(vec2(650., 435.)) as i32)
+                .unwrap()
+                .id
+        };
+        let site = ctx
+            .g
+            .place_zoned_growable(
+                lot,
+                crate::map::ZoneCell {
+                    kind: crate::map::ZoneKind::Commercial,
+                    density: crate::map::Density::Low,
+                },
+            )
+            .unwrap()
+            .building;
+        assert!(ctx
+            .g
+            .read::<DrivewayTraffic>()
+            .properties
+            .arrival_target(site, car, None)
+            .is_some());
+        let start = RouteFixture::sidewalk_at(&ctx, vec3(300., 100., 0.));
+        ctx.g.world.edit_human(human, |h| {
+            h.trans.pos = start;
+            h.work = Some(Work::new(site, WorkKind::Worker, 0.));
+            h.router.go_to_work(site, None);
+        });
+        let mut copy: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        for sim in [&mut ctx.g, &mut copy] {
+            let (world, res) = sim.world_res();
+            for _ in 0..10 {
+                routing_changed_system(world, res);
+                assert!(!res
+                    .read::<DrivewayTraffic>()
+                    .properties
+                    .has_arrival(car, site, human));
+            }
+            let r = &world.humans[human].router;
+            assert!(
+                matches!(r.last_error, Some(RouterError::NoWalkingRoute)),
+                "{:?}",
+                r.steps
+            );
+            assert!(!r.has_reserved_spot(|_| true));
+        }
+        assert_eq!(ctx.g.hashes(), copy.hashes());
+    }
+
+    #[test]
+    fn routing_fix_stranded_driver_finishes_after_parking_checkpoint() {
+        let (mut ctx, human, car, destination) = traffic1_stranded_driver();
+        ctx.g.world.humans[human]
+            .router
+            .go_to(Destination::Outside(destination));
+        assert!((0..100).any(|_| {
+            parkfix_tick(&mut ctx, human);
+            matches!(
+                ctx.g.world.vehicles[car].vehicle.state,
+                VehicleState::RoadToPark(..)
+            )
+        }));
+        let mut copy: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        let mut schedule = crate::Simulation::schedule();
+        for _ in 0..500 {
+            parkfix_tick(&mut ctx, human);
+            copy.world.humans[human].decision.wait = u8::MAX;
+            copy.tick(&mut schedule, []);
+            if ctx.g.world.humans[human].router.last_error.is_some() {
+                break;
+            }
+        }
+        assert_eq!(ctx.g.hashes(), copy.hashes());
+        let h = &ctx.g.world.humans[human];
+        assert!(ctx.g.world.vehicles[car].vehicle.state.is_parked());
+        assert!(matches!(
+            h.router.last_error,
+            Some(RouterError::NoWalkingRoute)
+        ));
+        assert!(h.router.target_dest.is_none() && !h.router.has_route_step());
+        assert!(!h.router.has_reserved_spot(|_| true));
+    }
+
+    #[test]
+    fn routing_fix_carless_commute_ends_after_failed_walk() {
+        let (mut ctx, human, _, destination) = traffic1_owner_with_car_on(100., 400.);
+        ctx.g.world.edit_human(human, |h| {
+            h.router = Router::new(None);
+            h.router
+                .go_to_for(Destination::Outside(destination), TripPurpose::Work);
+        });
+        parkfix_tick(&mut ctx, human);
+        let mut copy: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        let mut schedule = crate::Simulation::schedule();
+        for _ in 0..30 {
+            parkfix_tick(&mut ctx, human);
+            copy.world.humans[human].decision.wait = u8::MAX;
+            copy.tick(&mut schedule, []);
+        }
+        assert_eq!(ctx.g.hashes(), copy.hashes());
+        let r = &ctx.g.world.humans[human].router;
+        assert!(r.target_dest.is_none() && !r.has_route_step());
+        assert!(matches!(r.last_error, Some(RouterError::NoWalkingRoute)));
+    }
+
+    #[test]
+    fn routing_fix_expired_exit_does_not_restart_the_search() {
+        let (mut ctx, human, car, destination) = mse_driveway_owner();
+        let from = ctx
+            .g
+            .read::<DrivewayTraffic>()
+            .properties
+            .pedestrian_gate(car)
+            .unwrap_or_else(|| curb_exit(ctx.g.world.vehicles[car].trans));
+        let dest = Destination::Outside(destination);
+        let h = &mut ctx.g.world.humans[human];
+        h.location = Location::Vehicle(car);
+        h.router.go_to(dest);
+        let mut budget = PropertyBudget::new(Tick(0), None);
+        budget.expires = Tick(0);
+        budget.deferred = Some(ParkingSearchStage::Fallback(from, destination, None));
+        ctx.g
+            .write::<DrivewayTraffic>()
+            .properties
+            .suspend_search(human, budget.suspend(dest, Some(car)).unwrap());
+        let mut copy: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        for sim in [&mut ctx.g, &mut copy] {
+            let (world, res) = sim.world_res();
+            routing_changed_system(world, res);
+            let r = &world.humans[human].router;
+            assert!(r.target_dest.is_none() && !r.has_route_step());
+            assert!(!res.read::<DrivewayTraffic>().properties.has_search(human));
+        }
+        assert_eq!(ctx.g.hashes(), copy.hashes());
+    }
+
+    #[test]
+    fn routing_fix_saved_exit_with_live_frontier() {
+        let (mut ctx, human, car, destination) = traffic1_owner_with_car_on(100., 400.);
+        let from = curb_exit(ctx.g.world.vehicles[car].trans);
+        let target = Destination::Outside(destination);
+        let h = &mut ctx.g.world.humans[human];
+        h.location = Location::Vehicle(car);
+        h.router.go_to(target);
+        if let Some(collider) = h.collider.take() {
+            ctx.g.write::<TransportGrid>().remove_maintain(collider.0);
+        }
+        let mut budget = PropertyBudget::new(Tick(0), None);
+        budget.work = 1;
+        let mut search = None;
+        assert!(Itinerary::route_with_work(
+            Tick(0),
+            from,
+            None,
+            ItineraryTarget::Position(destination),
+            &ctx.g.map(),
+            PathKind::Pedestrian,
+            &mut search,
+            &mut budget.work
+        )
+        .is_pending());
+        let search = ExitSearch {
+            revision: ctx.g.map().directed_route_revision(),
+            frontier: search.unwrap(),
+        };
+        budget.defer(ParkingSearchStage::Fallback(
+            from,
+            destination,
+            Some(Box::new(search)),
+        ));
+        let pending = budget.suspend(target, Some(car)).unwrap();
+        assert_eq!(
+            pending.work_left,
+            PROPERTY_WORK_PER_INTENT - PROPERTY_WORK_PER_SLICE
+        );
+        ctx.g
+            .write::<DrivewayTraffic>()
+            .properties
+            .suspend_search(human, pending);
+        let mut copy: crate::Simulation =
+            Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
+        assert_eq!(ctx.g.hashes(), copy.hashes());
+        for sim in [&mut ctx.g, &mut copy] {
+            let (world, res) = sim.world_res();
+            routing_changed_system(world, res);
+            let r = &world.humans[human].router;
+            assert!(matches!(r.last_error, Some(RouterError::NoWalkingRoute)));
+            assert!(!r.has_reserved_spot(|_| true));
+            assert!(!res.read::<DrivewayTraffic>().properties.has_search(human));
+        }
+        assert_eq!(ctx.g.hashes(), copy.hashes());
     }
 
     #[test]

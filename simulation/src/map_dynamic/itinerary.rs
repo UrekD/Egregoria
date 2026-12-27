@@ -740,6 +740,12 @@ impl Itinerary {
         }
     }
 
+    pub(super) fn failed_walk(&self) -> bool {
+        matches!(self.kind, ItineraryKind::WaitForReroute {
+            kind: PathKind::Pedestrian, wait_ticks: 1.., ..
+        })
+    }
+
     pub fn wait_for_reroute(kind: PathKind, dest: Vec3) -> Self {
         Self::retry(kind, ItineraryTarget::Position(dest))
     }
@@ -2948,7 +2954,8 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                       kind: Option<RoadUserKind>,
                       user: Option<MovingOwner>,
                       mut movement: Option<&mut MovementObservation>,
-                      passenger_run: Option<PassengerRun>| {
+                      passenger_run: Option<PassengerRun>,
+                      pickup: Option<PreparedRoute>| {
         if it.is_inert() {
             return (None, None, None);
         }
@@ -3113,6 +3120,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                         owner: EntryOwner::Vehicle(id),
                         ..
                     }) => prepared.remove(&id),
+                    Some(MovingOwner { owner: EntryOwner::Human(_), .. }) => pickup,
                     _ => None,
                 };
                 failures.route_prepared(time.tick, start, target, map, kind, prepared)
@@ -3143,6 +3151,15 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                           movement: Option<&mut MovementObservation>| {
         let outside = human.location == Location::Outside;
         let has_route_step = human.router.has_route_step();
+        // Keep the diagnostic on the router. A cancelled walk has no
+        // destination to retry when a road later reopens.
+        if !has_route_step
+            && human.router.target_dest.is_none()
+            && matches!(human.router.last_error, Some(super::RouterError::NoWalkingRoute))
+            && human.it.is_wait_for_reroute().is_some()
+        {
+            human.it = Itinerary::NONE;
+        }
         let position = human.trans.pos;
         if outside && human.collider.is_none() && needs_tram_egress(position) {
             human.speed.0 = 0.0;
@@ -3167,6 +3184,15 @@ fn update_itineraries<const DRIVEWAYS: bool>(
         let clearing = human.it.is_pedestrian_egress();
         let kind = outside.then_some(RoadUserKind::Pedestrian);
         let speed = human.speed.0;
+        let pickup = if human.it.is_wait_for_reroute() == Some(0) {
+            human.router.take_pickup_walk(position, map).map(|(target, plan)| PreparedRoute {
+                tick: time.tick,
+                key: RerouteKey::new(PathKind::Pedestrian, position, ItineraryTarget::Position(target)),
+                result: Some(plan),
+            })
+        } else {
+            None
+        };
         let (itinerary, pos) = human.itinerary_mut();
         let (held, _, _) = update(
             itinerary,
@@ -3179,6 +3205,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
             }),
             movement,
             None,
+            pickup,
         );
         if !outside {
             return;
@@ -3297,6 +3324,7 @@ fn update_itineraries<const DRIVEWAYS: bool>(
                 })
                 .map(|traffic| &mut traffic.movement),
             departure,
+            None,
         );
         if held.is_some() {
             vehicle.speed.0 = 0.0;

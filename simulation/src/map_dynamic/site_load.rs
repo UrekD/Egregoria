@@ -567,46 +567,25 @@ impl ActiveRetailIndex {
         self.nearby(door).next().is_some()
     }
 
-    /// Keep the radius test as a spatial filter. A home can use a shop
-    /// on foot, on a running line or with one of its residents' cars.
+    /// Neighborhood retail measures staffed shops on the home's walking
+    /// network within the published door radius. Initial baskets require
+    /// walking too. A particular order still checks stock, the shopper's
+    /// speed and the time available from their actual starting point.
     pub(crate) fn reachable_stores<'a>(
         &'a self,
         sim: &'a Simulation,
         home: &'a Building,
     ) -> impl Iterator<Item = Vec2> + 'a {
+        let map = sim.map();
+        let start = sim
+            .write::<crate::economy::WalkingComponents>()
+            .door_component(&map, home);
         self.nearby(home.door_pos.xy())
             .filter_map(move |(door, id)| {
-                let map = sim.map();
                 let store = map.get(id)?;
-                let mut walking = sim.write::<crate::economy::WalkingComponents>();
-                let reachable = crate::map_dynamic::any_mode_reaches(
-                    &map,
-                    &mut walking,
-                    home.door_pos,
-                    store,
-                    None,
-                    Some(&sim.read::<crate::map_dynamic::Transit>()),
-                ) || sim
-                    .read::<BuildingInfos>()
-                    .get(home.id)
-                    .into_iter()
-                    .flat_map(|info| &info.residents)
-                    .filter_map(|resident| match resident {
-                        crate::SoulID::Human(id) => sim.get(*id)?.router.personal_car,
-                        _ => None,
-                    })
-                    .filter_map(|car| sim.get(car))
-                    .any(|car| {
-                        crate::map_dynamic::any_mode_reaches(
-                            &map,
-                            &mut walking,
-                            home.door_pos,
-                            store,
-                            Some((car.trans.pos, &sim.resources)),
-                            None,
-                        )
-                    });
-                reachable.then_some(door)
+                sim.write::<crate::economy::WalkingComponents>()
+                    .reaches_building(&map, start?, store)
+                    .then_some(door)
             })
     }
 
