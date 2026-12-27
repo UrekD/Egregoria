@@ -4,13 +4,15 @@
 //! exactly to the — possibly rotated — parcel boundary and cut along the edges
 //! of streets, walk, foundation and driveway. Plates are
 //! batched per 32 m chunk, distance-culled to the camera and rebuilt within a
-//! wall-clock and triangle budget. Compare committed plates and staged obstacle
+//! wall-clock and triangle budget. Time left over prepares the chunks around the
+//! view, first those ahead of a moving camera. They stay until the memory cap
+//! needs their space. Compare committed plates and staged obstacle
 //! footprints at promotion. Render-only: nothing here touches saves or replay.
 
 use super::terrain::GroundCell;
 use common::{ChunkID_32, FastMap};
-use engine::{FrameContext, GfxContext, Mesh, MeshBuilder, MeshVertex};
-use geom::{Camera, Intersect, Shape, Vec2, Vec3, AABB, OBB};
+use engine::{FrameContext, GfxContext, IndexType, Mesh, MeshBuilder, MeshVertex};
+use geom::{Camera, Intersect, Intersect3, Shape, Vec2, Vec3, AABB, AABB3, OBB};
 use simulation::map::{lotfill::YardPlate, BuildingID, ProjectFilter, ProjectKind, RenderMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -37,6 +39,10 @@ const YARD_REBUILD_BUDGET: Duration = Duration::from_millis(2);
 
 /// Triangle budget per frame across all chunks.
 const YARD_TRIANGLE_BUDGET: usize = 16_384;
+
+/// Most GPU memory that all yard meshes together may take. The chunks farthest
+/// from the view give way first.
+const YARD_MEMORY_CAP: usize = 128 << 20;
 
 /// More stale chunks than this are partial-selected before sorting. Only the
 /// least-recently-built candidates can fit one frame's triangle budget, so a
@@ -244,7 +250,9 @@ fn walk_cells(region: AABB, mut f: impl FnMut(AABB)) {
 struct PlateWalk {
     cells: Vec<(AABB, u32)>,
     parts: Vec<[Vec2; 3]>,
-    /// Pieces of the last part, with the first exclusion not yet cut out.
+    /// The exclusions that reach into the current cell.
+    near: Vec<usize>,
+    /// Pieces of the last part, with the first of `near` not yet cut out.
     pieces: Vec<(Poly, usize)>,
     fan: Poly,
     ground: Option<GroundCell>,
@@ -297,8 +305,8 @@ impl PlateWalk {
             }
             if let Some((piece, from)) = self.pieces.pop() {
                 let mut cut = Vec::new();
-                let hit = (from..exclusions.len())
-                    .find(|&i| cut_convex(&piece, &exclusions[i], &mut cut));
+                let hit = (from..self.near.len())
+                    .find(|&i| cut_convex(&piece, &exclusions[self.near[i]], &mut cut));
                 if let Some(i) = hit {
                     self.pieces
                         .extend(cut.into_iter().map(|piece| (piece, i + 1)));
@@ -329,6 +337,11 @@ impl PlateWalk {
                 }
                 continue;
             }
+            let corners = cell.points();
+            self.near.clear();
+            self.near.extend(
+                (0..exclusions.len()).filter(|&i| convex_overlap(&corners, &exclusions[i])),
+            );
             // Split the 8 m tile into four LOD0 squares. Smaller obstacle
             // subdivisions inherit their parent's diagonal, so no triangle
             // crosses the terrain crease, even after parcel clipping.
@@ -362,11 +375,14 @@ impl FrameBudget {
         }
     }
 
-    fn advance(&mut self) -> bool {
+    fn spent(&self) -> bool {
         // Always make progress even if candidate selection exhausted the deadline.
-        if self.remaining == 0
+        self.remaining == 0
             || (self.steps > 0 && self.deadline.is_some_and(|t| Instant::now() >= t))
-        {
+    }
+
+    fn advance(&mut self) -> bool {
+        if self.spent() {
             return false;
         }
         self.steps += 1;
@@ -542,23 +558,59 @@ pub(super) fn strip_polygons(segments: &[[Vec3; 2]], half_width: f32) -> Vec<Vec
     faces
 }
 
+/// Uploaded meshes and the GPU memory they take.
+#[derive(Default)]
+struct YardBatch {
+    meshes: Vec<Arc<Mesh>>,
+    bytes: usize,
+}
+
+/// GPU memory of one upload. Buffers grow to the next power of two.
+fn upload_bytes(tris: usize) -> usize {
+    if tris == 0 {
+        return 0;
+    }
+    (tris * 3 * size_of::<MeshVertex>()).next_power_of_two()
+        + (tris * 3 * size_of::<IndexType>()).next_power_of_two()
+}
+
 #[derive(Default)]
 struct YardChunkState {
     /// Last scheduled frame. Invalidation preserves a waiting child’s place.
     built_frame: u64,
     /// Triangle count of the built mesh; the budget estimate for the next rebuild.
     tris: usize,
-    meshes: Vec<Arc<Mesh>>,
+    /// The last complete build. It stays on screen until the next one is complete.
+    shown: Option<YardBatch>,
+    /// The uploaded parts of the build under way.
+    next: YardBatch,
     progress: Option<ChunkProgress>,
     complete: bool,
+    /// Memory this chunk is known to need. Zero until it had to give way.
+    needs: usize,
 }
 
 impl YardChunkState {
     fn invalidate(&mut self) {
         self.tris = 0;
-        self.meshes.clear();
+        self.next = YardBatch::default();
         self.progress = None;
         self.complete = false;
+        self.needs = 0;
+    }
+
+    fn bytes(&self) -> usize {
+        self.next.bytes + self.shown.as_ref().map_or(0, |batch| batch.bytes)
+    }
+
+    /// Frees all memory and returns how much that was.
+    fn release(&mut self) -> usize {
+        let bytes = self.bytes();
+        let needs = if self.complete { bytes } else { self.needs };
+        self.invalidate();
+        self.shown = None;
+        self.needs = needs;
+        bytes
     }
 }
 
@@ -622,7 +674,16 @@ pub(crate) struct YardMeshes {
     index: PlateIndex,
     yard: Arc<[YardPlate]>,
     visible: Vec<YardChunk>,
+    /// Every other chunk, in the order in which it is prepared.
+    ahead: Vec<YardChunk>,
+    /// So many of `ahead` need no more work.
+    prepared: usize,
     view: Option<(YardChunk, i32)>,
+    /// Recent movement of the view, in chunks.
+    heading: Vec2,
+    /// Memory of all chunks. Never above `cap`.
+    bytes: usize,
+    cap: usize,
     builder: MeshBuilder<false>,
 }
 
@@ -639,7 +700,12 @@ impl YardMeshes {
             index: PlateIndex::new(),
             yard: Arc::default(),
             visible: Vec::new(),
+            ahead: Vec::new(),
+            prepared: 0,
             view: None,
+            heading: Vec2::ZERO,
+            bytes: 0,
+            cap: YARD_MEMORY_CAP,
             builder,
         }
     }
@@ -655,6 +721,13 @@ impl YardMeshes {
                 }
             }
         }
+        self.recount();
+    }
+
+    /// Chunks were dropped or have to be rebuilt.
+    fn recount(&mut self) {
+        self.bytes = self.chunks.values().map(YardChunkState::bytes).sum();
+        self.prepared = 0;
     }
 
     fn sync_plates(&mut self, yard: Arc<[YardPlate]>) {
@@ -688,32 +761,45 @@ impl YardMeshes {
             self.view = None;
         }
         self.yard = yard;
+        self.recount();
     }
 
     pub(crate) fn draw(&mut self, map: &RenderMap, cam: &Camera, ctx: &mut FrameContext<'_>) {
         profiling::scope!("yard plates");
         let center = YardChunk::new(cam.pos.xy());
         let radius = ((cam.dist * 1.5) / YardChunk::SIZE_F32).ceil() as i32;
+        let gfx = &*ctx.gfx;
         self.prepare(
             map,
             center,
             radius,
+            |chunk| {
+                let top = map
+                    .environment()
+                    .get_chunk(chunk.convert_up())
+                    .map_or(0., |ground| ground.max_height());
+                let AABB { ll, ur } = chunk.bbox();
+                gfx.frustrum
+                    .intersects(&AABB3::new(ll.z(-40.), ur.z(top + 1.)))
+            },
             YARD_TRIANGLE_BUDGET,
             Some(YARD_REBUILD_BUDGET),
-            |builder| builder.build(ctx.gfx),
+            |builder| builder.build(gfx),
         );
-        for (_, state) in self.drawable() {
-            for mesh in &state.meshes {
+        for (_, batch) in self.drawable() {
+            for mesh in &batch.meshes {
                 ctx.draw(mesh.clone());
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare(
         &mut self,
         map: &RenderMap,
         center: YardChunk,
         radius: i32,
+        on_screen: impl Fn(YardChunk) -> bool,
         limit: usize,
         slice: Option<Duration>,
         mut build: impl FnMut(&mut MeshBuilder<false>) -> Option<Mesh>,
@@ -724,80 +810,153 @@ impl YardMeshes {
             self.index = PlateIndex::new();
             self.yard = Arc::default();
             self.view = None;
+            self.recount();
         }
         self.frame = self.frame.wrapping_add(1);
         self.sync_plates(map.yard_snapshot());
         if self.yard.is_empty() {
             self.visible.clear();
+            self.ahead.clear();
             return;
         }
         if self.view != Some((center, radius)) {
-            // The plate index is enough to reconstruct an offscreen batch.
-            // Release both partial uploads and finished buffers as they leave view.
-            self.chunks
-                .retain(|&chunk, _| in_view(chunk, center, radius));
+            let from = self.view.map_or(center, |(from, _)| from);
+            self.heading = heading(self.heading, from, center, radius);
             self.visible = visible_chunks(&self.index.chunks, center, radius);
+            self.ahead = chunks_ahead(&self.index.chunks, center, radius, self.heading);
+            self.prepared = 0;
             self.view = Some((center, radius));
         }
-        let stale: Vec<_> = self
-            .visible
-            .iter()
-            .filter_map(|&chunk| {
-                let state = self.chunks.entry(chunk).or_insert_with(|| YardChunkState {
-                    built_frame: self.frame,
-                    ..Default::default()
-                });
-                (!state.complete).then_some((state.built_frame, chunk))
-            })
-            .collect();
-        let order = rebuild_order(
-            &stale,
-            |chunk| self.chunks.get(&chunk).map(|s| s.tris).filter(|&n| n != 0),
-            limit,
-        );
-        let mut budget = FrameBudget::new(limit, slice.map(|time| Instant::now() + time));
-        for chunk in order {
-            if budget.remaining == 0
-                || (budget.steps > 0 && budget.deadline.is_some_and(|t| Instant::now() >= t))
-            {
-                break;
-            }
-            let state = self.chunks.get_mut(&chunk).unwrap();
-            let progress = state.progress.get_or_insert_with(|| ChunkProgress {
-                exclusions: chunk_exclusions(map, chunk.bbox()),
+        // An empty place on the screen is worse than an outdated yard or one
+        // that is out of sight.
+        let mut missing = Vec::new();
+        let mut stale = Vec::new();
+        for &chunk in &self.visible {
+            let state = self.chunks.entry(chunk).or_insert_with(|| YardChunkState {
+                built_frame: self.frame,
                 ..Default::default()
             });
-            self.builder.clear();
-            let before = budget.remaining;
-            let complete = progress.emit(
-                map,
-                chunk,
-                &self.index.chunks[&chunk],
-                &mut budget,
-                &mut self.builder,
+            if state.complete {
+                continue;
+            }
+            if state.shown.is_none() && on_screen(chunk) {
+                missing.push((state.built_frame, chunk));
+            } else {
+                stale.push((state.built_frame, chunk));
+            }
+        }
+        let mut budget = FrameBudget::new(limit, slice.map(|time| Instant::now() + time));
+        // The estimates must not leave time to others while the screen has gaps.
+        for (group, planned) in [(missing, usize::MAX), (stale, limit)] {
+            let order = rebuild_order(
+                &group,
+                |chunk| self.chunks.get(&chunk).map(|s| s.tris).filter(|&n| n != 0),
+                planned,
             );
-            // A partial tail gets first choice next time. An oversized first build
-            // yields to peers and keeps its cursor for the next turn.
-            if complete || before == limit {
-                state.built_frame = self.frame;
+            for chunk in order {
+                if budget.spent() {
+                    return;
+                }
+                self.build_chunk(map, chunk, limit, &mut budget, &mut build);
             }
-            state.tris += before - budget.remaining;
-            if let Some(mesh) = build(&mut self.builder) {
-                state.meshes.push(Arc::new(mesh));
+        }
+        while let Some(&chunk) = self.ahead.get(self.prepared) {
+            if self.chunks.get(&chunk).is_some_and(|state| state.complete) {
+                self.prepared += 1;
+                continue;
             }
-            if complete {
-                state.complete = true;
-                state.progress = None;
+            if budget.spent() {
+                return;
+            }
+            if !self.build_chunk(map, chunk, limit, &mut budget, &mut build) {
+                // The memory is full of chunks that are closer to the view.
+                self.prepared = self.ahead.len();
             }
         }
     }
 
-    fn drawable(&self) -> impl Iterator<Item = (YardChunk, &YardChunkState)> {
-        self.visible.iter().filter_map(|&chunk| {
-            let state = self.chunks.get(&chunk)?;
-            // A stale mesh can overlap a new building, lake or infill patch.
-            state.complete.then_some((chunk, state))
-        })
+    /// Continues one chunk within the frame's budget. Returns false when it does
+    /// not fit into the memory next to the chunks that are closer to the view.
+    fn build_chunk(
+        &mut self,
+        map: &RenderMap,
+        chunk: YardChunk,
+        limit: usize,
+        budget: &mut FrameBudget,
+        build: &mut impl FnMut(&mut MeshBuilder<false>) -> Option<Mesh>,
+    ) -> bool {
+        let state = self.chunks.entry(chunk).or_default();
+        let missing = state.needs.saturating_sub(state.next.bytes);
+        if missing > 0 && !self.make_room(chunk, missing) {
+            return false;
+        }
+        let state = self.chunks.get_mut(&chunk).unwrap();
+        let progress = state.progress.get_or_insert_with(|| ChunkProgress {
+            exclusions: chunk_exclusions(map, chunk.bbox()),
+            ..Default::default()
+        });
+        self.builder.clear();
+        let before = budget.remaining;
+        let complete = progress.emit(
+            map,
+            chunk,
+            &self.index.chunks[&chunk],
+            budget,
+            &mut self.builder,
+        );
+        // A partial tail gets first choice next time. An oversized first build
+        // yields to peers and keeps its cursor for the next turn.
+        if complete || before == limit {
+            state.built_frame = self.frame;
+        }
+        let tris = before - budget.remaining;
+        let bytes = upload_bytes(tris);
+        if !self.make_room(chunk, bytes) {
+            let state = self.chunks.get_mut(&chunk).unwrap();
+            let needs = state.next.bytes + bytes;
+            self.bytes -= state.release();
+            state.needs = needs;
+            return false;
+        }
+        let state = self.chunks.get_mut(&chunk).unwrap();
+        state.tris += tris;
+        state.next.bytes += bytes;
+        self.bytes += bytes;
+        if let Some(mesh) = build(&mut self.builder) {
+            state.next.meshes.push(Arc::new(mesh));
+        }
+        if complete {
+            let old = state.shown.replace(std::mem::take(&mut state.next));
+            self.bytes -= old.map_or(0, |batch| batch.bytes);
+            state.complete = true;
+            state.progress = None;
+        }
+        true
+    }
+
+    /// Frees memory for `chunk`: the farthest chunks give way first, at last its
+    /// own outdated mesh. Closer chunks keep theirs.
+    fn make_room(&mut self, chunk: YardChunk, bytes: usize) -> bool {
+        for &far in self.visible.iter().chain(&self.ahead).rev() {
+            if self.bytes + bytes <= self.cap {
+                return true;
+            }
+            let Some(state) = self.chunks.get_mut(&far) else {
+                continue;
+            };
+            if far == chunk {
+                self.bytes -= state.shown.take().map_or(0, |batch| batch.bytes);
+                break;
+            }
+            self.bytes -= state.release();
+        }
+        self.bytes + bytes <= self.cap
+    }
+
+    fn drawable(&self) -> impl Iterator<Item = (YardChunk, &YardBatch)> {
+        self.visible
+            .iter()
+            .filter_map(|&chunk| Some((chunk, self.chunks.get(&chunk)?.shown.as_ref()?)))
     }
 }
 
@@ -911,6 +1070,45 @@ fn visible_chunks(
     });
     visible
 }
+
+/// The direction in which the view moves. A jump beyond the old view has none.
+fn heading(before: Vec2, from: YardChunk, to: YardChunk, radius: i32) -> Vec2 {
+    if !in_view(to, from, radius) {
+        return Vec2::ZERO;
+    }
+    // Single steps alternate between the axes on a diagonal path.
+    before * 0.5
+        + Vec2::new(
+            f32::from(to.0) - f32::from(from.0),
+            f32::from(to.1) - f32::from(from.1),
+        )
+}
+
+/// The chunks out of view, nearest first as seen from a point half a view ahead.
+fn chunks_ahead(
+    index: &FastMap<YardChunk, Vec<u32>>,
+    center: YardChunk,
+    radius: i32,
+    heading: Vec2,
+) -> Vec<YardChunk> {
+    let lead = heading.try_normalize().unwrap_or(Vec2::ZERO) * (radius as f32 * 0.5).max(4.);
+    let focus = (
+        i32::from(center.0) + lead.x.round() as i32,
+        i32::from(center.1) + lead.y.round() as i32,
+    );
+    let mut ahead: Vec<YardChunk> = index
+        .keys()
+        .copied()
+        .filter(|&chunk| !in_view(chunk, center, radius))
+        .collect();
+    ahead.sort_unstable_by_key(|chunk| {
+        let dx = i32::from(chunk.0) - focus.0;
+        let dy = i32::from(chunk.1) - focus.1;
+        (dx * dx + dy * dy, chunk.0, chunk.1)
+    });
+    ahead
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1960,7 +2158,7 @@ mod tests {
     }
 
     #[test]
-    fn yard_draw_hides_only_children_touched_by_a_lake() {
+    fn yard_draw_rebuilds_only_children_touched_by_a_lake() {
         use simulation::map::{SubscriberChunkID, WaterBasin, WaterEdit};
         scenarios::ensure_repo_root_cwd();
         simulation::init::init();
@@ -1973,8 +2171,18 @@ mod tests {
         ];
         let before = Arc::new(sim.map().render_snapshot().with_yard(yard.clone()));
         let mut renderer = YardMeshes::with_builder(MeshBuilder::new_without_mat());
-        renderer.prepare(&before, wet, 14, YARD_TRIANGLE_BUDGET, None, |_| None);
+        renderer.prepare(
+            &before,
+            wet,
+            14,
+            |_| true,
+            YARD_TRIANGLE_BUDGET,
+            None,
+            |_| None,
+        );
         assert_eq!(renderer.drawable().count(), 2);
+        let area = |renderer: &YardMeshes, chunk| renderer.chunks[&chunk].tris;
+        let full = [wet, dry].map(|chunk| area(&renderer, chunk));
         let lake = AABB::new_ll_ur(vec2(512., 256.), vec2(576., 320.));
         sim.edit_water(WaterEdit::FillLake {
             basin: WaterBasin::new(&lake.points()).unwrap(),
@@ -1990,20 +2198,254 @@ mod tests {
         let mut staging = super::super::MapStaging::new(dirty, Some(before));
         assert!(staging.resume(&after, &mut Default::default(), || true, |_, _| {}));
         renderer.invalidate(&staging);
-        renderer.prepare(&after, wet, 14, 0, None, |_| None);
+        assert!(renderer.chunks[&dry].complete, "the dry yard is untouched");
+        assert!(!renderer.chunks[&wet].complete, "the wet yard is outdated");
+        renderer.prepare(&after, wet, 14, |_| true, 0, None, |_| None);
         assert_eq!(
-            renderer.drawable().map(|(c, _)| c).collect::<Vec<_>>(),
-            [dry]
+            renderer.drawable().count(),
+            2,
+            "a yard vanished before its rebuild was ready"
         );
+        renderer.prepare(
+            &after,
+            wet,
+            14,
+            |_| true,
+            YARD_TRIANGLE_BUDGET,
+            None,
+            |_| None,
+        );
+        assert!(renderer.chunks[&wet].complete);
+        assert!(area(&renderer, wet) < full[0], "the lake is not plated");
+        assert_eq!(area(&renderer, dry), full[1]);
     }
 
+    /// Finished chunks are kept for the next visit, but only up to the cap.
     #[test]
-    fn yard_draw_releases_distant_batches() {
-        let (_, peak, _) = sweep(8, 2);
-        assert!(
-            peak <= 13,
-            "retained {peak} chunks outside a 2-chunk radius"
+    fn yard_memory_stays_below_its_cap() {
+        let (map, mut renderer) = plated_square(16);
+        let tile = upload_bytes(1000);
+        renderer.cap = tile * 20;
+        for (x, y) in [(3, 3), (12, 3), (12, 12), (3, 12), (3, 3)] {
+            let center = YardChunk::new_i16(x, y);
+            let mut before = usize::MAX;
+            for frame in 0.. {
+                assert!(frame < 1000, "chunks keep pushing each other out");
+                let mut built = 0;
+                renderer.prepare(
+                    &map,
+                    center,
+                    2,
+                    |_| true,
+                    700,
+                    None,
+                    |mesh| {
+                        built += mesh.mk_tess().indices.len();
+                        None
+                    },
+                );
+                let bytes: usize = renderer.chunks.values().map(YardChunkState::bytes).sum();
+                assert_eq!(bytes, renderer.bytes);
+                assert!(bytes <= renderer.cap, "{bytes} of {} bytes", renderer.cap);
+                if built == 0 && before == 0 {
+                    break;
+                }
+                before = built;
+            }
+            assert_eq!(renderer.drawable().count(), renderer.visible.len());
+            assert!(renderer.bytes + tile > renderer.cap / 2, "the cap is used");
+        }
+        // Even the view alone can be too large: then the nearest yards are kept.
+        renderer.cap = renderer.bytes / 4;
+        let center = YardChunk::new_i16(8, 8);
+        for _ in 0..200 {
+            renderer.prepare(&map, center, 4, |_| true, 700, None, |_| None);
+            assert!(renderer.bytes <= renderer.cap);
+        }
+        let drawn: Vec<_> = renderer.drawable().map(|(chunk, _)| chunk).collect();
+        assert!(!drawn.is_empty() && drawn.len() < renderer.visible.len());
+        let nearest = &renderer.visible[..drawn.len() / 2];
+        assert!(nearest.iter().all(|chunk| drawn.contains(chunk)));
+    }
+
+    /// A parked camera prepares the city around it, so a jump lands in finished yards.
+    #[test]
+    fn yard_jump_into_a_prepared_area_is_complete_at_once() {
+        let (map, mut renderer) = plated_square(32);
+        let old = YardChunk::new_i16(5, 5);
+        for _ in 0..400 {
+            renderer.prepare(&map, old, 4, |_| true, 700, None, |_| None);
+        }
+        let new = YardChunk::new_i16(26, 26);
+        renderer.prepare(&map, new, 4, |_| true, 700, None, |_| None);
+        assert_eq!(renderer.visible.len(), 49);
+        assert_eq!(renderer.drawable().count(), 49, "yards pop in after a jump");
+        // Back again: leaving the view does not drop them.
+        renderer.prepare(&map, old, 4, |_| true, 0, None, |_| None);
+        assert_eq!(renderer.drawable().count(), 49, "yards were dropped");
+    }
+
+    /// Straight after loading nothing is prepared. The screen comes first then.
+    #[test]
+    fn yard_cold_jump_fills_the_screen_first() {
+        let (map, mut renderer) = plated_square(32);
+        let center = YardChunk::new_i16(16, 16);
+        let on_screen = |chunk: YardChunk| chunk.0 > 16;
+        for frame in 1.. {
+            renderer.prepare(&map, center, 8, on_screen, 4000, None, |_| None);
+            let (screen, hidden): (Vec<_>, Vec<_>) = renderer
+                .drawable()
+                .map(|(chunk, _)| chunk)
+                .partition(|&chunk| on_screen(chunk));
+            let wanted = renderer.visible.iter().filter(|&&c| on_screen(c)).count();
+            if screen.len() == wanted {
+                assert!(frame <= 4, "the screen took {frame} frames");
+                break;
+            }
+            assert!(hidden.is_empty(), "built out of sight before the screen");
+        }
+    }
+
+    /// The camera crosses a chunk every seventh frame (280 m/s at a distance of
+    /// 280 m), right after the first view is complete.
+    #[test]
+    fn yard_pan_never_shows_a_gap() {
+        for (dx, dy) in [(1, 0), (0, -1), (1, 1), (-1, 1)] {
+            let (map, mut renderer) = plated_square(64);
+            let at = |i: i16| YardChunk::new_i16(32 + dx * i, 32 + dy * i);
+            loop {
+                renderer.prepare(&map, at(0), 14, |_| true, 2000, None, |_| None);
+                if renderer.drawable().count() == renderer.visible.len() {
+                    break;
+                }
+            }
+            for i in 0..7 * 16 {
+                renderer.prepare(&map, at(i / 7), 14, |_| true, 2000, None, |_| None);
+                let gaps = renderer.visible.len() - renderer.drawable().count();
+                assert_eq!(gaps, 0, "frame {i} towards {dx},{dy}");
+            }
+        }
+    }
+
+    /// A plate on every chunk of a square of `side` chunks.
+    fn plated_square(side: i16) -> (RenderMap, YardMeshes) {
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let sim = Simulation::new_authored_flat(4, 0).unwrap();
+        let yard = (0..side)
+            .flat_map(|x| {
+                (0..side)
+                    .map(move |y| plate(YardChunk::new_i16(x, y).center(), Vec2::splat(22.), 0.22))
+            })
+            .collect();
+        let map = sim.map().render_snapshot().with_yard(yard);
+        let renderer = YardMeshes::with_builder(MeshBuilder::new_without_mat());
+        (map, renderer)
+    }
+
+    /// Real houses with walks and driveways along parallel streets.
+    #[test]
+    #[ignore = "manual timing of the real frame budget without GPU submission"]
+    fn yard_town_benchmark() {
+        use simulation::economy::progression::ProgressionMode;
+        use simulation::map::{MapProject, ZoneCell};
+        use simulation::{MapPreset, NewGameOptions};
+        scenarios::ensure_repo_root_cwd();
+        simulation::init::init();
+        let mut sim = Simulation::new_game_with_replay(&NewGameOptions {
+            preset: MapPreset::Flat,
+            terrain_chunks: NewGameOptions::MIN_TERRAIN_CHUNKS,
+            lot_layout: LotLayout::Uniform,
+            progression: ProgressionMode::FreeBuild,
+            ..NewGameOptions::default()
+        })
+        .unwrap();
+        for i in 0..10 {
+            let y = 200. + 100. * i as f32;
+            sim.apply_commands([&WorldCommand::MapMakeConnection {
+                from: MapProject::ground(vec3(100., y, 0.)),
+                to: MapProject::ground(vec3(1100., y, 0.)),
+                inter: None,
+                pat: LanePatternBuilder::new().build(),
+            }]);
+        }
+        let zone = ZoneCell {
+            kind: ZoneKind::Residential,
+            density: Density::Low,
+        };
+        let lots: Vec<_> = sim.map().lots().keys().collect();
+        for lot in lots {
+            let _ = sim.place_zoned_growable(lot, zone);
+        }
+        let zones = ZoneGrid::default();
+        let yard = simulation::map::lotfill::yard_plates(&sim.map(), &zones);
+        let plates = yard.len();
+        let map = sim
+            .map()
+            .render_snapshot()
+            .with_yard(yard)
+            .with_parking_pavement(sim.parking_pavement_snapshot());
+        let center = YardChunk::new(vec2(600., 650.));
+        for radius in [6, 14, 42] {
+            let mut renderer = YardMeshes::with_builder(MeshBuilder::new_without_mat());
+            let mut frames = 0;
+            let mut shown = Vec::new();
+            loop {
+                let slice = Some(YARD_REBUILD_BUDGET);
+                renderer.prepare(
+                    &map,
+                    center,
+                    radius,
+                    |_| true,
+                    YARD_TRIANGLE_BUDGET,
+                    slice,
+                    |_| None,
+                );
+                frames += 1;
+                shown.push(renderer.drawable().count());
+                if shown.last() == Some(&renderer.visible.len()) {
+                    break;
+                }
+            }
+            shown.truncate(8);
+            eprintln!(
+                "town plates={plates} radius={radius} visible={} frames={frames} shown={shown:?} tris={} MiB={}",
+                renderer.visible.len(),
+                renderer.chunks.values().map(|s| s.tris).sum::<usize>(),
+                renderer.bytes >> 20,
+            );
+        }
+        let mut index = PlateIndex::new();
+        index.sync(map.yard());
+        let start = Instant::now();
+        let exclusions: Vec<_> = index
+            .chunks
+            .keys()
+            .map(|chunk| chunk_exclusions(&map, chunk.bbox()))
+            .collect();
+        eprintln!(
+            "exclusions: {} in {} chunks, {:?}",
+            exclusions.iter().map(Vec::len).sum::<usize>(),
+            exclusions.len(),
+            start.elapsed()
         );
+        let start = Instant::now();
+        let mut builder = MeshBuilder::<false>::new_without_mat();
+        for ((&chunk, plates), exclusions) in index.chunks.iter().zip(exclusions) {
+            builder.clear();
+            ChunkProgress {
+                exclusions,
+                ..Default::default()
+            }
+            .emit(
+                &map,
+                chunk,
+                plates,
+                &mut FrameBudget::new(usize::MAX, None),
+                &mut builder,
+            );
+        }
+        eprintln!("emission: {:?}", start.elapsed());
     }
 
     #[test]
@@ -2014,17 +2456,7 @@ mod tests {
     }
 
     fn sweep(side: i16, radius: i32) -> (usize, usize, usize) {
-        scenarios::ensure_repo_root_cwd();
-        simulation::init::init();
-        let sim = Simulation::new_authored_flat(4, 0).unwrap();
-        let mut renderer = YardMeshes::with_builder(MeshBuilder::new_without_mat());
-        let yard = (0..side)
-            .flat_map(|x| {
-                (0..side)
-                    .map(move |y| plate(YardChunk::new_i16(x, y).center(), Vec2::splat(22.), 0.22))
-            })
-            .collect();
-        let map = sim.map().render_snapshot().with_yard(yard);
+        let (map, mut renderer) = plated_square(side);
         let mut frames = 0;
         let mut peak = 0;
         let mut peak_tris = 0;
@@ -2033,7 +2465,15 @@ mod tests {
             for x in (0..side).step_by(radius as usize) {
                 let center = YardChunk::new_i16(x, y);
                 loop {
-                    renderer.prepare(&map, center, radius, YARD_TRIANGLE_BUDGET, None, |_| None);
+                    renderer.prepare(
+                        &map,
+                        center,
+                        radius,
+                        |_| true,
+                        YARD_TRIANGLE_BUDGET,
+                        None,
+                        |_| None,
+                    );
                     frames += 1;
                     assert!(frames < 10000);
                     if renderer.drawable().count() == renderer.visible.len() {
@@ -2074,9 +2514,10 @@ mod tests {
             let mut staging = super::super::MapStaging::new(dirty, previous.take());
             assert!(staging.resume(&map, &mut Default::default(), || true, |_, _| {}));
             renderer.invalidate(&staging);
-            renderer.prepare(&map, steady, 26, 7, None, |_| None);
+            renderer.prepare(&map, steady, 26, |_| true, 7, None, |_| None);
             previous = Some(Arc::new(map));
-            if let Some((_, state)) = renderer.drawable().find(|(c, _)| *c == steady) {
+            if renderer.drawable().any(|(c, _)| c == steady) {
+                let state = &renderer.chunks[&steady];
                 assert!(state.tris > 7);
                 assert_eq!(
                     *completed.get_or_insert(state.built_frame),
@@ -2101,8 +2542,31 @@ mod tests {
         let mut staging = super::super::MapStaging::new(dirty, previous);
         assert!(staging.resume(&map, &mut Default::default(), || true, |_, _| {}));
         renderer.invalidate(&staging);
-        renderer.prepare(&map, steady, 26, 0, None, |_| None);
-        assert_eq!(renderer.drawable().count(), 0, "stale colour was drawn");
+        // The old colour stays until the new mesh is complete, never a mix.
+        let mut uploads = Vec::new();
+        for _ in 0..1000 {
+            let done = uploads.len();
+            renderer.prepare(
+                &map,
+                steady,
+                26,
+                |_| true,
+                7,
+                None,
+                |mesh| {
+                    let tess = mesh.mk_tess();
+                    uploads.push(tess.vertices.iter().map(|v| v.color).collect::<Vec<_>>());
+                    None
+                },
+            );
+            assert_eq!(renderer.drawable().count(), 1, "the yard vanished");
+            if uploads.len() == done {
+                break;
+            }
+        }
+        assert!(uploads.len() > 1, "the rebuild took several frames");
+        assert!(uploads.iter().flatten().all(|&c| c == [0.1, 0.1, 0.1, 1.]));
+        assert!(renderer.chunks[&steady].complete, "stale colour was kept");
     }
 
     #[test]
