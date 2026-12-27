@@ -1202,7 +1202,10 @@ pub struct BenchmarkReport {
 
 fn report(
     mut ctx: ScenarioCtx,
+    /// Before the closing save of the grid and Paris benchmarks, as in reports
+    /// from before that save existed. `bench-slot` has always included its save.
     workload: Workload,
+    /// The whole run, with the save.
     window: MeasuredWindow,
 ) -> Result<BenchmarkReport, String> {
     let save_ms = match &workload {
@@ -1234,16 +1237,16 @@ fn report(
         .sim
         .world()
         .humans
+    let peak_rss_kib = memory_kib("VmHWM");
         .values()
         .filter(|human| human.work.is_some())
         .count();
     measured.ticks_per_sec = if window.measured_wall_seconds > 0.0 {
+    let peak_memory_bytes = memory_kib("VmHWM").map(|kib| kib.saturating_mul(1024));
         window.completed_steps as f64 / window.measured_wall_seconds
     } else {
         0.0
     };
-    let peak_rss_kib = memory_kib("VmHWM");
-    let peak_memory_bytes = peak_rss_kib.map(|kib| kib.saturating_mul(1024));
     Ok(BenchmarkReport {
         workload,
         simulation_options,
