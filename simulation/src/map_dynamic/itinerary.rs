@@ -3788,7 +3788,7 @@ mod tests {
     }
 
     #[test]
-    fn p7_life_hraska_router_retries_disconnected_walk_with_its_original_target() {
+    fn p7_life_hraska_disconnected_walk_ends_and_a_new_trip_arrives_after_repair() {
         use crate::map_dynamic::{Destination, Router, RoutingStep};
         use crate::transportation::spawn_driving_vehicle;
         use crate::world_command::{CommandOutcomes, WorldCommand};
@@ -3883,15 +3883,20 @@ mod tests {
         assert_eq!(ctx.g.read::<CommandOutcomes>().accepted, [0]);
         for _ in 0..12_000 {
             let human = &ctx.g.world.humans[id];
-            if human.it.is_wait_for_reroute().is_some() || human.it.is_pedestrian_egress() {
+            if human.router.target_dest.is_none() && human.it.has_ended(0.0) {
                 break;
             }
             ctx.g.tick(&mut schedule, &[]);
         }
         let human = &ctx.g.world.humans[id];
-        assert!(human.it.is_wait_for_reroute().is_some() || human.it.is_pedestrian_egress());
-        assert_eq!(human.router.target_dest, Some(Destination::Outside(destination)));
-        assert_eq!(human.it.target(), Some(ItineraryTarget::Position(destination)));
+        // No mode reaches the far side: the trip ends with its cause instead of
+        // waiting for a repair that may never come.
+        assert_eq!(human.router.target_dest, None);
+        assert!(human.it.has_ended(0.0));
+        assert!(matches!(
+            human.router.last_error,
+            Some(crate::map_dynamic::RouterError::NoWalkingRoute)
+        ));
 
         let mut resumed: Simulation = Bincode::decode(&Bincode::encode(&ctx.g).unwrap()).unwrap();
         for sim in [&mut ctx.g, &mut resumed] {
@@ -3906,6 +3911,9 @@ mod tests {
             };
             sim.apply_commands([&connect]);
             assert_eq!(sim.read::<CommandOutcomes>().accepted, [0]);
+            sim.world.edit_human(id, |human| {
+                human.router.go_to(Destination::Outside(destination));
+            });
         }
         for _ in 0..24000 {
             ctx.g.tick(&mut schedule, &[]);
