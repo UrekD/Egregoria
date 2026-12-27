@@ -670,7 +670,9 @@ fn measure_windows(
         arm,
     };
     if is_rush_hour_window(warmup_ticks, measured_ticks) {
-        validate_active_trip_floor(window.peak_agents, window.active_trips)?;
+        // Use the final real population reported by the benchmark, including
+        // when a long-running city has gained or lost residents naturally.
+        validate_active_trip_floor(ctx.sim.world().humans.len(), window.active_trips)?;
     }
     Ok(window)
 }
